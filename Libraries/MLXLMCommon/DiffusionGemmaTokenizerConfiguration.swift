@@ -29,7 +29,7 @@ public enum DiffusionGemmaTokenizerConfiguration {
     public static func load(from directory: URL) throws -> Inputs? {
         let configurationURL = directory.appendingPathComponent("tokenizer_config.json")
         guard FileManager.default.fileExists(atPath: configurationURL.path) else { return nil }
-        var configuration = try dictionary(Data(contentsOf: configurationURL))
+        var configuration = try dictionary(weightFileContents(of: configurationURL))
         guard configuration["processor_class"] as? String == "DiffusionGemma4Processor" else {
             return nil
         }
@@ -47,14 +47,17 @@ public enum DiffusionGemmaTokenizerConfiguration {
         let jinja = directory.appendingPathComponent("chat_template.jinja")
         let json = directory.appendingPathComponent("chat_template.json")
         if FileManager.default.fileExists(atPath: jinja.path) {
-            configuration["chat_template"] = try String(contentsOf: jinja, encoding: .utf8)
+            guard let template = String(data: try weightFileContents(of: jinja), encoding: .utf8)
+            else { throw CocoaError(.coderReadCorrupt) }
+            configuration["chat_template"] = template
         } else if FileManager.default.fileExists(atPath: json.path),
-            let template = try dictionary(Data(contentsOf: json))["chat_template"] as? String
+            let template = try dictionary(weightFileContents(of: json))["chat_template"] as? String
         {
             configuration["chat_template"] = template
         }
-        return Inputs(configuration: try JSONSerialization.data(withJSONObject: configuration),
-            data: try Data(contentsOf: directory.appendingPathComponent("tokenizer.json")))
+        return Inputs(
+            configuration: try JSONSerialization.data(withJSONObject: configuration),
+            data: try weightFileContents(of: directory.appendingPathComponent("tokenizer.json")))
     }
 
     private static func dictionary(_ data: Data) throws -> [NSString: Any] {

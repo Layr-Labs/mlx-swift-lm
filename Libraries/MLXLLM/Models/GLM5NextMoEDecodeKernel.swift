@@ -972,35 +972,38 @@ enum GLM5NextMoEDecodeKernel {
     private static let splitRouterKernel = MLXFast.metalKernel(
         name: "glm5_next_moe_decode_router_split",
         inputNames: ["x", "weight", "bias"], outputNames: ["scores", "corrected"],
-        source: """
-            #pragma clang fp reassociate(off)
-            #pragma clang fp contract(off)
-            constexpr int NB = (Width + 255) / 256;
-            constexpr int PER = (NB + Split - 1) / Split;
-            threadgroup float part[Tokens * NB * 32];
-            const uint expert = threadgroup_position_in_grid.x;
-            const uint lane = thread_index_in_simdgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const size_t row = size_t(expert) * Width;
-            for (int jj = 0; jj < PER; ++jj) {
-                const int j = int(sg) * PER + jj;
-                const int column = int(lane) * 8 + j * 256;
-                if (j < NB && column < Width) {
-                    float w[8];
-                    for (int i = 0; i < 8; ++i) { w[i] = static_cast<float>(weight[row + column + i]); }
-                    for (int t = 0; t < Tokens; ++t) {
-                        const size_t base = size_t(t) * Width + column;
-                        float partial = 0.0f;
-                        for (int i = 0; i < 8; ++i) {
-                            const float product = static_cast<float>(x[base + i]) * w[i];
-                            partial += product;
-                        }
-                        part[(t * NB + j) * 32 + lane] = partial;
+        source: splitRouterSource, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true)
+
+    static let splitRouterSource = """
+        #pragma clang fp reassociate(off)
+        #pragma clang fp contract(off)
+        constexpr int NB = (Width + 255) / 256;
+        constexpr int PER = (NB + Split - 1) / Split;
+        alignas(16) threadgroup float part[Tokens * NB * 32];
+        const uint expert = threadgroup_position_in_grid.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const size_t row = size_t(expert) * Width;
+        for (int jj = 0; jj < PER; ++jj) {
+            const int j = int(sg) * PER + jj;
+            const int column = int(lane) * 8 + j * 256;
+            if (j < NB && column < Width) {
+                float w[8];
+                for (int i = 0; i < 8; ++i) { w[i] = static_cast<float>(weight[row + column + i]); }
+                for (int t = 0; t < Tokens; ++t) {
+                    const size_t base = size_t(t) * Width + column;
+                    float partial = 0.0f;
+                    for (int i = 0; i < 8; ++i) {
+                        const float product = static_cast<float>(x[base + i]) * w[i];
+                        partial += product;
                     }
+                    part[(t * NB + j) * 32 + lane] = partial;
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg != 0) return;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
             float totals[Tokens];
             for (int t = 0; t < Tokens; ++t) { totals[t] = 0.0f; }
             for (int j = 0; j < NB; ++j) {
@@ -1018,8 +1021,9 @@ enum GLM5NextMoEDecodeKernel {
                         score + static_cast<float>(bias[expert]);
                 }
             }
-            """,
-        ensureRowContiguous: true)
+        }
+        threadgroup_clear(thread_position_in_threadgroup.x, Split * 32, part);
+        """
 
     private static let gateUpKernel = MLXFast.metalKernel(
         name: "glm5_next_moe_decode_gate_up",

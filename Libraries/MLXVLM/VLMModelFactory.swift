@@ -433,7 +433,7 @@ public final class VLMModelFactory: GenericModelFactory {
         let configurationURL = modelDirectory.appending(component: "config.json")
         let configData: Data
         do {
-            configData = try Data(contentsOf: configurationURL)
+            configData = try weightFileContents(of: configurationURL)
         } catch {
             throw ModelFactoryError.configurationFileError(
                 configurationURL.lastPathComponent, configuration.name, error)
@@ -469,7 +469,7 @@ public final class VLMModelFactory: GenericModelFactory {
             var eosTokenIds = baseConfig.effectiveEOSTokenIds
             let generationConfigURL = modelDirectory.appending(component: "generation_config.json")
             let generationConfig: GenerationConfigFile? =
-                if let generationData = try? Data(contentsOf: generationConfigURL) {
+                if let generationData = try? weightFileContents(of: generationConfigURL) {
                     try? JSONDecoder.json5().decode(GenerationConfigFile.self, from: generationData)
                 } else {
                     nil
@@ -737,14 +737,14 @@ private func readProcessorConfigData(in modelDirectory: URL) throws -> (Data, UR
     let url = hasPreprocessorConfig ? preprocessorConfigURL : processorConfigURL
     var data: Data
     do {
-        data = try Data(contentsOf: url)
+        data = try weightFileContents(of: url)
     } catch {
         throw ProcessorConfigError(filename: url.lastPathComponent, underlying: error)
     }
     if hasPreprocessorConfig && FileManager.default.fileExists(atPath: processorConfigURL.path) {
         do {
             data = try fillingMissingProcessorKeys(
-                of: data, from: Data(contentsOf: processorConfigURL))
+                of: data, from: weightFileContents(of: processorConfigURL))
         } catch let error as ProcessorConfigError {
             throw error
         } catch {

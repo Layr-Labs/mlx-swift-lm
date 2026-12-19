@@ -488,10 +488,10 @@ private let affineQMMKernel: MLXFast.MLXFastKernel? = {
         ensureRowContiguous: true)
 }()
 
-private let qwen4AffineQMMSource = """
+let qwen4AffineQMMSource = """
     constexpr int BK_padded = (BK + 16 / sizeof(T));
-    threadgroup T Xs[BM * BK_padded];
-    threadgroup T Ws[BN * BK_padded];
+    alignas(16) threadgroup T Xs[BM * BK_padded];
+    alignas(16) threadgroup T Ws[BN * BK_padded];
     const int K_i = (int)K;
     const int N_i = (int)N;
     const int M_i = (int)M;
@@ -500,6 +500,10 @@ private let qwen4AffineQMMSource = """
         threadgroup_position_in_grid,
         simdgroup_index_in_threadgroup,
         thread_index_in_simdgroup);
+    threadgroup_clear(
+        thread_index_in_threadgroup,
+        threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z,
+        Xs, Ws);
     """
 
 private let qwen4QmmValueWrapper = """
@@ -588,15 +592,8 @@ private let qwen4QmmValueWrapper = """
 
     """
 
-private func qwen4AffineQMMHeader() -> String? {
-    let gemm = Qwen4ExpMetalHeaders.gemm
-    let quantizedUtils = Qwen4ExpMetalHeaders.quantizedUtils
-    var quantized = Qwen4ExpMetalHeaders.quantized
-    if let kernel = quantized.range(
-        of: "\ntemplate <typename T, int group_size, int bits, int D, bool batched>\n[[kernel]]")
-        ?? quantized.range(of: "\n[[kernel]]")
-    {
-        quantized = String(quantized[..<kernel.lowerBound])
-    }
-    return gemm + "\n" + quantizedUtils + "\n" + quantized + qwen4QmmValueWrapper
+func qwen4AffineQMMHeader() -> String? {
+    ThreadgroupScratch.metalSource + Qwen4ExpMetalHeaders.gemm + "\n"
+        + Qwen4ExpMetalHeaders.quantizedUtils + "\n" + Qwen4ExpMetalHeaders.quantizedHelpers
+        + qwen4QmmValueWrapper
 }

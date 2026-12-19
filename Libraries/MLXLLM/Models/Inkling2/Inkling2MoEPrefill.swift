@@ -2,6 +2,7 @@
 // Reference: transformers PR 51050 `Inkling2LoopExperts` (Apache-2.0).
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// Prefill experts as grouped GEMMs on the M5 neural accelerators.
 ///
@@ -900,169 +901,174 @@ enum Inkling2MoEPrefill {
     static let planKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan", inputNames: ["idx"],
         outputNames: ["tiles", "order", "inv"],
-        source: #"""
-            threadgroup atomic_int counts[E];
-            threadgroup int ntiles;
-            constexpr int EPL = (E + 31) / 32;
-            const int tid = int(thread_index_in_threadgroup);
-            const int nt = int(threads_per_threadgroup.x);
-            const int P = int(idx_shape[0]);
-            for (int e = tid; e < E; e += nt) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int i = tid; i < P; i += nt) atomic_fetch_add_explicit(&counts[idx[i]], 1, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simdgroup_index_in_threadgroup == 0) {
-                const int lane = int(thread_index_in_simdgroup);
-                int tot[EPL];
-                int pairs = 0, h_cnt = 0, b_cnt = 0, m_cnt = 0, s_cnt = 0;
+        source: planSource, header: ThreadgroupScratch.metalSource)
+
+    static let planSource = #"""
+        alignas(16) threadgroup atomic_int counts[E];
+        threadgroup int ntiles;
+        constexpr int EPL = (E + 31) / 32;
+        const int tid = int(thread_index_in_threadgroup);
+        const int nt = int(threads_per_threadgroup.x);
+        const int P = int(idx_shape[0]);
+        for (int e = tid; e < E; e += nt) atomic_store_explicit(&counts[e], 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = tid; i < P; i += nt) atomic_fetch_add_explicit(&counts[idx[i]], 1, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simdgroup_index_in_threadgroup == 0) {
+            const int lane = int(thread_index_in_simdgroup);
+            int tot[EPL];
+            int pairs = 0, h_cnt = 0, b_cnt = 0, m_cnt = 0, s_cnt = 0;
+            for (int j = 0; j < EPL; j++) {
+                const int x = lane * EPL + j;
+                const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
+                tot[j] = c;
+                pairs += c;
+                if constexpr (ADAPT == 1) {
+                    for (int q = 0; q * BM < c; q++) {
+                        const int rem = min(BM, c - q * BM);
+                        if (rem > 32) b_cnt += 2;
+                        else if (rem > 16) m_cnt += 1;
+                        else s_cnt += 1;
+                    }
+                } else if constexpr (ADAPT >= 2) {
+                    if (c > 0) {
+                        const int tc = (c + 31) / 32;
+                        if (c > 64) h_cnt += tc;
+                        else if (c > 32) b_cnt += tc;
+                        else if (c > 16) m_cnt += tc;
+                        else s_cnt += tc;
+                    }
+                } else {
+                    b_cnt += (c + BM - 1) / BM;
+                }
+            }
+            int at = simd_prefix_exclusive_sum(pairs);
+            if constexpr (ADAPT == 1) {
+                int ob = simd_prefix_exclusive_sum(b_cnt);
+                const int tot_b = simd_sum(b_cnt);
+                const int tot_m = simd_sum(m_cnt);
+                int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
+                int os = tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
                 for (int j = 0; j < EPL; j++) {
                     const int x = lane * EPL + j;
-                    const int c = x < E ? atomic_load_explicit(&counts[x], memory_order_relaxed) : 0;
-                    tot[j] = c;
-                    pairs += c;
-                    if constexpr (ADAPT == 1) {
-                        for (int q = 0; q * BM < c; q++) {
-                            const int rem = min(BM, c - q * BM);
-                            if (rem > 32) b_cnt += 2;
-                            else if (rem > 16) m_cnt += 1;
-                            else s_cnt += 1;
+                    if (x < E) {
+                        atomic_store_explicit(&counts[x], at, memory_order_relaxed);
+                        for (int q = 0; q * BM < tot[j]; q++) {
+                            const int rem = min(BM, tot[j] - q * BM);
+                            const int fst = at + q * BM;
+                            if (rem > 32) {
+                                *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
+                                *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
+                                ob += 2;
+                            } else if (rem > 16) {
+                                *reinterpret_cast<device int4*>(tiles + om * 4) = int4(x, fst, rem, 0);
+                                om += 1;
+                            } else {
+                                *reinterpret_cast<device int4*>(tiles + os * 4) = int4(x, fst, rem, 0);
+                                os += 1;
+                            }
                         }
-                    } else if constexpr (ADAPT >= 2) {
-                        if (c > 0) {
-                            const int tc = (c + 31) / 32;
-                            if (c > 64) h_cnt += tc;
-                            else if (c > 32) b_cnt += tc;
-                            else if (c > 16) m_cnt += tc;
-                            else s_cnt += tc;
-                        }
-                    } else {
-                        b_cnt += (c + BM - 1) / BM;
+                        at += tot[j];
                     }
                 }
-                int at = simd_prefix_exclusive_sum(pairs);
-                if constexpr (ADAPT == 1) {
-                    int ob = simd_prefix_exclusive_sum(b_cnt);
-                    const int tot_b = simd_sum(b_cnt);
-                    const int tot_m = simd_sum(m_cnt);
-                    int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
-                    int os = tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
-                    for (int j = 0; j < EPL; j++) {
-                        const int x = lane * EPL + j;
-                        if (x < E) {
-                            atomic_store_explicit(&counts[x], at, memory_order_relaxed);
-                            for (int q = 0; q * BM < tot[j]; q++) {
-                                const int rem = min(BM, tot[j] - q * BM);
-                                const int fst = at + q * BM;
-                                if (rem > 32) {
-                                    *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
-                                    *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
-                                    ob += 2;
-                                } else if (rem > 16) {
-                                    *reinterpret_cast<device int4*>(tiles + om * 4) = int4(x, fst, rem, 0);
-                                    om += 1;
-                                } else {
-                                    *reinterpret_cast<device int4*>(tiles + os * 4) = int4(x, fst, rem, 0);
-                                    os += 1;
-                                }
-                            }
-                            at += tot[j];
-                        }
-                    }
-                    if (lane == 31) ntiles = os;
-                } else if constexpr (ADAPT >= 2) {
-                    int oh = simd_prefix_exclusive_sum(h_cnt);
-                    const int tot_h = simd_sum(h_cnt);
-                    int ob = tot_h + simd_prefix_exclusive_sum(b_cnt);
-                    const int tot_b = simd_sum(b_cnt);
-                    int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
-                    const int tot_m = simd_sum(m_cnt);
-                    int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
-                    // Put small experts on both ends of the work list, keeping multi-tile
-                    // experts intact. The default narrower grid covers 5/8 of capacity.
-                    const int heavy = tot_h + tot_b + tot_m;
-                    int front = 0;
-                    if constexpr (ADAPT == 3 && E == 128 && \#(w21WorklistFlag)) {
-                        const int small = simd_sum(s_cnt);
-                        const int cap = P / 32 + min(E, P);
-                        const int spill = max(0, heavy + small - (5 * cap + 7) / 8);
-                        front = min(spill, max(0, small - spill));
-                    }
-                    for (int j = 0; j < EPL; j++) {
-                        const int x = lane * EPL + j;
-                        if (x < E) {
-                            atomic_store_explicit(&counts[x], at, memory_order_relaxed);
-                            const int c = tot[j];
-                            if (c > 0) {
-                                int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
-                                const int shift = c > 16 ? front : (os - heavy < front ? -heavy : 0);
-                                dst += shift;
-                                for (int q = 0; q * 64 < c; q++) {
-                                    const int rem = min(64, c - q * 64);
-                                    const int fst = at + q * 64;
-                                    if constexpr (ADAPT == 3) {
-                                        if (rem > 48) {
-                                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
-                                            *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
-                                            dst += 2;
-                                        } else if (rem > 32) {
-                                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, 32, 0);
-                                            *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst + 32, rem - 32, 0);
-                                            dst += 2;
-                                        } else {
-                                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
-                                            dst += 1;
-                                        }
+                if (lane == 31) ntiles = os;
+            } else if constexpr (ADAPT >= 2) {
+                int oh = simd_prefix_exclusive_sum(h_cnt);
+                const int tot_h = simd_sum(h_cnt);
+                int ob = tot_h + simd_prefix_exclusive_sum(b_cnt);
+                const int tot_b = simd_sum(b_cnt);
+                int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
+                const int tot_m = simd_sum(m_cnt);
+                int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+                // Put small experts on both ends of the work list, keeping multi-tile
+                // experts intact. The default narrower grid covers 5/8 of capacity.
+                const int heavy = tot_h + tot_b + tot_m;
+                int front = 0;
+                if constexpr (ADAPT == 3 && E == 128 && \#(w21WorklistFlag)) {
+                    const int small = simd_sum(s_cnt);
+                    const int cap = P / 32 + min(E, P);
+                    const int spill = max(0, heavy + small - (5 * cap + 7) / 8);
+                    front = min(spill, max(0, small - spill));
+                }
+                for (int j = 0; j < EPL; j++) {
+                    const int x = lane * EPL + j;
+                    if (x < E) {
+                        atomic_store_explicit(&counts[x], at, memory_order_relaxed);
+                        const int c = tot[j];
+                        if (c > 0) {
+                            int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
+                            const int shift = c > 16 ? front : (os - heavy < front ? -heavy : 0);
+                            dst += shift;
+                            for (int q = 0; q * 64 < c; q++) {
+                                const int rem = min(64, c - q * 64);
+                                const int fst = at + q * 64;
+                                if constexpr (ADAPT == 3) {
+                                    if (rem > 48) {
+                                        *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
+                                        *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
+                                        dst += 2;
+                                    } else if (rem > 32) {
+                                        *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, 32, 0);
+                                        *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst + 32, rem - 32, 0);
+                                        dst += 2;
                                     } else {
-                                        if (rem > 32) {
-                                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
-                                            *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
-                                            dst += 2;
-                                        } else {
-                                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
-                                            dst += 1;
-                                        }
+                                        *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                                        dst += 1;
+                                    }
+                                } else {
+                                    if (rem > 32) {
+                                        *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
+                                        *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
+                                        dst += 2;
+                                    } else {
+                                        *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                                        dst += 1;
                                     }
                                 }
-                                dst -= shift;
-                                if (c > 64) oh = dst;
-                                else if (c > 32) ob = dst;
-                                else if (c > 16) om = dst;
-                                else os = dst;
                             }
-                            at += c;
+                            dst -= shift;
+                            if (c > 64) oh = dst;
+                            else if (c > 32) ob = dst;
+                            else if (c > 16) om = dst;
+                            else os = dst;
                         }
+                        at += c;
                     }
-                    if (lane == 31) ntiles = os;
-                } else {
-                    int ob = simd_prefix_exclusive_sum(b_cnt);
-                    for (int j = 0; j < EPL; j++) {
-                        const int x = lane * EPL + j;
-                        if (x < E) {
-                            atomic_store_explicit(&counts[x], at, memory_order_relaxed);
-                            for (int q = 0; q * BM < tot[j]; q++) {
-                                *reinterpret_cast<device int4*>(tiles + ob * 4) =
-                                    int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
-                                ob += 1;
-                            }
-                            at += tot[j];
-                        }
-                    }
-                    if (lane == 31) ntiles = ob;
                 }
+                if (lane == 31) ntiles = os;
+            } else {
+                int ob = simd_prefix_exclusive_sum(b_cnt);
+                for (int j = 0; j < EPL; j++) {
+                    const int x = lane * EPL + j;
+                    if (x < E) {
+                        atomic_store_explicit(&counts[x], at, memory_order_relaxed);
+                        for (int q = 0; q * BM < tot[j]; q++) {
+                            *reinterpret_cast<device int4*>(tiles + ob * 4) =
+                                int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
+                            ob += 1;
+                        }
+                        at += tot[j];
+                    }
+                }
+                if (lane == 31) ntiles = ob;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            // Order inside an expert is not fixed: every pair's result depends only on its own row.
-            for (int i = tid; i < P; i += nt) {
-                const uint e = idx[i];
-                const int slot = atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed);
-                order[slot] = i;
-                inv[i] = slot;
-            }
-            const int maxt = (ADAPT > 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
-            for (int row = ntiles + tid; row < maxt; row += nt) {
-                *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
-            }
-            """#)
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Order inside an expert is not fixed: every pair's result depends only on its own row.
+        for (int i = tid; i < P; i += nt) {
+            const uint e = idx[i];
+            const int slot = atomic_fetch_add_explicit(&counts[e], 1, memory_order_relaxed);
+            order[slot] = i;
+            inv[i] = slot;
+        }
+        const int maxt = (ADAPT > 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
+        for (int row = ntiles + tid; row < maxt; row += nt) {
+            *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_zero_span(&ntiles, 1u, thread_index_in_threadgroup, threads_per_threadgroup.x);
+        threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, counts);
+        """#
 
     /// Single-TG 512t (16-SG) privatized planner (`DARKBLOOM_INKLING2_MOE_PLAN_PAR=1`):
     /// 16x lower TG atomic contention, single register-cached `uint4` read of `idx`,
@@ -1070,216 +1076,221 @@ enum Inkling2MoEPrefill {
     private static let planFastKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan_fast", inputNames: ["idx"],
         outputNames: ["tiles", "order", "inv"],
-        source: #"""
-            constexpr int NT = NSG * 32;
-            constexpr int EPL = (E + 31) / 32;
-            threadgroup atomic_uint sg_cnt[NSG][E];
-            threadgroup ushort sg_base[NSG][E];
-            threadgroup int tot_cnt[E];
-            threadgroup int exp_base[E];
-            threadgroup int ntiles;
-            const int tid = int(thread_index_in_threadgroup);
-            const int sg = int(simdgroup_index_in_threadgroup);
-            const int lane = int(thread_index_in_simdgroup);
-            const int P = int(idx_shape[0]);
-            const int P4 = P >> 2;
-            for (int i = tid; i < NSG * E; i += NT)
-                atomic_store_explicit(&sg_cnt[i / E][i % E], 0u, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        source: planFastSource, header: ThreadgroupScratch.metalSource)
 
-            const device uint4* idx4 = reinterpret_cast<const device uint4*>(idx);
-            uint4 ev[MAX_U4];
-            uint4 rv[MAX_U4];
+    static let planFastSource = #"""
+        constexpr int NT = NSG * 32;
+        constexpr int EPL = (E + 31) / 32;
+        alignas(16) threadgroup atomic_uint sg_cnt[NSG][E];
+        alignas(16) threadgroup ushort sg_base[NSG][E];
+        alignas(16) threadgroup int tot_cnt[E];
+        alignas(16) threadgroup int exp_base[E];
+        threadgroup int ntiles;
+        const int tid = int(thread_index_in_threadgroup);
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int lane = int(thread_index_in_simdgroup);
+        const int P = int(idx_shape[0]);
+        const int P4 = P >> 2;
+        for (int i = tid; i < NSG * E; i += NT)
+            atomic_store_explicit(&sg_cnt[i / E][i % E], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const device uint4* idx4 = reinterpret_cast<const device uint4*>(idx);
+        uint4 ev[MAX_U4];
+        uint4 rv[MAX_U4];
+        #pragma clang loop unroll(full)
+        for (int it = 0; it < MAX_U4; ++it) {
+            const int p4 = it * NT + tid;
+            if (p4 < P4) {
+                const uint4 e = idx4[p4];
+                ev[it] = e;
+                rv[it] = uint4(
+                    atomic_fetch_add_explicit(&sg_cnt[sg][e.x], 1u, memory_order_relaxed),
+                    atomic_fetch_add_explicit(&sg_cnt[sg][e.y], 1u, memory_order_relaxed),
+                    atomic_fetch_add_explicit(&sg_cnt[sg][e.z], 1u, memory_order_relaxed),
+                    atomic_fetch_add_explicit(&sg_cnt[sg][e.w], 1u, memory_order_relaxed)
+                );
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < E) {
+            int acc = 0;
             #pragma clang loop unroll(full)
-            for (int it = 0; it < MAX_U4; ++it) {
-                const int p4 = it * NT + tid;
-                if (p4 < P4) {
-                    const uint4 e = idx4[p4];
-                    ev[it] = e;
-                    rv[it] = uint4(
-                        atomic_fetch_add_explicit(&sg_cnt[sg][e.x], 1u, memory_order_relaxed),
-                        atomic_fetch_add_explicit(&sg_cnt[sg][e.y], 1u, memory_order_relaxed),
-                        atomic_fetch_add_explicit(&sg_cnt[sg][e.z], 1u, memory_order_relaxed),
-                        atomic_fetch_add_explicit(&sg_cnt[sg][e.w], 1u, memory_order_relaxed)
-                    );
+            for (int s = 0; s < NSG; ++s) {
+                sg_base[s][tid] = ushort(acc);
+                acc += int(atomic_load_explicit(&sg_cnt[s][tid], memory_order_relaxed));
+            }
+            tot_cnt[tid] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0) {
+            int tot[EPL];
+            int pairs = 0, h_cnt = 0, b_cnt = 0, m_cnt = 0, s_cnt = 0;
+            #pragma clang loop unroll(full)
+            for (int j = 0; j < EPL; ++j) {
+                const int x = lane * EPL + j;
+                const int c = x < E ? tot_cnt[x] : 0;
+                tot[j] = c;
+                pairs += c;
+                if constexpr (ADAPT == 1) {
+                    for (int q = 0; q * BM < c; q++) {
+                        const int rem = min(BM, c - q * BM);
+                        if (rem > 32) b_cnt += 2;
+                        else if (rem > 16) m_cnt += 1;
+                        else s_cnt += 1;
+                    }
+                } else if constexpr (ADAPT >= 2) {
+                    if (c > 0) {
+                        const int tc = (c + 31) / 32;
+                        if (c > 64) h_cnt += tc;
+                        else if (c > 32) b_cnt += tc;
+                        else if (c > 16) m_cnt += tc;
+                        else s_cnt += tc;
+                    }
+                } else {
+                    b_cnt += (c + BM - 1) / BM;
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (tid < E) {
-                int acc = 0;
-                #pragma clang loop unroll(full)
-                for (int s = 0; s < NSG; ++s) {
-                    sg_base[s][tid] = ushort(acc);
-                    acc += int(atomic_load_explicit(&sg_cnt[s][tid], memory_order_relaxed));
-                }
-                tot_cnt[tid] = acc;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (sg == 0) {
-                int tot[EPL];
-                int pairs = 0, h_cnt = 0, b_cnt = 0, m_cnt = 0, s_cnt = 0;
-                #pragma clang loop unroll(full)
+            int at = simd_prefix_exclusive_sum(pairs);
+            if constexpr (ADAPT == 1) {
+                int ob = simd_prefix_exclusive_sum(b_cnt);
+                const int tot_b = simd_sum(b_cnt);
+                const int tot_m = simd_sum(m_cnt);
+                int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
+                int os = tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
                 for (int j = 0; j < EPL; ++j) {
                     const int x = lane * EPL + j;
-                    const int c = x < E ? tot_cnt[x] : 0;
-                    tot[j] = c;
-                    pairs += c;
-                    if constexpr (ADAPT == 1) {
-                        for (int q = 0; q * BM < c; q++) {
-                            const int rem = min(BM, c - q * BM);
-                            if (rem > 32) b_cnt += 2;
-                            else if (rem > 16) m_cnt += 1;
-                            else s_cnt += 1;
+                    if (x < E) {
+                        exp_base[x] = at;
+                        for (int q = 0; q * BM < tot[j]; ++q) {
+                            const int rem = min(BM, tot[j] - q * BM);
+                            const int fst = at + q * BM;
+                            if (rem > 32) {
+                                *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
+                                *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
+                                ob += 2;
+                            } else if (rem > 16) {
+                                *reinterpret_cast<device int4*>(tiles + om * 4) = int4(x, fst, rem, 0);
+                                om += 1;
+                            } else {
+                                *reinterpret_cast<device int4*>(tiles + os * 4) = int4(x, fst, rem, 0);
+                                os += 1;
+                            }
                         }
-                    } else if constexpr (ADAPT >= 2) {
-                        if (c > 0) {
-                            const int tc = (c + 31) / 32;
-                            if (c > 64) h_cnt += tc;
-                            else if (c > 32) b_cnt += tc;
-                            else if (c > 16) m_cnt += tc;
-                            else s_cnt += tc;
-                        }
-                    } else {
-                        b_cnt += (c + BM - 1) / BM;
+                        at += tot[j];
                     }
                 }
-                int at = simd_prefix_exclusive_sum(pairs);
-                if constexpr (ADAPT == 1) {
-                    int ob = simd_prefix_exclusive_sum(b_cnt);
-                    const int tot_b = simd_sum(b_cnt);
-                    const int tot_m = simd_sum(m_cnt);
-                    int om = tot_b + simd_prefix_exclusive_sum(m_cnt);
-                    int os = tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
-                    for (int j = 0; j < EPL; ++j) {
-                        const int x = lane * EPL + j;
-                        if (x < E) {
-                            exp_base[x] = at;
-                            for (int q = 0; q * BM < tot[j]; ++q) {
-                                const int rem = min(BM, tot[j] - q * BM);
-                                const int fst = at + q * BM;
-                                if (rem > 32) {
-                                    *reinterpret_cast<device int4*>(tiles + ob * 4) = int4(x, fst, rem, 1);
-                                    *reinterpret_cast<device int4*>(tiles + (ob + 1) * 4) = int4(x, fst, rem, 2);
-                                    ob += 2;
-                                } else if (rem > 16) {
-                                    *reinterpret_cast<device int4*>(tiles + om * 4) = int4(x, fst, rem, 0);
-                                    om += 1;
-                                } else {
-                                    *reinterpret_cast<device int4*>(tiles + os * 4) = int4(x, fst, rem, 0);
-                                    os += 1;
-                                }
-                            }
-                            at += tot[j];
-                        }
-                    }
-                    if (lane == 31) ntiles = os;
-                } else if constexpr (ADAPT >= 2) {
-                    int oh = simd_prefix_exclusive_sum(h_cnt);
-                    const int tot_h = simd_sum(h_cnt);
-                    int ob = tot_h + simd_prefix_exclusive_sum(b_cnt);
-                    const int tot_b = simd_sum(b_cnt);
-                    int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
-                    const int tot_m = simd_sum(m_cnt);
-                    int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
-                    // Put small experts on both ends of the work list, keeping multi-tile
-                    // experts intact. The default narrower grid covers 5/8 of capacity.
-                    const int heavy = tot_h + tot_b + tot_m;
-                    int front = 0;
-                    if constexpr (ADAPT == 3 && E == 128 && \#(w21WorklistFlag)) {
-                        const int small = simd_sum(s_cnt);
-                        const int cap = P / 32 + min(E, P);
-                        const int spill = max(0, heavy + small - (5 * cap + 7) / 8);
-                        front = min(spill, max(0, small - spill));
-                    }
-                    for (int j = 0; j < EPL; ++j) {
-                        const int x = lane * EPL + j;
-                        if (x < E) {
-                            exp_base[x] = at;
-                            const int c = tot[j];
-                            if (c > 0) {
-                                int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
-                                const int shift = c > 16 ? front : (os - heavy < front ? -heavy : 0);
-                                dst += shift;
-                                for (int q = 0; q * 64 < c; ++q) {
-                                    const int rem = min(64, c - q * 64);
-                                    const int fst = at + q * 64;
-                                    if constexpr (ADAPT == 3) {
-                                        if (rem > 48) {
-                                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
-                                            *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
-                                            dst += 2;
-                                        } else if (rem > 32) {
-                                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, 32, 0);
-                                            *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst + 32, rem - 32, 0);
-                                            dst += 2;
-                                        } else {
-                                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
-                                            dst += 1;
-                                        }
+                if (lane == 31) ntiles = os;
+            } else if constexpr (ADAPT >= 2) {
+                int oh = simd_prefix_exclusive_sum(h_cnt);
+                const int tot_h = simd_sum(h_cnt);
+                int ob = tot_h + simd_prefix_exclusive_sum(b_cnt);
+                const int tot_b = simd_sum(b_cnt);
+                int om = tot_h + tot_b + simd_prefix_exclusive_sum(m_cnt);
+                const int tot_m = simd_sum(m_cnt);
+                int os = tot_h + tot_b + tot_m + simd_prefix_exclusive_sum(s_cnt);
+                // Put small experts on both ends of the work list, keeping multi-tile
+                // experts intact. The default narrower grid covers 5/8 of capacity.
+                const int heavy = tot_h + tot_b + tot_m;
+                int front = 0;
+                if constexpr (ADAPT == 3 && E == 128 && \#(w21WorklistFlag)) {
+                    const int small = simd_sum(s_cnt);
+                    const int cap = P / 32 + min(E, P);
+                    const int spill = max(0, heavy + small - (5 * cap + 7) / 8);
+                    front = min(spill, max(0, small - spill));
+                }
+                for (int j = 0; j < EPL; ++j) {
+                    const int x = lane * EPL + j;
+                    if (x < E) {
+                        exp_base[x] = at;
+                        const int c = tot[j];
+                        if (c > 0) {
+                            int dst = (c > 64) ? oh : (c > 32 ? ob : (c > 16 ? om : os));
+                            const int shift = c > 16 ? front : (os - heavy < front ? -heavy : 0);
+                            dst += shift;
+                            for (int q = 0; q * 64 < c; ++q) {
+                                const int rem = min(64, c - q * 64);
+                                const int fst = at + q * 64;
+                                if constexpr (ADAPT == 3) {
+                                    if (rem > 48) {
+                                        *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
+                                        *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
+                                        dst += 2;
+                                    } else if (rem > 32) {
+                                        *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, 32, 0);
+                                        *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst + 32, rem - 32, 0);
+                                        dst += 2;
                                     } else {
-                                        if (rem > 32) {
-                                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
-                                            *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
-                                            dst += 2;
-                                        } else {
-                                            *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
-                                            dst += 1;
-                                        }
+                                        *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                                        dst += 1;
+                                    }
+                                } else {
+                                    if (rem > 32) {
+                                        *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 1);
+                                        *reinterpret_cast<device int4*>(tiles + (dst + 1) * 4) = int4(x, fst, rem, 2);
+                                        dst += 2;
+                                    } else {
+                                        *reinterpret_cast<device int4*>(tiles + dst * 4) = int4(x, fst, rem, 0);
+                                        dst += 1;
                                     }
                                 }
-                                dst -= shift;
-                                if (c > 64) oh = dst;
-                                else if (c > 32) ob = dst;
-                                else if (c > 16) om = dst;
-                                else os = dst;
                             }
-                            at += c;
+                            dst -= shift;
+                            if (c > 64) oh = dst;
+                            else if (c > 32) ob = dst;
+                            else if (c > 16) om = dst;
+                            else os = dst;
                         }
+                        at += c;
                     }
-                    if (lane == 31) ntiles = os;
-                } else {
-                    int ob = simd_prefix_exclusive_sum(b_cnt);
-                    for (int j = 0; j < EPL; ++j) {
-                        const int x = lane * EPL + j;
-                        if (x < E) {
-                            exp_base[x] = at;
-                            for (int q = 0; q * BM < tot[j]; ++q) {
-                                *reinterpret_cast<device int4*>(tiles + ob * 4) =
-                                    int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
-                                ob += 1;
-                            }
-                            at += tot[j];
-                        }
-                    }
-                    if (lane == 31) ntiles = ob;
                 }
+                if (lane == 31) ntiles = os;
+            } else {
+                int ob = simd_prefix_exclusive_sum(b_cnt);
+                for (int j = 0; j < EPL; ++j) {
+                    const int x = lane * EPL + j;
+                    if (x < E) {
+                        exp_base[x] = at;
+                        for (int q = 0; q * BM < tot[j]; ++q) {
+                            *reinterpret_cast<device int4*>(tiles + ob * 4) =
+                                int4(x, at + q * BM, min(BM, tot[j] - q * BM), 0);
+                            ob += 1;
+                        }
+                        at += tot[j];
+                    }
+                }
+                if (lane == 31) ntiles = ob;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            device int4* inv4 = reinterpret_cast<device int4*>(inv);
-            #pragma clang loop unroll(full)
-            for (int it = 0; it < MAX_U4; ++it) {
-                const int p4 = it * NT + tid;
-                if (p4 < P4) {
-                    const uint4 e = ev[it], r = rv[it];
-                    const int s0 = exp_base[e.x] + int(sg_base[sg][e.x]) + int(r.x);
-                    const int s1 = exp_base[e.y] + int(sg_base[sg][e.y]) + int(r.y);
-                    const int s2 = exp_base[e.z] + int(sg_base[sg][e.z]) + int(r.z);
-                    const int s3 = exp_base[e.w] + int(sg_base[sg][e.w]) + int(r.w);
-                    const int base_i = p4 << 2;
-                    order[s0] = base_i + 0;
-                    order[s1] = base_i + 1;
-                    order[s2] = base_i + 2;
-                    order[s3] = base_i + 3;
-                    inv4[p4] = int4(s0, s1, s2, s3);
-                }
+        device int4* inv4 = reinterpret_cast<device int4*>(inv);
+        #pragma clang loop unroll(full)
+        for (int it = 0; it < MAX_U4; ++it) {
+            const int p4 = it * NT + tid;
+            if (p4 < P4) {
+                const uint4 e = ev[it], r = rv[it];
+                const int s0 = exp_base[e.x] + int(sg_base[sg][e.x]) + int(r.x);
+                const int s1 = exp_base[e.y] + int(sg_base[sg][e.y]) + int(r.y);
+                const int s2 = exp_base[e.z] + int(sg_base[sg][e.z]) + int(r.z);
+                const int s3 = exp_base[e.w] + int(sg_base[sg][e.w]) + int(r.w);
+                const int base_i = p4 << 2;
+                order[s0] = base_i + 0;
+                order[s1] = base_i + 1;
+                order[s2] = base_i + 2;
+                order[s3] = base_i + 3;
+                inv4[p4] = int4(s0, s1, s2, s3);
             }
-            const int maxt = (ADAPT > 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
-            for (int row = ntiles + tid; row < maxt; row += NT)
-                *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
-            """#)
+        }
+        const int maxt = (ADAPT > 0) ? (P / 32 + min(E, P)) : (P / BM + min(E, P));
+        for (int row = ntiles + tid; row < maxt; row += NT)
+            *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_zero_span(&ntiles, 1u, uint(tid), uint(NT));
+        threadgroup_clear(uint(tid), uint(NT), sg_cnt, sg_base, tot_cnt, exp_base);
+        """#
 
     /// Grouped expert product on the neural accelerators, one threadgroup per
     /// (column tile, row tile), weight tiles dequantized into double-buffered
@@ -1638,52 +1649,55 @@ enum Inkling2MoEPrefill {
     /// `sb + 1`. `out[g]` is 0 when every old and fast BF16 word matches.
     static let deqCheckKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_deq_check", inputNames: ["dummy"], outputNames: ["out"],
-        source: #"""
-            const uint gid = thread_position_in_grid.x;
-            const uint lid = thread_index_in_threadgroup;
-            threadgroup uint4 tg[128 * 8];
-            threadgroup uint4* o = tg + lid * 8;
-            const uint sb = gid & 255u;
-            const uint r = gid >> 8;
-            uint bad = uint(dummy[0]);
-            {
-                uint wv[4];
-                for (uint q = 0; q < 4; q++) {
-                    uint wq = 0u;
-                    for (uint b = 0; b < 4; b++) wq |= ((r + 16u * (q * 4u + b)) & 255u) << (8u * b);
-                    wv[q] = wq;
-                }
-                moe::wunit_t<2> u;
-                u.d = uint4(wv[0], wv[1], wv[2], wv[3]);
-                u.s = sb;
-                moe::store_one<T, 2, false>(o, o + 1, u);
-                moe::store_one<T, 2, true>(o + 2, o + 3, u);
-                bad |= any(o[0] != o[2]) ? 1u : 0u;
-                bad |= any(o[1] != o[3]) ? 2u : 0u;
+        source: deqCheckSource,
+        header: ThreadgroupScratch.metalSource + header)
+
+    static let deqCheckSource = #"""
+        const uint gid = thread_position_in_grid.x;
+        const uint lid = thread_index_in_threadgroup;
+        alignas(16) threadgroup uint4 tg[128 * 8];
+        threadgroup uint4* o = tg + lid * 8;
+        const uint sb = gid & 255u;
+        const uint r = gid >> 8;
+        uint bad = uint(dummy[0]);
+        {
+            uint wv[4];
+            for (uint q = 0; q < 4; q++) {
+                uint wq = 0u;
+                for (uint b = 0; b < 4; b++) wq |= ((r + 16u * (q * 4u + b)) & 255u) << (8u * b);
+                wv[q] = wq;
             }
-            if (r < 16u) {
-                uint w0 = 0u, w1 = 0u;
-                for (uint p = 0; p < 8; p++) {
-                    w0 |= ((p + r) & 15u) << (4u * p);
-                    w1 |= ((p + 8u + r) & 15u) << (4u * p);
-                }
-                moe::wunit_t<1> u;
-                u.d = uint2(w0, w1);
-                u.s = sb;
-                moe::store_one<T, 1, false>(o, o + 1, u);
-                moe::store_one<T, 1, true>(o + 2, o + 3, u);
-                bad |= any(o[0] != o[2]) ? 4u : 0u;
-                bad |= any(o[1] != o[3]) ? 8u : 0u;
-                moe::wunit32_t v;
-                v.d = uint4(w0, w1, w1, w0);
-                v.s = ushort(sb | (((sb + 1u) & 255u) << 8));
-                moe::store32_off<T, false, false>((threadgroup T*)o, 0, v);
-                moe::store32_off<T, false, true>((threadgroup T*)(o + 4), 0, v);
-                for (uint q = 0; q < 4; q++) bad |= any(o[q] != o[4 + q]) ? 16u : 0u;
+            moe::wunit_t<2> u;
+            u.d = uint4(wv[0], wv[1], wv[2], wv[3]);
+            u.s = sb;
+            moe::store_one<T, 2, false>(o, o + 1, u);
+            moe::store_one<T, 2, true>(o + 2, o + 3, u);
+            bad |= any(o[0] != o[2]) ? 1u : 0u;
+            bad |= any(o[1] != o[3]) ? 2u : 0u;
+        }
+        if (r < 16u) {
+            uint w0 = 0u, w1 = 0u;
+            for (uint p = 0; p < 8; p++) {
+                w0 |= ((p + r) & 15u) << (4u * p);
+                w1 |= ((p + 8u + r) & 15u) << (4u * p);
             }
-            out[gid] = bad;
-            """#,
-        header: header)
+            moe::wunit_t<1> u;
+            u.d = uint2(w0, w1);
+            u.s = sb;
+            moe::store_one<T, 1, false>(o, o + 1, u);
+            moe::store_one<T, 1, true>(o + 2, o + 3, u);
+            bad |= any(o[0] != o[2]) ? 4u : 0u;
+            bad |= any(o[1] != o[3]) ? 8u : 0u;
+            moe::wunit32_t v;
+            v.d = uint4(w0, w1, w1, w0);
+            v.s = ushort(sb | (((sb + 1u) & 255u) << 8));
+            moe::store32_off<T, false, false>((threadgroup T*)o, 0, v);
+            moe::store32_off<T, false, true>((threadgroup T*)(o + 4), 0, v);
+            for (uint q = 0; q < 4; q++) bad |= any(o[q] != o[4 + q]) ? 16u : 0u;
+        }
+        out[gid] = bad;
+        threadgroup_clear(lid, threads_per_threadgroup.x, tg);
+        """#
 
     /// Each token's rows times their route weights, summed in FP32 in ascending
     /// expert order from zero, rounded to T. One threadgroup per token sorts
@@ -1691,70 +1705,73 @@ enum Inkling2MoEPrefill {
     static let combineKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_combine", inputNames: ["y", "idx", "inv", "wts"],
         outputNames: ["out"],
-        source: #"""
-            #pragma clang fp contract(off)
-            const int t = int(threadgroup_position_in_grid.y);
-            const int tid = int(thread_index_in_threadgroup);
-            const int nt = int(threads_per_threadgroup.x);
-            threadgroup int slots[TOPK];
-            threadgroup float rwts[TOPK];
-            if constexpr (SORTED_ASC) {
-                for (int k = tid; k < TOPK; k += nt) {
-                    slots[k] = inv[t * TOPK + k];
-                    rwts[k] = wts[t * TOPK + k];
-                }
-            } else if (tid == 0) {
-                uint e[TOPK];
-                int ord[TOPK];
-                _Pragma("clang loop unroll(full)")
-                for (int s = 0; s < TOPK; s++) e[s] = idx[t * TOPK + s];
-                _Pragma("clang loop unroll(full)")
-                for (int s = 0; s < TOPK; s++) {
-                    int rank = 0;
-                    _Pragma("clang loop unroll(full)")
-                    for (int q = 0; q < TOPK; q++) rank += (e[q] < e[s] || (e[q] == e[s] && q < s)) ? 1 : 0;
-                    ord[rank] = s;
-                }
-                _Pragma("clang loop unroll(full)")
-                for (int k = 0; k < TOPK; k++) {
-                    const int s = ord[k];
-                    slots[k] = inv[t * TOPK + s];
-                    rwts[k] = wts[t * TOPK + s];
-                }
+        source: combineSource, header: ThreadgroupScratch.metalSource)
+
+    static let combineSource = #"""
+        #pragma clang fp contract(off)
+        const int t = int(threadgroup_position_in_grid.y);
+        const int tid = int(thread_index_in_threadgroup);
+        const int nt = int(threads_per_threadgroup.x);
+        alignas(16) threadgroup int slots[TOPK];
+        alignas(16) threadgroup float rwts[TOPK];
+        if constexpr (SORTED_ASC) {
+            for (int k = tid; k < TOPK; k += nt) {
+                slots[k] = inv[t * TOPK + k];
+                rwts[k] = wts[t * TOPK + k];
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int n = tid * 8; n < N; n += nt * 8) {
-                float4 s0 = 0.0f;
-                float4 s1 = 0.0f;
+        } else if (tid == 0) {
+            uint e[TOPK];
+            int ord[TOPK];
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < TOPK; s++) e[s] = idx[t * TOPK + s];
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < TOPK; s++) {
+                int rank = 0;
                 _Pragma("clang loop unroll(full)")
-                for (int k = 0; k < TOPK; k++) {
-                    const device T* src = y + size_t(slots[k]) * N + n;
-                    vec<T, 4> v0, v1;
-                    if constexpr (sizeof(T) == 2) {
-                        const uint4 raw = *(const device uint4*)src;
-                        v0 = as_type<vec<T, 4>>(raw.xy);
-                        v1 = as_type<vec<T, 4>>(raw.zw);
-                    } else {
-                        v0 = *(const device vec<T, 4>*)src;
-                        v1 = *(const device vec<T, 4>*)(src + 4);
-                    }
-                    const float wt = rwts[k];
-                    float4 p0(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
-                    float4 p1(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
-                    s0 = s0 + p0;
-                    s1 = s1 + p1;
-                }
-                vec<T, 4> o0(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
-                vec<T, 4> o1(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
-                device T* dst = out + size_t(t) * N + n;
+                for (int q = 0; q < TOPK; q++) rank += (e[q] < e[s] || (e[q] == e[s] && q < s)) ? 1 : 0;
+                ord[rank] = s;
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int k = 0; k < TOPK; k++) {
+                const int s = ord[k];
+                slots[k] = inv[t * TOPK + s];
+                rwts[k] = wts[t * TOPK + s];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int n = tid * 8; n < N; n += nt * 8) {
+            float4 s0 = 0.0f;
+            float4 s1 = 0.0f;
+            _Pragma("clang loop unroll(full)")
+            for (int k = 0; k < TOPK; k++) {
+                const device T* src = y + size_t(slots[k]) * N + n;
+                vec<T, 4> v0, v1;
                 if constexpr (sizeof(T) == 2) {
-                    *(device uint4*)dst = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+                    const uint4 raw = *(const device uint4*)src;
+                    v0 = as_type<vec<T, 4>>(raw.xy);
+                    v1 = as_type<vec<T, 4>>(raw.zw);
                 } else {
-                    *(device vec<T, 4>*)dst = o0;
-                    *(device vec<T, 4>*)(dst + 4) = o1;
+                    v0 = *(const device vec<T, 4>*)src;
+                    v1 = *(const device vec<T, 4>*)(src + 4);
                 }
+                const float wt = rwts[k];
+                float4 p0(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
+                float4 p1(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
+                s0 = s0 + p0;
+                s1 = s1 + p1;
             }
-            """#)
+            vec<T, 4> o0(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
+            vec<T, 4> o1(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
+            device T* dst = out + size_t(t) * N + n;
+            if constexpr (sizeof(T) == 2) {
+                *(device uint4*)dst = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+            } else {
+                *(device vec<T, 4>*)dst = o0;
+                *(device vec<T, 4>*)(dst + 4) = o1;
+            }
+        }
+        threadgroup_clear(uint(tid), uint(nt), slots, rwts);
+        """#
 
     /// Fused prefill MoE combine + post-MLP conv + FP32 residual + next conv state (1 barrier/chunk, contiguous y).
     static let combinePostMLPKernel = makeCombinePostMLPKernel(packedSSM: false)
@@ -1817,6 +1834,20 @@ enum Inkling2MoEPrefill {
     private static func makeCombinePostMLPKernel(packedSSM: Bool, prefetch: Bool = false)
         -> MLXFast.MLXFastKernel
     {
+        let baseName =
+            packedSSM
+            ? "inkling2_moe_prefill_combine_packed_post_mlp"
+            : "inkling2_moe_prefill_combine_post_mlp"
+        return MLXFast.metalKernel(
+            name: prefetch ? baseName + "_pf" : baseName,
+            inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"]
+                + (packedSSM ? ["attNext"] : []),
+            outputNames: ["out", "next"],
+            source: combinePostMLPSource(packedSSM: packedSSM, prefetch: prefetch),
+            header: ThreadgroupScratch.metalSource)
+    }
+
+    static func combinePostMLPSource(packedSSM: Bool, prefetch: Bool = false) -> String {
         let store =
             packedSSM
             ? """
@@ -1887,126 +1918,134 @@ enum Inkling2MoEPrefill {
                 const vec<T, 4> curT = combineTok(t - tok0);
             """
         let resValue = prefetch ? "resCur" : "*(const device float4*)(res + size_t(gt) * N + n)"
-        let baseName =
-            packedSSM
-            ? "inkling2_moe_prefill_combine_packed_post_mlp"
-            : "inkling2_moe_prefill_combine_post_mlp"
-        return MLXFast.metalKernel(
-            name: prefetch ? baseName + "_pf" : baseName,
-            inputNames: ["y", "idx", "inv", "wts", "prev", "taps", "res"]
-                + (packedSSM ? ["attNext"] : []),
-            outputNames: ["out", "next"],
-            source: #"""
-                #pragma clang fp contract(off)
-                const int B = res_shape[0], L = res_shape[1], n = int(thread_position_in_grid.x) * 4;
-                const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
-                const int chunks = (L + BT - 1) / BT, cy = int(threadgroup_position_in_grid.y);
-                const int b = cy / chunks, chunk = cy - b * chunks;
-                if (b >= B) return;
-                const int t0 = chunk * BT, tEnd = min(L, t0 + BT);
-                constexpr int HM = KCONV - 1;
-                const float div = as_type<float>(DIV);
-                const int tok0 = max(0, t0 - HM), nSort = tEnd - tok0;
-                threadgroup int s_row[(BT + HM) * TOPK];
-                threadgroup float s_wt[(BT + HM) * TOPK];
-                if constexpr (SORTED_ASC) {
-                    const int baseTok = (b * L + tok0) * TOPK;
-                    const int nPairs = nSort * TOPK;
-                    if (((baseTok & 3) == 0) && ((nPairs & 3) == 0)
-                        && ((reinterpret_cast<ulong>(inv) & 15ul) == 0ul)
-                        && ((reinterpret_cast<ulong>(wts) & 15ul) == 0ul)) {
-                        const int nVec4 = nPairs >> 2;
-                        for (int p = tid; p < nVec4; p += nt) {
-                            const int off = p << 2;
-                            *(threadgroup int4*)(s_row + off) = *(const device int4*)(inv + baseTok + off);
-                            *(threadgroup float4*)(s_wt + off) = *(const device float4*)(wts + baseTok + off);
-                        }
-                    } else {
-                        for (int p = tid; p < nPairs; p += nt) {
-                            s_row[p] = inv[baseTok + p];
-                            s_wt[p] = wts[baseTok + p];
-                        }
+        return #"""
+            #pragma clang fp contract(off)
+            const int B = res_shape[0], L = res_shape[1], n = int(thread_position_in_grid.x) * 4;
+            const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
+            const int chunks = (L + BT - 1) / BT, cy = int(threadgroup_position_in_grid.y);
+            const int b = cy / chunks, chunk = cy - b * chunks;
+            // The whole threadgroup returns here, before it uses threadgroup memory.
+            if (b >= B) return;
+            const int t0 = chunk * BT, tEnd = min(L, t0 + BT);
+            constexpr int HM = KCONV - 1;
+            const float div = as_type<float>(DIV);
+            const int tok0 = max(0, t0 - HM), nSort = tEnd - tok0;
+            alignas(16) threadgroup int s_row[(BT + HM) * TOPK];
+            alignas(16) threadgroup float s_wt[(BT + HM) * TOPK];
+            if constexpr (SORTED_ASC) {
+                const int baseTok = (b * L + tok0) * TOPK;
+                const int nPairs = nSort * TOPK;
+                if (((baseTok & 3) == 0) && ((nPairs & 3) == 0)
+                    && ((reinterpret_cast<ulong>(inv) & 15ul) == 0ul)
+                    && ((reinterpret_cast<ulong>(wts) & 15ul) == 0ul)) {
+                    const int nVec4 = nPairs >> 2;
+                    for (int p = tid; p < nVec4; p += nt) {
+                        const int off = p << 2;
+                        *(threadgroup int4*)(s_row + off) = *(const device int4*)(inv + baseTok + off);
+                        *(threadgroup float4*)(s_wt + off) = *(const device float4*)(wts + baseTok + off);
                     }
                 } else {
-                    for (int p = tid; p < nSort * TOPK; p += nt) {
-                        const int u = p / TOPK, s = p - u * TOPK, gt = b * L + tok0 + u;
-                        const uint myE = idx[gt * TOPK + s];
-                        int rank = 0;
-                        _Pragma("clang loop unroll(full)")
-                        for (int q = 0; q < TOPK; ++q) { const uint eq = idx[gt * TOPK + q]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
-                        s_row[u * TOPK + rank] = inv[gt * TOPK + s];
-                        s_wt[u * TOPK + rank] = wts[gt * TOPK + s];
+                    for (int p = tid; p < nPairs; p += nt) {
+                        s_row[p] = inv[baseTok + p];
+                        s_wt[p] = wts[baseTok + p];
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (n >= N) return;
-                float4 tap[KCONV];
-                if constexpr (KCONV == 4) {
-                    const vec<TW, 4> c0 = *(const device vec<TW, 4>*)(taps + (n + 0) * 4), c1 = *(const device vec<TW, 4>*)(taps + (n + 1) * 4);
-                    const vec<TW, 4> c2 = *(const device vec<TW, 4>*)(taps + (n + 2) * 4), c3 = *(const device vec<TW, 4>*)(taps + (n + 3) * 4);
-                    tap[0] = float4(float(c0[0]), float(c1[0]), float(c2[0]), float(c3[0]));
-                    tap[1] = float4(float(c0[1]), float(c1[1]), float(c2[1]), float(c3[1]));
-                    tap[2] = float4(float(c0[2]), float(c1[2]), float(c2[2]), float(c3[2]));
-                    tap[3] = float4(float(c0[3]), float(c1[3]), float(c2[3]), float(c3[3]));
+            } else {
+                for (int p = tid; p < nSort * TOPK; p += nt) {
+                    const int u = p / TOPK, s = p - u * TOPK, gt = b * L + tok0 + u;
+                    const uint myE = idx[gt * TOPK + s];
+                    int rank = 0;
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < TOPK; ++q) { const uint eq = idx[gt * TOPK + q]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
+                    s_row[u * TOPK + rank] = inv[gt * TOPK + s];
+                    s_wt[u * TOPK + rank] = wts[gt * TOPK + s];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Threads past N skip the columns; every thread reaches the clear.
+            if (n < N) {
+            float4 tap[KCONV];
+            if constexpr (KCONV == 4) {
+                const vec<TW, 4> c0 = *(const device vec<TW, 4>*)(taps + (n + 0) * 4), c1 = *(const device vec<TW, 4>*)(taps + (n + 1) * 4);
+                const vec<TW, 4> c2 = *(const device vec<TW, 4>*)(taps + (n + 2) * 4), c3 = *(const device vec<TW, 4>*)(taps + (n + 3) * 4);
+                tap[0] = float4(float(c0[0]), float(c1[0]), float(c2[0]), float(c3[0]));
+                tap[1] = float4(float(c0[1]), float(c1[1]), float(c2[1]), float(c3[1]));
+                tap[2] = float4(float(c0[2]), float(c1[2]), float(c2[2]), float(c3[2]));
+                tap[3] = float4(float(c0[3]), float(c1[3]), float(c2[3]), float(c3[3]));
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < KCONV; ++j) tap[j] = float4(float(taps[(n+0)*KCONV+j]), float(taps[(n+1)*KCONV+j]), float(taps[(n+2)*KCONV+j]), float(taps[(n+3)*KCONV+j]));
+            }
+            auto combineTok = [&](int u) -> vec<T, 4> {
+                const int base = u * TOPK;
+                float4 s = 0.0f;
+                if constexpr (TOPK <= 16) {
+                    vec<T, 4> vv[TOPK];
+                    float ww[TOPK];
+                    _Pragma("clang loop unroll(full)")
+                    for (int k = 0; k < TOPK; ++k) {
+                        vv[k] = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
+                        ww[k] = s_wt[base + k];
+                    }
+                    _Pragma("clang loop unroll(full)")
+                    for (int k = 0; k < TOPK; ++k) {
+                        const float wt = ww[k];
+                        s = s + float4(float(vv[k][0]) * wt, float(vv[k][1]) * wt, float(vv[k][2]) * wt, float(vv[k][3]) * wt);
+                    }
                 } else {
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < KCONV; ++j) tap[j] = float4(float(taps[(n+0)*KCONV+j]), float(taps[(n+1)*KCONV+j]), float(taps[(n+2)*KCONV+j]), float(taps[(n+3)*KCONV+j]));
-                }
-                auto combineTok = [&](int u) -> vec<T, 4> {
-                    const int base = u * TOPK;
-                    float4 s = 0.0f;
-                    if constexpr (TOPK <= 16) {
-                        vec<T, 4> vv[TOPK];
-                        float ww[TOPK];
-                        _Pragma("clang loop unroll(full)")
-                        for (int k = 0; k < TOPK; ++k) {
-                            vv[k] = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
-                            ww[k] = s_wt[base + k];
-                        }
-                        _Pragma("clang loop unroll(full)")
-                        for (int k = 0; k < TOPK; ++k) {
-                            const float wt = ww[k];
-                            s = s + float4(float(vv[k][0]) * wt, float(vv[k][1]) * wt, float(vv[k][2]) * wt, float(vv[k][3]) * wt);
-                        }
-                    } else {
-                        for (int k = 0; k < TOPK; ++k) {
-                            const vec<T, 4> v = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
-                            const float wt = s_wt[base + k];
-                            s = s + float4(float(v[0]) * wt, float(v[1]) * wt, float(v[2]) * wt, float(v[3]) * wt);
-                        }
+                    for (int k = 0; k < TOPK; ++k) {
+                        const vec<T, 4> v = *(const device vec<T, 4>*)(y + size_t(s_row[base + k]) * N + n);
+                        const float wt = s_wt[base + k];
+                        s = s + float4(float(v[0]) * wt, float(v[1]) * wt, float(v[2]) * wt, float(v[3]) * wt);
                     }
-                    return vec<T, 4>(static_cast<T>(s.x), static_cast<T>(s.y), static_cast<T>(s.z), static_cast<T>(s.w));
-                };\#(prefetchDecl)
-                vec<T, 4> win[HM];
-                _Pragma("clang loop unroll(disable)")
-                for (int h = 0; h < HM; ++h) {
-                    const int r = t0 + h;
-                    win[h] = r < HM ? (HAS_PREV ? *(const device vec<T, 4>*)(prev + size_t(b * HM + r) * N + n) : vec<T, 4>(T(0))) : \#(warmTok)(r - HM - tok0);
                 }
-                \#(loopHead)
-                    const float4 cur = float4(float(curT[0]), float(curT[1]), float(curT[2]), float(curT[3]));
-                    float4 acc = float4(float(win[0][0]), float(win[0][1]), float(win[0][2]), float(win[0][3])) * tap[0];
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 1; j < HM; ++j) acc = acc + float4(float(win[j][0]), float(win[j][1]), float(win[j][2]), float(win[j][3])) * tap[j];
-                    acc = acc + (cur * tap[HM]);
-                    const float4 cs = (acc + cur) / div;
-                    const float4 rd = float4(float(static_cast<T>(cs.x)), float(static_cast<T>(cs.y)), float(static_cast<T>(cs.z)), float(static_cast<T>(cs.w)));
-                    const float4 ad = \#(resValue) + rd;
-                    *(device vec<T, 4>*)(out + size_t(gt) * N + n) = vec<T, 4>(static_cast<T>(ad.x), static_cast<T>(ad.y), static_cast<T>(ad.z), static_cast<T>(ad.w));
-                    _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < HM - 1; ++j) win[j] = win[j + 1];
-                    win[HM - 1] = curT;
-                }
-                if (tEnd == L) {
-                    _Pragma("clang loop unroll(full)")
-                    \#(store)
-                }
-                """#)
+                return vec<T, 4>(static_cast<T>(s.x), static_cast<T>(s.y), static_cast<T>(s.z), static_cast<T>(s.w));
+            };\#(prefetchDecl)
+            vec<T, 4> win[HM];
+            _Pragma("clang loop unroll(disable)")
+            for (int h = 0; h < HM; ++h) {
+                const int r = t0 + h;
+                win[h] = r < HM ? (HAS_PREV ? *(const device vec<T, 4>*)(prev + size_t(b * HM + r) * N + n) : vec<T, 4>(T(0))) : \#(warmTok)(r - HM - tok0);
+            }
+            \#(loopHead)
+                const float4 cur = float4(float(curT[0]), float(curT[1]), float(curT[2]), float(curT[3]));
+                float4 acc = float4(float(win[0][0]), float(win[0][1]), float(win[0][2]), float(win[0][3])) * tap[0];
+                _Pragma("clang loop unroll(full)")
+                for (int j = 1; j < HM; ++j) acc = acc + float4(float(win[j][0]), float(win[j][1]), float(win[j][2]), float(win[j][3])) * tap[j];
+                acc = acc + (cur * tap[HM]);
+                const float4 cs = (acc + cur) / div;
+                const float4 rd = float4(float(static_cast<T>(cs.x)), float(static_cast<T>(cs.y)), float(static_cast<T>(cs.z)), float(static_cast<T>(cs.w)));
+                const float4 ad = \#(resValue) + rd;
+                *(device vec<T, 4>*)(out + size_t(gt) * N + n) = vec<T, 4>(static_cast<T>(ad.x), static_cast<T>(ad.y), static_cast<T>(ad.z), static_cast<T>(ad.w));
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < HM - 1; ++j) win[j] = win[j + 1];
+                win[HM - 1] = curT;
+            }
+            if (tEnd == L) {
+                _Pragma("clang loop unroll(full)")
+                \#(store)
+            }
+            }
+            threadgroup_clear(uint(tid), uint(nt), s_row, s_wt);
+            """#
     }
 
     private static func makeCombinePostMLPU4Kernel(packedSSM: Bool, res16: Bool = false)
         -> MLXFast.MLXFastKernel
     {
+        MLXFast.metalKernel(
+            name: (packedSSM
+                ? "inkling2_moe_prefill_combine_packed_post_mlp_u4"
+                : "inkling2_moe_prefill_combine_post_mlp_u4") + (res16 ? "_r16" : ""),
+            inputNames: ["y", "idx", "inv", "wts", "prev", "taps"]
+                + (res16 ? ["conv", "hid"] : ["res"])
+                + (packedSSM ? ["attNext"] : []),
+            outputNames: ["out", "next"],
+            source: combinePostMLPU4Source(packedSSM: packedSSM, res16: res16),
+            header: ThreadgroupScratch.metalSource)
+    }
+
+    static func combinePostMLPU4Source(packedSSM: Bool, res16: Bool = false) -> String {
         let store =
             packedSSM
             ? """
@@ -2044,123 +2083,89 @@ enum Inkling2MoEPrefill {
 
             """
         let resName = res16 ? "conv" : "res"
-        return MLXFast.metalKernel(
-            name: (packedSSM
-                ? "inkling2_moe_prefill_combine_packed_post_mlp_u4"
-                : "inkling2_moe_prefill_combine_post_mlp_u4") + (res16 ? "_r16" : ""),
-            inputNames: ["y", "idx", "inv", "wts", "prev", "taps"]
-                + (res16 ? ["conv", "hid"] : ["res"])
-                + (packedSSM ? ["attNext"] : []),
-            outputNames: ["out", "next"],
-            source: #"""
-                #pragma clang fp contract(off)
-                const int B = \#(resName)_shape[0], L = \#(resName)_shape[1], n = int(thread_position_in_grid.x) * 8;
-                const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
-                const int chunks = (L + BT - 1) / BT, cy = int(threadgroup_position_in_grid.y);
-                const int b = cy / chunks, chunk = cy - b * chunks;
-                if (b >= B) return;
-                const int t0 = chunk * BT, tEnd = min(L, t0 + BT);
-                constexpr int HM = KCONV - 1;
-                const float div = as_type<float>(DIV);
-                const int tok0 = max(0, t0 - HM), nSort = tEnd - tok0;
-                threadgroup int s_row[(BT + HM) * TOPK];
-                threadgroup float s_wt[(BT + HM) * TOPK];
-                if constexpr (SORTED_ASC) {
-                    const int baseTok = (b * L + tok0) * TOPK;
-                    const int nPairs = nSort * TOPK;
-                    if (((baseTok & 3) == 0) && ((nPairs & 3) == 0)
-                        && ((reinterpret_cast<ulong>(inv) & 15ul) == 0ul)
-                        && ((reinterpret_cast<ulong>(wts) & 15ul) == 0ul)) {
-                        const int nVec4 = nPairs >> 2;
-                        for (int p = tid; p < nVec4; p += nt) {
-                            const int off = p << 2;
-                            *(threadgroup int4*)(s_row + off) = *(const device int4*)(inv + baseTok + off);
-                            *(threadgroup float4*)(s_wt + off) = *(const device float4*)(wts + baseTok + off);
-                        }
-                    } else {
-                        for (int p = tid; p < nPairs; p += nt) {
-                            s_row[p] = inv[baseTok + p];
-                            s_wt[p] = wts[baseTok + p];
-                        }
+        return #"""
+            #pragma clang fp contract(off)
+            const int B = \#(resName)_shape[0], L = \#(resName)_shape[1], n = int(thread_position_in_grid.x) * 8;
+            const int tid = int(thread_index_in_threadgroup), nt = int(threads_per_threadgroup.x);
+            const int chunks = (L + BT - 1) / BT, cy = int(threadgroup_position_in_grid.y);
+            const int b = cy / chunks, chunk = cy - b * chunks;
+            // The whole threadgroup returns here, before it uses threadgroup memory.
+            if (b >= B) return;
+            const int t0 = chunk * BT, tEnd = min(L, t0 + BT);
+            constexpr int HM = KCONV - 1;
+            const float div = as_type<float>(DIV);
+            const int tok0 = max(0, t0 - HM), nSort = tEnd - tok0;
+            alignas(16) threadgroup int s_row[(BT + HM) * TOPK];
+            alignas(16) threadgroup float s_wt[(BT + HM) * TOPK];
+            if constexpr (SORTED_ASC) {
+                const int baseTok = (b * L + tok0) * TOPK;
+                const int nPairs = nSort * TOPK;
+                if (((baseTok & 3) == 0) && ((nPairs & 3) == 0)
+                    && ((reinterpret_cast<ulong>(inv) & 15ul) == 0ul)
+                    && ((reinterpret_cast<ulong>(wts) & 15ul) == 0ul)) {
+                    const int nVec4 = nPairs >> 2;
+                    for (int p = tid; p < nVec4; p += nt) {
+                        const int off = p << 2;
+                        *(threadgroup int4*)(s_row + off) = *(const device int4*)(inv + baseTok + off);
+                        *(threadgroup float4*)(s_wt + off) = *(const device float4*)(wts + baseTok + off);
                     }
                 } else {
-                    for (int p = tid; p < nSort * TOPK; p += nt) {
-                        const int u = p / TOPK, s = p - u * TOPK, gt = b * L + tok0 + u;
-                        const uint myE = idx[gt * TOPK + s];
-                        int rank = 0;
-                        _Pragma("clang loop unroll(full)")
-                        for (int q = 0; q < TOPK; ++q) { const uint eq = idx[gt * TOPK + q]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
-                        s_row[u * TOPK + rank] = inv[gt * TOPK + s];
-                        s_wt[u * TOPK + rank] = wts[gt * TOPK + s];
+                    for (int p = tid; p < nPairs; p += nt) {
+                        s_row[p] = inv[baseTok + p];
+                        s_wt[p] = wts[baseTok + p];
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (n >= N) return;
-                float4 tap0[KCONV], tap1[KCONV];
-                if constexpr (KCONV == 4) {
-                    const vec<TW, 4> c0 = *(const device vec<TW, 4>*)(taps + (n + 0) * 4), c1 = *(const device vec<TW, 4>*)(taps + (n + 1) * 4);
-                    const vec<TW, 4> c2 = *(const device vec<TW, 4>*)(taps + (n + 2) * 4), c3 = *(const device vec<TW, 4>*)(taps + (n + 3) * 4);
-                    const vec<TW, 4> c4 = *(const device vec<TW, 4>*)(taps + (n + 4) * 4), c5 = *(const device vec<TW, 4>*)(taps + (n + 5) * 4);
-                    const vec<TW, 4> c6 = *(const device vec<TW, 4>*)(taps + (n + 6) * 4), c7 = *(const device vec<TW, 4>*)(taps + (n + 7) * 4);
-                    tap0[0] = float4(float(c0[0]), float(c1[0]), float(c2[0]), float(c3[0]));
-                    tap0[1] = float4(float(c0[1]), float(c1[1]), float(c2[1]), float(c3[1]));
-                    tap0[2] = float4(float(c0[2]), float(c1[2]), float(c2[2]), float(c3[2]));
-                    tap0[3] = float4(float(c0[3]), float(c1[3]), float(c2[3]), float(c3[3]));
-                    tap1[0] = float4(float(c4[0]), float(c5[0]), float(c6[0]), float(c7[0]));
-                    tap1[1] = float4(float(c4[1]), float(c5[1]), float(c6[1]), float(c7[1]));
-                    tap1[2] = float4(float(c4[2]), float(c5[2]), float(c6[2]), float(c7[2]));
-                    tap1[3] = float4(float(c4[3]), float(c5[3]), float(c6[3]), float(c7[3]));
-                } else {
+            } else {
+                for (int p = tid; p < nSort * TOPK; p += nt) {
+                    const int u = p / TOPK, s = p - u * TOPK, gt = b * L + tok0 + u;
+                    const uint myE = idx[gt * TOPK + s];
+                    int rank = 0;
                     _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < KCONV; ++j) {
-                        tap0[j] = float4(float(taps[(n+0)*KCONV+j]), float(taps[(n+1)*KCONV+j]), float(taps[(n+2)*KCONV+j]), float(taps[(n+3)*KCONV+j]));
-                        tap1[j] = float4(float(taps[(n+4)*KCONV+j]), float(taps[(n+5)*KCONV+j]), float(taps[(n+6)*KCONV+j]), float(taps[(n+7)*KCONV+j]));
-                    }
+                    for (int q = 0; q < TOPK; ++q) { const uint eq = idx[gt * TOPK + q]; rank += (eq < myE || (eq == myE && q < s)) ? 1 : 0; }
+                    s_row[u * TOPK + rank] = inv[gt * TOPK + s];
+                    s_wt[u * TOPK + rank] = wts[gt * TOPK + s];
                 }
-                vec<T, 4> win0[HM], win1[HM];
-                _Pragma("clang loop unroll(disable)")
-                for (int h = 0; h < HM; ++h) {
-                    const int r = t0 + h;
-                    if (r < HM) {
-                        if constexpr (HAS_PREV) {
-                            const uint4 pv = *(const device uint4*)(prev + size_t(b * HM + r) * N + n);
-                            win0[h] = as_type<vec<T, 4>>(pv.xy);
-                            win1[h] = as_type<vec<T, 4>>(pv.zw);
-                        } else {
-                            win0[h] = vec<T, 4>(T(0));
-                            win1[h] = vec<T, 4>(T(0));
-                        }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Threads past N skip the columns; every thread reaches the clear.
+            if (n < N) {
+            float4 tap0[KCONV], tap1[KCONV];
+            if constexpr (KCONV == 4) {
+                const vec<TW, 4> c0 = *(const device vec<TW, 4>*)(taps + (n + 0) * 4), c1 = *(const device vec<TW, 4>*)(taps + (n + 1) * 4);
+                const vec<TW, 4> c2 = *(const device vec<TW, 4>*)(taps + (n + 2) * 4), c3 = *(const device vec<TW, 4>*)(taps + (n + 3) * 4);
+                const vec<TW, 4> c4 = *(const device vec<TW, 4>*)(taps + (n + 4) * 4), c5 = *(const device vec<TW, 4>*)(taps + (n + 5) * 4);
+                const vec<TW, 4> c6 = *(const device vec<TW, 4>*)(taps + (n + 6) * 4), c7 = *(const device vec<TW, 4>*)(taps + (n + 7) * 4);
+                tap0[0] = float4(float(c0[0]), float(c1[0]), float(c2[0]), float(c3[0]));
+                tap0[1] = float4(float(c0[1]), float(c1[1]), float(c2[1]), float(c3[1]));
+                tap0[2] = float4(float(c0[2]), float(c1[2]), float(c2[2]), float(c3[2]));
+                tap0[3] = float4(float(c0[3]), float(c1[3]), float(c2[3]), float(c3[3]));
+                tap1[0] = float4(float(c4[0]), float(c5[0]), float(c6[0]), float(c7[0]));
+                tap1[1] = float4(float(c4[1]), float(c5[1]), float(c6[1]), float(c7[1]));
+                tap1[2] = float4(float(c4[2]), float(c5[2]), float(c6[2]), float(c7[2]));
+                tap1[3] = float4(float(c4[3]), float(c5[3]), float(c6[3]), float(c7[3]));
+            } else {
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < KCONV; ++j) {
+                    tap0[j] = float4(float(taps[(n+0)*KCONV+j]), float(taps[(n+1)*KCONV+j]), float(taps[(n+2)*KCONV+j]), float(taps[(n+3)*KCONV+j]));
+                    tap1[j] = float4(float(taps[(n+4)*KCONV+j]), float(taps[(n+5)*KCONV+j]), float(taps[(n+6)*KCONV+j]), float(taps[(n+7)*KCONV+j]));
+                }
+            }
+            vec<T, 4> win0[HM], win1[HM];
+            _Pragma("clang loop unroll(disable)")
+            for (int h = 0; h < HM; ++h) {
+                const int r = t0 + h;
+                if (r < HM) {
+                    if constexpr (HAS_PREV) {
+                        const uint4 pv = *(const device uint4*)(prev + size_t(b * HM + r) * N + n);
+                        win0[h] = as_type<vec<T, 4>>(pv.xy);
+                        win1[h] = as_type<vec<T, 4>>(pv.zw);
                     } else {
-                        const int base = (r - HM - tok0) * TOPK;
-                        float4 s0 = 0.0f, s1 = 0.0f;
-                        for (int kb = 0; kb < TOPK; kb += 4) {
-                            uint4 rv[4]; float wv[4];
-                            _Pragma("clang loop unroll(full)")
-                            for (int j = 0; j < 4; ++j) {
-                                const int k = kb + j;
-                                if (k < TOPK) {
-                                    rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);
-                                    wv[j] = s_wt[base + k];
-                                }
-                            }
-                            _Pragma("clang loop unroll(full)")
-                            for (int j = 0; j < 4; ++j) {
-                                if (kb + j < TOPK) {
-                                    const vec<T, 4> v0 = as_type<vec<T, 4>>(rv[j].xy), v1 = as_type<vec<T, 4>>(rv[j].zw);
-                                    const float wt = wv[j];
-                                    s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
-                                    s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
-                                }
-                            }
-                        }
-                        win0[h] = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
-                        win1[h] = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
+                        win0[h] = vec<T, 4>(T(0));
+                        win1[h] = vec<T, 4>(T(0));
                     }
-                }
-                for (int t = t0; t < tEnd; ++t) {
-                    const int gt = b * L + t;
-                    const int base = (t - tok0) * TOPK;
-                \#(resLoad)    float4 s0 = 0.0f, s1 = 0.0f;
+                } else {
+                    const int base = (r - HM - tok0) * TOPK;
+                    float4 s0 = 0.0f, s1 = 0.0f;
                     for (int kb = 0; kb < TOPK; kb += 4) {
                         uint4 rv[4]; float wv[4];
                         _Pragma("clang loop unroll(full)")
@@ -2181,38 +2186,68 @@ enum Inkling2MoEPrefill {
                             }
                         }
                     }
-                    const vec<T, 4> cur0T = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
-                    const vec<T, 4> cur1T = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
-                    const float4 cur0 = float4(float(cur0T[0]), float(cur0T[1]), float(cur0T[2]), float(cur0T[3]));
-                    const float4 cur1 = float4(float(cur1T[0]), float(cur1T[1]), float(cur1T[2]), float(cur1T[3]));
-                    float4 acc0 = float4(float(win0[0][0]), float(win0[0][1]), float(win0[0][2]), float(win0[0][3])) * tap0[0];
-                    float4 acc1 = float4(float(win1[0][0]), float(win1[0][1]), float(win1[0][2]), float(win1[0][3])) * tap1[0];
+                    win0[h] = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
+                    win1[h] = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
+                }
+            }
+            for (int t = t0; t < tEnd; ++t) {
+                const int gt = b * L + t;
+                const int base = (t - tok0) * TOPK;
+            \#(resLoad)    float4 s0 = 0.0f, s1 = 0.0f;
+                for (int kb = 0; kb < TOPK; kb += 4) {
+                    uint4 rv[4]; float wv[4];
                     _Pragma("clang loop unroll(full)")
-                    for (int j = 1; j < HM; ++j) {
-                        acc0 = acc0 + float4(float(win0[j][0]), float(win0[j][1]), float(win0[j][2]), float(win0[j][3])) * tap0[j];
-                        acc1 = acc1 + float4(float(win1[j][0]), float(win1[j][1]), float(win1[j][2]), float(win1[j][3])) * tap1[j];
+                    for (int j = 0; j < 4; ++j) {
+                        const int k = kb + j;
+                        if (k < TOPK) {
+                            rv[j] = *(const device uint4*)(y + size_t(s_row[base + k]) * N + n);
+                            wv[j] = s_wt[base + k];
+                        }
                     }
-                    acc0 = acc0 + (cur0 * tap0[HM]);
-                    acc1 = acc1 + (cur1 * tap1[HM]);
-                    const float4 cs0 = (acc0 + cur0) / div;
-                    const float4 cs1 = (acc1 + cur1) / div;
-                    const float4 rd0 = float4(float(static_cast<T>(cs0.x)), float(static_cast<T>(cs0.y)), float(static_cast<T>(cs0.z)), float(static_cast<T>(cs0.w)));
-                    const float4 rd1 = float4(float(static_cast<T>(cs1.x)), float(static_cast<T>(cs1.y)), float(static_cast<T>(cs1.z)), float(static_cast<T>(cs1.w)));
-                    const float4 ad0 = res0 + rd0;
-                    const float4 ad1 = res1 + rd1;
-                    const vec<T, 4> o0 = vec<T, 4>(static_cast<T>(ad0.x), static_cast<T>(ad0.y), static_cast<T>(ad0.z), static_cast<T>(ad0.w));
-                    const vec<T, 4> o1 = vec<T, 4>(static_cast<T>(ad1.x), static_cast<T>(ad1.y), static_cast<T>(ad1.z), static_cast<T>(ad1.w));
-                    *(device uint4*)(out + size_t(gt) * N + n) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
                     _Pragma("clang loop unroll(full)")
-                    for (int j = 0; j < HM - 1; ++j) { win0[j] = win0[j + 1]; win1[j] = win1[j + 1]; }
-                    win0[HM - 1] = cur0T;
-                    win1[HM - 1] = cur1T;
+                    for (int j = 0; j < 4; ++j) {
+                        if (kb + j < TOPK) {
+                            const vec<T, 4> v0 = as_type<vec<T, 4>>(rv[j].xy), v1 = as_type<vec<T, 4>>(rv[j].zw);
+                            const float wt = wv[j];
+                            s0 = s0 + float4(float(v0[0]) * wt, float(v0[1]) * wt, float(v0[2]) * wt, float(v0[3]) * wt);
+                            s1 = s1 + float4(float(v1[0]) * wt, float(v1[1]) * wt, float(v1[2]) * wt, float(v1[3]) * wt);
+                        }
+                    }
                 }
-                if (tEnd == L) {
-                    _Pragma("clang loop unroll(full)")
-                    \#(store)
+                const vec<T, 4> cur0T = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
+                const vec<T, 4> cur1T = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
+                const float4 cur0 = float4(float(cur0T[0]), float(cur0T[1]), float(cur0T[2]), float(cur0T[3]));
+                const float4 cur1 = float4(float(cur1T[0]), float(cur1T[1]), float(cur1T[2]), float(cur1T[3]));
+                float4 acc0 = float4(float(win0[0][0]), float(win0[0][1]), float(win0[0][2]), float(win0[0][3])) * tap0[0];
+                float4 acc1 = float4(float(win1[0][0]), float(win1[0][1]), float(win1[0][2]), float(win1[0][3])) * tap1[0];
+                _Pragma("clang loop unroll(full)")
+                for (int j = 1; j < HM; ++j) {
+                    acc0 = acc0 + float4(float(win0[j][0]), float(win0[j][1]), float(win0[j][2]), float(win0[j][3])) * tap0[j];
+                    acc1 = acc1 + float4(float(win1[j][0]), float(win1[j][1]), float(win1[j][2]), float(win1[j][3])) * tap1[j];
                 }
-                """#)
+                acc0 = acc0 + (cur0 * tap0[HM]);
+                acc1 = acc1 + (cur1 * tap1[HM]);
+                const float4 cs0 = (acc0 + cur0) / div;
+                const float4 cs1 = (acc1 + cur1) / div;
+                const float4 rd0 = float4(float(static_cast<T>(cs0.x)), float(static_cast<T>(cs0.y)), float(static_cast<T>(cs0.z)), float(static_cast<T>(cs0.w)));
+                const float4 rd1 = float4(float(static_cast<T>(cs1.x)), float(static_cast<T>(cs1.y)), float(static_cast<T>(cs1.z)), float(static_cast<T>(cs1.w)));
+                const float4 ad0 = res0 + rd0;
+                const float4 ad1 = res1 + rd1;
+                const vec<T, 4> o0 = vec<T, 4>(static_cast<T>(ad0.x), static_cast<T>(ad0.y), static_cast<T>(ad0.z), static_cast<T>(ad0.w));
+                const vec<T, 4> o1 = vec<T, 4>(static_cast<T>(ad1.x), static_cast<T>(ad1.y), static_cast<T>(ad1.z), static_cast<T>(ad1.w));
+                *(device uint4*)(out + size_t(gt) * N + n) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < HM - 1; ++j) { win0[j] = win0[j + 1]; win1[j] = win1[j + 1]; }
+                win0[HM - 1] = cur0T;
+                win1[HM - 1] = cur1T;
+            }
+            if (tEnd == L) {
+                _Pragma("clang loop unroll(full)")
+                \#(store)
+            }
+            }
+            threadgroup_clear(uint(tid), uint(nt), s_row, s_wt);
+            """#
     }
 
     /// Ends with a newline: MLX appends the kernel signature right after it.
@@ -5046,30 +5081,33 @@ enum Inkling2MoEPrefill {
     private static let regNaxScaleHistKernel = MLXFast.metalKernel(
         name: "inkling2_regnax_scale_hist",
         inputNames: ["sc", "prm"], outputNames: ["hist"],
-        source: #"""
-            threadgroup atomic_uint tgHist[256];
-            const uint tid = thread_index_in_threadgroup;
-            atomic_store_explicit(&tgHist[tid], 0u, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const size_t totalU4 = size_t(prm[0]);
-            const size_t stride = size_t(threads_per_grid.x);
-            const device uint4* src = reinterpret_cast<const device uint4*>(sc);
-            for (size_t i = size_t(thread_position_in_grid.x); i < totalU4; i += stride) {
-                const uint4 v = src[i];
-                const uint ws[4] = {v.x, v.y, v.z, v.w};
-                #pragma unroll
-                for (uint j = 0u; j < 4u; ++j) {
-                    const uint w = ws[j];
-                    atomic_fetch_add_explicit(&tgHist[w & 0xFFu], 1u, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&tgHist[(w >> 8) & 0xFFu], 1u, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&tgHist[(w >> 16) & 0xFFu], 1u, memory_order_relaxed);
-                    atomic_fetch_add_explicit(&tgHist[w >> 24], 1u, memory_order_relaxed);
-                }
+        source: scaleHistSource, header: ThreadgroupScratch.metalSource)
+
+    static let scaleHistSource = #"""
+        alignas(16) threadgroup atomic_uint tgHist[256];
+        const uint tid = thread_index_in_threadgroup;
+        atomic_store_explicit(&tgHist[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const size_t totalU4 = size_t(prm[0]);
+        const size_t stride = size_t(threads_per_grid.x);
+        const device uint4* src = reinterpret_cast<const device uint4*>(sc);
+        for (size_t i = size_t(thread_position_in_grid.x); i < totalU4; i += stride) {
+            const uint4 v = src[i];
+            const uint ws[4] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint w = ws[j];
+                atomic_fetch_add_explicit(&tgHist[w & 0xFFu], 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(&tgHist[(w >> 8) & 0xFFu], 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(&tgHist[(w >> 16) & 0xFFu], 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(&tgHist[w >> 24], 1u, memory_order_relaxed);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint c = atomic_load_explicit(&tgHist[tid], memory_order_relaxed);
-            if (c != 0u) atomic_fetch_add_explicit((device atomic_uint*)(hist + tid), c, memory_order_relaxed);
-            """#)
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c = atomic_load_explicit(&tgHist[tid], memory_order_relaxed);
+        if (c != 0u) atomic_fetch_add_explicit((device atomic_uint*)(hist + tid), c, memory_order_relaxed);
+        threadgroup_clear(tid, threads_per_threadgroup.x, tgHist);
+        """#
 
     // Converts [64] E4M3 scale bytes -> [64] bfloat via exact rnax::hw_e4m3x4_bf (0-ULP guaranteed)
     private static let regNaxBuildScLutKernel = MLXFast.metalKernel(

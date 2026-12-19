@@ -766,9 +766,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
 
     // MARK: Kernels
 
+    static let certifiedHeader = ThreadgroupScratch.metalSource + certifiedHelpers
+
     /// Shared helpers for certified proxy bounds, ordered-uint atomic tau max, and 4-bit LM16 /
     /// 8-bit proxy weight loads.
-    static let certifiedHeader = """
+    private static let certifiedHelpers = """
         #include <metal_simdgroup_matrix>
         constant ushort INK2_LM16_BF16[16] = {
             0x3D40u, 0x3E11u, 0x3E76u, 0x3EB1u, 0x3EEBu, 0x3F18u, 0x3F42u, 0x3F80u,
@@ -1071,8 +1073,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }
         """ + "\n"
 
-    private static let upperNormBody = """
+    static let upperNormBody = """
         const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+        // The whole threadgroup returns here, before it uses threadgroup memory.
         if constexpr (HAS_LIVE_ROWS) { if (int(r) >= max(liveRows[0], 1)) { if (tid == 0u) out[r] = 0.0f; return; } }
         const device uint4* row4 = (const device uint4*)(x + size_t(r) * K);
         float peak = 0.0f, ss = 0.0f; uint bad = 0u;
@@ -1084,7 +1087,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             ss += dot(v0, v0) + dot(v1, v1);
         }
         peak = simd_max(peak); ss = simd_sum(ss); bad = simd_or(bad);
-        threadgroup float smP[8], smS[8]; threadgroup uint smB[8];
+        alignas(16) threadgroup float smP[8]; alignas(16) threadgroup float smS[8]; alignas(16) threadgroup uint smB[8];
         if (lane == 0u) { smP[sg] = peak; smS[sg] = ss; smB[sg] = bad; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
@@ -1093,18 +1096,25 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             if (lane == 0u) { smP[0] = p; smS[0] = s; smB[0] = b; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (smB[0] != 0u) { if (tid == 0u) out[r] = INFINITY; return; }
-        const float pk = smP[0];
-        if (pk == 0.0f) { if (tid == 0u) out[r] = 0.0f; return; }
-        if (pk <= 1e15f && pk >= 1e-15f && isfinite(smS[0])) {
-            if (tid == 0u) { const float n = sqrt(smS[0]) * 1.001f; out[r] = (isnan(n) || isinf(n)) ? INFINITY : n; }
-            return;
+        // The conditions read threadgroup values set before the barrier, so every thread
+        // takes the same branch.
+        if (smB[0] != 0u) {
+            if (tid == 0u) out[r] = INFINITY;
+        } else {
+            const float pk = smP[0];
+            if (pk == 0.0f) {
+                if (tid == 0u) out[r] = 0.0f;
+            } else if (pk <= 1e15f && pk >= 1e-15f && isfinite(smS[0])) {
+                if (tid == 0u) { const float n = sqrt(smS[0]) * 1.001f; out[r] = (isnan(n) || isinf(n)) ? INFINITY : n; }
+            } else {
+                float ss2 = 0.0f;
+                for (uint i = tid; i < uint(K / 8); i += 256u) { float4 v0, v1; ink2_u4_bf16(row4[i], v0, v1); v0 /= pk; v1 /= pk; ss2 += dot(v0, v0) + dot(v1, v1); }
+                ss2 = simd_sum(ss2); if (lane == 0u) smS[sg] = ss2;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) { float tot = simd_sum(lane < 8u ? smS[lane] : 0.0f); if (lane == 0u) { const float n = pk * sqrt(tot) * 1.001f; out[r] = (isnan(n) || isinf(n)) ? INFINITY : n; } }
+            }
         }
-        float ss2 = 0.0f;
-        for (uint i = tid; i < uint(K / 8); i += 256u) { float4 v0, v1; ink2_u4_bf16(row4[i], v0, v1); v0 /= pk; v1 /= pk; ss2 += dot(v0, v0) + dot(v1, v1); }
-        ss2 = simd_sum(ss2); if (lane == 0u) smS[sg] = ss2;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u) { float tot = simd_sum(lane < 8u ? smS[lane] : 0.0f); if (lane == 0u) { const float n = pk * sqrt(tot) * 1.001f; out[r] = (isnan(n) || isinf(n)) ? INFINITY : n; } }
+        threadgroup_clear(tid, threads_per_threadgroup.x, smP, smS, smB);
         """
 
     /// Fused `upperNorm`: single-pass fast path with exact scaled fallback for extreme magnitudes.
@@ -1138,8 +1148,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     private static let proxyGemvMultiKernel = makeProxyGemvMultiKernel(touch: false)
     private static let proxyGemvMultiTouchKernel = makeProxyGemvMultiKernel(touch: true)
 
-    private static func makeProxyGemvMultiKernel(touch: Bool) -> MLXFast.MLXFastKernel {
-        let source = """
+    static var proxyGemvMultiSource: String {
+        return """
             const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
             const uint base = (threadgroup_position_in_grid.x * uint(BM) + sg) * uint(TM);
             const int lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_CONST) : R_CONST;
@@ -1155,7 +1165,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 #pragma unroll
                 for (int t = 0; t < TM; t++) for (int r = 0; r < R_CONST; r++) if (!HAS_LIVE_ROWS || r < lr) acc[t][r] = simd_sum(acc[t][r]);
             }
-            threadgroup uint tgLbOrd[BM * R_CONST]; threadgroup ulong tgBest[BM * R_CONST];
+            alignas(16) threadgroup uint tgLbOrd[BM * R_CONST]; alignas(16) threadgroup ulong tgBest[BM * R_CONST];
             if (int(lane) < lr) {
                 uint bestLb = 0u; ulong bestPair = 0ull;
                 const float hn = norm[lane];
@@ -1197,7 +1207,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 if (mx > atomic_load_explicit(&tauA[tid], memory_order_relaxed)) atomic_fetch_max_explicit(&tauA[tid], mx, memory_order_relaxed);
                 if (bp > reinterpret_cast<const device ulong*>(tauBits + 64)[tid]) atomic_max_explicit(reinterpret_cast<device atomic_ulong*>(tauBits + 64) + tid, bp, memory_order_relaxed);
             }
+            threadgroup_clear(tid, threads_per_threadgroup.x, tgLbOrd, tgBest);
             """
+    }
+
+    private static func makeProxyGemvMultiKernel(touch: Bool) -> MLXFast.MLXFastKernel {
         return nonNAXMetalKernel(
             name: touch
                 ? "inkling2_certified_proxy_gemv_multi_touch"
@@ -1205,7 +1219,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             inputNames: ["codes", "scales", "meta", "x", "norm", "lower", "liveRows", "tauBits"]
                 + (touch ? ["slcDep"] : []),
             outputNames: ["hi"],
-            source: (touch ? "(void)slcDep;\n" : "") + source,
+            source: (touch ? "(void)slcDep;\n" : "") + proxyGemvMultiSource,
             header: certifiedHeader, mutableInputs: ["tauBits"])
     }
 
@@ -1219,7 +1233,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "tauBits",
         ],
         outputNames: ["lo", "hi"],
-        source: """
+        source: proxySource,
+        header: certifiedHeader,
+        mutableInputs: ["tauBits"])
+
+    static var proxySource: String {
+        return """
             constexpr int TM = (QB == 4 ? 2 : 4), NI = K / 256;
             const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
             const bool tauMode = tauBits_shape[0] >= 64;
@@ -1270,9 +1289,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     }
                 }
             }
+            // tauMode comes from an input shape, so the whole threadgroup takes this branch.
             if (tauMode) {
-                threadgroup uint tgOrd[BM];
-                threadgroup ulong tgBest[BM];
+                alignas(16) threadgroup uint tgOrd[BM];
+                alignas(16) threadgroup ulong tgBest[BM];
                 if (lane == 0u) { tgOrd[sg] = bestOrd; tgBest[sg] = bestPair; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (sg == 0u && lane == 0u) {
@@ -1288,10 +1308,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                         atomic_max_explicit(&bestA[0], bp, memory_order_relaxed);
                     }
                 }
+                // The threadgroup is (32, BM, 1).
+                threadgroup_clear(
+                    thread_index_in_threadgroup,
+                    threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z,
+                    tgOrd, tgBest);
             }
-            """,
-        header: certifiedHeader,
-        mutableInputs: ["tauBits"])
+            """
+    }
 
     /// Zero-fill-free compaction for `greedyDetailed`: mutates pre-zeroed `counts[COUNT_IDX]`
     /// directly (eliminating 1.61 MB `list`+`count` `fill_gpu` dispatches/round) and vectorizes
@@ -1375,12 +1399,17 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_compact_fast_u4",
         inputNames: ["hi", "tau", "counts", "liveRows"],
         outputNames: ["list"],
-        source: """
+        source: compactFastU4Source,
+        header: certifiedHeader,
+        mutableInputs: ["counts"])
+
+    static var compactFastU4Source: String {
+        return """
             const uint tg = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
             const int R = int(hi_shape[0]), lr = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R) : R;
             device atomic_uint* cntA = reinterpret_cast<device atomic_uint*>(counts) + COUNT_IDX;
-            threadgroup uint tgTau[64], sgCnt[8], tgBase[1];
+            alignas(16) threadgroup uint tgTau[64]; alignas(16) threadgroup uint sgCnt[8]; alignas(16) threadgroup uint tgBase[1];
             if (tid < uint(lr)) tgTau[tid] = tau[tid];
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint chunks = (uint(N) + 2047u) / 2048u;
@@ -1437,9 +1466,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 if (chunk + uint(TILEGROUPS) < chunks) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            """,
-        header: certifiedHeader,
-        mutableInputs: ["counts"])
+            threadgroup_clear(tid, threads_per_threadgroup.x, tgTau, sgCnt, tgBase);
+            """
+    }
 
     /// Appends every row with `hi[r, idx] >= tau[r]` (or `uint(hi16) >= minHb[r]` when `HI16`) for
     /// some live row `r < lr` to `list` (any order). Supports float32/uint32 `tau`, `HI16`, and `HAS_LIVE_ROWS`.
@@ -1487,11 +1516,17 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "liveRows", "tauBits",
         ],
         outputNames: ["lo", "hi"],
-        source: """
+        source: proxyTileSource,
+        header: certifiedHeader,
+        mutableInputs: ["tauBits"])
+
+    static var proxyTileSource: String {
+        return """
             constexpr int NSG = LIST ? 1 : 4;
             const int R_raw = int(x_shape[0]), R = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_raw) : R_raw;
             const int mOff = int(threadgroup_position_in_grid.y) * (RB * 8);
             const int mRem = max(0, min(RB * 8, R - mOff));
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (mRem == 0) return;
             const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
             const int sg = int(simdgroup_index_in_threadgroup), ks = sg % SK, ns = sg / SK;
@@ -1503,8 +1538,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 const uint tiles = (uint(N) + 7u) / 8u;
                 const uint tile = threadgroup_position_in_grid.x * uint(NSG) + uint(ns);
                 const int valid = tile < tiles ? int(min(8u, uint(N) - tile * 8u)) : 0;
-                threadgroup float tgMax[TAU_MODE ? NSG * RB * 8 : 1];
-                threadgroup ulong tgBest[TAU_MODE ? NSG * RB * 8 : 1];
+                alignas(16) threadgroup float tgMax[TAU_MODE ? NSG * RB * 8 : 1];
+                alignas(16) threadgroup ulong tgBest[TAU_MODE ? NSG * RB * 8 : 1];
                 if (valid > 0) {
                     uint xo[2 * RB];
                     #pragma unroll
@@ -1638,13 +1673,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                         }
                     }
                 }
+                threadgroup_clear(tid, threads_per_threadgroup.x, tgMax, tgBest);
                 return;
             }
             const uint total = count[0], tiles = (total + 7u) / 8u;
+            // The whole threadgroup returns here, before it uses buf or tgTau.
             if (threadgroup_position_in_grid.x >= tiles) return;
-            threadgroup float buf[SK * RB * 64];
+            alignas(16) threadgroup float buf[SK * RB * 64];
             threadgroup float* mine = buf + ks * RB * 64;
-            threadgroup atomic_uint tgTau[TAU_MODE ? RB * 8 : 1];
+            alignas(16) threadgroup atomic_uint tgTau[TAU_MODE ? RB * 8 : 1];
             if constexpr (TAU_MODE) {
                 for (int lc = int(tid); lc < mRem; lc += int(threads_per_threadgroup.x)) {
                     atomic_store_explicit(&tgTau[lc], 0u, memory_order_relaxed);
@@ -1752,9 +1789,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     }
                 }
             }
-            """,
-        header: certifiedHeader,
-        mutableInputs: ["tauBits"])
+            threadgroup_clear(tid, threads_per_threadgroup.x, buf, tgTau);
+            """
+    }
 
     /// Exact `τ` tightening (1 TG/row): evaluates `softcap(rowProduct(h[r], w[j*]))` bit-equally,
     /// computes exact `minHbOut[r]` threshold on `upper` for `ushort` Stage-1 `compactFastKernel`,
@@ -1763,16 +1800,22 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_exact_tau",
         inputNames: ["x", "w", "norm", "table", "upper", "tauBits", "dep", "liveRows"],
         outputNames: ["tauOut", "minHbOut", "countsOut"],
-        source: """
+        source: exactTauSource,
+        header: certifiedHeader)
+
+    static var exactTauSource: String {
+        return """
             const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
             const int R = int(x_shape[0]), ks = int(simdgroup_index_in_threadgroup);
             if (r == 0u) {
                 if (tid < 2u) countsOut[tid] = 0u;
                 for (uint c = tid; c < 64u; c += threads_per_threadgroup.x) if (c >= uint(R)) { tauOut[c] = 0u; minHbOut[c] = 0x10000u; }
             }
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if constexpr (HAS_LIVE_ROWS) { if (int(r) >= max(liveRows[0], 1)) { if (tid == 0u) { tauOut[r] = 0u; minHbOut[r] = 0x10000u; } return; } }
             uint baseOrd = tauBits[r] | ink2_dep_zero(dep[0]);
             const uint jstar = tauBits[64u + 2u * r], ordA = tauBits[64u + 2u * r + 1u];
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (!isfinite(norm[r]) || ordA == 0u || jstar >= uint(N)) {
                 if (tid == 0u) {
                     tauOut[r] = baseOrd;
@@ -1783,7 +1826,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 return;
             }
-            threadgroup float buf[SK * 64]; threadgroup float* mine = buf + ks * 64;
+            alignas(16) threadgroup float buf[SK * 64]; threadgroup float* mine = buf + ks * 64;
             const int qid = int(lane) / 4, fm = (qid & 4) + ((int(lane) / 2) % 4), fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
             const uint sh = uint(fm & 1) * 16u;
             const device T* wrow = w + size_t(jstar) * K; const device T* xrow = x + size_t(r) * K;
@@ -1812,8 +1855,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 while (lo_o < hi_o) { const uint mid = (lo_o + hi_o) >> 1; if (upper[ink2_ord_to_bf16(mid)] >= tau) hi_o = mid; else lo_o = mid + 1u; }
                 minHbOut[r] = lo_o;
             }
-            """,
-        header: certifiedHeader)
+            threadgroup_clear(tid, threads_per_threadgroup.x, buf);
+            """
+    }
 
     /// Exact logits of the listed rows: `rowProduct`'s bfloat MMA tile with rows read through the
     /// list (`ink2_mma_tile` with `OPT = bfloat`), split-K partials added in index order, rounded
@@ -1822,12 +1866,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_exact",
         inputNames: ["x", "w", "list", "count", "liveRows"],
         outputNames: ["out"],
-        source: """
+        source: exactSource,
+        header: ThreadgroupScratch.metalSource + "#include <metal_simdgroup_matrix>\n")
+
+    static var exactSource: String {
+        return """
             const int R_raw = int(x_shape[0]), R = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_raw) : R_raw;
             const uint lane = thread_index_in_simdgroup;
             const int sg = int(simdgroup_index_in_threadgroup);
             const int ks = sg % SK;
-            threadgroup float buf[SK * RB * 64];
+            alignas(16) threadgroup float buf[SK * RB * 64];
             threadgroup float* mine = buf + ks * RB * 64;
             const uint total = count[COUNT_IDX];
             const uint tiles = (total + 7u) / 8u;
@@ -1903,8 +1951,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            """,
-        header: "#include <metal_simdgroup_matrix>\n")
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
+            """
+    }
 
     /// Single-pass LM16 int4/int8 DSpark base unembed (`V = 1...4`, coalesced `TM = 4, BM = 4` FP16 LUT, 0 B spill;
     /// `DARKBLOOM_INKLING2_CERTIFIED_LM16_P2=0/1`, default on).
@@ -1974,9 +2023,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
     @TaskLocal static var certOptOverride: Int? = nil
     static var certOpt: Int { certOptOverride ?? certOptEnv }
 
-    private static let selectBody = """
+    static let selectBody = """
         static_assert(THREADS > 0 && THREADS <= 256 && (THREADS % 32) == 0, "selectBody assumes <= 8 simdgroups");
         const uint r = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup, total = count[COUNT_IDX];
+        // The whole threadgroup returns here, before it uses threadgroup memory.
         if constexpr (HAS_LIVE_ROWS) { if (int(r) >= max(liveRows[0], 1)) { if (tid == 0u) { token[r] = 0; flag[r] = 0; } return; } }
         float best = -INFINITY; uint index = 0xFFFFFFFFu, firstNaN = 0xFFFFFFFFu;
         for (uint i = tid; i < total; i += THREADS) {
@@ -1988,7 +2038,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             if (ob > best || (ob == best && oi < index)) { best = ob; index = oi; }
             firstNaN = min(firstNaN, simd_shuffle_xor(firstNaN, d));
         }
-        threadgroup float sb[8]; threadgroup uint si[8], sn[8];
+        alignas(16) threadgroup float sb[8];
+        alignas(16) threadgroup uint si[8];
+        alignas(16) threadgroup uint sn[8];
         if (lane == 0u) { sb[sg] = best; si[sg] = index; sn[sg] = firstNaN; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
@@ -2000,13 +2052,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             if (lane == 0u) { const bool bad = nn != 0xFFFFFFFFu; token[r] = int(bad ? nn : ix); flag[r] = bad ? 1 : 0; }
         }
+        threadgroup_clear(tid, THREADS, sb, si, sn);
         """
 
     private static let selectKernel = nonNAXMetalKernel(
         name: "inkling2_certified_select",
         inputNames: ["logits", "table", "list", "count", "liveRows"],
         outputNames: ["token", "flag"],
-        source: selectBody)
+        source: selectBody,
+        header: ThreadgroupScratch.metalSource)
 
     /// Exact `τ` tightening + fused Stage-2/3 state zeroing (1 TG of 256T/row): 6× unrolled direct
     /// prefetch `SK`-split MMA (bit-equal to `rowProduct`), 2-burst parallel lower-bound search on
@@ -2015,7 +2069,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_exact_tau_fast",
         inputNames: ["x", "w", "norm", "table", "upper", "tauBits", "dep", "liveRows"],
         outputNames: ["tauOut", "minHbOut", "stateOut"],
-        source: """
+        source: exactTauFastSource,
+        header: certifiedHeader)
+
+    static var exactTauFastSource: String {
+        return """
             const uint r = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
             const int R = int(x_shape[0]);
@@ -2023,15 +2081,16 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 if (tid < 200u) stateOut[tid] = 0u;
                 if (tid < 64u && tid >= uint(R)) { tauOut[tid] = 0u; minHbOut[tid] = 0x10000u; }
             }
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if constexpr (HAS_LIVE_ROWS) {
                 if (int(r) >= max(liveRows[0], 1)) { if (tid == 0u) { tauOut[r] = 0u; minHbOut[r] = 0x10000u; } return; }
             }
             uint baseOrd = tauBits[r] | ink2_dep_zero(dep[0]);
             const uint jstar = tauBits[64u + 2u * r], ordA = tauBits[64u + 2u * r + 1u];
             const bool doMMA = isfinite(norm[r]) && ordA != 0u && jstar < uint(N);
-            threadgroup float buf[SK * 64];
-            threadgroup float tgTau[1];
-            threadgroup uint tgMin[8];
+            alignas(16) threadgroup float buf[SK * 64];
+            alignas(16) threadgroup float tgTau[1];
+            alignas(16) threadgroup uint tgMin[8];
             if (doMMA) {
                 if (int(sg) < SK) {
                     const int ks = int(sg);
@@ -2099,25 +2158,35 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const uint b0 = tgMin[0];
-            if (b0 == 0u) { if (tid == 0u) minHbOut[r] = 0x007Fu; return; }
-            const uint ord1 = 0x007Fu + (b0 - 1u) * 256u + 1u + tid;
-            uint c = (ord1 < 0xFF81u && upper[ink2_ord_to_bf16(ord1)] >= tau) ? ord1 : 0xFF81u;
-            c = simd_min(c);
-            if (lane == 0u) tgMin[sg] = c;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u) {
-                uint mc = simd_min(lane < 8u ? tgMin[lane] : 0xFF81u);
-                if (lane == 0u) minHbOut[r] = mc;
+            // b0 is zero for every thread or for none, so all take the same branch.
+            if (b0 == 0u) {
+                if (tid == 0u) minHbOut[r] = 0x007Fu;
+            } else {
+                const uint ord1 = 0x007Fu + (b0 - 1u) * 256u + 1u + tid;
+                uint c = (ord1 < 0xFF81u && upper[ink2_ord_to_bf16(ord1)] >= tau) ? ord1 : 0xFF81u;
+                c = simd_min(c);
+                if (lane == 0u) tgMin[sg] = c;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg == 0u) {
+                    uint mc = simd_min(lane < 8u ? tgMin[lane] : 0xFF81u);
+                    if (lane == 0u) minHbOut[r] = mc;
+                }
             }
-            """,
-        header: certifiedHeader)
+            threadgroup_clear(tid, threads_per_threadgroup.x, buf, tgTau, tgMin);
+            """
+    }
 
     /// Fused `exactTauFast` + 128-bit `uint4` Stage-1 compaction (`CERT_TAIL_OPT & 2`, optional `PRE_SEED` `& 4`).
     private static let fusedExactTauCompactKernel = nonNAXMetalKernel(
         name: "inkling2_certified_fused_exact_tau_compact",
         inputNames: ["x", "w", "norm", "table", "upper", "tauBits", "hi", "state", "liveRows"],
         outputNames: ["tauOut", "list1"],
-        source: """
+        source: fusedExactTauCompactSource,
+        header: certifiedHeader,
+        mutableInputs: ["state"])
+
+    static var fusedExactTauCompactSource: String {
+        return """
             static_assert(SK > 0 && SK <= 8 && (8 % SK) == 0, "fusedExactTauCompact requires SK dividing 8");
             const uint tg = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -2126,8 +2195,13 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const int slot = int(sg) / SK, ks = int(sg) % SK, qid = int(lane) / 4;
             const int fm = (qid & 4) + ((int(lane) / 2) % 4), fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
             const uint sh = uint(fm & 1) * 16u;
-            threadgroup float buf[8 * 64];
-            threadgroup uint tgTauOrd[8], tgMinHb[8], tgPreIdx[8], tgPreVal[8], sgCnt[8], tgBase[1];
+            alignas(16) threadgroup float buf[8 * 64];
+            alignas(16) threadgroup uint tgTauOrd[8];
+            alignas(16) threadgroup uint tgMinHb[8];
+            alignas(16) threadgroup uint tgPreIdx[8];
+            alignas(16) threadgroup uint tgPreVal[8];
+            alignas(16) threadgroup uint sgCnt[8];
+            alignas(16) threadgroup uint tgBase[1];
             for (int rBase = 0; rBase < lr; rBase += PAR_R) {
                 const int r = rBase + slot;
                 if (r < lr) {
@@ -2311,9 +2385,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 if (chunk + uint(TILEGROUPS) < chunks) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            """,
-        header: certifiedHeader,
-        mutableInputs: ["state"])
+            threadgroup_clear(
+                tid, threads_per_threadgroup.x, buf, tgTauOrd, tgMinHb, tgPreIdx, tgPreVal, sgCnt, tgBase);
+            """
+    }
 
     /// Fused Stage-2 int8 MMA bounds + compaction into `list2` and `state[1]` (eliminates
     /// `compactFast #2` dispatch & 786 empty TGs; zero `hi8` DRAM writes on `count1 <= 8` fast path).
@@ -2324,11 +2399,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "tauBits",
         ],
         outputNames: ["hi8", "list2"],
-        source: """
+        source: stage2FusedSource,
+        header: certifiedHeader,
+        mutableInputs: ["state", "tauBits"])
+
+    static var stage2FusedSource: String {
+        return """
             const uint total = state[0];
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (total == 0u) return;
             const uint tiles = (total + 7u) / 8u;
             const uint tg = threadgroup_position_in_grid.x;
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (tg >= tiles) return;
             const int R_raw = int(x_shape[0]), R = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_raw) : R_raw;
             const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
@@ -2338,11 +2420,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const int fm = (qid & 4) + ((int(lane) / 2) % 4);
             const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
             const uint q = uint(fn >> 1), sh = uint(fm & 1) * 16u;
-            threadgroup float buf[SK * RB * 64];
+            alignas(16) threadgroup float buf[SK * RB * 64];
             threadgroup float* mine = buf + ks * RB * 64;
-            threadgroup atomic_uint tgTau[RB * 8];
-            threadgroup uint tgRows[8];
-            threadgroup float tgHi1[RB * 8 * 8];
+            alignas(16) threadgroup atomic_uint tgTau[RB * 8];
+            alignas(16) threadgroup uint tgRows[8];
+            alignas(16) threadgroup float tgHi1[RB * 8 * 8];
             for (int lc = int(tid); lc < RB * 8; lc += NT) atomic_store_explicit(&tgTau[lc], 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             uint xo[2 * RB];
@@ -2412,8 +2494,10 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
+            // tiles and isLast[0] are the same for every thread, so the whole threadgroup
+            // takes each branch below and reaches every clear.
             if (tiles == 1u) {
-                threadgroup float finTau[RB * 8];
+                alignas(16) threadgroup float finTau[RB * 8];
                 for (int c = int(tid); c < R; c += NT) {
                     const uint mx = max(tauBits[c], atomic_load_explicit(&tgTau[c], memory_order_relaxed));
                     tauBits[c] = mx;
@@ -2430,60 +2514,63 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     if (keep) list2[off] = tgRows[lane];
                     if (lane == 0u) state[1] = cnt;
                 }
-                return;
-            }
-            const uint activeTGs = min(tiles, uint(TILEGROUPS));
-            device atomic_uint* tauA = reinterpret_cast<device atomic_uint*>(tauBits);
-            for (int c = int(tid); c < R; c += NT) {
-                const uint ord = atomic_load_explicit(&tgTau[c], memory_order_relaxed);
-                if (ord > atomic_load_explicit(&tauA[c], memory_order_relaxed)) {
-                    atomic_fetch_max_explicit(&tauA[c], ord, memory_order_relaxed);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            threadgroup uint isLast[1];
-            if (tid == 0u) {
-                device atomic_uint* arr = reinterpret_cast<device atomic_uint*>(state + 2);
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                const uint prev = atomic_fetch_add_explicit(arr, 1u, memory_order_relaxed);
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                isLast[0] = (prev + 1u == activeTGs) ? 1u : 0u;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (isLast[0] == 0u) return;
-            threadgroup_barrier(mem_flags::mem_device);
-            threadgroup float finTau[RB * 8];
-            threadgroup uint sgBase[SK];
-            threadgroup uint runBase[1];
-            for (int c = int(tid); c < R; c += NT) finTau[c] = ink2_read_tau(atomic_load_explicit(&tauA[c], memory_order_relaxed));
-            if (tid == 0u) runBase[0] = 0u;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint blk = 0u; blk < total; blk += uint(NT)) {
-                const uint pos = blk + tid;
-                bool keep = false;
-                if (pos < total) {
-                    for (int c = 0; c < R; c++) {
-                        if (reinterpret_cast<const device coherent(device) float*>(hi8)[size_t(c) * N + pos] >= finTau[c]) { keep = true; break; }
+                threadgroup_clear(tid, threads_per_threadgroup.x, finTau);
+            } else {
+                const uint activeTGs = min(tiles, uint(TILEGROUPS));
+                device atomic_uint* tauA = reinterpret_cast<device atomic_uint*>(tauBits);
+                for (int c = int(tid); c < R; c += NT) {
+                    const uint ord = atomic_load_explicit(&tgTau[c], memory_order_relaxed);
+                    if (ord > atomic_load_explicit(&tauA[c], memory_order_relaxed)) {
+                        atomic_fetch_max_explicit(&tauA[c], ord, memory_order_relaxed);
                     }
                 }
-                const uint vote = keep ? 1u : 0u;
-                const uint sgSum = simd_sum(vote), sgOff = simd_prefix_exclusive_sum(vote);
-                if (lane == 0u) sgBase[sg] = sgSum;
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (sg == 0) {
-                    const uint v = lane < uint(SK) ? sgBase[lane] : 0u;
-                    const uint p = simd_prefix_exclusive_sum(v), tot = simd_sum(v);
-                    if (lane < uint(SK)) sgBase[lane] = runBase[0] + p;
-                    if (lane == 0u) runBase[0] += tot;
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                alignas(16) threadgroup uint isLast[1];
+                alignas(16) threadgroup float finTau[RB * 8];
+                alignas(16) threadgroup uint sgBase[SK];
+                alignas(16) threadgroup uint runBase[1];
+                if (tid == 0u) {
+                    device atomic_uint* arr = reinterpret_cast<device atomic_uint*>(state + 2);
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    const uint prev = atomic_fetch_add_explicit(arr, 1u, memory_order_relaxed);
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    isLast[0] = (prev + 1u == activeTGs) ? 1u : 0u;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (keep) list2[sgBase[sg] + sgOff] = list1[pos];
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (isLast[0] != 0u) {
+                    threadgroup_barrier(mem_flags::mem_device);
+                    for (int c = int(tid); c < R; c += NT) finTau[c] = ink2_read_tau(atomic_load_explicit(&tauA[c], memory_order_relaxed));
+                    if (tid == 0u) runBase[0] = 0u;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint blk = 0u; blk < total; blk += uint(NT)) {
+                        const uint pos = blk + tid;
+                        bool keep = false;
+                        if (pos < total) {
+                            for (int c = 0; c < R; c++) {
+                                if (reinterpret_cast<const device coherent(device) float*>(hi8)[size_t(c) * N + pos] >= finTau[c]) { keep = true; break; }
+                            }
+                        }
+                        const uint vote = keep ? 1u : 0u;
+                        const uint sgSum = simd_sum(vote), sgOff = simd_prefix_exclusive_sum(vote);
+                        if (lane == 0u) sgBase[sg] = sgSum;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (sg == 0) {
+                            const uint v = lane < uint(SK) ? sgBase[lane] : 0u;
+                            const uint p = simd_prefix_exclusive_sum(v), tot = simd_sum(v);
+                            if (lane < uint(SK)) sgBase[lane] = runBase[0] + p;
+                            if (lane == 0u) runBase[0] += tot;
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (keep) list2[sgBase[sg] + sgOff] = list1[pos];
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    if (tid == 0u) state[1] = runBase[0];
+                }
+                threadgroup_clear(tid, threads_per_threadgroup.x, isLast, finTau, sgBase, runBase);
             }
-            if (tid == 0u) state[1] = runBase[0];
-            """,
-        header: certifiedHeader,
-        mutableInputs: ["state", "tauBits"])
+            threadgroup_clear(tid, threads_per_threadgroup.x, buf, tgTau, tgRows, tgHi1);
+            """
+    }
 
     /// Fused Stage-3 exact `rowProduct` MMA (`SK`-split, 0-ULP bit-equal) + greedy argmax &
     /// non-finite flag + `countsOut` mirror (eliminates `[R, N]` bf16 `exact` DRAM buffer and
@@ -2492,7 +2579,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_exact_select",
         inputNames: ["x", "w", "table", "list", "state", "liveRows"],
         outputNames: ["token", "flag", "countsOut"],
-        source: """
+        source: exactSelectSource,
+        header: certifiedHeader,
+        mutableInputs: ["state"])
+
+    static var exactSelectSource: String {
+        return """
             const uint tg = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
             const int R_raw = int(x_shape[0]), R = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_raw) : R_raw;
@@ -2500,12 +2592,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const uint total = state[1];
             const uint tiles = (total + 7u) / 8u;
             if (tg == 0u && tid < 2u) countsOut[tid] = state[tid];
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (total == 0u) {
                 if (tg == 0u) {
                     for (int r = int(tid); r < R_raw; r += NT) { token[r] = (r < R) ? -1 : 0; flag[r] = 0; }
                 }
                 return;
             }
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (tg >= tiles) return;
             const int cols = RB * 8;
             const int qid = int(lane) / 4;
@@ -2518,11 +2612,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 xo[2 * t] = uint(min(t * 8 + fn, R - 1) * K);
                 xo[2 * t + 1] = uint(min(t * 8 + fn + 1, R - 1) * K);
             }
-            threadgroup float buf[SK * RB * 64];
-            threadgroup float tgBest[RB * 8];
-            threadgroup uint tgIdx[RB * 8];
-            threadgroup uint tgNaN[RB * 8];
-            threadgroup uint tgRows[8];
+            alignas(16) threadgroup float buf[SK * RB * 64];
+            alignas(16) threadgroup float tgBest[RB * 8];
+            alignas(16) threadgroup uint tgIdx[RB * 8];
+            alignas(16) threadgroup uint tgNaN[RB * 8];
+            alignas(16) threadgroup uint tgRows[8];
+            alignas(16) threadgroup uint isLast[1];
             for (int c = int(tid); c < cols; c += NT) { tgBest[c] = -INFINITY; tgIdx[c] = 0xFFFFFFFFu; tgNaN[c] = 0xFFFFFFFFu; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const int ks = int(sg);
@@ -2604,6 +2699,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
+            // tiles and isLast[0] are the same for every thread, so the whole threadgroup
+            // takes each branch below and reaches the clear.
             if (tiles == 1u) {
                 for (int c = int(tid); c < R_raw; c += NT) {
                     if (c < R) {
@@ -2612,44 +2709,44 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                         flag[c] = bad ? 1 : 0;
                     } else { token[c] = 0; flag[c] = 0; }
                 }
-                return;
-            }
-            const uint activeTGs = min(tiles, uint(TILEGROUPS));
-            device atomic_ulong* bestA = reinterpret_cast<device atomic_ulong*>(state + 4);
-            device atomic_uint* nanA = reinterpret_cast<device atomic_uint*>(state + 132);
-            for (int c = int(tid); c < R; c += NT) {
-                if (tgIdx[c] != 0xFFFFFFFFu) {
-                    const float f0 = (tgBest[c] == 0.0f) ? 0.0f : tgBest[c];
-                    atomic_max_explicit(&bestA[c], (ulong(ink2_float_to_ord(f0)) << 32) | ulong(~tgIdx[c]), memory_order_relaxed);
-                }
-                if (tgNaN[c] != 0xFFFFFFFFu) atomic_fetch_max_explicit(&nanA[c], ~tgNaN[c], memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            threadgroup uint isLast[1];
-            if (tid == 0u) {
-                device atomic_uint* arr = reinterpret_cast<device atomic_uint*>(state + 3);
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                const uint prev = atomic_fetch_add_explicit(arr, 1u, memory_order_relaxed);
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                isLast[0] = (prev + 1u == activeTGs) ? 1u : 0u;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (isLast[0] == 0u) return;
-            threadgroup_barrier(mem_flags::mem_device);
-            for (int c = int(tid); c < R_raw; c += NT) {
-                if (c < R) {
-                    const uint invN = atomic_load_explicit(&nanA[c], memory_order_relaxed);
-                    if (invN != 0u) { token[c] = int(~invN); flag[c] = 1; }
-                    else {
-                        const ulong key = reinterpret_cast<const device coherent(device) ulong*>(state + 4)[c];
-                        token[c] = (key != 0ull) ? int(~uint(key & 0xFFFFFFFFull)) : -1;
-                        flag[c] = 0;
+            } else {
+                const uint activeTGs = min(tiles, uint(TILEGROUPS));
+                device atomic_ulong* bestA = reinterpret_cast<device atomic_ulong*>(state + 4);
+                device atomic_uint* nanA = reinterpret_cast<device atomic_uint*>(state + 132);
+                for (int c = int(tid); c < R; c += NT) {
+                    if (tgIdx[c] != 0xFFFFFFFFu) {
+                        const float f0 = (tgBest[c] == 0.0f) ? 0.0f : tgBest[c];
+                        atomic_max_explicit(&bestA[c], (ulong(ink2_float_to_ord(f0)) << 32) | ulong(~tgIdx[c]), memory_order_relaxed);
                     }
-                } else { token[c] = 0; flag[c] = 0; }
+                    if (tgNaN[c] != 0xFFFFFFFFu) atomic_fetch_max_explicit(&nanA[c], ~tgNaN[c], memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    device atomic_uint* arr = reinterpret_cast<device atomic_uint*>(state + 3);
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    const uint prev = atomic_fetch_add_explicit(arr, 1u, memory_order_relaxed);
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    isLast[0] = (prev + 1u == activeTGs) ? 1u : 0u;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (isLast[0] != 0u) {
+                    threadgroup_barrier(mem_flags::mem_device);
+                    for (int c = int(tid); c < R_raw; c += NT) {
+                        if (c < R) {
+                            const uint invN = atomic_load_explicit(&nanA[c], memory_order_relaxed);
+                            if (invN != 0u) { token[c] = int(~invN); flag[c] = 1; }
+                            else {
+                                const ulong key = reinterpret_cast<const device coherent(device) ulong*>(state + 4)[c];
+                                token[c] = (key != 0ull) ? int(~uint(key & 0xFFFFFFFFull)) : -1;
+                                flag[c] = 0;
+                            }
+                        } else { token[c] = 0; flag[c] = 0; }
+                    }
+                }
             }
-            """,
-        header: certifiedHeader,
-        mutableInputs: ["state"])
+            threadgroup_clear(tid, threads_per_threadgroup.x, buf, tgBest, tgIdx, tgNaN, tgRows, isLast);
+            """
+    }
 
     /// Single-launch adaptive Stage-2 + Stage-3 exact select (`R <= 8`, `RB = 1`, `SK`-split,
     /// `52 GPR / 0 B spill` on `applegpu_g17s` & `g15d`): when `count1 <= 64` (99%+ of decode rounds
@@ -2664,7 +2761,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "tau1", "liveRows",
         ],
         outputNames: ["token", "flag", "countsOut"],
-        source: """
+        source: adaptiveExactSelectSource,
+        header: certifiedHeader,
+        mutableInputs: ["state"])
+
+    static var adaptiveExactSelectSource: String {
+        return """
             const uint tg = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
             const int R_raw = int(x_shape[0]), R = HAS_LIVE_ROWS ? min(max(liveRows[0], 1), R_raw) : R_raw;
@@ -2672,6 +2774,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const uint total = state[0];
             const uint tiles = (total + 7u) / 8u;
             if (tg == 0u && tid == 0u) countsOut[0] = total;
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (total == 0u) {
                 if (tg == 0u) {
                     if (tid == 0u) countsOut[1] = 0u;
@@ -2687,6 +2790,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 return;
             }
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (tg >= tiles) return;
             const bool useStage2 = total > uint(S2_THRESH);
             const int qid = int(lane) / 4;
@@ -2694,8 +2798,14 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             const int fn = (qid & 2) * 2 + (int(lane) % 2) * 2;
             const uint q = uint(fn >> 1), sh = uint(fm & 1) * 16u;
             const uint xo0 = uint(min(fn, R - 1) * K), xo1 = uint(min(fn + 1, R - 1) * K);
-            threadgroup float buf[SK * 64], tgBest[8], tauF[8];
-            threadgroup uint tgIdx[8], tgNaN[8], tgRows[8], keepMaskTG[1];
+            alignas(16) threadgroup float buf[SK * 64];
+            alignas(16) threadgroup float tgBest[8];
+            alignas(16) threadgroup float tauF[8];
+            alignas(16) threadgroup uint tgIdx[8];
+            alignas(16) threadgroup uint tgNaN[8];
+            alignas(16) threadgroup uint tgRows[8];
+            alignas(16) threadgroup uint keepMaskTG[1];
+            alignas(16) threadgroup uint isLast[1];
             if (int(tid) < 8) {
                 if constexpr (PRE_SEED) {
                     const uint pIdx = (int(tid) < R) ? state[160u + tid] : 0xFFFFFFFFu;
@@ -2815,6 +2925,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
+            // tiles and isLast[0] are the same for every thread, so the whole threadgroup
+            // takes each branch below and reaches the clear.
             if (tiles == 1u) {
                 if (tid == 0u) countsOut[1] = evalCount;
                 for (int c = int(tid); c < R_raw; c += NT) {
@@ -2824,48 +2936,50 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                         flag[c] = bad ? 1 : 0;
                     } else { token[c] = 0; flag[c] = 0; }
                 }
-                return;
-            }
-            const uint activeTGs = min(tiles, uint(TILEGROUPS));
-            device atomic_ulong* bestA = reinterpret_cast<device atomic_ulong*>(state + 4);
-            device atomic_uint* nanA = reinterpret_cast<device atomic_uint*>(state + 132);
-            if (tid == 0u && evalCount > 0u) {
-                atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(state + 1), evalCount, memory_order_relaxed);
-            }
-            for (int c = int(tid); c < R; c += NT) {
-                if (tgIdx[c] != 0xFFFFFFFFu) {
-                    const float f0 = (tgBest[c] == 0.0f) ? 0.0f : tgBest[c];
-                    atomic_max_explicit(&bestA[c], (ulong(ink2_float_to_ord(f0)) << 32) | ulong(~tgIdx[c]), memory_order_relaxed);
+            } else {
+                const uint activeTGs = min(tiles, uint(TILEGROUPS));
+                device atomic_ulong* bestA = reinterpret_cast<device atomic_ulong*>(state + 4);
+                device atomic_uint* nanA = reinterpret_cast<device atomic_uint*>(state + 132);
+                if (tid == 0u && evalCount > 0u) {
+                    atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(state + 1), evalCount, memory_order_relaxed);
                 }
-                if (tgNaN[c] != 0xFFFFFFFFu) atomic_fetch_max_explicit(&nanA[c], ~tgNaN[c], memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            threadgroup uint isLast[1];
-            if (tid == 0u) {
-                device atomic_uint* arr = reinterpret_cast<device atomic_uint*>(state + 3);
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                const uint prev = atomic_fetch_add_explicit(arr, 1u, memory_order_relaxed);
-                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-                isLast[0] = (prev + 1u == activeTGs) ? 1u : 0u;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (isLast[0] == 0u) return;
-            threadgroup_barrier(mem_flags::mem_device);
-            if (tid == 0u) countsOut[1] = atomic_load_explicit(reinterpret_cast<device atomic_uint*>(state + 1), memory_order_relaxed);
-            for (int c = int(tid); c < R_raw; c += NT) {
-                if (c < R) {
-                    const uint invN = atomic_load_explicit(&nanA[c], memory_order_relaxed);
-                    if (invN != 0u) { token[c] = int(~invN); flag[c] = 1; }
-                    else {
-                        const ulong key = reinterpret_cast<const device coherent(device) ulong*>(state + 4)[c];
-                        token[c] = (key != 0ull) ? int(~uint(key & 0xFFFFFFFFull)) : -1;
-                        flag[c] = 0;
+                for (int c = int(tid); c < R; c += NT) {
+                    if (tgIdx[c] != 0xFFFFFFFFu) {
+                        const float f0 = (tgBest[c] == 0.0f) ? 0.0f : tgBest[c];
+                        atomic_max_explicit(&bestA[c], (ulong(ink2_float_to_ord(f0)) << 32) | ulong(~tgIdx[c]), memory_order_relaxed);
                     }
-                } else { token[c] = 0; flag[c] = 0; }
+                    if (tgNaN[c] != 0xFFFFFFFFu) atomic_fetch_max_explicit(&nanA[c], ~tgNaN[c], memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    device atomic_uint* arr = reinterpret_cast<device atomic_uint*>(state + 3);
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    const uint prev = atomic_fetch_add_explicit(arr, 1u, memory_order_relaxed);
+                    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                    isLast[0] = (prev + 1u == activeTGs) ? 1u : 0u;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (isLast[0] != 0u) {
+                    threadgroup_barrier(mem_flags::mem_device);
+                    if (tid == 0u) countsOut[1] = atomic_load_explicit(reinterpret_cast<device atomic_uint*>(state + 1), memory_order_relaxed);
+                    for (int c = int(tid); c < R_raw; c += NT) {
+                        if (c < R) {
+                            const uint invN = atomic_load_explicit(&nanA[c], memory_order_relaxed);
+                            if (invN != 0u) { token[c] = int(~invN); flag[c] = 1; }
+                            else {
+                                const ulong key = reinterpret_cast<const device coherent(device) ulong*>(state + 4)[c];
+                                token[c] = (key != 0ull) ? int(~uint(key & 0xFFFFFFFFull)) : -1;
+                                flag[c] = 0;
+                            }
+                        } else { token[c] = 0; flag[c] = 0; }
+                    }
+                }
             }
-            """,
-        header: certifiedHeader,
-        mutableInputs: ["state"])
+            threadgroup_clear(
+                tid, threads_per_threadgroup.x, buf, tgBest, tauF, tgIdx, tgNaN, tgRows, keepMaskTG,
+                isLast);
+            """
+    }
 
     /// Greedy variant that also mirrors `count[0..1]` into `countsOut` (kills `concatenated` dispatch).
     private static let selectCountsKernel = nonNAXMetalKernel(
@@ -2874,7 +2988,8 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         outputNames: ["token", "flag", "countsOut"],
         source:
             "if (threadgroup_position_in_grid.x == 0u && thread_index_in_threadgroup < 2u) countsOut[thread_index_in_threadgroup] = count[thread_index_in_threadgroup];\n"
-            + selectBody)
+            + selectBody,
+        header: ThreadgroupScratch.metalSource)
 
     private static let lut4DSS256Base64 =
         "eDKiMUMzkzHqMFEyWDKuODY5NTK+MdswzjInOa0wIDIaMbA3YzfwM683zTMxMn03NTAgM/Q5jjP+NvgwVTnmM645gzhTMa4yWjirODI45jGqMYk4DjPwORoylzEFOak5lDomMzY4TTKoN/E5qjNiN7A3+TE+M0Q7hTlRMDY46zhgOyAzrjEiOF4yXzmfOeE3EzHYO5cyAzimN/M2IzliOQgzrztoOGQxCTGaMnsydjwEOVE4STF2OlY3YDhcO/UxVDFEM5k8rjFdNnI80DH8Mb48FTJdMx0yHTq2OwszbjEnOy04CTgsOQs7EjKmOxcynDF2Oh08vjGQPBw5bDL1Mvky+DOkPLQ4zzGROCo6YzttN5Y7MjKkOrQxPTsCOOs6BDwqOfk4XDKGO9EydTKBO3A57DEVPAI5ZTgJNPU8kTOLOSQ8TTm4MtgzkjLVOAM9zjMWOQwz+jwNOv04iDvTN4Axkj2MNNQyZzuOOxE0YziDOlQzADkQPH4zozy9OSw4jTglOT44bjwyOaA7gjmhOVYxpDFjPBU8hzwEM306mTj9Mxg6mDwQOVk9GDSLORoylDiYMqQ7OzwDOYQySjOaPfg4JT1QNNM4Xzy+Ocsy4TqTPdQ3XjJQOIM9OzEGNds5qTKvPCEzdTwAOac7qDw6MxY0Sz2OO6MxBzP4OAc+PzRYPL44czxxMnoz9T1LMqo51jycPBA1ozJNO/s4djIxPQQ6JTwiNHY8Tz0WORg58zioNBUysD4XNJU5TTkoPOs7ODIjOVE6kD0KM0s0nzLJPqQ6Cj4kMg00+jgRPsU40jInO1sy9z03NPAzkDgaPVA80DPLPHo6FTyyPFwyQjQ/PX4+zzmxM2ozVTxlPFY7CDQbP18z7TJoMzQ5ZDPbPU07bjqkONQ9xzgRPTg0CDpxPGQ6pjKWOSA++zJZPbU8bThCM7c79TNkPrc5uj2iOvY4XD2uPDoyaTlEM3c+3jhqOhk8LjvQOZU8vjx8OjQ82DmYPBA0MD2FOk4zuDPZPqQ6ajVDM5Q8Ez53NXM8PTmvPSc5+TiVNc8+izIYPwY6YDQFPns4JTRbPHU0nj9RM3o0PT5nO645SjMqP740wDk+NGQ0FjRqOUE/1T2ZMxk9ijQwOU48hT2GOXIzsTxPPhwzPjRbPB09PzzEPCA9KTkeOm05IzrjPj8z9TkUPlw0RTyMORs5ozsdPkc0IToQP785nz9lNNs07DmqPiM09DsdOuo5Jj7vPHkzkDyYO+s9DzVjOnc8yDOLPnY9aTyWNNY8LjqNP1c0gjk2PE80CD2fPZs0Zj5DNL89iTnwPcI6xDwePU0+Uzo5NPQ+xTrMORo6Yz3HPiU0UDWIPpQ63zxRNPg83jXCMiw/cj+UO40yLzo4NcI0WED9NBA9kjl6OUw+bTwbNa0/jDNUO6w7hj29POw+WTIRNJ89FTQXOws6sD9JPyo91DQ2NGk03jk/M0FA0zTGO/Q8fT77M3MzuD4HPjc8oz33PCc68TXYObw+Qj34OpMz8T+mORE6NDTPNEJAHz42OhQ81Dw+OgdArzrPNMU0Ez/VPB87QDQfQBY0OjwdNE4/7T0jNNY/fDgKOHs8mTSZPRQ/9TlvQCs6vTXVNLQ8qjOZOqw/PDTKNZ88J0DTO1xAqDRvNLs6Aj0AO7w+BjSDO21AYzQcNkFA9TkvOy80JDOWN8xAzEBVM6E2njVUQPw1dzxfNCQ/9zMTO9M9ujtPOrY/nDvsPGw/nTNpPO06uDR+P4c9gz5IOjA+hzqlOsA9dD8hNSk1rz3/NBJAKz8NNeQ+BzU1NfhA0DQhNiw0ET/ROok+wj6BPW88azoRP2k+YzYLO9A9Lz7xPUw0QD4wNB4/QDwkQOU80zsmNMs9qT3vOqg9uTSoNrFAMzzjNPY9WD64PTE6GTcvPrI/GTTLQAc8vDShOyo6iztDQOI9Fj2qNAc/rT3RO+M/MDW+PAZAgTqAO3g/BDpoNdI+iDoLQOk9DjiUPb86FD4pPjA8DzzUNItAAztsOthAjzWmO00/mzQSP6s7Bz+VPfY8YUCqND09xzunP/Y/3zUgNepAODR8Ngo9dDYcPNo5A0HkNsc8rED4O9s6QjQNPP5AazbDOxZArz6kQMA87jSJPM9AtjrYO+w60jzVPZk/CzwRPrA1ijXWQDE+7DXMQEQ3qDe3NKxBWjZ6O0o9bz5XP2U+ekALPJQ2yzhUQcI1jzz+PmI1jT3XPyJBxz1JNnU1SDVqPVw9k0D2Oz1AszqwPqA1JjhWNNpBlDYNP8VAkDWVO19BEzyfNfFB5zdzNX44szUfQag82zxfNc42IT5NQUI9jkHSNLI3UUC+PIk/OjaiNiVAB0CgPO0/OjyqPHU/VjalNppALkAWNuZAZjbBPwE7WDZ6QTw9gkCVNfM3b0D+P54/0zeKPuZBXTi9PCY2tz0FNzNABkAQPcM+rDuwQM5Axj5MPFw89D5fOfBAAj1lNX9BST8aN983KD/ONoRBm0DFP7k9ozZHPLE49TZAQhNBbDZNQNw3/T1SQeU1qj1EPa5ACUBPN5BBYjo/OOE+AT46PlJBIzgGOLBCwjjAN2w2eTyCQpg5Oj/NPv8/Iz6TPoc2mDzNQQBAhz2cNxZBzT0vN1hCUjiFOOg9VUE0PxY3sUBBPltADUEEPO0/Lz36QPlA9DanOZo8OjxVP2ZB0EEtNrw9Yz6OPWJBtz3JPQw3ETpQPA1D1kKiPYQ4lzo="
@@ -3022,13 +3137,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_nax_build_h256",
         inputNames: ["w", "wBar", "wbQNorm"],
         outputNames: ["pack4d", "rowScale", "rnorm4"],
-        source: """
+        source: naxBuildH256Source,
+        header: naxH256Header)
+
+    static var naxBuildH256Source: String {
+        return """
             const uint n32=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup, row0=n32*32u;
             constexpr uint nb256=uint(K)>>8u, nblk=uint(K)>>6u, qSize=nblk>>2u;
             constexpr auto desc=matmul2d_descriptor(8,32,64,false,true,true,matmul2d_descriptor::mode::multiply_accumulate);
             matmul2d<desc,execution_simdgroup> op; auto wCT=op.get_right_input_cooperative_tensor<half,half,float>();
-            threadgroup half4 tgLut[256]; threadgroup float tgN2[256], tgAcc[32][12];
-            threadgroup uchar tgI[32][64], tgS[32][64]; threadgroup half tgSc[32]; threadgroup uint tgBad[32];
+            alignas(16) threadgroup half4 tgLut[256]; alignas(16) threadgroup float tgN2[256]; alignas(16) threadgroup float tgAcc[32][12];
+            alignas(16) threadgroup uchar tgI[32][64]; alignas(16) threadgroup uchar tgS[32][64];
+            alignas(16) threadgroup half tgSc[32]; alignas(16) threadgroup uint tgBad[32];
             { half4 l0=as_type<half4>(INK2_4D_LUT[tid]), l1=as_type<half4>(INK2_4D_LUT[tid+128u]);
               tgLut[tid]=l0; tgN2[tid]=0.5f*dot(float4(l0),float4(l0)); tgLut[tid+128u]=l1; tgN2[tid+128u]=0.5f*dot(float4(l1),float4(l1));
               for (uint i=tid;i<384u;i+=128u) tgAcc[i/12u][i%12u]=0.0f; }
@@ -3097,13 +3217,19 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
               else if (bad) rnOut[myR]=half4(as_type<half>(ushort(0x7C00u)));
               else { half4 o; for (uint q=0u;q<4u;++q) o[q]=ink2_f16c((sqrt(tgAcc[tid][q*3u])+4e-4f*(sqrt(tgAcc[tid][q*3u+1u])+sqrt(tgAcc[tid][q*3u+2u])+wbQNorm[q]))*1.005f+1e-5f); rnOut[myR]=o; }
             }
-            """, header: naxH256Header)
+            threadgroup_clear(tid, threads_per_threadgroup.x, tgLut, tgN2, tgAcc, tgI, tgS, tgSc, tgBad);
+            """
+    }
 
     private static let prepH256SeedNaxKernel = MLXFast.metalKernel(
         name: "inkling2_certified_prep_h256_nax",
         inputNames: ["x", "w", "wBar", "table", "upper", "draftTokens", "liveRows", "disableL2R"],
         outputNames: ["xHalf", "xMeta", "meta"],
-        source: """
+        source: prepH256SeedNaxSource,
+        header: naxH256Header)
+
+    static var prepH256SeedNaxSource: String {
+        return """
             static_assert(K > 0 && K <= 4096 && (K % 256) == 0, "prepH256SeedNax requires K <= 4096 multiple of 256");
             static_assert(SK > 0 && SK <= 8, "prepH256SeedNax requires SK in 1...8");
             const uint r=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
@@ -3115,8 +3241,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             if (tid==0u) { meta[r]=0u; meta[8u+r]=0x10000u; meta[16u+r]=0u; meta[24u+r]=0xFFFFFFFFu; meta[32u+r]=0u; meta[40u+r]=0u; meta[48u+2u*r]=0u; meta[48u+2u*r+1u]=0u; meta[72u+r]=0u; meta[84u+2u*r]=0u; meta[84u+2u*r+1u]=0u; meta[100u+r]=0u; meta[108u+r]=0u; }
             if (r==0u && tid>=threadgroups_per_grid.x && tid<8u) { meta[tid]=0u; meta[8u+tid]=0x10000u; meta[16u+tid]=0u; meta[24u+tid]=0xFFFFFFFFu; meta[32u+tid]=0u; meta[40u+tid]=0u; meta[48u+2u*tid]=0u; meta[48u+2u*tid+1u]=0u; meta[72u+tid]=0u; meta[84u+2u*tid]=0u; meta[84u+2u*tid+1u]=0u; meta[100u+tid]=0u; meta[108u+tid]=0u; }
             device half4* xhOut=(device half4*)(xHalf+size_t(r)*uint(K));
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (int(r)>=lr) { for (uint i=tid;i<uint(K/4);i+=256u) xhOut[i]=half4(0.0h); if (tid<8u) xMeta[r*8u+tid]=0.0f; return; }
-            threadgroup float tgX[K], smP[8], smW[8], smQ[8][5]; threadgroup uint smB[8];
+            alignas(16) threadgroup float tgX[K]; alignas(16) threadgroup float smP[8]; alignas(16) threadgroup float smW[8];
+            alignas(16) threadgroup float smQ[8][5]; alignas(16) threadgroup uint smB[8];
+            alignas(16) threadgroup float buf[SK*64]; alignas(16) threadgroup float tgTau[1]; alignas(16) threadgroup uint tgMin[8];
             const device uint4* row4=(const device uint4*)(x+size_t(r)*uint(K)); const device float4* wb4=(const device float4*)wBar;
             constexpr uint nb256=uint(K)>>8u; float pk=0.0f, wbD=0.0f; uint bad=0u;
             for (uint b=sg;b<nb256;b+=8u) {
@@ -3132,42 +3261,49 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             TGB;
             if (sg==0u) { float p=simd_max(lane<8u?smP[lane]:0.0f), wS=simd_sum(lane<8u?smW[lane]:0.0f); uint b=simd_or(lane<8u?smB[lane]:0u); if (lane==0u) { smP[0]=p; smW[0]=wS; smB[0]=(b||!isfinite(wS)||!isfinite(p))?1u:0u; } }
             TGB;
-            if (smB[0]!=0u) { for (uint i=tid;i<uint(K/4);i+=256u) xhOut[i]=half4(0.0h); if (tid<8u) xMeta[r*8u+tid]=(tid==5u)?1.0f:((tid==6u)?0.0f:INFINITY); if (tid==0u) { meta[8u+r]=0x007Fu; meta[40u+r]=1u; } return; }
-            float peak=smP[0], xSc=1.0f, invSc=1.0f;
-            if (peak>0.0f) { int ep=0; frexp(peak,ep); xSc=ldexp(1.0f,ep-6); invSc=ldexp(1.0f,6-ep); }
-            float qss[4]={0,0,0,0}, qe=0.0f; constexpr uint q4=uint(K)>>4u;
-            for (uint i=tid;i<uint(K/4);i+=256u) {
-              float4 sf=float4(tgX[i*4u],tgX[i*4u+1u],tgX[i*4u+2u],tgX[i*4u+3u])*invSc; half4 hf=half4(sf); xhOut[i]=hf;
-              qss[min(3u,i/q4)]+=dot(sf,sf); float4 df=sf-float4(hf); qe+=dot(df,df);
+            // smB[0], doSeed and tgTau[0] are the same for every thread, so the whole
+            // threadgroup takes each branch below and reaches the clear.
+            if (smB[0]!=0u) { for (uint i=tid;i<uint(K/4);i+=256u) xhOut[i]=half4(0.0h); if (tid<8u) xMeta[r*8u+tid]=(tid==5u)?1.0f:((tid==6u)?0.0f:INFINITY); if (tid==0u) { meta[8u+r]=0x007Fu; meta[40u+r]=1u; } }
+            else {
+              float peak=smP[0], xSc=1.0f, invSc=1.0f;
+              if (peak>0.0f) { int ep=0; frexp(peak,ep); xSc=ldexp(1.0f,ep-6); invSc=ldexp(1.0f,6-ep); }
+              float qss[4]={0,0,0,0}, qe=0.0f; constexpr uint q4=uint(K)>>4u;
+              for (uint i=tid;i<uint(K/4);i+=256u) {
+                float4 sf=float4(tgX[i*4u],tgX[i*4u+1u],tgX[i*4u+2u],tgX[i*4u+3u])*invSc; half4 hf=half4(sf); xhOut[i]=hf;
+                qss[min(3u,i/q4)]+=dot(sf,sf); float4 df=sf-float4(hf); qe+=dot(df,df);
+              }
+              for (int q=0;q<4;++q) { float s=simd_sum(qss[q]); if (lane==0u) smQ[sg][q]=s; }
+              qe=simd_sum(qe); if (lane==0u) smQ[sg][4]=qe;
+              TGB;
+              if (sg==0u && lane<5u) { float t=0; for (int s=0;s<8;++s) t+=smQ[s][lane]; smQ[0][lane]=t; }
+              TGB;
+              if (tid==0u) {
+                float tss=0; for (int q=0;q<4;++q) { tss+=smQ[0][q]; float nq=sqrt(smQ[0][q])*xSc*1.001f; xMeta[r*8u+uint(q)]=isfinite(nq)?nq:INFINITY; }
+                float nt=sqrt(tss)*xSc*1.002f, fe=sqrt(smQ[0][4])*xSc*(4.0f*sqrt(float(K)*0.25f)*1.005f);
+                xMeta[r*8u+4u]=isfinite(nt)?nt:INFINITY; xMeta[r*8u+5u]=xSc; xMeta[r*8u+6u]=smW[0]; xMeta[r*8u+7u]=isfinite(fe)?fe:INFINITY;
+              }
+              // Device scope: doSeed below reads thread 0's xMeta store.
+              threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
+              bool doSeed=false; uint dt=0xFFFFFFFFu;
+              if constexpr (HAS_DRAFT) { if (int(r)<kd) { int rawDt=draftTokens[r]; if (rawDt>=0&&uint(rawDt)<uint(N)&&isfinite(xMeta[r*8u+4u])) { dt=uint(rawDt); doSeed=true; } } }
+              if (!doSeed) { if (tid==0u) { meta[8u+r]=0x007Fu; meta[40u+r]=1u; } }
+              else {
+                const int qid=int(lane)/4, fm=(qid&4)+((int(lane)/2)%4), fn=(qid&2)*2+(int(lane)%2)*2;
+                if (int(sg)<SK) ink2_nax_mma_row<K,SK>(w+size_t(dt)*K,x+size_t(r)*K,x+size_t(r)*K,buf+int(sg)*64,int(sg),fm,fn,uint(fm&1)*16u);
+                TGB;
+                if (tid==0u) {
+                  float v=buf[0]; for (int s=1;s<SK;++s) v+=buf[s*64];
+                  float f=table[as_type<ushort>(static_cast<bfloat>(v))];
+                  if (!isnan(f)) { const float fn=(f==0.0f)?0.0f:f; const uint ordF=ink2_float_to_ord(fn); meta[r]=ordF; meta[108u+r]=ordF; meta[16u+r]=1u; meta[24u+r]=dt; meta[40u+r]=0u; meta[72u+r]=as_type<uint>(fn); tgTau[0]=fn; }
+                  else { meta[8u+r]=0x007Fu; meta[40u+r]=1u; tgTau[0]=NAN; }
+                }
+                TGB;
+                if (!isnan(tgTau[0])) { uint mh=ink2_nax_minhb(tgTau[0],upper,tgMin,tid,sg,lane); if (tid==0u) meta[8u+r]=mh; }
+              }
             }
-            for (int q=0;q<4;++q) { float s=simd_sum(qss[q]); if (lane==0u) smQ[sg][q]=s; }
-            qe=simd_sum(qe); if (lane==0u) smQ[sg][4]=qe;
-            TGB;
-            if (sg==0u && lane<5u) { float t=0; for (int s=0;s<8;++s) t+=smQ[s][lane]; smQ[0][lane]=t; }
-            TGB;
-            if (tid==0u) {
-              float tss=0; for (int q=0;q<4;++q) { tss+=smQ[0][q]; float nq=sqrt(smQ[0][q])*xSc*1.001f; xMeta[r*8u+uint(q)]=isfinite(nq)?nq:INFINITY; }
-              float nt=sqrt(tss)*xSc*1.002f, fe=sqrt(smQ[0][4])*xSc*(4.0f*sqrt(float(K)*0.25f)*1.005f);
-              xMeta[r*8u+4u]=isfinite(nt)?nt:INFINITY; xMeta[r*8u+5u]=xSc; xMeta[r*8u+6u]=smW[0]; xMeta[r*8u+7u]=isfinite(fe)?fe:INFINITY;
-            }
-            TGB;
-            bool doSeed=false; uint dt=0xFFFFFFFFu;
-            if constexpr (HAS_DRAFT) { if (int(r)<kd) { int rawDt=draftTokens[r]; if (rawDt>=0&&uint(rawDt)<uint(N)&&isfinite(xMeta[r*8u+4u])) { dt=uint(rawDt); doSeed=true; } } }
-            if (!doSeed) { if (tid==0u) { meta[8u+r]=0x007Fu; meta[40u+r]=1u; } return; }
-            threadgroup float buf[SK*64], tgTau[1]; threadgroup uint tgMin[8];
-            const int qid=int(lane)/4, fm=(qid&4)+((int(lane)/2)%4), fn=(qid&2)*2+(int(lane)%2)*2;
-            if (int(sg)<SK) ink2_nax_mma_row<K,SK>(w+size_t(dt)*K,x+size_t(r)*K,x+size_t(r)*K,buf+int(sg)*64,int(sg),fm,fn,uint(fm&1)*16u);
-            TGB;
-            if (tid==0u) {
-              float v=buf[0]; for (int s=1;s<SK;++s) v+=buf[s*64];
-              float f=table[as_type<ushort>(static_cast<bfloat>(v))];
-              if (!isnan(f)) { const float fn=(f==0.0f)?0.0f:f; const uint ordF=ink2_float_to_ord(fn); meta[r]=ordF; meta[108u+r]=ordF; meta[16u+r]=1u; meta[24u+r]=dt; meta[40u+r]=0u; meta[72u+r]=as_type<uint>(fn); tgTau[0]=fn; }
-              else { meta[8u+r]=0x007Fu; meta[40u+r]=1u; tgTau[0]=NAN; }
-            }
-            TGB;
-            if (isnan(tgTau[0])) return;
-            uint mh=ink2_nax_minhb(tgTau[0],upper,tgMin,tid,sg,lane); if (tid==0u) meta[8u+r]=mh;
-            """, header: naxH256Header)
+            threadgroup_clear(tid, threads_per_threadgroup.x, tgX, smP, smW, smQ, smB, buf, tgTau, tgMin);
+            """
+    }
 
     /// 4-SG M5 NAX Stage-1 on the original `pack4d` bank with a 2 KB threadgroup LUT (`0-ULP`).
     private static let naxSg4TgLutStage1Kernel = MLXFast.metalKernel(
@@ -3176,13 +3312,18 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "pack4d", "rowScale", "rnorm4", "xHalf", "xMeta", "lower", "liveRows", "meta",
         ],
         outputNames: ["hi4", "rowCand1"],
-        source: """
+        source: naxSg4TgLutStage1Source,
+        header: makeNaxHeader(naxTgLutDecoder),
+        mutableInputs: ["meta"])
+
+    static var naxSg4TgLutStage1Source: String {
+        return """
             const uint blk=threadgroup_position_in_grid.x, sgid=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
             const int R_raw=int(meta[64u]), lr=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
             constexpr uint nblk=uint(K)>>6u, vPad32=(uint(N)+31u)&~31u, totalN32=vPad32>>5u, nStride=(uint(N)+7u)&~7u;
             const uint n32=blk*uint(SG)+sgid, row0=n32*32u;
             const device half4* rn4=(const device half4*)rnorm4;
-            threadgroup ulong tgLutN[256];
+            alignas(16) threadgroup ulong tgLutN[256];
             for (uint i=sgid*32u+lane;i<256u;i+=uint(SG)*32u) tgLutN[i]=INK2_4D_LUT[i];
             TGB;
             tensor<device half,dextents<int,2>,tensor_inline> tX(const_cast<device half*>(xHalf),dextents<int,2>(K,8));
@@ -3222,7 +3363,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             bestLb=max(bestLb,SXX(bestLb,1u)); bestLb=max(bestLb,SXX(bestLb,8u));
             bestPair=max(bestPair,as_type<ulong>(SXX(as_type<uint2>(bestPair),1u))); bestPair=max(bestPair,as_type<ulong>(SXX(as_type<uint2>(bestPair),8u)));
-            threadgroup uint tgLb[SG][8]; threadgroup ulong tgBp[SG][8];
+            alignas(16) threadgroup uint tgLb[SG][8]; alignas(16) threadgroup ulong tgBp[SG][8];
             if (mValid && (lane&9u)==0u) { tgLb[sgid][myM]=bestLb; tgBp[sgid][myM]=bestPair; }
             TGB;
             if (sgid==0u && int(lane)<lr) {
@@ -3230,7 +3371,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
               for (int s=1;s<SG;++s) { ml=max(ml,tgLb[s][lane]); bp=max(bp,tgBp[s][lane]); }
               ink2_nax_s1_commit(ml,bp,lane,lower,meta);
             }
-            """, header: makeNaxHeader(naxTgLutDecoder), mutableInputs: ["meta"])
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, tgLutN, tgLb, tgBp);
+            """
+    }
 
     /// Fused Stage 1.5+2 for `H256 + 4D-SignSym`: exact `j*` tau tightening (`UNR=6`, `SPEC_SEARCH`,
     /// `PRE_SEED`) + 64-TG `ushort4`-vectorized `hi4` compaction into `unionList` in 1 dispatch.
@@ -3238,7 +3381,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_fused_exact_tau_compact_nax",
         inputNames: ["x", "w", "xMeta", "table", "upper", "meta", "hi4", "liveRows"],
         outputNames: ["unionList", "tauDep"],
-        source: """
+        source: fusedExactTauCompactNaxSource,
+        header: naxH256Header,
+        mutableInputs: ["meta"])
+
+    static var fusedExactTauCompactNaxSource: String {
+        return """
             static_assert(SK > 0 && SK <= 8 && (8 % SK) == 0, "fusedExactTauCompactNax requires SK dividing 8");
             const uint tg=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
             const int R=int(x_shape[0]), lr0=min(HAS_LIVE_ROWS?min(max(liveRows[0],1),R):R,8);
@@ -3250,13 +3398,15 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             uint am=0u;
             for (int r=0;r<lr;++r) if ((meta[40u+uint(r)]|depZ)!=0u) am|=(1u<<uint(r));
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (am==0u) { if (tg==0u && tid==0u) { meta[68u]=uint(lr); tauDep[0]=depZ; } return; }
             constexpr int PAR_R=8/SK;
             const int slot=int(sg)/SK, ks=int(sg)%SK, qid=int(lane)/4;
             const int fm=(qid&4)+((int(lane)/2)%4), fn=(qid&2)*2+(int(lane)%2)*2;
             const uint sh=uint(fm&1)*16u;
-            threadgroup float buf[8*64];
-            threadgroup uint tgTauOrd[8], tgMinHb[8], tgPreIdx[8], tgPreVal[8];
+            alignas(16) threadgroup float buf[8*64];
+            alignas(16) threadgroup uint tgTauOrd[8]; alignas(16) threadgroup uint tgMinHb[8];
+            alignas(16) threadgroup uint tgPreIdx[8]; alignas(16) threadgroup uint tgPreVal[8];
             for (int rBase=0;rBase<lr;rBase+=PAR_R) {
               const int r=rBase+slot;
               if (r<lr && (am&(1u<<uint(r)))!=0u) {
@@ -3364,7 +3514,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 for (uint j=0u;j<8u;++j) if (um&(1u<<j)) unionList[ub+wIdx++]=base8+j;
               }
             }
-            """, header: naxH256Header, mutableInputs: ["meta"])
+            threadgroup_clear(tid, threads_per_threadgroup.x, buf, tgTauOrd, tgMinHb, tgPreIdx, tgPreVal);
+            """
+    }
 
     /// Fast Stage 2.5/3 for `H256 + 4D-SignSym`: active-TG early return (zero idle-TG atomic barrier),
     /// direct `codes4 -> BF16` (`SK = Inkling2Kernels.splitK(K)`, 1-pass tile, `UNR = (SK <= 2 ? 6 : 4)`,
@@ -3376,7 +3528,12 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             "codes4", "scales4", "rowMeta4", "xMeta", "upper", "liveRows",
         ],
         outputNames: ["token", "flag", "countsOut"],
-        source: """
+        source: adaptiveFastSelectNaxSource,
+        header: naxH256Header,
+        mutableInputs: ["meta"])
+
+    static var adaptiveFastSelectNaxSource: String {
+        return """
             const uint tg=threadgroup_position_in_grid.x, tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
             const int R_raw=int(x_shape[0]), lr0=HAS_LIVE_ROWS?min(max(liveRows[0],1),R_raw):R_raw;
             constexpr int NT=32*SK, CW=K/8, SW4=K/256;
@@ -3391,6 +3548,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             const uint total=(needMask!=0u)?meta[80u]:0u, uTiles=(total+7u)/8u;
             const uint activeTGs=min(max(fTiles,uTiles),uint(TILEGROUPS));
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (activeTGs==0u) {
               if (tg==0u) {
                 if (tid==0u) { countsOut[0]=total; countsOut[1]=0u; }
@@ -3402,6 +3560,7 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
               }
               return;
             }
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (tg>=activeTGs) return;
             const uint parMask=needMask|fastMask;
             if (tg==0u) {
@@ -3412,8 +3571,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             }
             const int qid=int(lane)/4, fm=(qid&4)+((int(lane)/2)%4), fn=(qid&2)*2+(int(lane)%2)*2, ks=int(sg);
             const uint sh=uint(fm&1)*16u;
-            threadgroup float buf[SK*64], tgBest[8], tauF[8];
-            threadgroup uint tgRows[8], tgIdx[8], tgNaN[8], s3Buf[16], s3Cnt[1];
+            alignas(16) threadgroup float buf[SK*64]; alignas(16) threadgroup float tgBest[8]; alignas(16) threadgroup float tauF[8];
+            alignas(16) threadgroup uint tgRows[8]; alignas(16) threadgroup uint tgIdx[8]; alignas(16) threadgroup uint tgNaN[8];
+            alignas(16) threadgroup uint s3Buf[16]; alignas(16) threadgroup uint s3Cnt[1];
             if (int(tid)<8) {
               bool sd=(int(tid)<lr && meta[16u+tid]!=0u);
               tgBest[tid]=sd?as_type<float>(meta[72u+tid]):-INFINITY;
@@ -3514,23 +3674,28 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
               if (tgNaN[tid]!=0xFFFFFFFFu) atomic_fetch_max_explicit(A32(meta+100u)+tid,~tgNaN[tid],MOR);
             }
             threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
-            threadgroup uint isLast[1];
+            alignas(16) threadgroup uint isLast[1];
             if (tid==0u) {
               atomic_thread_fence(mem_flags::mem_device,memory_order_seq_cst,thread_scope_device);
               uint prev=atomic_fetch_add_explicit(A32(meta+82u),1u,MOR);
               atomic_thread_fence(mem_flags::mem_device,memory_order_seq_cst,thread_scope_device);
               isLast[0]=(prev+1u==activeTGs)?1u:0u;
             }
-            TGB; if (isLast[0]==0u) return;
-            threadgroup_barrier(mem_flags::mem_device);
-            if (tid==0u) { countsOut[0]=total; countsOut[1]=atomic_load_explicit(A32(meta+81u),MOR); }
-            for (int c=int(tid);c<lr;c+=NT) {
-              if ((parMask&(1u<<uint(c)))==0u) continue;
-              uint invN=atomic_load_explicit(A32(meta+100u)+c,MOR);
-              if (invN!=0u) { token[c]=int(~invN); flag[c]=1; }
-              else { ulong k=reinterpret_cast<const device coherent(device) ulong*>(meta+84u)[c]; token[c]=(k!=0ull)?int(~uint(k&0xFFFFFFFFull)):-1; flag[c]=0; }
+            // Every thread reads the same isLast[0] after the barrier, so all reach the clear.
+            TGB;
+            if (isLast[0]!=0u) {
+              threadgroup_barrier(mem_flags::mem_device);
+              if (tid==0u) { countsOut[0]=total; countsOut[1]=atomic_load_explicit(A32(meta+81u),MOR); }
+              for (int c=int(tid);c<lr;c+=NT) {
+                if ((parMask&(1u<<uint(c)))==0u) continue;
+                uint invN=atomic_load_explicit(A32(meta+100u)+c,MOR);
+                if (invN!=0u) { token[c]=int(~invN); flag[c]=1; }
+                else { ulong k=reinterpret_cast<const device coherent(device) ulong*>(meta+84u)[c]; token[c]=(k!=0ull)?int(~uint(k&0xFFFFFFFFull)):-1; flag[c]=0; }
+              }
             }
-            """, header: naxH256Header, mutableInputs: ["meta"])
+            threadgroup_clear(tid, threads_per_threadgroup.x, buf, tgBest, tauF, tgRows, tgIdx, tgNaN, s3Buf, s3Cnt, isLast);
+            """
+    }
 
     private static func buildNaxH256Index(_ w: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray)
     {
@@ -4432,7 +4597,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         name: "inkling2_certified_race_partial",
         inputNames: ["logits", "table", "mask", "noise", "divisor", "shi1", "shi2", "hi8"],
         outputNames: ["pb1", "pi1", "pb2", "pout", "pbad"],
-        source: """
+        source: racePartialSource,
+        header: ThreadgroupScratch.metalSource)
+
+    static var racePartialSource: String {
+        return """
             const uint tg = threadgroup_position_in_grid.x;
             const uint r = tg / uint(G);
             const uint g = tg % uint(G);
@@ -4462,11 +4631,11 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                     out = max(out, h);
                 }
             }
-            threadgroup float tb1[256];
-            threadgroup uint ti1[256];
-            threadgroup float tb2[256];
-            threadgroup float tout[256];
-            threadgroup uint tbad[256];
+            alignas(16) threadgroup float tb1[256];
+            alignas(16) threadgroup uint ti1[256];
+            alignas(16) threadgroup float tb2[256];
+            alignas(16) threadgroup float tout[256];
+            alignas(16) threadgroup uint tbad[256];
             tb1[tid] = b1;
             ti1[tid] = i1;
             tb2[tid] = b2;
@@ -4497,7 +4666,9 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
                 pout[tg] = tout[0];
                 pbad[tg] = tbad[0];
             }
-            """)
+            threadgroup_clear(tid, 256u, tb1, ti1, tb2, tout, tbad);
+            """
+    }
 
     /// Race certification, second pass (one thread per row): merges the row's partials; the row
     /// is certified when no score or bound was NaN, the best score and the row's hidden norm are

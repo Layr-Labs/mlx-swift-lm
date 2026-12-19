@@ -23,7 +23,7 @@ import MLXFast
 ///
 /// Model-agnostic. A model opts in explicitly (Qwen4's certified greedy pick,
 /// `Qwen4ExpGreedyPick`); nothing here reads a model type. The kernels keep
-/// their names and sources, so their compiled libraries are the same.
+/// their names.
 public enum CBv2ParallelArgMax {
     public static let threads = 256
     /// Values per threadgroup of the first pass (32 per thread).
@@ -55,7 +55,7 @@ public enum CBv2ParallelArgMax {
         return (final[0], final[1])
     }
 
-    private static let header = """
+    static let header = """
         // MLX ArgMax's `reduce` (arg_reduce.metal): whether `(cv, ci)`
         // replaces the best `(bv, bi)`.
         inline bool qwen4_pick_takes(float bv, uint bi, float cv, uint ci) {
@@ -78,59 +78,62 @@ public enum CBv2ParallelArgMax {
         name: "qwen4_greedy_pick_partial",
         inputNames: ["x", "dims"],
         outputNames: ["pidx", "pval", "pbad"],
-        source: """
-            constexpr uint EMPTY = 0xFFFFFFFFu;
-            constexpr uint NSG = uint(TPB) / 32;
-            threadgroup float tg_v[NSG];
-            threadgroup uint tg_i[NSG];
-            threadgroup int tg_bad[NSG];
-            const uint tid = thread_position_in_threadgroup.x;
-            const uint lane = thread_index_in_simdgroup;
-            const uint sg = simdgroup_index_in_threadgroup;
-            const uint part = threadgroup_position_in_grid.y;
-            const uint parts = threadgroups_per_grid.y;
-            const uint row = threadgroup_position_in_grid.z;
-            const uint vocab = uint(dims[0]);
-            const uint start = part * uint(CHUNK);
-            const uint stop = metal::min(vocab, start + uint(CHUNK));
-            // `auto`: logits of fewer than eight values are bound in the
-            // constant address space.
-            auto xr = x + size_t(row) * size_t(vocab);
-            float bv = -metal::numeric_limits<float>::infinity();
-            uint bi = EMPTY;
-            int bad = 0;
-            for (uint i = start + tid; i < stop; i += uint(TPB)) {
-              const float v = static_cast<float>(xr[i]);
-              bad |= metal::isfinite(v) ? 0 : 1;
-              if (qwen4_pick_takes(bv, bi, v, i)) {
-                bv = v;
-                bi = i;
-              }
-            }
-            qwen4_pick_simd(bv, bi);
-            bad = simd_max(bad);
-            if (lane == 0) {
-              tg_v[sg] = bv;
-              tg_i[sg] = bi;
-              tg_bad[sg] = bad;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
-              bv = lane < NSG ? tg_v[lane] : -metal::numeric_limits<float>::infinity();
-              bi = lane < NSG ? tg_i[lane] : EMPTY;
-              bad = lane < NSG ? tg_bad[lane] : 0;
-              qwen4_pick_simd(bv, bi);
-              bad = simd_max(bad);
-              if (lane == 0) {
-                const size_t out = size_t(row) * parts + part;
-                pidx[out] = bi;
-                pval[out] = bv;
-                pbad[out] = bad;
-              }
-            }
-            """,
-        header: header,
+        source: partialSource,
+        header: ThreadgroupScratch.metalSource + header,
         ensureRowContiguous: true)
+
+    static let partialSource = """
+        constexpr uint EMPTY = 0xFFFFFFFFu;
+        constexpr uint NSG = uint(TPB) / 32;
+        alignas(16) threadgroup float tg_v[NSG];
+        alignas(16) threadgroup uint tg_i[NSG];
+        alignas(16) threadgroup int tg_bad[NSG];
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint part = threadgroup_position_in_grid.y;
+        const uint parts = threadgroups_per_grid.y;
+        const uint row = threadgroup_position_in_grid.z;
+        const uint vocab = uint(dims[0]);
+        const uint start = part * uint(CHUNK);
+        const uint stop = metal::min(vocab, start + uint(CHUNK));
+        // `auto`: logits of fewer than eight values are bound in the
+        // constant address space.
+        auto xr = x + size_t(row) * size_t(vocab);
+        float bv = -metal::numeric_limits<float>::infinity();
+        uint bi = EMPTY;
+        int bad = 0;
+        for (uint i = start + tid; i < stop; i += uint(TPB)) {
+          const float v = static_cast<float>(xr[i]);
+          bad |= metal::isfinite(v) ? 0 : 1;
+          if (qwen4_pick_takes(bv, bi, v, i)) {
+            bv = v;
+            bi = i;
+          }
+        }
+        qwen4_pick_simd(bv, bi);
+        bad = simd_max(bad);
+        if (lane == 0) {
+          tg_v[sg] = bv;
+          tg_i[sg] = bi;
+          tg_bad[sg] = bad;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+          bv = lane < NSG ? tg_v[lane] : -metal::numeric_limits<float>::infinity();
+          bi = lane < NSG ? tg_i[lane] : EMPTY;
+          bad = lane < NSG ? tg_bad[lane] : 0;
+          qwen4_pick_simd(bv, bi);
+          bad = simd_max(bad);
+          if (lane == 0) {
+            const size_t out = size_t(row) * parts + part;
+            pidx[out] = bi;
+            pval[out] = bv;
+            pbad[out] = bad;
+          }
+        }
+        threadgroup_clear(tid, uint(TPB), tg_v, tg_i, tg_bad);
+        """
 
     private static let finalKernel = MLXFast.metalKernel(
         name: "qwen4_greedy_pick_final",

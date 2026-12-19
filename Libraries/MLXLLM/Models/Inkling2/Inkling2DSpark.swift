@@ -213,7 +213,11 @@ public struct Inkling2DSparkCertifiedUnembed {
         name: "inkling2_dspark_certified_select",
         inputNames: ["exact", "bias", "table", "reachHigh", "tau", "list", "count"],
         outputNames: ["token"],
-        source: """
+        source: selectSource,
+        header: ThreadgroupScratch.metalSource)
+
+    static var selectSource: String {
+        return """
             const uint r = threadgroup_position_in_grid.x;
             const uint tid = thread_index_in_threadgroup;
             const uint total = count[0];
@@ -236,9 +240,9 @@ public struct Inkling2DSparkCertifiedUnembed {
                     index = j;
                 }
             }
-            threadgroup float bests[THREADS];
-            threadgroup uint indices[THREADS];
-            threadgroup uint nans[THREADS];
+            alignas(16) threadgroup float bests[THREADS];
+            alignas(16) threadgroup uint indices[THREADS];
+            alignas(16) threadgroup uint nans[THREADS];
             bests[tid] = best;
             indices[tid] = index;
             nans[tid] = firstNaN;
@@ -258,7 +262,9 @@ public struct Inkling2DSparkCertifiedUnembed {
             if (tid == 0) {
                 token[r] = int(nans[0] != 0xFFFFFFFFu ? nans[0] : indices[0]);
             }
-            """)
+            threadgroup_clear(tid, THREADS, bests, indices, nans);
+            """
+    }
 
     /// Greedy drafts [R] int32 for bounds `lower`/`upper` [R, N] of the bf16
     /// base logits of `rows` [R, K], with the step's `bias` [R, N] bf16.

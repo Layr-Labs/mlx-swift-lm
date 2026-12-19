@@ -62,11 +62,12 @@ enum Qwen4ExpParallelQSA {
 
     static func scoresSource(gqa: Int) -> String {
         qwen4SparseGQASteelPrefix(qkOnly: true, gqa: gqa) + qwen4SparseGQASteelDotSource
-            + scoreStore
+            + scoreStore + qwen4SparseGQASteelScratchClear()
     }
 
     static func valuesSource(gqa: Int) -> String {
         qwen4SparseGQASteelPrefix(gqa: gqa) + scoreLoad + qwen4SparseGQASteelValueSource
+            + qwen4SparseGQASteelScratchClear(stagesQueries: false)
     }
 
     private static func makeScores(gqa: Int) -> MLXFast.MLXFastKernel {

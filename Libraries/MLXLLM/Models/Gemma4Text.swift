@@ -2139,6 +2139,12 @@ public class Gemma4TextModelInner: Module {
         return (r.postNorm, r.preNorm!)
     }
 
+    /// Ids outside the per-layer table read its row 0, as the VLM's
+    /// `getPerLayerInputs` does; the main lookup keeps the original id.
+    static func perLayerTokenIDs(_ inputs: MLXArray, rows: Int) -> MLXArray {
+        MLX.where(logicalAnd(inputs .>= 0, inputs .< rows), inputs, MLXArray.zeros(like: inputs))
+    }
+
     private func forwardTrunk(
         _ inputs: MLXArray,
         cache: [KVCache]?,
@@ -2176,7 +2182,7 @@ public class Gemma4TextModelInner: Module {
         {
             // Token-based PLE
             let tokenPLE =
-                embedPerLayer(inputs)
+                embedPerLayer(Self.perLayerTokenIDs(inputs, rows: embedPerLayer.weight.dim(0)))
                 * Float(config.hiddenSizePerLayerInput).squareRoot()
 
             // [B, L, numLayers * hiddenSizePerLayerInput] -> [B, L, numLayers, hiddenSizePerLayerInput]
@@ -2888,6 +2894,17 @@ extension Gemma4TextModel: CBv2EmbeddingForwardable {
         _ inputs: MLXArray, inputEmbedding: MLXArray, cache: [KVCache]?
     ) -> MLXArray {
         applyLMHead(model(inputs, cache: cache, inputEmbedding: inputEmbedding))
+    }
+}
+
+/// Token ids index the main table directly, bounded by `vocab_size`. The
+/// per-layer table clamps ids to row 0, so it does not bound them.
+extension Gemma4TextModel: CBv2TokenTableProviding {
+    public var cbv2TokenTables: CBv2TokenTables? {
+        let rows = model.embedTokens.weight.dim(0)
+        return CBv2TokenTables(
+            directRowCounts: [min(config.vocabSize, rows)],
+            logitsWidth: lmHead?.weight.dim(0) ?? rows)
     }
 }
 

@@ -2,6 +2,7 @@
 
 import Darwin
 import Foundation
+import MLXLMCommon
 
 /// Page-aligned tensor payload reads for an F_NOCACHE/F_RDAHEAD descriptor.
 ///
@@ -24,11 +25,13 @@ enum GLM5NextAlignedPayloadReader {
         let selectedStart: Int, selectedEnd: Int, alignedStart: Int, alignedEnd: Int
         let scratchBytes: Int
 
-        init(fileSize: Int, offset: Int, count: Int) throws {
+        init(
+            fileSize: Int, offset: Int, count: Int,
+            alignment a: Int = GLM5NextAlignedPayloadReader.alignmentBytes
+        ) throws {
             guard fileSize >= 0, offset >= 0, offset <= fileSize, count > 0,
                 count <= fileSize - offset
             else { throw GLM5NextArtifactError.invalid("payload read range") }
-            let a = GLM5NextAlignedPayloadReader.alignmentBytes
             selectedStart = offset
             selectedEnd = offset + count
             alignedStart = offset - offset % a
@@ -45,12 +48,19 @@ enum GLM5NextAlignedPayloadReader {
     /// Reads exactly `count` bytes at `offset` from the caller's open
     /// descriptor. `checkUnchanged` runs before and after every read call; the
     /// scratch is unmapped on every exit path, before the caller builds an array.
+    /// With `chunks`, windows cover whole chunks and each chunk must match its
+    /// digest before any of its bytes are copied out.
     static func read(
         descriptor: Int32, fileSize: Int, offset: Int, count: Int,
+        chunks: WeightFileChunkDigests? = nil,
         checkUnchanged: () throws -> Void,
         readCall: Read = { Darwin.pread($0, $1, $2, $3) }
     ) throws -> Data {
-        let plan = try Plan(fileSize: fileSize, offset: offset, count: count)
+        let alignment = chunks?.chunkSize ?? alignmentBytes
+        guard alignment % alignmentBytes == 0, maximumScratchRequestBytes % alignment == 0,
+            chunks.map({ $0.byteCount == fileSize }) ?? true
+        else { throw GLM5NextArtifactError.invalid("payload read chunk layout") }
+        let plan = try Plan(fileSize: fileSize, offset: offset, count: count, alignment: alignment)
         guard descriptor >= 0, Int(getpagesize()) <= alignmentBytes,
             alignmentBytes % Int(getpagesize()) == 0
         else { throw GLM5NextArtifactError.invalid("payload read descriptor or page size") }
@@ -81,6 +91,17 @@ enum GLM5NextAlignedPayloadReader {
                     throw GLM5NextArtifactError.invalid("truncated read")
                 }
                 try checkUnchanged()
+                if let chunks {
+                    for start in stride(from: current, to: current + n, by: alignment) {
+                        let bytes = UnsafeRawBufferPointer(
+                            start: scratch.advanced(by: start - current),
+                            count: min(alignment, current + n - start))
+                        let index = start / alignment
+                        guard chunks.matches(chunk: index, bytes) else {
+                            throw GLM5NextArtifactError.invalid("verified chunk \(index)")
+                        }
+                    }
+                }
                 let lower = max(current, plan.selectedStart)
                 let upper = min(current + n, plan.selectedEnd)
                 guard lower < upper, lower == plan.selectedStart + written else {

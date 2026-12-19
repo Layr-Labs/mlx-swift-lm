@@ -72,7 +72,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/Layr-Labs/mlx-swift.git",
-            revision: "c633d221d627898502046714dcca677d9374a1ab"),
+            revision: "f50c9bc6686d0f6dd6ffa272ce6f14064a9c9c86"),
         // 602.0.0 floor: swift.org publishes signed prebuilt swift-syntax artifacts only for
         // >= 602 tags on current toolchains; a 600.x/601.x resolution falls back to the full
         // source compile of swift-syntax.
@@ -128,11 +128,12 @@ let package = Package(
                 "README.md"
             ],
             resources: [
-                // CBv2 paged-attention MSL source, JIT-compiled at runtime
-                // via MLXFast.metalKernel (NOT compiled by SwiftPM).
+                // The paged-attention and native Qwen4 Metal sources. The
+                // runtime compiles the copies embedded in the binary
+                // (EmbeddedMetalSources.swift, scripts/embed-metal-sources.py);
+                // these text copies ship for reference and release checks.
+                // SwiftPM must not compile them.
                 .copy("ContinuousBatchingV2/Paged/pagedattention.metal"),
-                // Exact MLX preambles used by native Qwen4 JIT kernels.
-                // Copy as text; SwiftPM must not compile these header fragments.
                 .copy("Resources/Qwen4Metal"),
             ]
         ),

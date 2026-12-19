@@ -2,6 +2,7 @@
 /// tile; no allocation proportional to the sequence length is introduced here.
 enum PagedQuantizedMetal {
     static let header = """
+        \(ThreadgroupScratch.metalSource)
         #include <metal_stdlib>
         using namespace metal;
         namespace cbv2 {

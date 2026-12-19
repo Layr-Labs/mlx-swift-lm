@@ -17,6 +17,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// `GLM5NextExecutionPolicy.HyperConnection.nativeNormFused`: each collapse and
 /// the RMSNorm that consumes it run fused, and an expand whose only consumer is
@@ -197,8 +198,8 @@ extension GLM5NextHyperConnectionKernel {
         #pragma clang fp contract(off)
         constexpr uint Groups = uint(Threads) / 32;
         constexpr uint Sums = \(rows) + 1;
-        threadgroup float partial[Groups * Sums];
-        threadgroup float totals[Sums];
+        alignas(16) threadgroup float partial[Groups * Sums];
+        alignas(16) threadgroup float totals[Sums];
         const float epsilon = params[0];
         const float inverse_channels = params[1];
         const float rms_epsilon = params[2];
@@ -246,11 +247,11 @@ extension GLM5NextHyperConnectionKernel {
         """
     }
 
-    private static let streamLoad =
+    static let streamLoad =
         "value = static_cast<float>(streams[offset + size_t(stream) * Width + column]);"
 
     // The expand arithmetic is `expandKernel`'s, element for element.
-    private static let expandLoad = """
+    static let expandLoad = """
         const T injected_value = output[size_t(row) * Width + column];
         const T coefficient = static_cast<T>(post[size_t(row) * 4 + stream]);
         const T injected = static_cast<T>(coefficient * injected_value);
@@ -269,7 +270,7 @@ extension GLM5NextHyperConnectionKernel {
 
     // Pre coefficients from rows 0..3, the weighted collapse rounded to the
     // activation dtype, then RMSNorm with its own fixed tree.
-    private static func preCollapseSource(load: String) -> String {
+    static func preCollapseSource(load: String) -> String {
         splitHead(load: load, rows: 4, firstRow: 0) + """
             float pre[4];
             for (uint s = 0; s < 4; ++s) {
@@ -309,6 +310,7 @@ extension GLM5NextHyperConnectionKernel {
                     normalized[size_t(row) * Width + column] = static_cast<T>(weight * scaled);
                 }
             }
+            threadgroup_clear(tid, Threads, partial, totals);
             """
     }
 
@@ -316,7 +318,7 @@ extension GLM5NextHyperConnectionKernel {
         name: "glm5_next_hc4_pre_collapse_norm",
         inputNames: ["streams", "fn", "base", "scale", "norm_weight", "params"],
         outputNames: ["normalized"], source: preCollapseSource(load: streamLoad),
-        header: coefficientHeader, ensureRowContiguous: true)
+        header: ThreadgroupScratch.metalSource + coefficientHeader, ensureRowContiguous: true)
 
     private static let expandPreCollapseKernel = MLXFast.metalKernel(
         name: "glm5_next_hc4_expand_pre_collapse_norm",
@@ -325,14 +327,17 @@ extension GLM5NextHyperConnectionKernel {
             "params",
         ],
         outputNames: ["normalized", "expanded"], source: preCollapseSource(load: expandLoad),
-        header: coefficientHeader, ensureRowContiguous: true)
+        header: ThreadgroupScratch.metalSource + coefficientHeader, ensureRowContiguous: true)
 
-    // Post and comb (rows 4..23) with the coefficient stage on SIMD group 0.
     private static let postCombKernel = MLXFast.metalKernel(
         name: "glm5_next_hc4_post_comb",
         inputNames: ["streams", "fn", "base", "scale", "params"],
-        outputNames: ["post", "comb"],
-        source: splitHead(load: streamLoad, rows: 20, firstRow: 4) + """
+        outputNames: ["post", "comb"], source: postCombSource,
+        header: ThreadgroupScratch.metalSource + coefficientHeader, ensureRowContiguous: true)
+
+    // Post and comb (rows 4..23) with the coefficient stage on SIMD group 0.
+    static let postCombSource =
+        splitHead(load: streamLoad, rows: 20, firstRow: 4) + """
             if (group == 0) {
                 const bool owns_row = lane < 4;
                 const uint matrix_row = owns_row ? lane : 0;
@@ -361,8 +366,8 @@ extension GLM5NextHyperConnectionKernel {
                     }
                 }
             }
-            """,
-        header: coefficientHeader, ensureRowContiguous: true)
+            threadgroup_clear(tid, Threads, partial, totals);
+            """
     #endif
 }
 
@@ -500,16 +505,16 @@ extension GLM5NextHyperConnectionKernel {
 
     /// `GLM5_HC_SITE_EXPAND` selects the source: the streams input, or the
     /// folded expand (`expandLoad`'s arithmetic; phase 1 also stores it).
-    private static let oneLaunchSource = """
+    static let oneLaunchSource = """
         #pragma clang fp reassociate(off)
         #pragma clang fp contract(off)
         constexpr uint Groups = uint(Threads) / 32;
         constexpr uint Sums = 25;
-        threadgroup float staged[4][PerThread][32];
-        threadgroup float gathered[Sums][Groups];
-        threadgroup float totals[Sums];
-        threadgroup float partial[Groups];
-        threadgroup uint arrival[1];
+        alignas(16) threadgroup float staged[4][PerThread][32];
+        alignas(16) threadgroup float gathered[Sums][Groups];
+        alignas(16) threadgroup float totals[Sums];
+        alignas(16) threadgroup float partial[Groups];
+        alignas(16) threadgroup uint arrival[1];
         const float epsilon = params[0];
         const float inverse_channels = params[1];
         const float rms_epsilon = params[2];
@@ -617,6 +622,8 @@ extension GLM5NextHyperConnectionKernel {
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         if (arrival[0] != Groups - 1) {
+            // Every thread read the same arrival, so the whole threadgroup returns here.
+            threadgroup_clear(tid, Threads, staged, gathered, totals, partial, arrival);
             return;
         }
 
@@ -792,6 +799,7 @@ extension GLM5NextHyperConnectionKernel {
                 }
             }
         }
+        threadgroup_clear(tid, Threads, staged, gathered, totals, partial, arrival);
         """
 
     private static let oneLaunchKernel = MLXFast.metalKernel(
@@ -801,7 +809,7 @@ extension GLM5NextHyperConnectionKernel {
         ],
         outputNames: ["normalized", "post_out", "comb_out"],
         source: "#define GLM5_HC_SITE_EXPAND 0\n" + oneLaunchSource,
-        header: coefficientHeader, ensureRowContiguous: true,
+        header: ThreadgroupScratch.metalSource + coefficientHeader, ensureRowContiguous: true,
         mutableInputs: ["counters", "partials"])
 
     /// `output`, the branch output, is the tensor-parallel sum of the
@@ -814,7 +822,7 @@ extension GLM5NextHyperConnectionKernel {
         ],
         outputNames: ["normalized", "expanded", "post_out", "comb_out"],
         source: "#define GLM5_HC_SITE_EXPAND 1\n" + oneLaunchSource,
-        header: coefficientHeader, ensureRowContiguous: true,
+        header: ThreadgroupScratch.metalSource + coefficientHeader, ensureRowContiguous: true,
         mutableInputs: ["counters", "partials"], fencedInputs: ["output"])
     #endif
 }

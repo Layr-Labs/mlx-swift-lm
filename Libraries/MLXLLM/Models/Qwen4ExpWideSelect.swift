@@ -99,9 +99,9 @@ enum Qwen4ExpWideSelect {
             const int N = int(row_params[1u + 2u * batch_row]);
             const int mask_off = int(row_params[2u + 2u * batch_row]);
             const int subtiles = (N + BN - 1) / BN;
-            // Uniform per threadgroup: a threadgroup past the row's subtiles
-            // returns whole, before its barrier.
-            if (int(tg_n) * SGS >= subtiles || int(tid) >= 32 * SGS) {
+            // The dispatch has exactly 32 * SGS threads (`scoreThreads`).
+            // The whole threadgroup returns here, before it uses threadgroup memory.
+            if (int(tg_n) * SGS >= subtiles) {
                 return;
             }
             const ulong q_h = ulong(queries_strides[1]);
@@ -111,7 +111,7 @@ enum Qwen4ExpWideSelect {
             const ulong k_n = ulong(D);
 
             // Stage B's query strip: rows 0 ..< M of every head, rows M ..< 8 zero.
-            threadgroup T As[8 * LDA];
+            alignas(16) threadgroup T As[8 * LDA];
             for (int i = int(tid); i < 8 * H * D; i += 32 * SGS) {
                 const int r = i / (H * D);
                 const int c = i - r * (H * D);
@@ -198,6 +198,7 @@ enum Qwen4ExpWideSelect {
                     }
                 }
             }
+            threadgroup_clear(tid, uint(32 * SGS), As);
         """
 
     /// The score source for `bindings` pooled bindings: threadgroup y picks

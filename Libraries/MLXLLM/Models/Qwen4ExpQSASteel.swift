@@ -60,8 +60,11 @@ extension Qwen4ExpNativeSparseGQA {
     }
 }
 
+/// The threadgroup clear helper, then the Steel MMA subset.
+let qwen4SparseGQASteelHeader = ThreadgroupScratch.metalSource + qwen4SparseGQASteelMMA
+
 /// Minimal Steel 8×8 MMA (Fusion `steel/attn/mma.h` subset).
-let qwen4SparseGQASteelHeader = """
+private let qwen4SparseGQASteelMMA = """
         #include <metal_stdlib>
         #include <metal_simdgroup>
         #include <metal_simdgroup_matrix>
@@ -322,6 +325,7 @@ func qwen4SparseGQASteelPrefix(qkOnly: Bool = false, gqa: Int = 12) -> String {
         uint3 tid = threadgroup_position_in_grid;
         uint qL = uint(queries_shape[2]);
         uint kL = COMPACT_KV ? uint(q_offset[1]) : uint(keys_shape[2]);
+        // The whole threadgroup returns here, before it uses threadgroup memory.
         if (tid.x >= qL || tid.y >= 2u || tid.z >= \(qkOnly ? "uint((2051 + BK - 1) / BK)" : "uint(OPARTS)")) {
             return;
         }
@@ -347,9 +351,9 @@ func qwen4SparseGQASteelPrefix(qkOnly: Bool = false, gqa: Int = 12) -> String {
         const int q_pos = int(tid.x);
         const int kv_head = int(tid.y);
 
-        threadgroup T Qs[H_PAD * LDQ];
-        threadgroup T KVs[(BK * LDV > DC * LDK) ? BK * LDV : DC * LDK];
-        threadgroup int selected_pos[BK];
+        alignas(16) threadgroup T Qs[H_PAD * LDQ];
+        alignas(16) threadgroup T KVs[(BK * LDV > DC * LDK) ? BK * LDV : DC * LDK];
+        alignas(16) threadgroup int selected_pos[BK];
 
         using Frag = QsaBaseMMAFrag<float>;
         QsaMMATile<float, TQ, 1> Qtile;
@@ -577,6 +581,12 @@ let qwen4SparseGQASteelValueSource = """
         }
     """
 
+/// The `threadgroup_clear` that ends a source built on `qwen4SparseGQASteelPrefix`.
+/// A source that never stages queries leaves out `Qs`, so it is not allocated.
+func qwen4SparseGQASteelScratchClear(stagesQueries: Bool = true) -> String {
+    "\n    threadgroup_clear(uint(lane), uint(tgp_size), \(stagesQueries ? "Qs, " : "")KVs, selected_pos);\n"
+}
+
 /// `qwen4SparseGQASteelDotSource` with K staged key-major: each lane stores
 /// its 16-byte word of a key row in one threadgroup write (as V is staged),
 /// and the score tile loads K transposed through the fragment strides. The
@@ -650,12 +660,12 @@ let qwen4SparseGQASteelDotSourceKeyMajor = """
 /// The GQA 8 Steel kernel with key-major K staging (prefill tiles).
 func qwen4SparseGQASteelKeyMajorSource(gqa: Int) -> String {
     qwen4SparseGQASteelPrefix(gqa: gqa) + qwen4SparseGQASteelDotSourceKeyMajor
-        + qwen4SparseGQASteelValueSource
+        + qwen4SparseGQASteelValueSource + qwen4SparseGQASteelScratchClear()
 }
 
 func qwen4SparseGQASteelSource(gqa: Int) -> String {
     qwen4SparseGQASteelPrefix(gqa: gqa) + qwen4SparseGQASteelDotSource
-        + qwen4SparseGQASteelValueSource
+        + qwen4SparseGQASteelValueSource + qwen4SparseGQASteelScratchClear()
 }
 
 /// Raw loads preserve FP16/BF16 payload bits at arbitrary element alignment.

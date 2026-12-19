@@ -467,110 +467,115 @@ private let _hcSinkhornCollapseKernel: MLXFast.MLXFastKernel = MLXFast.metalKern
     name: "hc_sinkhorn_collapse",
     inputNames: ["x_in", "mixes", "scale", "base"],
     outputNames: ["collapsed", "post", "comb"],
-    source: """
-            uint tid  = thread_position_in_threadgroup.x;
-            uint row  = threadgroup_position_in_grid.x;
-            uint lane = tid % 32;
-            uint sg   = tid / 32;
-
-            constexpr int   MIX      = (2 + HC) * HC;
-            constexpr int   BASE_OFF = 2 * HC;
-            constexpr float EPS      = EPS_INT * 1e-9f;
-
-            const device float* mix      = (const device float*)mixes + row * MIX;
-                  device float* post_out = (device float*)post     + row * HC;
-                  device float* comb_out = (device float*)comb     + row * HC * HC;
-
-            threadgroup float pre_shared[HC];
-
-            // ── Phase 1: branchless Sinkhorn on SIMD-group 0 ──────────────────────
-            // Lanes >= HC multiply by active=0 so they never corrupt sums —
-            // no divergent branches inside the Sinkhorn loop.
-            if (sg == 0) {
-                const float pre_scale  = scale[0];
-                const float post_scale = scale[1];
-                const float comb_scale = scale[2];
-
-                const float active = (lane < (uint)HC) ? 1.0f : 0.0f;
-                const uint  llane  = metal::min(lane, (uint)(HC - 1));
-
-                float pre_z  = mix[llane]      * pre_scale  + base[llane];
-                float post_z = mix[HC + llane] * post_scale + base[HC + llane];
-                float pre_v  = 1.0f / (1.0f + metal::fast::exp(-pre_z)) + EPS;
-                float post_v = 2.0f / (1.0f + metal::fast::exp(-post_z));
-
-                if (lane < (uint)HC) {
-                    pre_shared[lane] = pre_v;
-                    post_out[lane]   = post_v;
-                }
-
-                // comb row: float4 load (HC=4), softmax, Sinkhorn normalisation
-                float4 v = (*(const device float4*)(mix  + BASE_OFF + llane * HC) * comb_scale
-                          + *(const device float4*)(base + BASE_OFF + llane * HC)) * active;
-
-                float row_max = metal::max(metal::max(v.x, v.y), metal::max(v.z, v.w));
-                float4 e = metal::fast::exp(v - row_max) * active;
-                float4 r = e * (1.0f / (e.x + e.y + e.z + e.w + EPS)) + EPS * active;
-
-                // Initial column normalisation via simd_sum (free SIMD shuffle)
-                float4 col_inv = 1.0f / (float4(
-                    simd_sum(r.x), simd_sum(r.y), simd_sum(r.z), simd_sum(r.w)) + EPS);
-                r *= col_inv;
-
-                // Sinkhorn iterations: row-norm then col-norm, zero branches
-                for (int iter = 1; iter < ITERS; ++iter) {
-                    r *= (1.0f / (r.x + r.y + r.z + r.w + EPS)) * active;
-                    col_inv = 1.0f / (float4(
-                        simd_sum(r.x), simd_sum(r.y), simd_sum(r.z), simd_sum(r.w)) + EPS);
-                    r *= col_inv;
-                }
-
-                if (lane < (uint)HC) {
-                    *(device float4*)(comb_out + lane * HC) = r;
-                }
-            }
-
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            // ── Phase 2: vectorised weighted collapse [HC, D] → [D] ──────────────
-            const float p0 = pre_shared[0];
-            const float p1 = pre_shared[1];
-            const float p2 = pre_shared[2];
-            const float p3 = pre_shared[3];
-
-            const device T* x_row   = (const device T*)x_in + row * (HC * D);
-                  device U* out_row = (device U*)collapsed   + row * D;
-
-            using T4 = vec<T, 4>;
-            using U4 = vec<U, 4>;
-            const device T4* x_row0 = (const device T4*)(x_row + 0 * D);
-            const device T4* x_row1 = (const device T4*)(x_row + 1 * D);
-            const device T4* x_row2 = (const device T4*)(x_row + 2 * D);
-            const device T4* x_row3 = (const device T4*)(x_row + 3 * D);
-                  device U4* out4   = (device U4*)out_row;
-
-            constexpr uint D4 = (uint)D / 4;
-            for (uint d4 = tid; d4 < D4; d4 += 256) {
-                float4 x0 = float4(x_row0[d4]);
-                float4 x1 = float4(x_row1[d4]);
-                float4 x2 = float4(x_row2[d4]);
-                float4 x3 = float4(x_row3[d4]);
-                out4[d4] = U4(fma(float4(p0), x0,
-                             fma(float4(p1), x1,
-                             fma(float4(p2), x2, float4(p3) * x3))));
-            }
-
-            // Scalar tail for D not divisible by 4
-            #if (D % 4) != 0
-            for (uint d = D4 * 4 + tid; d < (uint)D; d += 256) {
-                float val = p0 * (float)x_row[0*D + d] + p1 * (float)x_row[1*D + d]
-                          + p2 * (float)x_row[2*D + d] + p3 * (float)x_row[3*D + d];
-                out_row[d] = (U)val;
-            }
-            #endif
-        """,
+    source: deepseekV4HCSinkhornCollapseSource,
+    header: ThreadgroupScratch.metalSource,
     ensureRowContiguous: true
 )
+
+/// The body of `_hcSinkhornCollapseKernel`.
+let deepseekV4HCSinkhornCollapseSource = """
+    uint tid  = thread_position_in_threadgroup.x;
+    uint row  = threadgroup_position_in_grid.x;
+    uint lane = tid % 32;
+    uint sg   = tid / 32;
+
+    constexpr int   MIX      = (2 + HC) * HC;
+    constexpr int   BASE_OFF = 2 * HC;
+    constexpr float EPS      = EPS_INT * 1e-9f;
+
+    const device float* mix      = (const device float*)mixes + row * MIX;
+          device float* post_out = (device float*)post     + row * HC;
+          device float* comb_out = (device float*)comb     + row * HC * HC;
+
+    alignas(16) threadgroup float pre_shared[HC];
+
+    // ── Phase 1: branchless Sinkhorn on SIMD-group 0 ──────────────────────
+    // Lanes >= HC multiply by active=0 so they never corrupt sums —
+    // no divergent branches inside the Sinkhorn loop.
+    if (sg == 0) {
+        const float pre_scale  = scale[0];
+        const float post_scale = scale[1];
+        const float comb_scale = scale[2];
+
+        const float active = (lane < (uint)HC) ? 1.0f : 0.0f;
+        const uint  llane  = metal::min(lane, (uint)(HC - 1));
+
+        float pre_z  = mix[llane]      * pre_scale  + base[llane];
+        float post_z = mix[HC + llane] * post_scale + base[HC + llane];
+        float pre_v  = 1.0f / (1.0f + metal::fast::exp(-pre_z)) + EPS;
+        float post_v = 2.0f / (1.0f + metal::fast::exp(-post_z));
+
+        if (lane < (uint)HC) {
+            pre_shared[lane] = pre_v;
+            post_out[lane]   = post_v;
+        }
+
+        // comb row: float4 load (HC=4), softmax, Sinkhorn normalisation
+        float4 v = (*(const device float4*)(mix  + BASE_OFF + llane * HC) * comb_scale
+                  + *(const device float4*)(base + BASE_OFF + llane * HC)) * active;
+
+        float row_max = metal::max(metal::max(v.x, v.y), metal::max(v.z, v.w));
+        float4 e = metal::fast::exp(v - row_max) * active;
+        float4 r = e * (1.0f / (e.x + e.y + e.z + e.w + EPS)) + EPS * active;
+
+        // Initial column normalisation via simd_sum (free SIMD shuffle)
+        float4 col_inv = 1.0f / (float4(
+            simd_sum(r.x), simd_sum(r.y), simd_sum(r.z), simd_sum(r.w)) + EPS);
+        r *= col_inv;
+
+        // Sinkhorn iterations: row-norm then col-norm, zero branches
+        for (int iter = 1; iter < ITERS; ++iter) {
+            r *= (1.0f / (r.x + r.y + r.z + r.w + EPS)) * active;
+            col_inv = 1.0f / (float4(
+                simd_sum(r.x), simd_sum(r.y), simd_sum(r.z), simd_sum(r.w)) + EPS);
+            r *= col_inv;
+        }
+
+        if (lane < (uint)HC) {
+            *(device float4*)(comb_out + lane * HC) = r;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // ── Phase 2: vectorised weighted collapse [HC, D] → [D] ──────────────
+    const float p0 = pre_shared[0];
+    const float p1 = pre_shared[1];
+    const float p2 = pre_shared[2];
+    const float p3 = pre_shared[3];
+
+    const device T* x_row   = (const device T*)x_in + row * (HC * D);
+          device U* out_row = (device U*)collapsed   + row * D;
+
+    using T4 = vec<T, 4>;
+    using U4 = vec<U, 4>;
+    const device T4* x_row0 = (const device T4*)(x_row + 0 * D);
+    const device T4* x_row1 = (const device T4*)(x_row + 1 * D);
+    const device T4* x_row2 = (const device T4*)(x_row + 2 * D);
+    const device T4* x_row3 = (const device T4*)(x_row + 3 * D);
+          device U4* out4   = (device U4*)out_row;
+
+    constexpr uint D4 = (uint)D / 4;
+    for (uint d4 = tid; d4 < D4; d4 += 256) {
+        float4 x0 = float4(x_row0[d4]);
+        float4 x1 = float4(x_row1[d4]);
+        float4 x2 = float4(x_row2[d4]);
+        float4 x3 = float4(x_row3[d4]);
+        out4[d4] = U4(fma(float4(p0), x0,
+                     fma(float4(p1), x1,
+                     fma(float4(p2), x2, float4(p3) * x3))));
+    }
+
+    // Scalar tail for D not divisible by 4
+    #if (D % 4) != 0
+    for (uint d = D4 * 4 + tid; d < (uint)D; d += 256) {
+        float val = p0 * (float)x_row[0*D + d] + p1 * (float)x_row[1*D + d]
+                  + p2 * (float)x_row[2*D + d] + p3 * (float)x_row[3*D + d];
+        out_row[d] = (U)val;
+    }
+    #endif
+    threadgroup_clear(tid, threads_per_threadgroup.x, pre_shared);
+    """
 
 /// Dispatch the fused Sinkhorn-collapse kernel.
 /// - Parameters:

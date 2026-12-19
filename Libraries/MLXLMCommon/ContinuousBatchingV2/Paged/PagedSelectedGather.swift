@@ -405,80 +405,88 @@ enum PagedSelectedBlockGather {
             }
         """
 
+    static let monolithicSource = """
+        threadgroup int tg_page;
+        threadgroup int tg_slot;
+        const int tid = int(thread_position_in_threadgroup.x);
+        const int tgx = int(threads_per_threadgroup.x);
+        const int h = int(thread_position_in_grid.y);
+        const int r = int(thread_position_in_grid.z);
+        constexpr int kBudget = 512;
+        constexpr int kRatio = 4;
+        constexpr int kSlots = kBudget * kRatio + kRatio - 1;
+        const int q = r / kSlots;
+        const int slot = r - q * kSlots;
+        if (tid == 0) {
+            \(slotToken)
+            int page = -1;
+            int page_slot = 0;
+            if (token >= 0 && token < length[0]) {
+                page = table[token / S];
+                page_slot = token % S;
+            }
+            tg_page = page;
+            tg_slot = page_slot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int page = tg_page;
+        const size_t row_target = ((size_t)h * R + r) * D;
+        device T* dst_k = output + row_target;
+        device T* dst_v = dst_k + (size_t)H * R * D;
+        if (page >= 0) {
+            const size_t row_source = (((size_t)page * H + h) * S + tg_slot) * D;
+            const device T* src_k = keys + row_source;
+            const device T* src_v = values + row_source;
+            if (D % 4 == 0) {
+                device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
+                device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
+                const device vec<T, 4>* sk4 = reinterpret_cast<const device vec<T, 4>*>(src_k);
+                const device vec<T, 4>* sv4 = reinterpret_cast<const device vec<T, 4>*>(src_v);
+                for (int idx = tid; idx < D / 4; idx += tgx) {
+                    dk4[idx] = sk4[idx];
+                    dv4[idx] = sv4[idx];
+                }
+            } else {
+                for (int idx = tid; idx < D; idx += tgx) {
+                    dst_k[idx] = src_k[idx];
+                    dst_v[idx] = src_v[idx];
+                }
+            }
+        } else {
+            if (D % 4 == 0) {
+                device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
+                device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
+                const vec<T, 4> z4 = vec<T, 4>(T(0));
+                for (int idx = tid; idx < D / 4; idx += tgx) {
+                    dk4[idx] = z4;
+                    dv4[idx] = z4;
+                }
+            } else {
+                for (int idx = tid; idx < D; idx += tgx) {
+                    dst_k[idx] = T(0);
+                    dst_v[idx] = T(0);
+                }
+            }
+        }
+        if (h == 0 && tid == 0 && r == 0) fence[0] = previous[0] + 1;
+        // Every thread reaches this point: zero the broadcast row lookup.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_zero_span(&tg_page, 1u, uint(tid), uint(tgx));
+        threadgroup_zero_span(&tg_slot, 1u, uint(tid), uint(tgx));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+
     private static let monolithic = MLXFast.metalKernel(
         name: "cbv2_paged_selected_block_gather_v2",
         inputNames: ["keys", "values", "table", "selected", "q_offset", "length", "previous"],
         outputNames: ["output", "fence"],
-        source: """
-            threadgroup int tg_page;
-            threadgroup int tg_slot;
-            const int tid = int(thread_position_in_threadgroup.x);
-            const int tgx = int(threads_per_threadgroup.x);
-            const int h = int(thread_position_in_grid.y);
-            const int r = int(thread_position_in_grid.z);
-            constexpr int kBudget = 512;
-            constexpr int kRatio = 4;
-            constexpr int kSlots = kBudget * kRatio + kRatio - 1;
-            const int q = r / kSlots;
-            const int slot = r - q * kSlots;
-            if (tid == 0) {
-                \(slotToken)
-                int page = -1;
-                int page_slot = 0;
-                if (token >= 0 && token < length[0]) {
-                    page = table[token / S];
-                    page_slot = token % S;
-                }
-                tg_page = page;
-                tg_slot = page_slot;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const int page = tg_page;
-            const size_t row_target = ((size_t)h * R + r) * D;
-            device T* dst_k = output + row_target;
-            device T* dst_v = dst_k + (size_t)H * R * D;
-            if (page >= 0) {
-                const size_t row_source = (((size_t)page * H + h) * S + tg_slot) * D;
-                const device T* src_k = keys + row_source;
-                const device T* src_v = values + row_source;
-                if (D % 4 == 0) {
-                    device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
-                    device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
-                    const device vec<T, 4>* sk4 = reinterpret_cast<const device vec<T, 4>*>(src_k);
-                    const device vec<T, 4>* sv4 = reinterpret_cast<const device vec<T, 4>*>(src_v);
-                    for (int idx = tid; idx < D / 4; idx += tgx) {
-                        dk4[idx] = sk4[idx];
-                        dv4[idx] = sv4[idx];
-                    }
-                } else {
-                    for (int idx = tid; idx < D; idx += tgx) {
-                        dst_k[idx] = src_k[idx];
-                        dst_v[idx] = src_v[idx];
-                    }
-                }
-            } else {
-                if (D % 4 == 0) {
-                    device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
-                    device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
-                    const vec<T, 4> z4 = vec<T, 4>(T(0));
-                    for (int idx = tid; idx < D / 4; idx += tgx) {
-                        dk4[idx] = z4;
-                        dv4[idx] = z4;
-                    }
-                } else {
-                    for (int idx = tid; idx < D; idx += tgx) {
-                        dst_k[idx] = T(0);
-                        dst_v[idx] = T(0);
-                    }
-                }
-            }
-            if (h == 0 && tid == 0 && r == 0) fence[0] = previous[0] + 1;
-            """, ensureRowContiguous: true)
+        source: monolithicSource, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true)
 
     private static let kernelLock = NSLock()
     nonisolated(unsafe) private static var segmentedKernels: [String: MLXFast.MLXFastKernel] = [:]
 
-    private static func segmentCopies(bindings: Int, zeroElse: Bool, batched: Bool = false)
+    static func segmentCopies(bindings: Int, zeroElse: Bool, batched: Bool = false)
         -> String
     {
         let copies = (0 ..< bindings).map { index in
@@ -566,6 +574,12 @@ enum PagedSelectedBlockGather {
                 }
             }
             if (h == 0 && tid == 0 && r == 0) fence[0] = previous[0] + 1;
+            // Every thread reaches this point: zero the broadcast row lookup.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(&tg_seg, 1u, uint(tid), uint(tgx));
+            threadgroup_zero_span(&tg_local, 1u, uint(tid), uint(tgx));
+            threadgroup_zero_span(&tg_slot, 1u, uint(tid), uint(tgx));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             """
     }
 
@@ -584,7 +598,7 @@ enum PagedSelectedBlockGather {
                     inputNames: segments + rows + ["previous", "bounds", "value_offsets"],
                     outputNames: ["output", "fence"],
                     source: segmentCopies(bindings: bindings, zeroElse: true),
-                    ensureRowContiguous: true)
+                    header: ThreadgroupScratch.metalSource, ensureRowContiguous: true)
                 : MLXFast.metalKernel(
                     name: "cbv2_segment_selected_block_gather_v2_rest\(bindings)",
                     inputNames: segments + rows + [
@@ -592,7 +606,8 @@ enum PagedSelectedBlockGather {
                     ],
                     outputNames: ["fence"],
                     source: segmentCopies(bindings: bindings, zeroElse: false),
-                    ensureRowContiguous: true, mutableInputs: ["output"])
+                    header: ThreadgroupScratch.metalSource, ensureRowContiguous: true,
+                    mutableInputs: ["output"])
             segmentedKernels[key] = kernel
             return kernel
         }
@@ -619,13 +634,15 @@ enum PagedSelectedBlockGather {
                     inputNames: segments + rows + [
                         "previous", "bounds", "value_offsets", "row_base",
                     ],
-                    outputNames: ["output", "fence"], source: source, ensureRowContiguous: true)
+                    outputNames: ["output", "fence"], source: source,
+                    header: ThreadgroupScratch.metalSource, ensureRowContiguous: true)
                 : MLXFast.metalKernel(
                     name:
                         "cbv2_segment_selected_block_gather_v2_batch_\(zeroElse ? "into" : "rest")\(bindings)",
                     inputNames: segments + rows
                         + ["output", "previous", "bounds", "value_offsets", "row_base"],
-                    outputNames: ["fence"], source: source, ensureRowContiguous: true,
+                    outputNames: ["fence"], source: source,
+                    header: ThreadgroupScratch.metalSource, ensureRowContiguous: true,
                     mutableInputs: ["output"])
             segmentedKernels[key] = kernel
             return kernel

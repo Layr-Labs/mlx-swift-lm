@@ -141,15 +141,16 @@ struct TokenizerToolCallConfiguration {
             at: directory.appending(component: "tokenizer_config.json"))
 
         // Newer checkpoints ship the template as a sibling file instead.
-        let sidecar = try? String(
-            contentsOf: directory.appending(component: "chat_template.jinja"), encoding: .utf8)
+        let sidecar =
+            (try? weightFileContents(of: directory.appending(component: "chat_template.jinja")))
+            .flatMap { String(data: $0, encoding: .utf8) }
 
         self.chatTemplate = file?.chatTemplate?.text ?? sidecar
         self.toolParserType = file?.toolParserType
     }
 
     private static func decodeConfiguration(at url: URL) -> ConfigurationFile? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? weightFileContents(of: url) else { return nil }
         return try? JSONDecoder().decode(ConfigurationFile.self, from: data)
     }
 

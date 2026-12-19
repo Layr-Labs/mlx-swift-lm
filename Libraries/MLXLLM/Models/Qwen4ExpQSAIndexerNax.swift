@@ -78,12 +78,12 @@ enum Qwen4ExpQSAIndexerNax {
 
     // Threadgroup (query tile x, key tile y): 64 queries x 64 blocks, 2x2
     // simdgroups of 32x32. The key tile is staged once for the four heads.
-    private static let source = #"""
+    static let source = #"""
                 constexpr int D = 128;
                 constexpr int KLD = D + 8;
                 const float kInvSqrtD = 0.08838834764831845f;
                 const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
-                threadgroup T Ks[64 * KLD];
+                alignas(16) threadgroup T Ks[64 * KLD];
                 const int M = int(queries_shape[2]);
                 const int N = int(pooled_shape[2]);
                 const uint t = thread_index_in_threadgroup;
@@ -100,6 +100,7 @@ enum Qwen4ExpQSAIndexerNax {
                             scores[(size_t)r * (size_t)N + (size_t)col] = kSentinel;
                         }
                     }
+                    // The whole threadgroup returns here, before it uses threadgroup memory.
                     return;
                 }
                 for (int i = int(t); i < 64 * (D / 8); i += 128) {
@@ -158,5 +159,6 @@ enum Qwen4ExpQSAIndexerNax {
                         }
                     }
                 }
+                threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, Ks);
         """#
 }

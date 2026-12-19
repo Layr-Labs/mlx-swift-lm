@@ -151,10 +151,10 @@ extension Inkling2Kernels {
     /// chunk's pairs in ascending pair order (deterministic).
     private static let expertPreamble = """
         constexpr int EPL = (E + 31) / 32;
-        threadgroup atomic_uint ink2_counts[E];
-        threadgroup int ink2_work[3];
-        threadgroup uint ink2_scan[32];
-        threadgroup ushort ink2_pairs[64];
+        alignas(16) threadgroup atomic_uint ink2_counts[E];
+        alignas(16) threadgroup int ink2_work[3];
+        alignas(16) threadgroup uint ink2_scan[32];
+        alignas(16) threadgroup ushort ink2_pairs[64];
         const uint tid = thread_index_in_threadgroup;
         const uint nt = threads_per_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
@@ -199,6 +199,8 @@ extension Inkling2Kernels {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             expert = ink2_work[0];
             if (expert < 0) {
+                // No work item: the whole threadgroup zeroes its arrays and returns.
+                threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
                 return;
             }
             pairs = ink2_work[2];
@@ -243,6 +245,8 @@ extension Inkling2Kernels {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             expert = ink2_work[0];
             if (expert < 0) {
+                // No work item: the whole threadgroup zeroes its arrays and returns.
+                threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
                 return;
             }
             const int first = ink2_work[1] * 64;
@@ -273,12 +277,19 @@ extension Inkling2Kernels {
         threadgroup const ushort* ink2_list = ink2_pairs;
         """
 
+    /// The end of every kernel built on `expertPreamble`.
+    private static let expertPreambleClear = """
+
+        threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
+        """
+
     /// The work item of a planned launch (above `planThreshold` pairs): one
     /// (expert, first pair, count) row of `items`, pairs listed in `order`.
     private static let plannedPreamble = """
         const int item = int(threadgroup_position_in_grid.y);
         const int expert = items[item * 3];
         if (expert < 0) {
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             return;
         }
         const device int* ink2_list = order + items[item * 3 + 1];
@@ -306,12 +317,14 @@ extension Inkling2Kernels {
                 pairs = int((ink2_pw >> 7u) & 3u);
             }
             if (pairs == 0) {
+                // The whole threadgroup returns here, before it uses threadgroup memory.
                 return;
             }
             expert = int(ink2_pw & 127u);
         } else {
             expert = items[ink2_iy * 3];
             if (expert < 0) {
+                // The whole threadgroup returns here, before it uses threadgroup memory.
                 return;
             }
             ink2_off = items[ink2_iy * 3 + 1];
@@ -409,7 +422,7 @@ extension Inkling2Kernels {
     /// The MMA products of one work item and the epilogue: gate/up rounded to
     /// T as projection outputs, softcapped SwiGLU in FP32 rounded to T; or the
     /// down projection rounded to T.
-    private static func expertSource(up: Bool, planned: Bool) -> String {
+    static func expertSource(up: Bool, planned: Bool) -> String {
         let listType = planned ? "const device int*" : "threadgroup const ushort*"
         let epilogue = expertTileEpilogue(up: up)
         return (planned ? plannedPreamble : expertPreamble) + """
@@ -417,8 +430,8 @@ extension Inkling2Kernels {
             const int ks = int(sg) % SK;
             const int ns = int(sg) / SK;
             const int tile = int(threadgroup_position_in_grid.x);
-            threadgroup float buf[SK * NSG * 64 * MAXRB];
-            threadgroup float2 ink2_lut[FMT == 1 && TBLON ? 256 : 1];
+            alignas(16) threadgroup float buf[SK * NSG * 64 * MAXRB];
+            alignas(16) threadgroup float2 ink2_lut[FMT == 1 && TBLON ? 256 : 1];
             if (FMT == 1 && TBLON) {
                 ink2_fill_e2m1_table(ink2_lut, thread_index_in_threadgroup, threads_per_threadgroup.x);
             }
@@ -435,7 +448,8 @@ extension Inkling2Kernels {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const int cols = rb * 8;
             \(epilogue)
-            """
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf, ink2_lut);
+            """ + (planned ? "" : expertPreambleClear)
     }
 
     private static let expertHeader = header
@@ -449,13 +463,17 @@ extension Inkling2Kernels {
         name: "inkling2_experts_plan",
         inputNames: ["idx"],
         outputNames: ["items", "order"],
-        source: """
+        source: planSource,
+        header: ThreadgroupScratch.metalSource)
+
+    static var planSource: String {
+        return """
             constexpr int S = (1024 / E) > 0 ? (1024 / E) : 1;
             constexpr int EPL = (E + 31) / 32;
-            threadgroup int ink2_slice[E * S];
-            threadgroup int ink2_total[E];
-            threadgroup int ink2_start[E];
-            threadgroup int ink2_item[E];
+            alignas(16) threadgroup int ink2_slice[E * S];
+            alignas(16) threadgroup int ink2_total[E];
+            alignas(16) threadgroup int ink2_start[E];
+            alignas(16) threadgroup int ink2_item[E];
             threadgroup int ink2_items;
             const int tid = int(thread_index_in_threadgroup);
             const int e = tid / S;
@@ -530,7 +548,12 @@ extension Inkling2Kernels {
                 items[row * 3 + 1] = 0;
                 items[row * 3 + 2] = 0;
             }
-            """)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(&ink2_items, 1u, uint(tid), threads_per_threadgroup.x);
+            threadgroup_clear(
+                uint(tid), threads_per_threadgroup.x, ink2_slice, ink2_total, ink2_start, ink2_item);
+            """
+    }
 
     /// Which one-row expert GEMVs run: 2 (default) shares each input load and
     /// decode between two weight rows per lane; 1 keeps one row per chain
@@ -3498,8 +3521,10 @@ extension Inkling2Kernels {
         name: "inkling2_experts_gate_up_group",
         inputNames: ["x", "idx", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
-        source: expertPreamble + gateUpGroupBody,
+        source: gateUpGroupSource,
         header: expertsGemvHeader)
+
+    static let gateUpGroupSource = expertPreamble + gateUpGroupBody + expertPreambleClear
 
     /// The same grouped GEMV with its work item from the `plan` launch.
     private static let plannedGateUpGroupKernel = rowLimitedKernel(
@@ -3786,9 +3811,9 @@ extension Inkling2Kernels {
         const int item = int(gtid / uint(DT));
         const int live = min(ROWS, max(1, liveRows[0]));
         const bool sib = (ROWS == 3 || ROWS == 4) && (sibFlag[0] != 0);
-        threadgroup T ysh[ROWS * TOPK][PT];
-        threadgroup int rk_order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
-        threadgroup float wl_ord[ROWS][TOPK];
+        alignas(16) threadgroup T ysh[ROWS * TOPK][PT];
+        alignas(16) threadgroup int rk_order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
+        alignas(16) threadgroup float wl_ord[ROWS][TOPK];
         if constexpr (PACK_PLAN) {
             (void)idx;
             (void)order;
@@ -3874,58 +3899,108 @@ extension Inkling2Kernels {
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (PARTAIL) {
-            // One thread per (live row, element) instead of one thread per element walking the
-            // live rows in a chain. Row t convolves entries q0 .. q0 + 2 of the sequence
-            // [mp0, mp1, mp2, h3(0), h3(1), h3(2)] with its own h3 (q0 = t, or the sibling's
-            // logical slot for a sibling last row: 1, the state after row 0; 2, depth-1 fork, the
-            // state after row 1), as the chain's shift and sibling copies do.
-            if constexpr (PARTAIL_SHUF && PT * ROWS <= 32 && sizeof(T) == 2) {
-                if (gtid >= 32u) return;
-                const bool active = int(gtid) < PT * live;
-                const int t = active ? (int(gtid) / PT) : 0;
-                const int j = active ? (int(gtid) - t * PT) : 0;
+        // The post-MLP runs in a lambda: a thread with no element returns from it,
+        // and every thread then reaches the clear.
+        auto ink2_post_mlp = [&]() {
+            if constexpr (PARTAIL) {
+                // One thread per (live row, element) instead of one thread per element walking the
+                // live rows in a chain. Row t convolves entries q0 .. q0 + 2 of the sequence
+                // [mp0, mp1, mp2, h3(0), h3(1), h3(2)] with its own h3 (q0 = t, or the sibling's
+                // logical slot for a sibling last row: 1, the state after row 0; 2, depth-1 fork, the
+                // state after row 1), as the chain's shift and sibling copies do.
+                if constexpr (PARTAIL_SHUF && PT * ROWS <= 32 && sizeof(T) == 2) {
+                    if (gtid >= 32u) return;
+                    const bool active = int(gtid) < PT * live;
+                    const int t = active ? (int(gtid) / PT) : 0;
+                    const int j = active ? (int(gtid) - t * PT) : 0;
+                    const int e = int(threadgroup_position_in_grid.x) * PT + j;
+                    const bool valid_lane = active && (e < H);
+                    T h3 = T(0);
+                    if (valid_lane) {
+                        float sum = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < TOPK; k++) {
+                            const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
+                            const float wt = PACK_PLAN ? wts[slot] : wl_ord[t][k];
+                            sum += float(ysh[slot][j]) * wt;
+                        }
+                        h3 = static_cast<T>(sum);
+                    }
+                    const ushort h3_bits = as_type<ushort>(h3);
+                    const int q0 = (sib && t == ROWS - 1) ? min(sibFlag[0], ROWS - 2) : t;
+                    T hh[3];
+                    if constexpr (ROWS <= 3) {
+                        const T h3_r0 = as_type<T>(simd_shuffle(h3_bits, ushort(j)));
+                        const T h3_r1 = as_type<T>(simd_shuffle(h3_bits, ushort(PT + j)));
+                        if (!valid_lane) return;
+                        const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                        hh[0] = mp[q0 * mps1 + mpe];
+                        hh[1] = (q0 + 1 < 3) ? mp[(q0 + 1) * mps1 + mpe] : h3_r0;
+                        hh[2] = (q0 + 2 < 3) ? mp[(q0 + 2) * mps1 + mpe] : ((q0 + 2 == 3) ? h3_r0 : h3_r1);
+                    } else {
+                        ushort shuf[3];
+                        #pragma unroll
+                        for (int u = 0; u < 3; u++) {
+                            const int q = q0 + u;
+                            shuf[u] = simd_shuffle(h3_bits, ushort((q >= 3 ? (q - 3) : 0) * PT + j));
+                        }
+                        if (!valid_lane) return;
+                        const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                        #pragma unroll
+                        for (int u = 0; u < 3; u++) {
+                            const int q = q0 + u;
+                            hh[u] = (q < 3) ? mp[q * mps1 + mpe] : as_type<T>(shuf[u]);
+                        }
+                    }
+                    const float4 c4 = ((const device float4*)cw)[e];
+                    const float norm = 1.0f / metal::precise::sqrt(float(5));
+                    float acc = fma(float(hh[0]), c4.x, 0.0f);
+                    acc = fma(float(hh[1]), c4.y, acc);
+                    acc = fma(float(hh[2]), c4.z, acc);
+                    const float now = float(h3);
+                    acc = fma(now, c4.w, acc);
+                    float yv = (acc + now) * norm;
+                    if (RR) yv = float(static_cast<T>(yv));
+                    out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                    if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                    const size_t base = size_t(t) * 3;
+                    sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
+                    sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
+                    sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    return;
+                }
+                if (int(gtid) >= PT * live) return;
+                const int t = int(gtid) / PT, j = int(gtid) - t * PT;
                 const int e = int(threadgroup_position_in_grid.x) * PT + j;
-                const bool valid_lane = active && (e < H);
-                T h3 = T(0);
-                if (valid_lane) {
-                    float sum = 0.0f;
-                    #pragma unroll
-                    for (int k = 0; k < TOPK; k++) {
-                        const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
-                        const float wt = PACK_PLAN ? wts[slot] : wl_ord[t][k];
-                        sum += float(ysh[slot][j]) * wt;
-                    }
-                    h3 = static_cast<T>(sum);
-                }
-                const ushort h3_bits = as_type<ushort>(h3);
-                const int q0 = (sib && t == ROWS - 1) ? min(sibFlag[0], ROWS - 2) : t;
-                T hh[3];
-                if constexpr (ROWS <= 3) {
-                    const T h3_r0 = as_type<T>(simd_shuffle(h3_bits, ushort(j)));
-                    const T h3_r1 = as_type<T>(simd_shuffle(h3_bits, ushort(PT + j)));
-                    if (!valid_lane) return;
-                    const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
-                    hh[0] = mp[q0 * mps1 + mpe];
-                    hh[1] = (q0 + 1 < 3) ? mp[(q0 + 1) * mps1 + mpe] : h3_r0;
-                    hh[2] = (q0 + 2 < 3) ? mp[(q0 + 2) * mps1 + mpe] : ((q0 + 2 == 3) ? h3_r0 : h3_r1);
-                } else {
-                    ushort shuf[3];
-                    #pragma unroll
-                    for (int u = 0; u < 3; u++) {
-                        const int q = q0 + u;
-                        shuf[u] = simd_shuffle(h3_bits, ushort((q >= 3 ? (q - 3) : 0) * PT + j));
-                    }
-                    if (!valid_lane) return;
-                    const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
-                    #pragma unroll
-                    for (int u = 0; u < 3; u++) {
-                        const int q = q0 + u;
-                        hh[u] = (q < 3) ? mp[q * mps1 + mpe] : as_type<T>(shuf[u]);
-                    }
-                }
+                if (e >= H) return;
+                const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
                 const float4 c4 = ((const device float4*)cw)[e];
                 const float norm = 1.0f / metal::precise::sqrt(float(5));
+                const int q0 = (sib && t == ROWS - 1) ? min(sibFlag[0], ROWS - 2) : t;
+                T hh[3];
+                #pragma unroll
+                for (int u = 0; u < 3; u++) {
+                    const int q = q0 + u;
+                    if (q < 3) {
+                        hh[u] = mp[q * mps1 + mpe];
+                    } else {
+                        const int tq = q - 3;
+                        float sq = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < TOPK; k++) {
+                            const int slot = PACK_PLAN ? (tq * TOPK + k) : rk_order[tq][k];
+                            sq += float(ysh[slot][j]) * wl_ord[tq][k];
+                        }
+                        hh[u] = static_cast<T>(sq);
+                    }
+                }
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < TOPK; k++) {
+                    const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
+                    sum += float(ysh[slot][j]) * wl_ord[t][k];
+                }
+                const T h3 = static_cast<T>(sum);
                 float acc = fma(float(hh[0]), c4.x, 0.0f);
                 acc = fma(float(hh[1]), c4.y, acc);
                 acc = fma(float(hh[2]), c4.z, acc);
@@ -3941,87 +4016,43 @@ extension Inkling2Kernels {
                 sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
                 return;
             }
-            if (int(gtid) >= PT * live) return;
-            const int t = int(gtid) / PT, j = int(gtid) - t * PT;
-            const int e = int(threadgroup_position_in_grid.x) * PT + j;
+            // The 1D capture post-MLP for this tile's elements.
+            if (int(gtid) >= PT) return;
+            const int e = int(threadgroup_position_in_grid.x) * PT + int(gtid);
             if (e >= H) return;
             const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
             const float4 c4 = ((const device float4*)cw)[e];
             const float norm = 1.0f / metal::precise::sqrt(float(5));
-            const int q0 = (sib && t == ROWS - 1) ? min(sibFlag[0], ROWS - 2) : t;
-            T hh[3];
-            #pragma unroll
-            for (int u = 0; u < 3; u++) {
-                const int q = q0 + u;
-                if (q < 3) {
-                    hh[u] = mp[q * mps1 + mpe];
-                } else {
-                    const int tq = q - 3;
-                    float sq = 0.0f;
-                    #pragma unroll
-                    for (int k = 0; k < TOPK; k++) {
-                        const int slot = PACK_PLAN ? (tq * TOPK + k) : rk_order[tq][k];
-                        sq += float(ysh[slot][j]) * wl_ord[tq][k];
-                    }
-                    hh[u] = static_cast<T>(sq);
+            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+            T sh0 = h0, sh1 = h1, sh2 = h2;
+            for (int t = 0; t < live; t++) {
+                if (sib && t == ROWS - 1) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                float sum = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < TOPK; k++) {
+                    const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
+                    sum += float(ysh[slot][gtid]) * wl_ord[t][k];
                 }
+                const T h3 = static_cast<T>(sum);
+                float acc = fma(float(h0), c4.x, 0.0f);
+                acc = fma(float(h1), c4.y, acc);
+                acc = fma(float(h2), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) yv = float(static_cast<T>(yv));
+                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                const size_t base = size_t(t) * 3;
+                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                h0 = h1; h1 = h2; h2 = h3;
+                if (sib && t == min(sibFlag[0], ROWS - 2) - 1) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
-            float sum = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < TOPK; k++) {
-                const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
-                sum += float(ysh[slot][j]) * wl_ord[t][k];
-            }
-            const T h3 = static_cast<T>(sum);
-            float acc = fma(float(hh[0]), c4.x, 0.0f);
-            acc = fma(float(hh[1]), c4.y, acc);
-            acc = fma(float(hh[2]), c4.z, acc);
-            const float now = float(h3);
-            acc = fma(now, c4.w, acc);
-            float yv = (acc + now) * norm;
-            if (RR) yv = float(static_cast<T>(yv));
-            out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
-            if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
-            const size_t base = size_t(t) * 3;
-            sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = hh[1];
-            sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = hh[2];
-            sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
-            return;
-        }
-        // The 1D capture post-MLP for this tile's elements.
-        if (int(gtid) >= PT) return;
-        const int e = int(threadgroup_position_in_grid.x) * PT + int(gtid);
-        if (e >= H) return;
-        const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
-        const float4 c4 = ((const device float4*)cw)[e];
-        const float norm = 1.0f / metal::precise::sqrt(float(5));
-        T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
-        T sh0 = h0, sh1 = h1, sh2 = h2;
-        for (int t = 0; t < live; t++) {
-            if (sib && t == ROWS - 1) { h0 = sh0; h1 = sh1; h2 = sh2; }
-            float sum = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < TOPK; k++) {
-                const int slot = PACK_PLAN ? (t * TOPK + k) : rk_order[t][k];
-                sum += float(ysh[slot][gtid]) * wl_ord[t][k];
-            }
-            const T h3 = static_cast<T>(sum);
-            float acc = fma(float(h0), c4.x, 0.0f);
-            acc = fma(float(h1), c4.y, acc);
-            acc = fma(float(h2), c4.z, acc);
-            const float now = float(h3);
-            acc = fma(now, c4.w, acc);
-            float yv = (acc + now) * norm;
-            if (RR) yv = float(static_cast<T>(yv));
-            out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
-            if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
-            const size_t base = size_t(t) * 3;
-            sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
-            sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
-            sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
-            h0 = h1; h1 = h2; h2 = h3;
-            if (sib && t == min(sibFlag[0], ROWS - 2) - 1) { sh0 = h0; sh1 = h1; sh2 = h2; }
-        }
+        };
+        ink2_post_mlp();
+        threadgroup_clear(gtid, threads_per_threadgroup.x, ysh, rk_order, wl_ord);
         """
 
     private static let directDownEnabled = Inkling2Env.bool(
@@ -4039,6 +4070,19 @@ extension Inkling2Kernels {
     static let w20MxFusedDownPostEnabled = Inkling2Env.bool(
         "DARKBLOOM_INKLING2_W20_MX_FUSED_DOWN_POST", default: true)
     private static let fusedDownPostMxSc3Kernel: MLXFast.MLXFastKernel? = {
+        guard let mx = fusedDownPostMxSc3Source else { return nil }
+        return MLXFast.metalKernel(
+            name: "inkling2_experts_down_post_mxsc3",
+            inputNames: [
+                "x", "items", "order", "w", "sc3", "sc", "liveRows",
+                "idx", "wts", "mp", "cw", "res", "an", "sibFlag",
+            ],
+            outputNames: ["out", "rt", "sn"],
+            source: mx, header: expertsGemvHeader, ensureRowContiguous: false)
+    }()
+
+    /// `fusedDownPostSc5Source` with the MXFP8 sc3 down body, or nil when an anchor is missing.
+    static var fusedDownPostMxSc3Source: String? {
         let source = fusedDownPostSc5Source
         guard let start = source.range(of: "if (expert >= 0) {\n    const int sgPairs"),
             let end = source.range(
@@ -4075,21 +4119,13 @@ extension Inkling2Kernels {
                 }
 
                 """)
-        return MLXFast.metalKernel(
-            name: "inkling2_experts_down_post_mxsc3",
-            inputNames: [
-                "x", "items", "order", "w", "sc3", "sc", "liveRows",
-                "idx", "wts", "mp", "cw", "res", "an", "sibFlag",
-            ],
-            outputNames: ["out", "rt", "sn"],
-            source: mx, header: expertsGemvHeader, ensureRowContiguous: false)
-    }()
+        return mx
+    }
 
     private static func makeFusedDownPostSc5Kernel(direct: Bool) -> MLXFast.MLXFastKernel {
         let tail =
             direct
             && Inkling2Env.bool("DARKBLOOM_INKLING2_DOWN_TAIL_INDEX", default: true)
-        var source = fusedDownPostSc5Source
         var header = expertsGemvHeader
         if direct {
             // Mode 3 stores the low four base bits in even lanes and the high two in odd lanes.
@@ -4113,14 +4149,32 @@ extension Inkling2Kernels {
                     "makeFusedDownPostSc5Kernel(direct:): packedScaleHeader anchor mismatch")
             }
             header = packed
+        }
+        let name =
+            direct ? "inkling2_experts_down_post_sc5_direct" : "inkling2_experts_down_post_sc5"
+        return MLXFast.metalKernel(
+            name: name + (tail ? "_idx" : ""),
+            inputNames: [
+                "x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
+                "idx", "wts", "mp", "cw", "res", "an", "sibFlag",
+            ],
+            outputNames: ["out", "rt", "sn"],
+            source: downPostSc5Source(direct: direct, tail: tail), header: header,
+            ensureRowContiguous: false)
+    }
 
+    /// `fusedDownPostSc5Source` with the direct tile preamble (`direct`) and the indexed
+    /// tail (`tail`, direct only) of `makeFusedDownPostSc5Kernel(direct:)`.
+    static func downPostSc5Source(direct: Bool, tail: Bool) -> String {
+        var source = fusedDownPostSc5Source
+        if direct {
             // Two consecutive DT16 groups cover one four-row scale and weight tile.
             guard let start = source.range(of: "    const int sub = int(tid) % SK;"),
                 let end = source.range(
                     of: "    const uint4 firstWeight", range: start.upperBound ..< source.endIndex)
             else {
                 preconditionFailure(
-                    "makeFusedDownPostSc5Kernel(direct:): missing tile preamble anchor")
+                    "downPostSc5Source(direct:tail:): missing tile preamble anchor")
             }
             source.replaceSubrange(
                 start.lowerBound ..< end.lowerBound,
@@ -4146,7 +4200,7 @@ extension Inkling2Kernels {
             let sibAnchor = "const bool sib = (ROWS == 3 || ROWS == 4) && (sibFlag[0] != 0);"
             precondition(
                 source.contains(sibAnchor),
-                "makeFusedDownPostSc5Kernel(direct:): missing sib anchor")
+                "downPostSc5Source(direct:tail:): missing sib anchor")
             source =
                 source
                 .replacingOccurrences(
@@ -4163,16 +4217,7 @@ extension Inkling2Kernels {
                         "static_assert(ROWS == 3 || ROWS == 4, \"directDownPostSc5 tail requires ROWS == 3 or 4\"); const int sibSlot = min(sibFlag[0], ROWS - 2); const bool sib = sibSlot != 0;"
                 )
         }
-        let name =
-            direct ? "inkling2_experts_down_post_sc5_direct" : "inkling2_experts_down_post_sc5"
-        return MLXFast.metalKernel(
-            name: name + (tail ? "_idx" : ""),
-            inputNames: [
-                "x", "items", "order", "w", "sc5", "sc", "gs", "liveRows",
-                "idx", "wts", "mp", "cw", "res", "an", "sibFlag",
-            ],
-            outputNames: ["out", "rt", "sn"],
-            source: source, header: header, ensureRowContiguous: false)
+        return source
     }
 
     /// The capture post-MLP's inputs for one verify layer visit. When bound, the NVFP4 sc5 down
@@ -4439,12 +4484,12 @@ extension Inkling2Kernels {
     /// tiles of eight outputs per threadgroup, one after the other, in the
     /// GEMV's grid. The tiles' bits are the GEMVs' (same chains per output).
     /// Threadgroups of eight simdgroups (SK 8).
-    private static func groupTileBranch(up: Bool) -> String {
+    private static func groupTileBranch(up: Bool, otherwise gemv: String) -> String {
         """
 
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
-        threadgroup float buf[SK * NSG * 64 * MAXRB];
+        alignas(16) threadgroup float buf[SK * NSG * 64 * MAXRB];
         if (pairs >= TILEAT) {
             const int ks = int(sg) % SK;
             threadgroup float* mine = buf + ks * NSG * 64 * MAXRB;
@@ -4467,7 +4512,9 @@ extension Inkling2Kernels {
                 \(expertTileEpilogue(up: up))
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            return;
+            threadgroup_clear(tid, nt, buf);
+        } else {
+        \(gemv)
         }
         """
     }
@@ -4476,15 +4523,21 @@ extension Inkling2Kernels {
         name: "inkling2_experts_gate_up_group_mixed",
         inputNames: ["x", "items", "order", "w", "sc", "gs", "caps"],
         outputNames: ["out"],
-        source: plannedGroupPreamble + groupTileBranch(up: true) + gateUpGroupBlocksBody,
+        source: gateUpGroupMixedSource,
         header: expertsGemvHeader)
+
+    static let gateUpGroupMixedSource =
+        plannedGroupPreamble + groupTileBranch(up: true, otherwise: gateUpGroupBlocksBody)
 
     private static let plannedDownGroupMixedKernel = rowLimitedKernel(
         name: "inkling2_experts_down_group_mixed",
         inputNames: ["x", "items", "order", "w", "sc", "gs"],
         outputNames: ["out"],
-        source: plannedGroupPreamble + groupTileBranch(up: false) + downGroupBlocksBody,
+        source: downGroupMixedSource,
         header: expertsGemvHeader)
+
+    static let downGroupMixedSource =
+        plannedGroupPreamble + groupTileBranch(up: false, otherwise: downGroupBlocksBody)
 
     /// Down projection of 2 to MAXP rows: one output row per lane group.
     private static let downGroupBody = """
@@ -4514,8 +4567,10 @@ extension Inkling2Kernels {
         name: "inkling2_experts_down_group",
         inputNames: ["x", "idx", "w", "sc", "gs"],
         outputNames: ["out"],
-        source: expertPreamble + downGroupBody,
+        source: downGroupSource,
         header: expertsGemvHeader)
+
+    static let downGroupSource = expertPreamble + downGroupBody + expertPreambleClear
 
     /// The same grouped GEMV with its work item from the `plan` launch.
     private static let plannedDownGroupKernel = rowLimitedKernel(
@@ -5440,8 +5495,12 @@ extension Inkling2Kernels {
         name: "inkling2_router_gemv_select",
         inputNames: ["x", "w", "bias", "params"],
         outputNames: ["indices", "weights", "selection"],
-        source: """
-            threadgroup float lg[E];
+        source: routerSelectSource,
+        header: header)
+
+    static var routerSelectSource: String {
+        return """
+            alignas(16) threadgroup float lg[E];
             const int t = int(thread_index_in_threadgroup);
             const int sub = t % SK;
             const int o = t / SK;
@@ -5455,64 +5514,64 @@ extension Inkling2Kernels {
                 lg[o] = sum;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (t >= 32) {
-                return;
-            }
-            constexpr int EPL = (E + 31) / 32;
-            const int row = 0;
-            const int lane = t;
-            float score[EPL];
-            float sel[EPL];
-            for (int j = 0; j < EPL; j++) {
-                const int e = lane + 32 * j;
-                if (e < E) {
-                    const float x = lg[e];
-                    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-                    score[j] = x < 0.0f ? y : 1.0f - y;
-                    sel[j] = score[j] + bias[e];
-                    selection[size_t(row) * E + e] = sel[j];
-                } else {
-                    score[j] = 0.0f;
-                    sel[j] = -INFINITY;
-                }
-            }
-            float picked[TOPK];
-            for (int k = 0; k < TOPK; k++) {
-                float best = -INFINITY;
-                int bestE = E;
+            if (t < 32) {
+                constexpr int EPL = (E + 31) / 32;
+                const int row = 0;
+                const int lane = t;
+                float score[EPL];
+                float sel[EPL];
                 for (int j = 0; j < EPL; j++) {
                     const int e = lane + 32 * j;
-                    if (e < E && (sel[j] > best || (sel[j] == best && e < bestE))) {
-                        best = sel[j];
-                        bestE = e;
-                    }
-                }
-                const float top = simd_max(best);
-                const int winner = simd_min(best == top ? bestE : E);
-                float s = 0.0f;
-                for (int j = 0; j < EPL; j++) {
-                    if (lane + 32 * j == winner) {
-                        s = score[j];
+                    if (e < E) {
+                        const float x = lg[e];
+                        const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+                        score[j] = x < 0.0f ? y : 1.0f - y;
+                        sel[j] = score[j] + bias[e];
+                        selection[size_t(row) * E + e] = sel[j];
+                    } else {
+                        score[j] = 0.0f;
                         sel[j] = -INFINITY;
                     }
                 }
-                picked[k] = simd_sum(s);
+                float picked[TOPK];
+                for (int k = 0; k < TOPK; k++) {
+                    float best = -INFINITY;
+                    int bestE = E;
+                    for (int j = 0; j < EPL; j++) {
+                        const int e = lane + 32 * j;
+                        if (e < E && (sel[j] > best || (sel[j] == best && e < bestE))) {
+                            best = sel[j];
+                            bestE = e;
+                        }
+                    }
+                    const float top = simd_max(best);
+                    const int winner = simd_min(best == top ? bestE : E);
+                    float s = 0.0f;
+                    for (int j = 0; j < EPL; j++) {
+                        if (lane + 32 * j == winner) {
+                            s = score[j];
+                            sel[j] = -INFINITY;
+                        }
+                    }
+                    picked[k] = simd_sum(s);
+                    if (lane == 0) {
+                        indices[row * TOPK + k] = uint(winner);
+                    }
+                }
                 if (lane == 0) {
-                    indices[row * TOPK + k] = uint(winner);
+                    float total = 0.0f;
+                    for (int k = 0; k < TOPK; k++) {
+                        total += picked[k];
+                    }
+                    total += params[1];
+                    for (int k = 0; k < TOPK; k++) {
+                        weights[row * TOPK + k] = picked[k] / total * params[0];
+                    }
                 }
             }
-            if (lane == 0) {
-                float total = 0.0f;
-                for (int k = 0; k < TOPK; k++) {
-                    total += picked[k];
-                }
-                total += params[1];
-                for (int k = 0; k < TOPK; k++) {
-                    weights[row * TOPK + k] = picked[k] / total * params[0];
-                }
-            }
-            """,
-        header: header)
+            threadgroup_clear(uint(t), threads_per_threadgroup.x, lg);
+            """
+    }
 
     /// The select of `selectKernel` on simdgroup 0 for one row whose FP32
     /// logits are `lg[e]` (same code, same bits).
@@ -5586,7 +5645,14 @@ extension Inkling2Kernels {
         name: "inkling2_router_fused",
         inputNames: ["x", "w", "bias", "params", "counters"],
         outputNames: ["indices", "weights", "selection", "logits"],
-        source: """
+        source: routerFusedSource,
+        header: expertsGemvHeader,
+        mutableInputs: ["counters"])
+
+    /// `routerFusedOneRowThreadgroupBytes` models these arrays byte for byte, so they
+    /// stay unaligned and are zeroed element by element before the threadgroup exits.
+    static var routerFusedSource: String {
+        return """
             constexpr int G = E / OPG;
             constexpr int RQ = K * int(sizeof(WT)) / 16;
             constexpr int XQ = K * int(sizeof(T)) / 16;
@@ -5671,10 +5737,9 @@ extension Inkling2Kernels {
                 }
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-            if (ink2_arrival[0] != uint(G - 1)) {
-                return;
-            }
-            if (RANK) {
+            // Only the last threadgroup to arrive selects; every one reaches the zeroing.
+            const bool last = ink2_arrival[0] == uint(G - 1);
+            if (RANK && last) {
                 // Rank select: thread e's rank among (selection desc, expert asc)
                 // is its pick position: selectKernel's picks, scores and weights
                 // (one thread adds the picked scores in pick order).
@@ -5713,18 +5778,25 @@ extension Inkling2Kernels {
                         weights[k] = ink2_pick[k] / total * params[0];
                     }
                 }
-                return;
-            }
-            if (tid >= 32) {
-                return;
             }
             #define SELECT_LOGIT(e) atomic_load_explicit(&lg[e], memory_order_relaxed)
+            if (!RANK && last && tid < 32)
             """ + selectBody + """
 
                 #undef SELECT_LOGIT
-                """,
-        header: expertsGemvHeader,
-        mutableInputs: ["counters"])
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                threadgroup_zero_span(ink2_w, uint(sizeof(ink2_w) / sizeof(ink2_w[0])), tid, uint(NT));
+                threadgroup_zero_span(ink2_x, uint(sizeof(ink2_x) / sizeof(ink2_x[0])), tid, uint(NT));
+                threadgroup_zero_span(
+                    ink2_arrival, uint(sizeof(ink2_arrival) / sizeof(ink2_arrival[0])), tid, uint(NT));
+                threadgroup_zero_span(ink2_sel, uint(sizeof(ink2_sel) / sizeof(ink2_sel[0])), tid, uint(NT));
+                threadgroup_zero_span(
+                    ink2_score, uint(sizeof(ink2_score) / sizeof(ink2_score[0])), tid, uint(NT));
+                threadgroup_zero_span(ink2_pick, uint(sizeof(ink2_pick) / sizeof(ink2_pick[0])), tid, uint(NT));
+                threadgroup_zero_span(ink2_top, uint(sizeof(ink2_top) / sizeof(ink2_top[0])), tid, uint(NT));
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                """
+    }
 
     /// Multi-row router + expert plan (`ROWS = 2..8`) in one launch over `E / OPG`
     /// threadgroups: stages `OPG` weight rows once, runs parallel split-K chains,
@@ -5735,7 +5807,34 @@ extension Inkling2Kernels {
         name: "inkling2_router_fused_multi",
         inputNames: ["x", "w", "bias", "params", "counters"],
         outputNames: ["indices", "weights", "selection", "logits", "items", "order"],
-        source: """
+        source: routerFusedMultiSource,
+        header: expertsGemvHeader,
+        mutableInputs: ["counters"])
+
+    /// `routerFusedMultiRowThreadgroupBytes` models the arrays of `routerFusedMultiSource`
+    /// byte for byte, so they stay unaligned and are zeroed element by element.
+    private static let routerFusedMultiZeroing = """
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_zero_span(ink2_w, uint(sizeof(ink2_w) / sizeof(ink2_w[0])), tid, uint(NT));
+        threadgroup_zero_span(
+            ink2_mma_buf, uint(sizeof(ink2_mma_buf) / sizeof(ink2_mma_buf[0])), tid, uint(NT));
+        threadgroup_zero_span(
+            ink2_arrival, uint(sizeof(ink2_arrival) / sizeof(ink2_arrival[0])), tid, uint(NT));
+        threadgroup_zero_span(ink2_pidx, uint(sizeof(ink2_pidx) / sizeof(ink2_pidx[0])), tid, uint(NT));
+        threadgroup_zero_span(
+            reinterpret_cast<threadgroup uint*>(ink2_mlo), uint(sizeof(ink2_mlo) / sizeof(ink2_mlo[0])),
+            tid, uint(NT));
+        threadgroup_zero_span(
+            reinterpret_cast<threadgroup uint*>(ink2_mhi), uint(sizeof(ink2_mhi) / sizeof(ink2_mhi[0])),
+            tid, uint(NT));
+        threadgroup_zero_span(ink2_sgp, uint(sizeof(ink2_sgp) / sizeof(ink2_sgp[0])), tid, uint(NT));
+        threadgroup_zero_span(ink2_sgi, uint(sizeof(ink2_sgi) / sizeof(ink2_sgi[0])), tid, uint(NT));
+        threadgroup_zero_span(ink2_pick, uint(sizeof(ink2_pick) / sizeof(ink2_pick[0])), tid, uint(NT));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+
+    static var routerFusedMultiSource: String {
+        return """
             constexpr int G = E / OPG;
             constexpr int RQ = K * int(sizeof(WT)) / 16;
             constexpr int R_BATCH = MMA_BURST ? 1 : NT / (OPG * SK);
@@ -5882,6 +5981,8 @@ extension Inkling2Kernels {
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (ink2_arrival[0] != uint(G - 1)) {
+                    // Not the last to arrive: the whole threadgroup zeroes its arrays and returns.
+                    \(routerFusedMultiZeroing)
                     return;
                 }
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
@@ -6007,6 +6108,8 @@ extension Inkling2Kernels {
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             if (ink2_arrival[0] != uint(G - 1)) {
+                // Not the last to arrive: the whole threadgroup zeroes its arrays and returns.
+                \(routerFusedMultiZeroing)
                 return;
             }
             // Parallel simdgroup top-k select: up to NSG rows simultaneously, zero barriers.
@@ -6243,9 +6346,9 @@ extension Inkling2Kernels {
                     }
                 }
             }
-            """,
-        header: expertsGemvHeader,
-        mutableInputs: ["counters"])
+            \(routerFusedMultiZeroing)
+            """
+    }
 
     /// `DARKBLOOM_INKLING2_FUSED_ROUTER=0` keeps the router product plus the
     /// select kernel at one row.

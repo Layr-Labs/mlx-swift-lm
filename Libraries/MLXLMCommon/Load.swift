@@ -60,17 +60,29 @@ struct SafetensorSpan {
 func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
     struct Malformed: Error {}
 
-    let handle = try FileHandle(forReadingFrom: url)
-    defer { try? handle.close() }
+    // Read through the installed weight-file source, like the tensors themselves.
+    let source = try WeightFileSources.source(for: url)
+    let handle = source == nil ? try FileHandle(forReadingFrom: url) : nil
+    defer { try? handle?.close() }
+    func read(_ count: Int, at offset: Int) throws -> Data? {
+        guard let source else {
+            try handle!.seek(toOffset: UInt64(offset))
+            return try handle!.read(upToCount: count)
+        }
+        guard count <= source.byteCount - offset else { return nil }
+        var bytes = Data(count: count)
+        try bytes.withUnsafeMutableBytes { try source.read(into: $0, at: offset) }
+        return bytes
+    }
 
-    guard let lengthData = try handle.read(upToCount: 8), lengthData.count == 8 else {
+    guard let lengthData = try read(8, at: 0), lengthData.count == 8 else {
         throw Malformed()
     }
     let headerLength = lengthData.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
         .littleEndian
     // a header bigger than this is not a header
     guard headerLength > 0, headerLength <= 512 * 1024 * 1024 else { throw Malformed() }
-    guard let headerData = try handle.read(upToCount: Int(headerLength)),
+    guard let headerData = try read(Int(headerLength), at: 8),
         headerData.count == headerLength,
         let header = try JSONSerialization.jsonObject(with: headerData) as? [String: Any]
     else {
@@ -464,7 +476,7 @@ private func indexedWeightURLs(in modelDirectory: URL) throws -> [URL]? {
         return nil
     }
 
-    let data = try Data(contentsOf: indexURL)
+    let data = try weightFileContents(of: indexURL)
     let index = try JSONDecoder().decode(SafetensorsIndex.self, from: data)
     let urls = Set(index.weightMap.values)
         .sorted()

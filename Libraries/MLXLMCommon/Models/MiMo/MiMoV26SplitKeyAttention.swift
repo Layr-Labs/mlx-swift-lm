@@ -111,12 +111,14 @@ enum MiMoV26SplitKeyAttention {
         name: "mimo_splitkey_matrix_qk",
         inputNames: ["queries", "keys", "values", "scale", "sinks"],
         outputNames: ["partials", "sums", "maxs"],
-        source: MiMoV26SplitKeyAttentionMetalSources.pass1, ensureRowContiguous: false)
+        source: MiMoV26SplitKeyAttentionMetalSources.pass1, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: false)
     private static let second = MLXFast.metalKernel(
         name: "mimo_splitkey_native_merge",
         inputNames: ["partials", "sums", "maxs"], outputNames: ["out"],
         // The already-qualified FP32-partial core merge is reused byte-for-byte.
-        source: MiMoV26DecodeRowsMetalSources.pass2, ensureRowContiguous: true)
+        source: MiMoV26DecodeRowsMetalSources.pass2, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true)
 
     /// Optional encoding seam, not model/row eligibility or a reservation.
     /// No production caller is installed by this packet.

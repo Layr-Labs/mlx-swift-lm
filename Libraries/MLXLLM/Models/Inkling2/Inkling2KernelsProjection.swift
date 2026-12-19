@@ -36,7 +36,11 @@ extension Inkling2Kernels {
         name: "inkling2_rows_product",
         inputNames: ["x", "w"],
         outputNames: ["out"],
-        source: """
+        source: rowsProductSource,
+        header: header)
+
+    static var rowsProductSource: String {
+        return """
             const uint lane = thread_index_in_simdgroup;
             const int sg = int(simdgroup_index_in_threadgroup);
             const int ks = sg % SK;
@@ -49,7 +53,7 @@ extension Inkling2Kernels {
             const int tile = int(threadgroup_position_in_grid.x) / groups;
             const int start = group * 64;
             const int count = min(64, rows - start);
-            threadgroup float buf[SK * NSG * 64 * MAXRB];
+            alignas(16) threadgroup float buf[SK * NSG * 64 * MAXRB];
             threadgroup float* mine = buf + (ks * NSG + ns) * 64 * MAXRB;
             // The last tile of N shifts back to stay inside the matrix.
             const int nb = min(tile * 8 * NSG + ns * 8, N - 8);
@@ -108,8 +112,9 @@ extension Inkling2Kernels {
                 }
                 out[size_t(start + c) * N + n] = static_cast<T>(v);
             }
-            """,
-        header: header)
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
+            """
+    }
 
     /// One thread per output (`ink2_row_dot`): the tiled kernel's bits for a
     /// one-row product, without seven idle MMA columns per weight.

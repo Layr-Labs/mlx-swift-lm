@@ -346,7 +346,11 @@ extension Inkling2Kernels {
         name: "inkling2_segmented_product",
         inputNames: ["x0", "x1", "x2", "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"],
         outputNames: ["out"],
-        source: """
+        source: segmentedSource,
+        header: header)
+
+    static var segmentedSource: String {
+        return """
             const uint lane = thread_index_in_simdgroup;
             const int ks = int(simdgroup_index_in_threadgroup);
             const int rows = x0_shape[0];
@@ -374,7 +378,7 @@ extension Inkling2Kernels {
             const device T* xsel = sources[seg] == 0 ? x0 : sources[seg] == 1 ? x1 : x2;
             const int start = group * 64;
             const int count = min(64, rows - start);
-            threadgroup float buf[SK * 64 * MAXRB];
+            alignas(16) threadgroup float buf[SK * 64 * MAXRB];
             threadgroup float* mine = buf + ks * 64 * MAXRB;
             const ink2_rows_contiguous src{start};
             const device WT* row0 = wsel + size_t(nb) * K;
@@ -411,8 +415,9 @@ extension Inkling2Kernels {
                 }
                 out[size_t(start + c) * NTOT + col + n] = static_cast<OT>(v);
             }
-            """,
-        header: header)
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf);
+            """
+    }
 
     /// One-row segmented products, one thread per output (`ink2_row_dot`):
     /// the same bits as `segmentedKernel`.
@@ -571,14 +576,8 @@ extension Inkling2Kernels {
     /// the chains read the same values; XPAD elements of padding after every
     /// 32 spread the lanes' reads over the banks); a threadgroup whose outputs
     /// read more than one gate plane computes them per lane on load.
-    private static let transformedGemvKernel = MLXFast.metalKernel(
-        name: "inkling2_segmented_xgemv",
-        inputNames: [
-            "vals", "parts", "nw0", "nw1", "nw2", "att", "prod", "w0", "w1", "w2", "w3", "w4",
-            "w5", "w6", "w7", "prm",
-        ],
-        outputNames: ["out"],
-        source: """
+    static var transformedGemvSource: String {
+        return """
             const int g0 = int(thread_position_in_grid.x), tid = int(thread_position_in_threadgroup.x);
             const int lane = int(thread_index_in_simdgroup), sub = g0 % SK, gid = g0 / SK;
             const bool valid = gid < NTOT;
@@ -611,7 +610,7 @@ extension Inkling2Kernels {
                 if (tgPlane >= 0) scale = simd_broadcast(scale, 0);
             }
             constexpr int KP = K / 32 * (32 + XPAD);
-            threadgroup uint4 xs4[STAGE ? (KP * sizeof(T) + 15) / 16 : 1];
+            alignas(16) threadgroup uint4 xs4[STAGE ? (KP * sizeof(T) + 15) / 16 : 1];
             threadgroup T* xs = (threadgroup T*)xs4;
             float v = 0.0f;
             if constexpr (STAGE) {
@@ -626,6 +625,8 @@ extension Inkling2Kernels {
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     v = ink2_row_chain_staged<T, WT, K, SK, OPT, XPAD>(xs, wsel + size_t(col) * K, sub);
+                    // tgPlane is the same for the whole threadgroup, so every thread is here.
+                    threadgroup_clear(tid, TG, xs4);
                 } else if constexpr (XMODE == 1) {
                     v = ink2_row_chain_x_compact<WT, K, SK, OPT>(
                         ink2_xl_tail<T, NWT>{vals + size_t(plane) * K, nw, scale}, wsel + size_t(col) * K, sub);
@@ -639,7 +640,17 @@ extension Inkling2Kernels {
             float total = v;
             for (int i = 1; i < SK; i++) total += simd_shuffle_down(v, ushort(i));
             if (valid && sub == 0) out[gid] = static_cast<OT>(total);
-            """,
+            """
+    }
+
+    private static let transformedGemvKernel = MLXFast.metalKernel(
+        name: "inkling2_segmented_xgemv",
+        inputNames: [
+            "vals", "parts", "nw0", "nw1", "nw2", "att", "prod", "w0", "w1", "w2", "w3", "w4",
+            "w5", "w6", "w7", "prm",
+        ],
+        outputNames: ["out"],
+        source: transformedGemvSource,
         header: rowHeader + stagedLoaderHeader + """
 
             template <typename T, typename NWT>
@@ -956,12 +967,13 @@ extension Inkling2Kernels {
         constexpr int NSGP = NT / 32;
         constexpr int EPT = (H + NT - 1) / NT;
         constexpr int RED_OFF = (S > 6 ? S : 6) * (NSGP + 1);
-        threadgroup float red[RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1)];
+        alignas(16) threadgroup float red[RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1)];
         const int tid = int(thread_index_in_threadgroup);
         const int lane = int(thread_index_in_simdgroup);
         const int sgi = int(simdgroup_index_in_threadgroup);
         const int r = int(threadgroup_position_in_grid.x);
         const int rowsTotal = int(threadgroups_per_grid.x);
+        // The whole threadgroup returns here, before it uses threadgroup memory.
         if (r >= min(rowsTotal, max(1, liveRows[0]))) {
             return;
         }
@@ -969,6 +981,16 @@ extension Inkling2Kernels {
         const float rinv = 1.0f / float(H);
         float st[S][EPT];
         """
+
+    /// The end of a kernel built on `mixPartial` with no other threadgroup array.
+    private static let mixPartialClear = """
+
+        threadgroup_clear(uint(tid), uint(NT), red);
+        """
+
+    /// The live-row exit of `mixPartial`; the hoisted variants move it after their first loads.
+    private static let mixPartialExit =
+        "// The whole threadgroup returns here, before it uses threadgroup memory.\nif (r >= min(rowsTotal, max(1, liveRows[0]))) {\n    return;\n}\n"
 
     private static let mixPartialGiven = """
         for (int i = 0; i < EPT; i++) {
@@ -1331,7 +1353,11 @@ extension Inkling2Kernels {
         name: "inkling2_loop_messages",
         inputNames: ["p", "b0", "b1", "b2", "b3", "b4", "b5", "qall", "prm", "liveRows"],
         outputNames: ["out"],
-        source: mixPartial + mixPartialGiven + """
+        source: loopMessagesSource,
+        header: rowHeader)
+
+    static var loopMessagesSource: String {
+        return mixPartial + mixPartialGiven + """
             const int layer = int(threadgroup_position_in_grid.y);
             const device float* qy = qall + size_t(layer) * NQ * H;
             """ + (mixOnceEnabled ? mixBodyOnce : mixBody) + """
@@ -1343,50 +1369,52 @@ extension Inkling2Kernels {
                         }
                     }
                 }
-                """,
-        header: rowHeader)
+                """ + mixPartialClear
+    }
 
     /// `SK_HOIST & 64` Wave-2 `loop_messages`: hoists `qall`, `p`, and `b0..b5` before `liveRows[0]`
     /// and the first state RMS reduction (same reduction order, same arithmetic, 0-ULP).
-    private static let loopMessagesHoistKernel: MLXFast.MLXFastKernel = {
+    private static let loopMessagesHoistKernel = MLXFast.metalKernel(
+        name: "inkling2_loop_messages_h",
+        inputNames: ["p", "b0", "b1", "b2", "b3", "b4", "b5", "qall", "prm", "liveRows"],
+        outputNames: ["out"],
+        source: loopMessagesHoistSource,
+        header: rowHeader)
+
+    static var loopMessagesHoistSource: String {
         let head = replacingOnce(
-            mixPartial, "if (r >= min(rowsTotal, max(1, liveRows[0]))) {\n    return;\n}\n", "")
+            mixPartial, mixPartialExit, "")
         var body = replacingOnce(
             mixOnceEnabled ? mixBodyOnce : mixBody, "qv[i] = e < H ? qy[q * H + e] : 0.0f;",
             "qv[i] = qvh[q][i];")
         body = replacingOnce(
             body, "constexpr int MQ = NQ > 0 ? NQ : 1;",
-            "if (r >= min(rowsTotal, max(1, liveRows[0]))) return;\nconstexpr int MQ = NQ > 0 ? NQ : 1;"
+            "// The whole threadgroup returns here, before it uses threadgroup memory.\nif (r >= min(rowsTotal, max(1, liveRows[0]))) return;\nconstexpr int MQ = NQ > 0 ? NQ : 1;"
         )
-        return MLXFast.metalKernel(
-            name: "inkling2_loop_messages_h",
-            inputNames: ["p", "b0", "b1", "b2", "b3", "b4", "b5", "qall", "prm", "liveRows"],
-            outputNames: ["out"],
-            source: head + mixPartialGiven + """
-                const int layer = int(threadgroup_position_in_grid.y);
-                const device float* qy = qall + size_t(layer) * NQ * H;
-                constexpr int MQH = NQ > 0 ? NQ : 1;
-                float qvh[MQH][EPT];
+        return head + mixPartialGiven + """
+            const int layer = int(threadgroup_position_in_grid.y);
+            const device float* qy = qall + size_t(layer) * NQ * H;
+            constexpr int MQH = NQ > 0 ? NQ : 1;
+            float qvh[MQH][EPT];
+            #pragma unroll
+            for (int q = 0; q < MQH; q++) {
                 #pragma unroll
-                for (int q = 0; q < MQH; q++) {
-                    #pragma unroll
+                for (int i = 0; i < EPT; i++) {
+                    const int e = tid + NT * i;
+                    qvh[q][i] = (NQ > 0 && e < H) ? qy[q * H + e] : 0.0f;
+                }
+            }
+            """ + body + """
+                for (int q = 0; q < NQ; q++) {
                     for (int i = 0; i < EPT; i++) {
                         const int e = tid + NT * i;
-                        qvh[q][i] = (NQ > 0 && e < H) ? qy[q * H + e] : 0.0f;
-                    }
-                }
-                """ + body + """
-                    for (int q = 0; q < NQ; q++) {
-                        for (int i = 0; i < EPT; i++) {
-                            const int e = tid + NT * i;
-                            if (e < H) {
-                                out[((size_t(layer) * rowsTotal + r) * NQ + q) * H + e] = mix[q][i];
-                            }
+                        if (e < H) {
+                            out[((size_t(layer) * rowsTotal + r) * NQ + q) * H + e] = mix[q][i];
                         }
                     }
-                    """,
-            header: rowHeader)
-    }()
+                }
+                """ + mixPartialClear
+    }
 
     public static func loopMessages(queries: MLXArray, blocks: [MLXArray], partial: MLXArray)
         -> MLXArray?
@@ -1458,6 +1486,28 @@ extension Inkling2Kernels {
         let outputs =
             (pairsOnly ? [] : (gates ? ["pre", "hg"] : ["out"])) + (convolved ? ["res", "an"] : [])
             + (projectionPairs ? ["packedX"] : [])
+        return MLXFast.metalKernel(
+            name: "inkling2_layer_mix_\(convolved ? "conv" : "given")_\(gates ? "gates" : "norms")"
+                + (projectionPairs ? (pairsOnly ? "_pairsonly" : "_pairs") : "")
+                + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
+            inputNames: partialInputs + [
+                "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
+            ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
+            outputNames: outputs,
+            source: mixSource(
+                convolved: convolved, gates: gates, projectionPairs: projectionPairs,
+                pairsOnly: pairsOnly, hoist: hoist, deferLiveRows: deferLiveRows),
+            header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : ""),
+            // The post-attention mix reads its conv state (a column view of the
+            // packed state) and the messages through strides; every other input
+            // is a kernel output, the layer input or a stored parameter.
+            ensureRowContiguous: !convolved)
+    }
+
+    static func mixSource(
+        convolved: Bool, gates: Bool, projectionPairs: Bool = false, pairsOnly: Bool = false,
+        hoist: Bool = false, deferLiveRows: Bool = false
+    ) -> String {
         var head = mixPartial
         var body = mixOnceEnabled ? mixBodyOnce : mixBody
         var tail = gates ? mixGatePrep : (mixOnceEnabled ? mixNormsOnce : mixNorms)
@@ -1494,10 +1544,10 @@ extension Inkling2Kernels {
             if deferLiveRows {
                 // `SK_HOIST & 64` Wave-2: issue qvh, nwh, p, b0..b5, prm[0] before liveRows[0] stall.
                 head = replacingOnce(
-                    head, "if (r >= min(rowsTotal, max(1, liveRows[0]))) {\n    return;\n}\n", "")
+                    head, mixPartialExit, "")
                 body = replacingOnce(
                     body, "constexpr int MQ = NQ > 0 ? NQ : 1;",
-                    "const int lr = min(rowsTotal, max(1, liveRows[0]));\nif (r >= lr) return;\nconstexpr int MQ = NQ > 0 ? NQ : 1;"
+                    "const int lr = min(rowsTotal, max(1, liveRows[0]));\n// The whole threadgroup returns here, before it uses threadgroup memory.\nif (r >= lr) return;\nconstexpr int MQ = NQ > 0 ? NQ : 1;"
                 )
             }
             body = replacingOnce(
@@ -1530,20 +1580,8 @@ extension Inkling2Kernels {
 
                 """
         }
-        return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_\(convolved ? "conv" : "given")_\(gates ? "gates" : "norms")"
-                + (projectionPairs ? (pairsOnly ? "_pairsonly" : "_pairs") : "")
-                + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
-            inputNames: partialInputs + [
-                "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
-            ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
-            outputNames: outputs,
-            source: head + pre + (convolved ? mixPartialConvolved : mixPartialGiven) + body + tail,
-            header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : ""),
-            // The post-attention mix reads its conv state (a column view of the
-            // packed state) and the messages through strides; every other input
-            // is a kernel output, the layer input or a stored parameter.
-            ensureRowContiguous: !convolved)
+        return head + pre + (convolved ? mixPartialConvolved : mixPartialGiven) + body + tail
+            + mixPartialClear
     }
 
     private static let pairedProjectionMixKernel = mixKernel(
@@ -1586,8 +1624,71 @@ extension Inkling2Kernels {
     ) -> MLXFast.MLXFastKernel {
         let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
         let outputs = ["hg", "dn"] + (convolved ? ["res", "an"] : [])
+        let mmaHelper = """
+
+            template <typename T>
+            inline void ink2_md_mma_1pair(thread simdgroup_float8x8& acc, uint p, T u) {
+                if constexpr (sizeof(T) == 2) {
+                    const vec<T, 2> q = as_type<vec<T, 2>>(p);
+                    simdgroup_matrix<T, 8, 8> A, B;
+                    A.thread_elements()[0] = q.x;
+                    A.thread_elements()[1] = q.y;
+                    B.thread_elements()[0] = u;
+                    B.thread_elements()[1] = u;
+                    simdgroup_multiply_accumulate(acc, A, B, acc);
+                }
+            }
+
+            template <typename T>
+            inline void ink2_md_mma_4pairs(thread simdgroup_float8x8& acc, uint4 cur, ushort4 xu) {
+                if constexpr (sizeof(T) == 2) {
+                    const vec<T, 4> ub = as_type<vec<T, 4>>(xu);
+                    ink2_md_mma_1pair<T>(acc, cur.x, ub.x);
+                    ink2_md_mma_1pair<T>(acc, cur.y, ub.y);
+                    ink2_md_mma_1pair<T>(acc, cur.z, ub.z);
+                    ink2_md_mma_1pair<T>(acc, cur.w, ub.w);
+                }
+            }
+
+            inline void ink2_r_cswap(thread float& sa, thread float& sb, thread int& ea, thread int& eb) {
+                if (sb > sa || (sb == sa && eb < ea)) {
+                    const float ts = sa; sa = sb; sb = ts;
+                    const int te = ea; ea = eb; eb = te;
+                }
+            }
+            """
+        return MLXFast.metalKernel(
+            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")"
+                + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
+            inputNames: partialInputs + [
+                "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
+                "dw0", "dw1", "dw2",
+            ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
+            outputNames: outputs,
+            source: mixDownSource(convolved: convolved, hoist: hoist, deferLiveRows: deferLiveRows),
+            header: rowHeader + stagedLoaderHeader + mmaHelper,
+            ensureRowContiguous: !convolved)
+    }
+
+    /// Zeroes the fused mix + down projection's threadgroup arrays element by element:
+    /// `mixDownThreadgroupBytes` models their exact footprint, so they stay unaligned.
+    private static let mixDownZeroing = """
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_zero_span(xs4, uint(sizeof(xs4) / sizeof(xs4[0])), uint(tid), uint(NT));
+        threadgroup_zero_span(red, uint(sizeof(red) / sizeof(red[0])), uint(tid), uint(NT));
+        threadgroup_zero_span(mma_out, uint(sizeof(mma_out) / sizeof(mma_out[0])), uint(tid), uint(NT));
+        threadgroup_zero_span(
+            reinterpret_cast<threadgroup uint*>(done_cnt), uint(sizeof(done_cnt) / sizeof(done_cnt[0])),
+            uint(tid), uint(NT));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+
+    static func mixDownSource(
+        convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false
+    ) -> String {
         var head = replacingOnce(
-            mixPartial, "threadgroup float red[RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1)];",
+            mixPartial,
+            "alignas(16) threadgroup float red[RED_OFF + (NQ > 0 ? NQ : 1) * S * (NSGP + 1)];",
             """
             constexpr int KD = 2 * H, XPAD = MMA_DOWN ? 0 : 8, KP = (KD / 32) * (32 + XPAD);
                 constexpr int RSTR = NSGP + 1;
@@ -1636,13 +1737,13 @@ extension Inkling2Kernels {
             if constexpr (MD_MMA_OK) {
                 constexpr int TILES = OUTS / 8, NITER = MD_NITER, PF = MD_PF;
                 const int nb0 = md_nb0, gsel = md_gsel, nbLocal = md_nbLocal, qsel = NQ == 3 ? gsel : 0;
-                if (tid < TILES) atomic_store_explicit(&done_cnt[tid], 0u, memory_order_relaxed);
-                const bool isMMA = md_isMMA;
+                            const bool isMMA = md_isMMA;
                 const int tileI = md_tileI, ks = md_ks;
                 const int fm = md_fm;
                 const uint sh = (fm & 1) ? 16u : 0u;
                 const int xoff = (fm / 2) * 8;
                 const device uint4* wp = md_wp;
+                if (tid < TILES) atomic_store_explicit(&done_cnt[tid], 0u, memory_order_relaxed);
                 #pragma unroll
                 for (int s = 0; s < S - 1; s++) {
                     const device T* bs = s == 0 ? b0 : s == 1 ? b1 : s == 2 ? b2 : s == 3 ? b3 : s == 4 ? b4 : b5;
@@ -1747,37 +1848,40 @@ extension Inkling2Kernels {
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (!isMMA) return;
-                simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                for (int i0 = 0; i0 < NITER; i0 += PF) {
-                    #pragma unroll
-                    for (int p = 0; p < PF; p++) {
-                        const int i = i0 + p;
-                        if (i < NITER) {
-                            const uint4 cur = md_wb[p];
-                            if (i + PF < NITER) md_wb[p] = wp[(ks + (i + PF) * SK) * 4];
-                            const int s = ks + i * SK;
-                            const uint4 xw = *((const threadgroup uint4*)(xs + s * 32 + xoff));
-                            ink2_md_mma_4pairs<PO>(acc, cur, ushort4(xw >> sh));
+                // Only the MMA simdgroups multiply; every thread reaches the zeroing.
+                if (isMMA) {
+                    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    for (int i0 = 0; i0 < NITER; i0 += PF) {
+                        #pragma unroll
+                        for (int p = 0; p < PF; p++) {
+                            const int i = i0 + p;
+                            if (i < NITER) {
+                                const uint4 cur = md_wb[p];
+                                if (i + PF < NITER) md_wb[p] = wp[(ks + (i + PF) * SK) * 4];
+                                const int s = ks + i * SK;
+                                const uint4 xw = *((const threadgroup uint4*)(xs + s * 32 + xoff));
+                                ink2_md_mma_4pairs<PO>(acc, cur, ushort4(xw >> sh));
+                            }
+                        }
+                    }
+                    simdgroup_store(acc, mma_out + (tileI * SK + ks) * 64, 8);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
+                    uint arrived = 0;
+                    if (lane == 0) arrived = atomic_fetch_add_explicit(&done_cnt[tileI], 1u, memory_order_relaxed);
+                    arrived = simd_broadcast(arrived, 0);
+                    if (arrived == uint(SK - 1)) {
+                        atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
+                        if (lane < 8) {
+                            threadgroup float* tb = mma_out + tileI * SK * 64;
+                            float v = tb[lane * 8];
+                            #pragma unroll
+                            for (int s = 1; s < SK; s++) v += tb[s * 64 + lane * 8];
+                            dn[size_t(r) * (NN * RANK) + nb0 + tileI * 8 + lane] = static_cast<DOT>(v);
                         }
                     }
                 }
-                simdgroup_store(acc, mma_out + (tileI * SK + ks) * 64, 8);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
-                uint arrived = 0;
-                if (lane == 0) arrived = atomic_fetch_add_explicit(&done_cnt[tileI], 1u, memory_order_relaxed);
-                arrived = simd_broadcast(arrived, 0);
-                if (arrived == uint(SK - 1)) {
-                    atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
-                    if (lane < 8) {
-                        threadgroup float* tb = mma_out + tileI * SK * 64;
-                        float v = tb[lane * 8];
-                        #pragma unroll
-                        for (int s = 1; s < SK; s++) v += tb[s * 64 + lane * 8];
-                        dn[size_t(r) * (NN * RANK) + nb0 + tileI * 8 + lane] = static_cast<DOT>(v);
-                    }
-                }
+                \(mixDownZeroing)
                 return;
             }
             """
@@ -1815,39 +1919,6 @@ extension Inkling2Kernels {
                 if (sub == 0) dn[size_t(r) * (NN * RANK) + o] = static_cast<DOT>(total);
             }
             """
-        let mmaHelper = """
-
-            template <typename T>
-            inline void ink2_md_mma_1pair(thread simdgroup_float8x8& acc, uint p, T u) {
-                if constexpr (sizeof(T) == 2) {
-                    const vec<T, 2> q = as_type<vec<T, 2>>(p);
-                    simdgroup_matrix<T, 8, 8> A, B;
-                    A.thread_elements()[0] = q.x;
-                    A.thread_elements()[1] = q.y;
-                    B.thread_elements()[0] = u;
-                    B.thread_elements()[1] = u;
-                    simdgroup_multiply_accumulate(acc, A, B, acc);
-                }
-            }
-
-            template <typename T>
-            inline void ink2_md_mma_4pairs(thread simdgroup_float8x8& acc, uint4 cur, ushort4 xu) {
-                if constexpr (sizeof(T) == 2) {
-                    const vec<T, 4> ub = as_type<vec<T, 4>>(xu);
-                    ink2_md_mma_1pair<T>(acc, cur.x, ub.x);
-                    ink2_md_mma_1pair<T>(acc, cur.y, ub.y);
-                    ink2_md_mma_1pair<T>(acc, cur.z, ub.z);
-                    ink2_md_mma_1pair<T>(acc, cur.w, ub.w);
-                }
-            }
-
-            inline void ink2_r_cswap(thread float& sa, thread float& sb, thread int& ea, thread int& eb) {
-                if (sb > sa || (sb == sa && eb < ea)) {
-                    const float ts = sa; sa = sb; sb = ts;
-                    const int te = ea; ea = eb; eb = te;
-                }
-            }
-            """
         var mma = mmaFastPath
         var fallbackBody = mixBody
         if hoist {
@@ -1880,27 +1951,18 @@ extension Inkling2Kernels {
             if deferLiveRows {
                 // `SK_HOIST & 64` Wave-2: issue md_wb, p, mvh, qvh before liveRows[0] (stays <=63g on g17s S=5).
                 head = replacingOnce(
-                    head, "if (r >= min(rowsTotal, max(1, liveRows[0]))) {\n    return;\n}\n", "")
+                    head, mixPartialExit, "")
                 mma = replacingOnce(
-                    mma, "    #pragma unroll\n    for (int s = 0; s < S - 1; s++) {",
-                    "    if (r >= min(rowsTotal, max(1, liveRows[0]))) return;\n    #pragma unroll\n    for (int s = 0; s < S - 1; s++) {"
+                    mma, "    if (tid < TILES) atomic_store_explicit(",
+                    "    // The whole threadgroup returns here, before it uses threadgroup memory.\n    if (r >= min(rowsTotal, max(1, liveRows[0]))) return;\n    if (tid < TILES) atomic_store_explicit("
                 )
                 fallbackBody =
-                    "if (r >= min(rowsTotal, max(1, liveRows[0]))) return;\n" + fallbackBody
+                    "// The whole threadgroup returns here, before it uses threadgroup memory.\nif (r >= min(rowsTotal, max(1, liveRows[0]))) return;\n"
+                    + fallbackBody
             }
         }
-        return MLXFast.metalKernel(
-            name: "inkling2_layer_mix_down_\(convolved ? "conv" : "given")"
-                + (hoist ? (deferLiveRows ? "_h2" : "_h") : ""),
-            inputNames: partialInputs + [
-                "b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "nw1", "nw2", "m", "prm",
-                "dw0", "dw1", "dw2",
-            ] + (convolved ? ["lp", "liveRows"] : ["liveRows"]),
-            outputNames: outputs,
-            source: head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mma + "\n"
-                + fallbackBody + "\n" + body,
-            header: rowHeader + stagedLoaderHeader + mmaHelper,
-            ensureRowContiguous: !convolved)
+        return head + "\n" + (convolved ? conv : mixPartialGiven) + "\n" + mma + "\n"
+            + fallbackBody + "\n" + body + "\n" + mixDownZeroing
     }
 
     private static let mixDownKernels = [
@@ -2098,11 +2160,15 @@ extension Inkling2Kernels {
         name: "inkling2_gate_tail_partial",
         inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2"],
         outputNames: ["vals", "parts"],
-        source: """
+        source: gateTailPartialSource,
+        header: rowHeader)
+
+    static var gateTailPartialSource: String {
+        return """
             constexpr int NT = 1024;
             constexpr int P = NT / TA;
             constexpr int EPT = (H + NT - 1) / NT;
-            threadgroup float dv[RANK];
+            alignas(16) threadgroup float dv[RANK];
             const int local = int(thread_index_in_threadgroup);
             const int lane = int(thread_index_in_simdgroup);
             const int part = int(threadgroup_position_in_grid.x) % P;
@@ -2154,8 +2220,9 @@ extension Inkling2Kernels {
             if (lane == 0) {
                 parts[(size_t(g) * rowsTotal + r) * 32 + tid / 32] = ss;
             }
-            """,
-        header: rowHeader)
+            threadgroup_clear(uint(local), uint(TA), dv);
+            """
+    }
 
     /// Shared-weight multi-row message-gate tail (`ROWS = 2..8`): each
     /// threadgroup `(part, g)` stages `dv[ROWS][RANK]` in threadgroup memory,
@@ -2165,10 +2232,14 @@ extension Inkling2Kernels {
         name: "inkling2_gate_tail_partial_multi",
         inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2"],
         outputNames: ["vals", "parts"],
-        source: """
+        source: gateTailPartialMultiSource,
+        header: rowHeader)
+
+    static var gateTailPartialMultiSource: String {
+        return """
             constexpr int NT = 1024;
             constexpr int EPT = (H + NT - 1) / NT;
-            threadgroup float dv[ROWS * RANK];
+            alignas(16) threadgroup float dv[ROWS * RANK];
             const int local = int(thread_index_in_threadgroup);
             const int lane = int(thread_index_in_simdgroup);
             const int part = int(threadgroup_position_in_grid.x);
@@ -2247,182 +2318,190 @@ extension Inkling2Kernels {
                     parts[(size_t(g) * ROWS + r) * 32 + tid / 32] = total;
                 }
             }
-            """,
-        header: rowHeader)
+            threadgroup_clear(uint(local), uint(TA), dv);
+            """
+    }
 
     private static let gateTailFlatKernel = MLXFast.metalKernel(
         name: "inkling2_gate_tail_flat" + gateIndexSuffix,
         inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
         outputNames: ["vals"],
         source: gateIndices(
-            gateTailFlatSource(
-                """
-                alignas(16) threadgroup float dv[ROWS * RANK];
-                const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
-                constexpr bool hwLayout = (H % 16 == 0) && (TA % 32 == 0);
-                const int e = hwLayout ? (((gid >> 5) << 4) | (gid & 15)) : (gid >> 1);
-                const int isG = hwLayout ? ((gid >> 4) & 1) : (gid & 1);
-                constexpr ushort xorMask = hwLayout ? ushort(16) : ushort(1);
-                const int g = int(threadgroup_position_in_grid.y);
-                const int lr = min(ROWS, max(1, liveRows[0]));
-                const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
-                for (int idx = local; idx < lr * RANK; idx += TA)
-                    dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (e >= H) return;
-                float acc[ROWS];
-                #pragma unroll
-                for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
-                if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
-                    const threadgroup float4* dv4 = (const threadgroup float4*)dv;
-                    const device uint4* wp = (const device uint4*)(w + size_t(e) * RANK);
-                    if (lr == ROWS) {
-                        if constexpr (ROWS >= 5) {
-                            #pragma clang loop unroll(disable)
-                            for (int c = 0; c < RANK / 8; c++) {
-                                const uint4 wu = wp[c];
-                                const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
-                                const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
-                                #pragma unroll
-                                for (int r = 0; r < ROWS; r++) {
-                                    const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
-                                    float a = acc[r];
-                                    a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
-                                    a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
-                                    a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
-                                    a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
-                                    acc[r] = a;
-                                }
-                            }
-                        } else {
-                            uint4 wcur = wp[0];
-                            #pragma unroll
-                            for (int c = 0; c < RANK / 8; c++) {
-                                const uint4 wu = wcur;
-                                if (c + 1 < RANK / 8) wcur = wp[c + 1];
-                                const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
-                                const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
-                                #pragma unroll
-                                for (int r = 0; r < ROWS; r++) {
-                                    const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
-                                    float a = acc[r];
-                                    a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
-                                    a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
-                                    a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
-                                    a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
-                                    acc[r] = a;
-                                }
-                            }
-                        }
-                    } else if (lr == 1) {
-                        float a0 = 0.0f;
-                        #pragma unroll
-                        for (int c = 0; c < RANK / 8; c++) {
-                            const uint4 wu = wp[c];
-                            const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
-                            const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
-                            const float4 d0 = dv4[c * 2 + 0], d1 = dv4[c * 2 + 1];
-                            a0 = fma(d0.x, p0.x, a0); a0 = fma(d0.y, p0.y, a0);
-                            a0 = fma(d0.z, p1.x, a0); a0 = fma(d0.w, p1.y, a0);
-                            a0 = fma(d1.x, p2.x, a0); a0 = fma(d1.y, p2.y, a0);
-                            a0 = fma(d1.z, p3.x, a0); a0 = fma(d1.w, p3.y, a0);
-                        }
-                        acc[0] = a0;
-                    } else if (lr == 2 && ROWS > 2) {
-                        float a0 = 0.0f, a1 = 0.0f;
-                        #pragma unroll
-                        for (int c = 0; c < RANK / 8; c++) {
-                            const uint4 wu = wp[c];
-                            const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
-                            const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
-                            const float4 d00 = dv4[c * 2 + 0], d01 = dv4[c * 2 + 1];
-                            a0 = fma(d00.x, p0.x, a0); a0 = fma(d00.y, p0.y, a0);
-                            a0 = fma(d00.z, p1.x, a0); a0 = fma(d00.w, p1.y, a0);
-                            a0 = fma(d01.x, p2.x, a0); a0 = fma(d01.y, p2.y, a0);
-                            a0 = fma(d01.z, p3.x, a0); a0 = fma(d01.w, p3.y, a0);
-                            const float4 d10 = dv4[(RANK / 4) + c * 2 + 0], d11 = dv4[(RANK / 4) + c * 2 + 1];
-                            a1 = fma(d10.x, p0.x, a1); a1 = fma(d10.y, p0.y, a1);
-                            a1 = fma(d10.z, p1.x, a1); a1 = fma(d10.w, p1.y, a1);
-                            a1 = fma(d11.x, p2.x, a1); a1 = fma(d11.y, p2.y, a1);
-                            a1 = fma(d11.z, p3.x, a1); a1 = fma(d11.w, p3.y, a1);
-                        }
-                        acc[0] = a0; acc[1] = a1;
-                    } else {
-                        #pragma unroll
+            gateTailFlatSource(gateTailFlatBaseSource, loadsFirst: gateTailLoadsFirst),
+            indexed: !gateIndexSuffix.isEmpty),
+        header: rowHeader)
+
+    static var gateTailFlatBaseSource: String {
+        """
+        alignas(16) threadgroup float dv[ROWS * RANK];
+        const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
+        constexpr bool hwLayout = (H % 16 == 0) && (TA % 32 == 0);
+        const int e = hwLayout ? (((gid >> 5) << 4) | (gid & 15)) : (gid >> 1);
+        const int isG = hwLayout ? ((gid >> 4) & 1) : (gid & 1);
+        constexpr ushort xorMask = hwLayout ? ushort(16) : ushort(1);
+        const int g = int(threadgroup_position_in_grid.y);
+        const int lr = min(ROWS, max(1, liveRows[0]));
+        const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
+        for (int idx = local; idx < lr * RANK; idx += TA)
+            dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Padding threads (e >= H) skip the row work but still reach the clear.
+        if (e < H) {
+            float acc[ROWS];
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
+            if constexpr (RANK % 8 == 0 && sizeof(GWT) == 2) {
+                const threadgroup float4* dv4 = (const threadgroup float4*)dv;
+                const device uint4* wp = (const device uint4*)(w + size_t(e) * RANK);
+                if (lr == ROWS) {
+                    if constexpr (ROWS >= 5) {
+                        #pragma clang loop unroll(disable)
                         for (int c = 0; c < RANK / 8; c++) {
                             const uint4 wu = wp[c];
                             const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
                             const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
                             #pragma unroll
                             for (int r = 0; r < ROWS; r++) {
-                                if (r < lr) {
-                                    const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
-                                    float a = acc[r];
-                                    a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
-                                    a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
-                                    a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
-                                    a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
-                                    acc[r] = a;
-                                }
+                                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                                float a = acc[r];
+                                a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                                a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                                a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                                a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                                acc[r] = a;
+                            }
+                        }
+                    } else {
+                        uint4 wcur = wp[0];
+                        #pragma unroll
+                        for (int c = 0; c < RANK / 8; c++) {
+                            const uint4 wu = wcur;
+                            if (c + 1 < RANK / 8) wcur = wp[c + 1];
+                            const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                            const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                            #pragma unroll
+                            for (int r = 0; r < ROWS; r++) {
+                                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                                float a = acc[r];
+                                a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                                a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                                a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                                a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                                acc[r] = a;
                             }
                         }
                     }
-                } else if constexpr (RANK % 8 == 0) {
-                    for (int j0 = 0; j0 < RANK; j0 += 8) {
-                        const ink2_v8 wv = ink2_load8<GWT>(w + size_t(e) * RANK + j0);
-                        const float wa[8] = {wv.lo.x, wv.lo.y, wv.lo.z, wv.lo.w, wv.hi.x, wv.hi.y, wv.hi.z, wv.hi.w};
+                } else if (lr == 1) {
+                    float a0 = 0.0f;
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wp[c];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                        const float4 d0 = dv4[c * 2 + 0], d1 = dv4[c * 2 + 1];
+                        a0 = fma(d0.x, p0.x, a0); a0 = fma(d0.y, p0.y, a0);
+                        a0 = fma(d0.z, p1.x, a0); a0 = fma(d0.w, p1.y, a0);
+                        a0 = fma(d1.x, p2.x, a0); a0 = fma(d1.y, p2.y, a0);
+                        a0 = fma(d1.z, p3.x, a0); a0 = fma(d1.w, p3.y, a0);
+                    }
+                    acc[0] = a0;
+                } else if (lr == 2 && ROWS > 2) {
+                    float a0 = 0.0f, a1 = 0.0f;
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wp[c];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
+                        const float4 d00 = dv4[c * 2 + 0], d01 = dv4[c * 2 + 1];
+                        a0 = fma(d00.x, p0.x, a0); a0 = fma(d00.y, p0.y, a0);
+                        a0 = fma(d00.z, p1.x, a0); a0 = fma(d00.w, p1.y, a0);
+                        a0 = fma(d01.x, p2.x, a0); a0 = fma(d01.y, p2.y, a0);
+                        a0 = fma(d01.z, p3.x, a0); a0 = fma(d01.w, p3.y, a0);
+                        const float4 d10 = dv4[(RANK / 4) + c * 2 + 0], d11 = dv4[(RANK / 4) + c * 2 + 1];
+                        a1 = fma(d10.x, p0.x, a1); a1 = fma(d10.y, p0.y, a1);
+                        a1 = fma(d10.z, p1.x, a1); a1 = fma(d10.w, p1.y, a1);
+                        a1 = fma(d11.x, p2.x, a1); a1 = fma(d11.y, p2.y, a1);
+                        a1 = fma(d11.z, p3.x, a1); a1 = fma(d11.w, p3.y, a1);
+                    }
+                    acc[0] = a0; acc[1] = a1;
+                } else {
+                    #pragma unroll
+                    for (int c = 0; c < RANK / 8; c++) {
+                        const uint4 wu = wp[c];
+                        const float2 p0 = ink2_unpack_pair16<GWT>(wu.x), p1 = ink2_unpack_pair16<GWT>(wu.y);
+                        const float2 p2 = ink2_unpack_pair16<GWT>(wu.z), p3 = ink2_unpack_pair16<GWT>(wu.w);
                         #pragma unroll
                         for (int r = 0; r < ROWS; r++) {
                             if (r < lr) {
-                                #pragma unroll
-                                for (int j = 0; j < 8; j++) acc[r] = fma(dv[r * RANK + j0 + j], wa[j], acc[r]);
+                                const float4 d0 = dv4[r * (RANK / 4) + c * 2 + 0], d1 = dv4[r * (RANK / 4) + c * 2 + 1];
+                                float a = acc[r];
+                                a = fma(d0.x, p0.x, a); a = fma(d0.y, p0.y, a);
+                                a = fma(d0.z, p1.x, a); a = fma(d0.w, p1.y, a);
+                                a = fma(d1.x, p2.x, a); a = fma(d1.y, p2.y, a);
+                                a = fma(d1.z, p3.x, a); a = fma(d1.w, p3.y, a);
+                                acc[r] = a;
                             }
                         }
                     }
-                } else {
-                    for (int j = 0; j < RANK; j++) {
-                        const float wv = float(w[size_t(e) * RANK + j]);
-                        #pragma unroll
-                        for (int r = 0; r < ROWS; r++) if (r < lr) acc[r] = fma(dv[r * RANK + j], wv, acc[r]);
-                    }
                 }
-                if constexpr (ROWSPLIT) {
-                    // Both lanes of a pair finish rows (forget lane: 0, 2, ...; gain lane: 1, 3, ...) with the
-                    // same expression on the same two tanh values (forget, gain), selected by lane instead of
-                    // branched: the per-row hg/m loads and vals store chain halves. Same values, same bits.
-                    float tf[ROWS], tgn[ROWS];
-                    #pragma unroll
-                    for (int r = 0; r < ROWS; r++) { tf[r] = 0.0f; tgn[r] = 0.0f; }
+            } else if constexpr (RANK % 8 == 0) {
+                for (int j0 = 0; j0 < RANK; j0 += 8) {
+                    const ink2_v8 wv = ink2_load8<GWT>(w + size_t(e) * RANK + j0);
+                    const float wa[8] = {wv.lo.x, wv.lo.y, wv.lo.z, wv.lo.w, wv.hi.x, wv.hi.y, wv.hi.z, wv.hi.w};
                     #pragma unroll
                     for (int r = 0; r < ROWS; r++) {
-                        if (r >= lr) break;
-                        const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, xorMask);
-                        tf[r] = isG ? other : tv;
-                        tgn[r] = isG ? tv : other;
-                    }
-                    #pragma unroll
-                    for (int j = 0; j < (ROWS + 1) / 2; j++) {
-                        const int r = 2 * j + isG;
                         if (r < lr) {
-                            const float fv = isG ? tf[min(2 * j + 1, ROWS - 1)] : tf[2 * j];
-                            const float gv = isG ? tgn[min(2 * j + 1, ROWS - 1)] : tgn[2 * j];
-                            const size_t base = (size_t(g) * ROWS + r) * H;
-                            vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                            #pragma unroll
+                            for (int j = 0; j < 8; j++) acc[r] = fma(dv[r * RANK + j0 + j], wa[j], acc[r]);
                         }
                     }
-                } else {
+                }
+            } else {
+                for (int j = 0; j < RANK; j++) {
+                    const float wv = float(w[size_t(e) * RANK + j]);
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; r++) if (r < lr) acc[r] = fma(dv[r * RANK + j], wv, acc[r]);
+                }
+            }
+            if constexpr (ROWSPLIT) {
+                // Both lanes of a pair finish rows (forget lane: 0, 2, ...; gain lane: 1, 3, ...) with the
+                // same expression on the same two tanh values (forget, gain), selected by lane instead of
+                // branched: the per-row hg/m loads and vals store chain halves. Same values, same bits.
+                float tf[ROWS], tgn[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; r++) { tf[r] = 0.0f; tgn[r] = 0.0f; }
                 #pragma unroll
                 for (int r = 0; r < ROWS; r++) {
                     if (r >= lr) break;
                     const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, xorMask);
-                    if (!isG) {
+                    tf[r] = isG ? other : tv;
+                    tgn[r] = isG ? tv : other;
+                }
+                #pragma unroll
+                for (int j = 0; j < (ROWS + 1) / 2; j++) {
+                    const int r = 2 * j + isG;
+                    if (r < lr) {
+                        const float fv = isG ? tf[min(2 * j + 1, ROWS - 1)] : tf[2 * j];
+                        const float gv = isG ? tgn[min(2 * j + 1, ROWS - 1)] : tgn[2 * j];
                         const size_t base = (size_t(g) * ROWS + r) * H;
-                        vals[base + e] = (1.0f - tv) * hg[base + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                        vals[base + e] = (1.0f - fv) * hg[base + e] + gv * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
                     }
                 }
+            } else {
+            #pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                if (r >= lr) break;
+                const float tv = metal::precise::tanh(acc[r]), other = simd_shuffle_xor(tv, xorMask);
+                if (!isG) {
+                    const size_t base = (size_t(g) * ROWS + r) * H;
+                    vals[base + e] = (1.0f - tv) * hg[base + e] + other * float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
                 }
-                """)),
-        header: rowHeader)
+            }
+            }
+        }
+        threadgroup_clear(uint(local), uint(TA), dv);
+        """
+    }
 
     /// `SK_HOIST & 1` Wave-2 `gate_tail_flat` (Vorlauf-Zug): hoists `wp[0..1]`, `ROWSPLIT` epilogue
     /// `hg`/`m`, and unconditional `dv` above `liveRows[0]` & `threadgroup_barrier` with rolled K-loop
@@ -2431,40 +2510,44 @@ extension Inkling2Kernels {
         name: "inkling2_gate_tail_flat_h" + gateIndexSuffix,
         inputNames: ["d", "hg", "m", "f0", "g0", "f1", "g1", "f2", "g2", "liveRows"],
         outputNames: ["vals"],
-        source: gateIndices(
-            """
-            alignas(16) threadgroup float dv[ROWS * RANK];
-            const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
-            const int e = (((gid >> 5) << 4) | (gid & 15));
-            const int isG = ((gid >> 4) & 1);
-            constexpr ushort xorMask = 16;
-            const int g = int(threadgroup_position_in_grid.y);
-            const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
-            const device uint4* wp = (const device uint4*)(w + size_t(e < H ? e : 0) * RANK);
-            uint4 w0 = uint4(0u), w1 = uint4(0u);
-            if (e < H) {
-                w0 = wp[0];
-                if constexpr (RANK / 8 > 1) w1 = wp[1];
+        source: gateIndices(gateTailFlatHoistBaseSource, indexed: !gateIndexSuffix.isEmpty),
+        header: rowHeader)
+
+    static var gateTailFlatHoistBaseSource: String {
+        """
+        alignas(16) threadgroup float dv[ROWS * RANK];
+        const int local = int(thread_index_in_threadgroup), gid = int(thread_position_in_grid.x);
+        const int e = (((gid >> 5) << 4) | (gid & 15));
+        const int isG = ((gid >> 4) & 1);
+        constexpr ushort xorMask = 16;
+        const int g = int(threadgroup_position_in_grid.y);
+        const device GWT* w = isG ? (g == 0 ? g0 : g == 1 ? g1 : g2) : (g == 0 ? f0 : g == 1 ? f1 : f2);
+        const device uint4* wp = (const device uint4*)(w + size_t(e < H ? e : 0) * RANK);
+        uint4 w0 = uint4(0u), w1 = uint4(0u);
+        if (e < H) {
+            w0 = wp[0];
+            if constexpr (RANK / 8 > 1) w1 = wp[1];
+        }
+        float hgh0 = 0.0f, hgh1 = 0.0f, mh0 = 0.0f, mh1 = 0.0f;
+        if (e < H) {
+            const int r0 = isG, r1 = 2 + isG;
+            if (r0 < ROWS) {
+                const size_t b0 = (size_t(g) * ROWS + r0) * H;
+                hgh0 = hg[b0 + e];
+                mh0 = float(m[(size_t(r0) * 4 + MSG0 + g) * H + e]);
             }
-            float hgh0 = 0.0f, hgh1 = 0.0f, mh0 = 0.0f, mh1 = 0.0f;
-            if (e < H) {
-                const int r0 = isG, r1 = 2 + isG;
-                if (r0 < ROWS) {
-                    const size_t b0 = (size_t(g) * ROWS + r0) * H;
-                    hgh0 = hg[b0 + e];
-                    mh0 = float(m[(size_t(r0) * 4 + MSG0 + g) * H + e]);
-                }
-                if (r1 < ROWS) {
-                    const size_t b1 = (size_t(g) * ROWS + r1) * H;
-                    hgh1 = hg[b1 + e];
-                    mh1 = float(m[(size_t(r1) * 4 + MSG0 + g) * H + e]);
-                }
+            if (r1 < ROWS) {
+                const size_t b1 = (size_t(g) * ROWS + r1) * H;
+                hgh1 = hg[b1 + e];
+                mh1 = float(m[(size_t(r1) * 4 + MSG0 + g) * H + e]);
             }
-            for (int idx = local; idx < ROWS * RANK; idx += TA)
-                dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
-            const int lr = min(ROWS, max(1, liveRows[0]));
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (e >= H) return;
+        }
+        for (int idx = local; idx < ROWS * RANK; idx += TA)
+            dv[idx] = float(d[size_t(idx / RANK) * NDT + g * RANK + (idx % RANK)]);
+        const int lr = min(ROWS, max(1, liveRows[0]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Padding threads (e >= H) skip the row work but still reach the clear.
+        if (e < H) {
             float acc[ROWS];
             #pragma unroll
             for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
@@ -2567,16 +2650,18 @@ extension Inkling2Kernels {
                     vals[base + e] = (1.0f - fv) * (j == 0 ? hgh0 : hgh1) + gv * (j == 0 ? mh0 : mh1);
                 }
             }
-            """),
-        header: rowHeader)
+        }
+        threadgroup_clear(uint(local), uint(TA), dv);
+        """
+    }
 
     private static let gateIndexSuffix =
         Inkling2Env.bool("DARKBLOOM_INKLING2_GATE_INDEX", default: true) ? "_idx" : ""
 
     // Both grids round 2*H up to TA. On a whole number of groups
     // both lane mappings cover H exactly. A single gate has g == 0.
-    private static func gateIndices(_ source: String) -> String {
-        guard !gateIndexSuffix.isEmpty else { return source }
+    static func gateIndices(_ source: String, indexed: Bool) -> String {
+        guard indexed else { return source }
         return
             source
             .replacingOccurrences(of: "idx / RANK", with: "uint(idx) / uint(RANK)")
@@ -2622,27 +2707,27 @@ extension Inkling2Kernels {
     static let gateTailLoadsFirst = Inkling2Env.bool(
         "DARKBLOOM_INKLING2_GATE_TAIL_LOADS_FIRST", default: true)
 
-    private static func gateTailFlatSource(_ src: String) -> String {
-        guard gateTailLoadsFirst else { return src }
+    static func gateTailFlatSource(_ src: String, loadsFirst: Bool) -> String {
+        guard loadsFirst else { return src }
         var s = replacingOnce(
             src,
             """
-                float tf[ROWS], tgn[ROWS];
+                    float tf[ROWS], tgn[ROWS];
             """,
             """
-                constexpr int NJ = (ROWS + 1) / 2;
-                float hgv[NJ], mvv[NJ];
-                #pragma unroll
-                for (int j = 0; j < NJ; j++) {
-                    const int r = 2 * j + isG;
-                    hgv[j] = 0.0f; mvv[j] = 0.0f;
-                    if (r < lr) {
-                        const size_t base = (size_t(g) * ROWS + r) * H;
-                        hgv[j] = hg[base + e];
-                        mvv[j] = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                    constexpr int NJ = (ROWS + 1) / 2;
+                    float hgv[NJ], mvv[NJ];
+                    #pragma unroll
+                    for (int j = 0; j < NJ; j++) {
+                        const int r = 2 * j + isG;
+                        hgv[j] = 0.0f; mvv[j] = 0.0f;
+                        if (r < lr) {
+                            const size_t base = (size_t(g) * ROWS + r) * H;
+                            hgv[j] = hg[base + e];
+                            mvv[j] = float(m[(size_t(r) * 4 + MSG0 + g) * H + e]);
+                        }
                     }
-                }
-                float tf[ROWS], tgn[ROWS];
+                    float tf[ROWS], tgn[ROWS];
             """)
         s = replacingOnce(
             s,
@@ -2708,6 +2793,25 @@ extension Inkling2Kernels {
         "DARKBLOOM_INKLING2_ROUTER_SIMD_PLAN", default: true)
     private static let routerPlanSuffix = routerSIMDPlan ? "_simdplan" : ""
 
+    /// Zeroes every threadgroup array of the fused MLP router kernels.
+    private static let fusedMlpRouterClear =
+        "threadgroup_clear(uint(tid), uint(NT), xs4, red, mma_buf, dev_arr, mlo, mhi, sgp, sgi_cnt"
+        + (routerSIMDPlan ? ", planIDs" : "") + ");"
+
+    /// The dead-row exit of the hoisted fused router variants. They have only
+    /// written zeros to threadgroup memory by then, and clear it before leaving.
+    private static let fusedMlpRouterDeadRowExit = """
+        if (r >= lr) {
+            // The whole threadgroup leaves here and zeroes its arrays first.
+            \(fusedMlpRouterClear)
+            return;
+        }
+
+        """
+
+    private static let wholeGroupReturnNote =
+        "// The whole threadgroup returns here, before it uses threadgroup memory."
+
     private static let routerPackedStore = """
                 uint mm = m0;
                 const uint p0 = ctz(mm); mm &= mm - 1u;
@@ -2734,37 +2838,38 @@ extension Inkling2Kernels {
     // ID order. Keep the existing descriptor format including DT16 padding.
     private static let routerPlanFinish = """
         if constexpr (SIMD_PLAN) {
-            if (sgi != 0) return;
-            const bool active = lane < lr * TOPK;
-            const uint expert = active ? planIDs[lane] : 0u;
-            uint m0 = uint(simd_vote::vote_t(simd_ballot(active)));
-            uint less = 0u;
-            #pragma unroll
-            for (uint j = 0; j < 7; ++j) {
-                const bool bit = ((expert >> j) & 1u) != 0u;
-                const uint plane = uint(simd_vote::vote_t(simd_ballot(bit)));
-                m0 &= bit ? plane : ~plane;
-                less = bit ? (less | ~plane) : (less & ~plane);
+            // Simdgroup 0 writes the plan; every thread goes on to the clear.
+            if (sgi == 0) {
+                const bool active = lane < lr * TOPK;
+                const uint expert = active ? planIDs[lane] : 0u;
+                uint m0 = uint(simd_vote::vote_t(simd_ballot(active)));
+                uint less = 0u;
+                #pragma unroll
+                for (uint j = 0; j < 7; ++j) {
+                    const bool bit = ((expert >> j) & 1u) != 0u;
+                    const uint plane = uint(simd_vote::vote_t(simd_ballot(bit)));
+                    m0 &= bit ? plane : ~plane;
+                    less = bit ? (less | ~plane) : (less & ~plane);
+                }
+                const int cnt = int(popcount(m0));
+                const bool leader = active && ctz(m0) == uint(lane);
+                const uint ones = uint(simd_vote::vote_t(simd_ballot(leader && cnt == 1)));
+                const uint twos = uint(simd_vote::vote_t(simd_ballot(leader && cnt == 2)));
+                const uint threes = uint(simd_vote::vote_t(simd_ballot(leader && cnt == 3)));
+                const uint fours = ROWS == 4 ? uint(simd_vote::vote_t(simd_ballot(leader && cnt == 4))) : 0u;
+                const int nitems = int(popcount(ones | twos | threes | fours));
+                if (leader) {
+                    const uint higher = (cnt < 4 ? fours : 0u) | (cnt < 3 ? threes : 0u) | (cnt < 2 ? twos : 0u);
+                    const uint same = cnt == 1 ? ones : cnt == 2 ? twos : cnt == 3 ? threes : fours;
+                    const int i_off = int(popcount(higher | (same & less)));
+                    const uint left = uint(i_off) & ~1u;
+                    const uint pairWidth = left < popcount(fours) ? 4u : left < popcount(fours | threes) ? 3u
+                        : left < popcount(fours | threes | twos) ? 2u : 1u;
+            \(routerPackedStore.replacingOccurrences(of: "uint(tid)", with: "expert"))
+                }
+                for (int row = nitems + lane; row < ITEMS; row += 32) items[row] = 0;
             }
-            const int cnt = int(popcount(m0));
-            const bool leader = active && ctz(m0) == uint(lane);
-            const uint ones = uint(simd_vote::vote_t(simd_ballot(leader && cnt == 1)));
-            const uint twos = uint(simd_vote::vote_t(simd_ballot(leader && cnt == 2)));
-            const uint threes = uint(simd_vote::vote_t(simd_ballot(leader && cnt == 3)));
-            const uint fours = ROWS == 4 ? uint(simd_vote::vote_t(simd_ballot(leader && cnt == 4))) : 0u;
-            const int nitems = int(popcount(ones | twos | threes | fours));
-            if (leader) {
-                const uint higher = (cnt < 4 ? fours : 0u) | (cnt < 3 ? threes : 0u) | (cnt < 2 ? twos : 0u);
-                const uint same = cnt == 1 ? ones : cnt == 2 ? twos : cnt == 3 ? threes : fours;
-                const int i_off = int(popcount(higher | (same & less)));
-                const uint left = uint(i_off) & ~1u;
-                const uint pairWidth = left < popcount(fours) ? 4u : left < popcount(fours | threes) ? 3u
-                    : left < popcount(fours | threes | twos) ? 2u : 1u;
-        \(routerPackedStore.replacingOccurrences(of: "uint(tid)", with: "expert"))
-            }
-            for (int row = nitems + lane; row < ITEMS; row += 32) items[row] = 0;
-            return;
-        }
+        } else {
 
         """
 
@@ -2788,7 +2893,7 @@ extension Inkling2Kernels {
         (routerSIMDPlan
             ? """
             constexpr bool SIMD_PLAN = PACK_PLAN && DESC_ITEMS && E == 128 && TOPK == 8 && (ROWS == 3 || ROWS == 4);
-            threadgroup uint planIDs[SIMD_PLAN ? 32 : 1];
+            alignas(16) threadgroup uint planIDs[SIMD_PLAN ? 32 : 1];
             if constexpr (!SIMD_PLAN)
             """ + "\n" : "") + """
             if (tid < E) {
@@ -2881,132 +2986,136 @@ extension Inkling2Kernels {
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (dev_arr[0] != totalTGs - 1u) return;
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        if (sgi < lr) {
-            const int row = sgi;
-            int e0 = lane, e1 = lane + 32, e2 = lane + 64, e3 = lane + 96;
-            const size_t base = size_t(row) * E;
-            const float sv0 = atomic_load_explicit(&selOut[base + e0], memory_order_relaxed);
-            const float sv1 = atomic_load_explicit(&selOut[base + e1], memory_order_relaxed);
-            const float sv2 = atomic_load_explicit(&selOut[base + e2], memory_order_relaxed);
-            const float sv3 = atomic_load_explicit(&selOut[base + e3], memory_order_relaxed);
-            float s0 = metal::isnan(sv0) ? -INFINITY : sv0, s1 = metal::isnan(sv1) ? -INFINITY : sv1;
-            float s2 = metal::isnan(sv2) ? -INFINITY : sv2, s3 = metal::isnan(sv3) ? -INFINITY : sv3;
-            ink2_fr_cswap(s0, s2, e0, e2); ink2_fr_cswap(s1, s3, e1, e3);
-            ink2_fr_cswap(s0, s1, e0, e1); ink2_fr_cswap(s2, s3, e2, e3); ink2_fr_cswap(s1, s2, e1, e2);
-            int myWin = 0;
-            #pragma clang loop unroll(disable)
-            for (int k = 0; k < TOPK; k++) {
-                const float top = simd_max(s0);
-                const int winner = simd_min(s0 == top ? e0 : E);
-                if (lane == k) myWin = winner;
-                if (e0 == winner) { s0 = s1; e0 = e1; s1 = s2; e1 = e2; s2 = s3; e2 = e3; s3 = -INFINITY; e3 = E; }
-            }
-            const float myPk = (lane < TOPK) ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
-            float total = simd_shuffle(myPk, 0);
-            #pragma unroll
-            for (int k = 1; k < TOPK; k++) total += simd_shuffle(myPk, ushort(k));
-            total += rparams[1];
-            if constexpr (PACK_PLAN) {
-        \(routerRank)
-                if (lane < TOPK) {
+        // Only the last threadgroup to arrive builds the plan; every one reaches the clear.
+        const bool last = dev_arr[0] == totalTGs - 1u;
+        if (last) {
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+            if (sgi < lr) {
+                const int row = sgi;
+                int e0 = lane, e1 = lane + 32, e2 = lane + 64, e3 = lane + 96;
+                const size_t base = size_t(row) * E;
+                const float sv0 = atomic_load_explicit(&selOut[base + e0], memory_order_relaxed);
+                const float sv1 = atomic_load_explicit(&selOut[base + e1], memory_order_relaxed);
+                const float sv2 = atomic_load_explicit(&selOut[base + e2], memory_order_relaxed);
+                const float sv3 = atomic_load_explicit(&selOut[base + e3], memory_order_relaxed);
+                float s0 = metal::isnan(sv0) ? -INFINITY : sv0, s1 = metal::isnan(sv1) ? -INFINITY : sv1;
+                float s2 = metal::isnan(sv2) ? -INFINITY : sv2, s3 = metal::isnan(sv3) ? -INFINITY : sv3;
+                ink2_fr_cswap(s0, s2, e0, e2); ink2_fr_cswap(s1, s3, e1, e3);
+                ink2_fr_cswap(s0, s1, e0, e1); ink2_fr_cswap(s2, s3, e2, e3); ink2_fr_cswap(s1, s2, e1, e2);
+                int myWin = 0;
+                #pragma clang loop unroll(disable)
+                for (int k = 0; k < TOPK; k++) {
+                    const float top = simd_max(s0);
+                    const int winner = simd_min(s0 == top ? e0 : E);
+                    if (lane == k) myWin = winner;
+                    if (e0 == winner) { s0 = s1; e0 = e1; s1 = s2; e1 = e2; s2 = s3; e2 = e3; s3 = -INFINITY; e3 = E; }
+                }
+                const float myPk = (lane < TOPK) ? atomic_load_explicit(&scOut[base + myWin], memory_order_relaxed) : 0.0f;
+                float total = simd_shuffle(myPk, 0);
+                #pragma unroll
+                for (int k = 1; k < TOPK; k++) total += simd_shuffle(myPk, ushort(k));
+                total += rparams[1];
+                if constexpr (PACK_PLAN) {
+            \(routerRank)
+                    if (lane < TOPK) {
+                        indices[row * TOPK + lane] = uint(myWin);
+                        const int pair = row * TOPK + ascRank;
+                        weights[pair] = myPk / total * rparams[0];
+                        \(routerSIMDPlan ? "if constexpr (SIMD_PLAN) planIDs[pair] = uint(myWin); else " : "")atomic_fetch_or_explicit(&mlo[myWin], 1u << uint(pair), memory_order_relaxed);
+                    }
+                } else if (lane < TOPK) {
                     indices[row * TOPK + lane] = uint(myWin);
-                    const int pair = row * TOPK + ascRank;
-                    weights[pair] = myPk / total * rparams[0];
-                    \(routerSIMDPlan ? "if constexpr (SIMD_PLAN) planIDs[pair] = uint(myWin); else " : "")atomic_fetch_or_explicit(&mlo[myWin], 1u << uint(pair), memory_order_relaxed);
+                    const int p = row * TOPK + lane;
+                    if constexpr (PAIRS <= 32) {
+                        atomic_fetch_or_explicit(&mlo[myWin], 1u << uint(p), memory_order_relaxed);
+                    } else {
+                        if (p < 32) atomic_fetch_or_explicit(&mlo[myWin], 1u << uint(p), memory_order_relaxed);
+                        else atomic_fetch_or_explicit(&mhi[myWin], 1u << uint(p - 32), memory_order_relaxed);
+                    }
+                    weights[row * TOPK + lane] = myPk / total * rparams[0];
                 }
-            } else if (lane < TOPK) {
-                indices[row * TOPK + lane] = uint(myWin);
-                const int p = row * TOPK + lane;
-                if constexpr (PAIRS <= 32) {
-                    atomic_fetch_or_explicit(&mlo[myWin], 1u << uint(p), memory_order_relaxed);
-                } else {
-                    if (p < 32) atomic_fetch_or_explicit(&mlo[myWin], 1u << uint(p), memory_order_relaxed);
-                    else atomic_fetch_or_explicit(&mhi[myWin], 1u << uint(p - 32), memory_order_relaxed);
-                }
-                weights[row * TOPK + lane] = myPk / total * rparams[0];
-            }
-        } else if (sgi < ROWS && lane < TOPK) {
-            indices[sgi * TOPK + lane] = 0u; weights[sgi * TOPK + lane] = 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        \(routerSIMDPlan ? routerPlanFinish : "")const uint m0 = tid < E ? atomic_load_explicit(&mlo[tid], memory_order_relaxed) : 0u;
-        const uint m1 = (!PACK_PLAN && PAIRS > 32 && tid < E) ? atomic_load_explicit(&mhi[tid], memory_order_relaxed) : 0u;
-        const int cnt = int(popcount(m0)) + ((!PACK_PLAN && PAIRS > 32) ? int(popcount(m1)) : 0);
-        const int p_ex = PACK_PLAN ? 0 : simd_prefix_exclusive_sum(cnt);
-        int p_off = p_ex, i_off = 0, nitems = 0;
-        // Effective number of pairs for a DT16 half. Adjacent active items
-        // share a loop count when the list is sorted by decreasing size.
-        uint pairWidth = uint(cnt);
-        if constexpr (DESC_ITEMS) {
-            const int bkt = (cnt >= 4) ? 0 : (cnt == 3 ? 1 : (cnt == 2 ? 2 : 3));
-            const uint bmask = (tid < E && cnt > 0) ? (1u << uint(bkt * 8)) : 0u;
-            const uint bex = simd_prefix_exclusive_sum(bmask);
-            if (sgi < 4 && lane == 31) {
-                if constexpr (!PACK_PLAN) sgp[sgi] = p_ex + cnt;
-                sgi_cnt[sgi] = int(bex + bmask);
+            } else if (sgi < ROWS && lane < TOPK) {
+                indices[sgi * TOPK + lane] = 0u; weights[sgi * TOPK + lane] = 0.0f;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint bprev = 0u, btot = 0u;
-            #pragma unroll
-            for (int s = 0; s < 4; s++) {
-                if constexpr (!PACK_PLAN) p_off += (s < sgi) ? sgp[s] : 0;
-                const uint sv = uint(sgi_cnt[s]);
-                bprev += (s < sgi) ? sv : 0u;
-                btot += sv;
-            }
-            const uint c0 = btot & 0xFFu, c1 = (btot >> 8) & 0xFFu;
-            const uint c2 = (btot >> 16) & 0xFFu, c3 = (btot >> 24) & 0xFFu;
-            nitems = int(c0 + c1 + c2 + c3);
-            const uint bbase = (bkt == 0) ? 0u : (bkt == 1 ? c0 : (bkt == 2 ? (c0 + c1) : (c0 + c1 + c2)));
-            i_off = int(bbase + (((bprev + bex) >> uint(bkt * 8)) & 0xFFu));
-            if constexpr (PACK_PLAN && ROWS == 3 && TOPK == 8) {
-                const uint left = uint(i_off) & ~1u;
-                pairWidth = left < c1 ? 3u : (left < c1 + c2 ? 2u : 1u);
-            } else if constexpr (PACK_PLAN && ROWS == 4) {
-                const uint left = uint(i_off) & ~1u;
-                pairWidth = left < c0 ? 4u : (left < c0 + c1 ? 3u : (left < c0 + c1 + c2 ? 2u : 1u));
-            }
-        } else {
-            const int act = cnt > 0 ? 1 : 0;
-            const int i_ex = simd_prefix_exclusive_sum(act);
-            if (sgi < 4 && lane == 31) {
-                if constexpr (!PACK_PLAN) sgp[sgi] = p_ex + cnt;
-                sgi_cnt[sgi] = i_ex + act;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            i_off = i_ex;
-            #pragma unroll
-            for (int s = 0; s < 4; s++) {
-                if constexpr (!PACK_PLAN) p_off += (s < sgi) ? sgp[s] : 0;
-                i_off += (s < sgi) ? sgi_cnt[s] : 0;
-                nitems += sgi_cnt[s];
-            }
-        }
-        if constexpr (PACK_PLAN) {
-            (void)order;
-            if (tid < E && cnt > 0) {
-        \(routerPackedStore)
-            }
-            for (int row = nitems + tid; row < ITEMS; row += NT) {
-                items[row] = 0;
-            }
-        } else {
-            if (tid < E && cnt > 0) {
-                items[i_off * 3 + 0] = tid; items[i_off * 3 + 1] = p_off; items[i_off * 3 + 2] = cnt;
-                int at = p_off;
-                uint mm = m0;
-                while (mm != 0u) { order[at++] = int(ctz(mm)); mm &= mm - 1u; }
-                if constexpr (PAIRS > 32) {
-                    mm = m1;
-                    while (mm != 0u) { order[at++] = 32 + int(ctz(mm)); mm &= mm - 1u; }
+            \(routerSIMDPlan ? routerPlanFinish : "")const uint m0 = tid < E ? atomic_load_explicit(&mlo[tid], memory_order_relaxed) : 0u;
+            const uint m1 = (!PACK_PLAN && PAIRS > 32 && tid < E) ? atomic_load_explicit(&mhi[tid], memory_order_relaxed) : 0u;
+            const int cnt = int(popcount(m0)) + ((!PACK_PLAN && PAIRS > 32) ? int(popcount(m1)) : 0);
+            const int p_ex = PACK_PLAN ? 0 : simd_prefix_exclusive_sum(cnt);
+            int p_off = p_ex, i_off = 0, nitems = 0;
+            // Effective number of pairs for a DT16 half. Adjacent active items
+            // share a loop count when the list is sorted by decreasing size.
+            uint pairWidth = uint(cnt);
+            if constexpr (DESC_ITEMS) {
+                const int bkt = (cnt >= 4) ? 0 : (cnt == 3 ? 1 : (cnt == 2 ? 2 : 3));
+                const uint bmask = (tid < E && cnt > 0) ? (1u << uint(bkt * 8)) : 0u;
+                const uint bex = simd_prefix_exclusive_sum(bmask);
+                if (sgi < 4 && lane == 31) {
+                    if constexpr (!PACK_PLAN) sgp[sgi] = p_ex + cnt;
+                    sgi_cnt[sgi] = int(bex + bmask);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint bprev = 0u, btot = 0u;
+                #pragma unroll
+                for (int s = 0; s < 4; s++) {
+                    if constexpr (!PACK_PLAN) p_off += (s < sgi) ? sgp[s] : 0;
+                    const uint sv = uint(sgi_cnt[s]);
+                    bprev += (s < sgi) ? sv : 0u;
+                    btot += sv;
+                }
+                const uint c0 = btot & 0xFFu, c1 = (btot >> 8) & 0xFFu;
+                const uint c2 = (btot >> 16) & 0xFFu, c3 = (btot >> 24) & 0xFFu;
+                nitems = int(c0 + c1 + c2 + c3);
+                const uint bbase = (bkt == 0) ? 0u : (bkt == 1 ? c0 : (bkt == 2 ? (c0 + c1) : (c0 + c1 + c2)));
+                i_off = int(bbase + (((bprev + bex) >> uint(bkt * 8)) & 0xFFu));
+                if constexpr (PACK_PLAN && ROWS == 3 && TOPK == 8) {
+                    const uint left = uint(i_off) & ~1u;
+                    pairWidth = left < c1 ? 3u : (left < c1 + c2 ? 2u : 1u);
+                } else if constexpr (PACK_PLAN && ROWS == 4) {
+                    const uint left = uint(i_off) & ~1u;
+                    pairWidth = left < c0 ? 4u : (left < c0 + c1 ? 3u : (left < c0 + c1 + c2 ? 2u : 1u));
+                }
+            } else {
+                const int act = cnt > 0 ? 1 : 0;
+                const int i_ex = simd_prefix_exclusive_sum(act);
+                if (sgi < 4 && lane == 31) {
+                    if constexpr (!PACK_PLAN) sgp[sgi] = p_ex + cnt;
+                    sgi_cnt[sgi] = i_ex + act;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                i_off = i_ex;
+                #pragma unroll
+                for (int s = 0; s < 4; s++) {
+                    if constexpr (!PACK_PLAN) p_off += (s < sgi) ? sgp[s] : 0;
+                    i_off += (s < sgi) ? sgi_cnt[s] : 0;
+                    nitems += sgi_cnt[s];
                 }
             }
-            for (int row = nitems + tid; row < ITEMS; row += NT) {
-                items[row * 3 + 0] = -1; items[row * 3 + 1] = 0; items[row * 3 + 2] = 0;
+            if constexpr (PACK_PLAN) {
+                (void)order;
+                if (tid < E && cnt > 0) {
+            \(routerPackedStore)
+                }
+                for (int row = nitems + tid; row < ITEMS; row += NT) {
+                    items[row] = 0;
+                }
+            } else {
+                if (tid < E && cnt > 0) {
+                    items[i_off * 3 + 0] = tid; items[i_off * 3 + 1] = p_off; items[i_off * 3 + 2] = cnt;
+                    int at = p_off;
+                    uint mm = m0;
+                    while (mm != 0u) { order[at++] = int(ctz(mm)); mm &= mm - 1u; }
+                    if constexpr (PAIRS > 32) {
+                        mm = m1;
+                        while (mm != 0u) { order[at++] = 32 + int(ctz(mm)); mm &= mm - 1u; }
+                    }
+                }
+                for (int row = nitems + tid; row < ITEMS; row += NT) {
+                    items[row * 3 + 0] = -1; items[row * 3 + 1] = 0; items[row * 3 + 2] = 0;
+                }
             }
-        }
+        \(routerSIMDPlan ? "}\n" : "")}
+        \(fusedMlpRouterClear)
         """
 
     /// Fused (post-attention conv or given residual) + block-residual mix + MLP RMSNorm +
@@ -3014,6 +3123,27 @@ extension Inkling2Kernels {
     private static func mixNormRouterKernel(
         convolved: Bool, hoist: Bool = false, deferLiveRows: Bool = false
     ) -> MLXFast.MLXFastKernel {
+        let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
+        let middleInputs =
+            ["b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "prm"]
+            + (convolved ? ["lp", "liveRows"] : ["liveRows"])
+            + ["rw", "rbias", "rparams", "counters"]
+        let outputs =
+            ["mlpOut"] + (convolved ? ["res", "an"] : [])
+            + ["indices", "weights", "selection", "logits", "items", "order"]
+        return MLXFast.metalKernel(
+            name: (convolved ? "inkling2_mix_conv_norm_router" : "inkling2_mix_given_norm_router")
+                + (hoist ? (deferLiveRows ? "_h2" : "_h") : "") + routerPlanSuffix,
+            inputNames: partialInputs + middleInputs,
+            outputNames: outputs,
+            source: mixNormRouterSource(
+                convolved: convolved, hoist: hoist, deferLiveRows: deferLiveRows),
+            header: fusedMlpRouterHeader,
+            ensureRowContiguous: !convolved,
+            mutableInputs: ["counters"])
+    }
+
+    static func mixNormRouterSource(convolved: Bool, hoist: Bool, deferLiveRows: Bool) -> String {
         let partialSrc: String
         if convolved {
             var conv = replacingOnce(
@@ -3029,21 +3159,23 @@ extension Inkling2Kernels {
             constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
             constexpr int RSTR = NSGP + 1, G = E / OPG, NG = OPG / 8, PAIRS = ROWS * TOPK;
             constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
-            threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
-            threadgroup float red[S * RSTR + S + 4];
-            threadgroup float mma_buf[NG * SK * 64];
-            threadgroup uint dev_arr[1];
-            threadgroup atomic_uint mlo[E];
-            threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
-            threadgroup int sgp[4], sgi_cnt[4];
-            threadgroup T* xs = (threadgroup T*)xs4;
+            alignas(16) threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
+            alignas(16) threadgroup float red[S * RSTR + S + 4];
+            alignas(16) threadgroup float mma_buf[NG * SK * 64];
+            alignas(16) threadgroup uint dev_arr[1];
+            alignas(16) threadgroup atomic_uint mlo[E];
+            alignas(16) threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
+            alignas(16) threadgroup int sgp[4];
+            alignas(16) threadgroup int sgi_cnt[4];
             const int tid = int(thread_index_in_threadgroup);
             const int lane = int(thread_index_in_simdgroup);
             const int sgi = int(simdgroup_index_in_threadgroup);
             const int grp = int(threadgroup_position_in_grid.x);
             const int r = int(threadgroup_position_in_grid.y);
             const int lr = min(ROWS, max(1, liveRows[0]));
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (r >= lr) return;
+            threadgroup T* xs = (threadgroup T*)xs4;
             const bool writer = (grp == 0);
             const float eps = prm[0], rinv = 1.0f / float(H);
             const size_t rH = size_t(r) * H;
@@ -3145,14 +3277,6 @@ extension Inkling2Kernels {
                     }
                 }
                 """
-        let partialInputs = convolved ? ["a", "ap", "cw", "hid"] : ["p"]
-        let middleInputs =
-            ["b0", "b1", "b2", "b3", "b4", "b5", "qy", "nw0", "prm"]
-            + (convolved ? ["lp", "liveRows"] : ["liveRows"])
-            + ["rw", "rbias", "rparams", "counters"]
-        let outputs =
-            ["mlpOut"] + (convolved ? ["res", "an"] : [])
-            + ["indices", "weights", "selection", "logits", "items", "order"]
         var hd = head
         var bd = body
         var tl = fusedRouterTail
@@ -3175,16 +3299,17 @@ extension Inkling2Kernels {
             if deferLiveRows {
                 // `SK_HOIST & 64` Wave-2: defer liveRows[0] below wb/qvh/nwh/rbi/p/b0..b5 & hoist rbias.
                 hd = replacingOnce(
-                    hd, "const int lr = min(ROWS, max(1, liveRows[0]));\nif (r >= lr) return;\n", ""
-                )
+                    hd,
+                    "const int lr = min(ROWS, max(1, liveRows[0]));\n" + wholeGroupReturnNote
+                        + "\nif (r >= lr) return;\n", "")
                 hd = replacingOnce(
                     hd, "const size_t rH = size_t(r) * H;",
                     "const size_t rH = size_t(r) * H;\nconst float rbi = tid < OPG ? rbias[grp * OPG + tid] : 0.0f;"
                 )
                 bd = replacingOnce(
                     bd, "float mv[EPT];",
-                    "const int lr = min(ROWS, max(1, liveRows[0]));\nif (r >= lr) return;\nfloat mv[EPT];"
-                )
+                    "const int lr = min(ROWS, max(1, liveRows[0]));\n" + fusedMlpRouterDeadRowExit
+                        + "float mv[EPT];")
                 tl = replacingOnce(
                     tl,
                     "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);",
@@ -3192,15 +3317,7 @@ extension Inkling2Kernels {
                 )
             }
         }
-        return MLXFast.metalKernel(
-            name: (convolved ? "inkling2_mix_conv_norm_router" : "inkling2_mix_given_norm_router")
-                + (hoist ? (deferLiveRows ? "_h2" : "_h") : "") + routerPlanSuffix,
-            inputNames: partialInputs + middleInputs,
-            outputNames: outputs,
-            source: hd + "\n" + partialSrc + "\n" + bd + "\n" + tl,
-            header: fusedMlpRouterHeader,
-            ensureRowContiguous: !convolved,
-            mutableInputs: ["counters"])
+        return hd + "\n" + partialSrc + "\n" + bd + "\n" + tl
     }
 
     private static let mixConvNormRouterKernel = mixNormRouterKernel(convolved: true)
@@ -3217,9 +3334,13 @@ extension Inkling2Kernels {
         name: "inkling2_gate_tail_scale_router" + routerPlanSuffix,
         inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters"],
         outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
-        source: gateTailScaleRouterBody + "\n" + fusedRouterPrefetchDecl + "\n" + fusedRouterTail,
+        source: gateTailScaleRouterSource,
         header: fusedMlpRouterHeader,
         mutableInputs: ["counters"])
+
+    static var gateTailScaleRouterSource: String {
+        gateTailScaleRouterBody + "\n" + fusedRouterPrefetchDecl + "\n" + fusedRouterTail
+    }
 
     /// `SK_HOIST & 2`: router weight prefetch, row values and norm weights issued before the
     /// live-row read and the row reduction (same reduction order, same products).
@@ -3237,31 +3358,35 @@ extension Inkling2Kernels {
         name: "inkling2_gate_tail_scale_router_h2" + routerPlanSuffix,
         inputNames: ["vals", "nw", "prm", "liveRows", "rw", "rbias", "rparams", "counters"],
         outputNames: ["mlpOut", "indices", "weights", "selection", "logits", "items", "order"],
-        source: {
-            var s = gateTailScaleRouterHoistSource
-            s = replacingOnce(
-                s, "const size_t rH = size_t(r) * H;",
-                "const size_t rH = size_t(r) * H;\n            const float rbi = tid < OPG ? rbias[grp * OPG + tid] : 0.0f;\n            const float epsH = prm[0];"
-            )
-            s = replacingOnce(
-                s, "red[NSGP] = metal::precise::rsqrt(t / float(H) + prm[0]);",
-                "red[NSGP] = metal::precise::rsqrt(t / float(H) + epsH);")
-            s = replacingOnce(
-                s,
-                "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);",
-                "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbi, memory_order_relaxed);"
-            )
-            return s
-        }(),
+        source: gateTailScaleRouterHoistV2Source,
         header: fusedMlpRouterHeader,
         mutableInputs: ["counters"])
 
-    private static var gateTailScaleRouterHoistSource: String {
+    static var gateTailScaleRouterHoistV2Source: String {
+        var s = gateTailScaleRouterHoistSource
+        s = replacingOnce(
+            s, "const size_t rH = size_t(r) * H;",
+            "const size_t rH = size_t(r) * H;\n            const float rbi = tid < OPG ? rbias[grp * OPG + tid] : 0.0f;\n            const float epsH = prm[0];"
+        )
+        s = replacingOnce(
+            s, "red[NSGP] = metal::precise::rsqrt(t / float(H) + prm[0]);",
+            "red[NSGP] = metal::precise::rsqrt(t / float(H) + epsH);")
+        s = replacingOnce(
+            s,
+            "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbias[e], memory_order_relaxed);",
+            "atomic_store_explicit(&selOut[size_t(r) * E + e], sc + rbi, memory_order_relaxed);"
+        )
+        return s
+    }
+
+    static var gateTailScaleRouterHoistSource: String {
         var h = replacingOnce(
             gateTailScaleRouterBody,
             """
             const int lr = min(ROWS, max(1, liveRows[0]));
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (r >= lr) return;
+            threadgroup T* xs = (threadgroup T*)xs4;
             const bool writer = (grp == 0);
             const size_t rH = size_t(r) * H;
             float vs[EPT], ss = 0.0f;
@@ -3272,6 +3397,7 @@ extension Inkling2Kernels {
             }
             """,
             """
+            threadgroup T* xs = (threadgroup T*)xs4;
             const bool writer = (grp == 0);
             const size_t rH = size_t(r) * H;
             """ + "\n" + fusedRouterPrefetchDecl + "\n" + """
@@ -3283,13 +3409,13 @@ extension Inkling2Kernels {
                     nwv[i] = e < H ? float(nw[e]) : 0.0f;
                 }
                 const int lr = min(ROWS, max(1, liveRows[0]));
-                if (r >= lr) return;
-                #pragma unroll
-                for (int i = 0; i < EPT; i++) {
-                    const int e = tid + NT * i;
-                    if (e < H) ss = fma(vs[i], vs[i], ss);
-                }
-                """)
+                """ + "\n" + fusedMlpRouterDeadRowExit + """
+                    #pragma unroll
+                    for (int i = 0; i < EPT; i++) {
+                        const int e = tid + NT * i;
+                        if (e < H) ss = fma(vs[i], vs[i], ss);
+                    }
+                    """)
         h = replacingOnce(
             h, "const T xv = static_cast<T>(float(nw[e]) * (vs[i] * scale));",
             "const T xv = static_cast<T>(nwv[i] * (vs[i] * scale));")
@@ -3300,21 +3426,23 @@ extension Inkling2Kernels {
         constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
         constexpr int G = E / OPG, NG = OPG / 8, PAIRS = ROWS * TOPK;
         constexpr int NITER = (H / 32) / SK, PF = NITER < 3 ? NITER : 3;
-        threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
-        threadgroup float red[NSGP + 1];
-        threadgroup float mma_buf[NG * SK * 64];
-        threadgroup uint dev_arr[1];
-        threadgroup atomic_uint mlo[E];
-        threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
-        threadgroup int sgp[4], sgi_cnt[4];
-        threadgroup T* xs = (threadgroup T*)xs4;
+        alignas(16) threadgroup uint4 xs4[(H * sizeof(T) + 15) / 16];
+        alignas(16) threadgroup float red[NSGP + 1];
+        alignas(16) threadgroup float mma_buf[NG * SK * 64];
+        alignas(16) threadgroup uint dev_arr[1];
+        alignas(16) threadgroup atomic_uint mlo[E];
+        alignas(16) threadgroup atomic_uint mhi[PAIRS > 32 ? E : 1];
+        alignas(16) threadgroup int sgp[4];
+        alignas(16) threadgroup int sgi_cnt[4];
         const int tid = int(thread_index_in_threadgroup);
         const int lane = int(thread_index_in_simdgroup);
         const int sgi = int(simdgroup_index_in_threadgroup);
         const int grp = int(threadgroup_position_in_grid.x);
         const int r = int(threadgroup_position_in_grid.y);
         const int lr = min(ROWS, max(1, liveRows[0]));
+        // The whole threadgroup returns here, before it uses threadgroup memory.
         if (r >= lr) return;
+        threadgroup T* xs = (threadgroup T*)xs4;
         const bool writer = (grp == 0);
         const size_t rH = size_t(r) * H;
         float vs[EPT], ss = 0.0f;
@@ -3367,14 +3495,31 @@ extension Inkling2Kernels {
     private static func gateTailScaleReduce(
         projectionPairs: Bool, pairsOnly: Bool = false, hoist: Bool = false
     ) -> MLXFast.MLXFastKernel {
+        MLXFast.metalKernel(
+            name: "inkling2_gate_tail_scale_reduce"
+                + (projectionPairs ? (pairsOnly ? "_pairsonly" : "_pairs") : "")
+                + (hoist ? "_h" : ""),
+            inputNames: ["vals", "nw0", "nw1", "nw2", "prm", "liveRows"],
+            outputNames: pairsOnly
+                ? ["packedX"] : (projectionPairs ? ["out", "packedX"] : ["out"]),
+            source: gateTailScaleReduceSource(
+                projectionPairs: projectionPairs, pairsOnly: pairsOnly, hoist: hoist,
+                nwFirst: scaleReduceNwFirst),
+            header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : ""))
+    }
+
+    static func gateTailScaleReduceSource(
+        projectionPairs: Bool, pairsOnly: Bool, hoist: Bool, nwFirst: Bool
+    ) -> String {
         let outStore = pairsOnly ? "" : "        out[row * H + e] = value;\n"
         let baseSrc = """
             constexpr int NT = 1024, NSGP = NT / 32, EPT = (H + NT - 1) / NT;
-            threadgroup float red[NSGP + 1];
+            alignas(16) threadgroup float red[NSGP + 1];
             const int tid = int(thread_index_in_threadgroup), lane = int(thread_index_in_simdgroup);
             const int sgi = int(simdgroup_index_in_threadgroup), r = int(threadgroup_position_in_grid.x);
             const int g = int(threadgroup_position_in_grid.y), rowsTotal = int(threadgroups_per_grid.x);
             const int live = min(rowsTotal, max(1, liveRows[0]));
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (r >= live) return;
             const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
             const size_t row = size_t(g) * rowsTotal + r;
@@ -3405,6 +3550,7 @@ extension Inkling2Kernels {
             #endif
                 }
             }
+            threadgroup_clear(uint(tid), uint(NT), red);
             """
         var bodySrc = baseSrc
         if hoist {
@@ -3413,6 +3559,7 @@ extension Inkling2Kernels {
                 bodySrc,
                 """
                 const int live = min(rowsTotal, max(1, liveRows[0]));
+                // The whole threadgroup returns here, before it uses threadgroup memory.
                 if (r >= live) return;
                 const device NWT* nw = g == 0 ? nw0 : g == 1 ? nw1 : nw2;
                 const size_t row = size_t(g) * rowsTotal + r;
@@ -3435,6 +3582,7 @@ extension Inkling2Kernels {
                 }
                 const float eps = prm[0];
                 const int live = min(rowsTotal, max(1, liveRows[0]));
+                // The whole threadgroup returns here, before it uses threadgroup memory.
                 if (r >= live) return;
                 #pragma unroll
                 for (int i = 0; i < EPT; i++) {
@@ -3448,7 +3596,7 @@ extension Inkling2Kernels {
             bodySrc = replacingOnce(
                 bodySrc, "const T value = static_cast<T>(float(nw[e]) * (vs[i] * scale));",
                 "const T value = static_cast<T>(nwv[i] * (vs[i] * scale));")
-        } else if scaleReduceNwFirst {
+        } else if nwFirst {
             bodySrc = replacingOnce(
                 bodySrc,
                 """
@@ -3472,15 +3620,7 @@ extension Inkling2Kernels {
                 bodySrc, "const T value = static_cast<T>(float(nw[e]) * (vs[i] * scale));",
                 "const T value = static_cast<T>(float(nv[i]) * (vs[i] * scale));")
         }
-        return MLXFast.metalKernel(
-            name: "inkling2_gate_tail_scale_reduce"
-                + (projectionPairs ? (pairsOnly ? "_pairsonly" : "_pairs") : "")
-                + (hoist ? "_h" : ""),
-            inputNames: ["vals", "nw0", "nw1", "nw2", "prm", "liveRows"],
-            outputNames: pairsOnly
-                ? ["packedX"] : (projectionPairs ? ["out", "packedX"] : ["out"]),
-            source: (projectionPairs ? "#define INK2_PROJECTION_PAIRS 1\n" : "") + bodySrc,
-            header: rowHeader + (projectionPairs ? "\n" + projectionPairHeader : ""))
+        return (projectionPairs ? "#define INK2_PROJECTION_PAIRS 1\n" : "") + bodySrc
     }
 
     private static let gateTailScaleKernel = MLXFast.metalKernel(
@@ -3829,7 +3969,14 @@ extension Inkling2Kernels {
         name: "inkling2_post_mlp",
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "lp"],
         outputNames: ["out", "rt", "sn"],
-        source: """
+        source: postMLPSource,
+        header: rowHeader,
+        // Strided reads for the conv state; every other input is a kernel output
+        // or a stored parameter (row-contiguous).
+        ensureRowContiguous: false)
+
+    static var postMLPSource: String {
+        return """
             // One thread per (row, element): no reductions, so the work spreads
             // over the whole grid (H padded to whole threadgroups). Because HP
             // is a multiple of 256 and postMLPThreadgroup divides 256 (64/128/256),
@@ -3845,9 +3992,9 @@ extension Inkling2Kernels {
             const bool sib = (LC != 1 && (L == 3 || L == 4) && lp[1] != 0.0f);
             const int te = (sib && t == L - 1) ? min(int(lp[1]), L - 2) : t;
             const float norm = 1.0f / metal::precise::sqrt(float(KS + 1));
-            threadgroup int order[KS][TOPK];
-            threadgroup bool live[KS];
-            threadgroup float wl_ord[KS][TOPK];
+            alignas(16) threadgroup int order[KS][TOPK];
+            alignas(16) threadgroup bool live[KS];
+            alignas(16) threadgroup float wl_ord[KS][TOPK];
             const int ltid = int(thread_index_in_threadgroup);
             for (int j = ltid; j < KS; j += int(threads_per_threadgroup.x)) {
                 const int src = (j == KS - 1) ? t : (te - (KS - 1) + j);
@@ -3869,56 +4016,54 @@ extension Inkling2Kernels {
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (e >= H) {
-                return;
-            }
-            const float4 c4 = KS == 4 ? ((const device float4*)cw)[e] : float4(0.0f);
-            T hist[KS];
-            float acc = 0.0f;
-            float now = 0.0f;
-            for (int j = 0; j < KS; j++) {
-                const int src = (j == KS - 1) ? t : (te - (KS - 1) + j);
-                T hv;
-                if (live[j]) {
-                    const int row = b * L + src;
-                    // Load directly in uniform ascending expert-id order (no dynamic local array).
-                    float sum = 0.0f;
-                    #pragma unroll
-                    for (int k = 0; k < TOPK; k++) {
-                        sum += float(y[size_t(row * TOPK + order[j][k]) * H + e]) * wl_ord[j][k];
+            // Padding threads (e >= H) skip the element work but still reach the clear.
+            if (e < H) {
+                const float4 c4 = KS == 4 ? ((const device float4*)cw)[e] : float4(0.0f);
+                T hist[KS];
+                float acc = 0.0f;
+                float now = 0.0f;
+                for (int j = 0; j < KS; j++) {
+                    const int src = (j == KS - 1) ? t : (te - (KS - 1) + j);
+                    T hv;
+                    if (live[j]) {
+                        const int row = b * L + src;
+                        // Load directly in uniform ascending expert-id order (no dynamic local array).
+                        float sum = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < TOPK; k++) {
+                            sum += float(y[size_t(row * TOPK + order[j][k]) * H + e]) * wl_ord[j][k];
+                        }
+                        hv = static_cast<T>(sum);
+                    } else {
+                        hv = mp[b * mp_strides[0] + (KS - 1 + src) * mp_strides[1] + e * mp_strides[2]];
                     }
-                    hv = static_cast<T>(sum);
-                } else {
-                    hv = mp[b * mp_strides[0] + (KS - 1 + src) * mp_strides[1] + e * mp_strides[2]];
+                    hist[j] = hv;
+                    const float xv = float(hv);
+                    const float cwj = KS == 4
+                        ? (j == 0 ? c4.x : j == 1 ? c4.y : j == 2 ? c4.z : c4.w)
+                        : cw[size_t(e) * KS + j];
+                    acc = fma(xv, cwj, acc);
+                    now = xv;
                 }
-                hist[j] = hv;
-                const float xv = float(hv);
-                const float cwj = KS == 4
-                    ? (j == 0 ? c4.x : j == 1 ? c4.y : j == 2 ? c4.z : c4.w)
-                    : cw[size_t(e) * KS + j];
-                acc = fma(xv, cwj, acc);
-                now = xv;
-            }
-            float yv = (acc + now) * norm;
-            if (RR) {
-                yv = float(static_cast<T>(yv));
-            }
-            out[size_t(r) * H + e] = static_cast<T>(res[size_t(r) * H + e] + yv);
-            rt[size_t(r) * H + e] = hist[KS - 1];
-            // Packed postAttention || postMLP state rows (the last KS - 1 of
-            // this token's context): reuse cached `hist[j + 1]` (zero double combine).
-            if (CAP || t == L - 1) {
-                const size_t base = size_t(CAP ? r : b) * (KS - 1);
-                for (int j = 0; j < KS - 1; j++) {
-                    sn[(base + j) * (2 * H) + e] = an[(base + j) * H + e];
-                    sn[(base + j) * (2 * H) + H + e] = hist[j + 1];
+                float yv = (acc + now) * norm;
+                if (RR) {
+                    yv = float(static_cast<T>(yv));
+                }
+                out[size_t(r) * H + e] = static_cast<T>(res[size_t(r) * H + e] + yv);
+                rt[size_t(r) * H + e] = hist[KS - 1];
+                // Packed postAttention || postMLP state rows (the last KS - 1 of
+                // this token's context): reuse cached `hist[j + 1]` (zero double combine).
+                if (CAP || t == L - 1) {
+                    const size_t base = size_t(CAP ? r : b) * (KS - 1);
+                    for (int j = 0; j < KS - 1; j++) {
+                        sn[(base + j) * (2 * H) + e] = an[(base + j) * H + e];
+                        sn[(base + j) * (2 * H) + H + e] = hist[j + 1];
+                    }
                 }
             }
-            """,
-        header: rowHeader,
-        // Strided reads for the conv state; every other input is a kernel output
-        // or a stored parameter (row-contiguous).
-        ensureRowContiguous: false)
+            threadgroup_clear(uint(ltid), threads_per_threadgroup.x, order, live, wl_ord);
+            """
+    }
 
     /// Sliding-window `postMLP` for non-capture single-batch steps (`b == 1`, `!capture`,
     /// `ROWS in 1...4`, `KS == 4`): computes each token's `TOPK` expert combine once and reuses
@@ -3927,12 +4072,17 @@ extension Inkling2Kernels {
         name: "inkling2_post_mlp_sliding",
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an"],
         outputNames: ["out", "rt", "sn"],
-        source: """
+        source: postMLPSlidingSource,
+        header: rowHeader,
+        ensureRowContiguous: false)
+
+    static var postMLPSlidingSource: String {
+        return """
             const int e = int(thread_position_in_grid.x);
             const int ltid = int(thread_index_in_threadgroup);
             const float norm = 1.0f / metal::precise::sqrt(float(5));
-            threadgroup int order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
-            threadgroup float wl_ord[ROWS][TOPK];
+            alignas(16) threadgroup int order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
+            alignas(16) threadgroup float wl_ord[ROWS][TOPK];
             if constexpr (PACK_PLAN) {
                 (void)idx;
                 if (ltid < ROWS * TOPK) {
@@ -3950,36 +4100,38 @@ extension Inkling2Kernels {
             }
             if constexpr (TG <= 32) simdgroup_barrier(mem_flags::mem_threadgroup);
             else threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (e >= H) return;
-            const float4 c4 = ((const device float4*)cw)[e];
-            const int64_t mps1 = mp_strides[1], mpe = e * mp_strides[2];
-            T h0 = mp[0 * mps1 + mpe], h1 = mp[1 * mps1 + mpe], h2 = mp[2 * mps1 + mpe];
-            #pragma unroll
-            for (int t = 0; t < ROWS; t++) {
-                float sum = 0.0f;
+            // Padding threads (e >= H) skip the element work but still reach the clear.
+            if (e < H) {
+                const float4 c4 = ((const device float4*)cw)[e];
+                const int64_t mps1 = mp_strides[1], mpe = e * mp_strides[2];
+                T h0 = mp[0 * mps1 + mpe], h1 = mp[1 * mps1 + mpe], h2 = mp[2 * mps1 + mpe];
                 #pragma unroll
-                for (int k = 0; k < TOPK; k++) {
-                    const int slot = PACK_PLAN ? k : order[t][k];
-                    sum += float(y[size_t(t * TOPK + slot) * H + e]) * wl_ord[t][k];
+                for (int t = 0; t < ROWS; t++) {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) {
+                        const int slot = PACK_PLAN ? k : order[t][k];
+                        sum += float(y[size_t(t * TOPK + slot) * H + e]) * wl_ord[t][k];
+                    }
+                    const T h3 = static_cast<T>(sum);
+                    float acc = fma(float(h0), c4.x, 0.0f);
+                    acc = fma(float(h1), c4.y, acc);
+                    acc = fma(float(h2), c4.z, acc);
+                    const float now = float(h3);
+                    acc = fma(now, c4.w, acc);
+                    float yv = (acc + now) * norm;
+                    if (RR) yv = float(static_cast<T>(yv));
+                    out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                    if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                    h0 = h1; h1 = h2; h2 = h3;
                 }
-                const T h3 = static_cast<T>(sum);
-                float acc = fma(float(h0), c4.x, 0.0f);
-                acc = fma(float(h1), c4.y, acc);
-                acc = fma(float(h2), c4.z, acc);
-                const float now = float(h3);
-                acc = fma(now, c4.w, acc);
-                float yv = (acc + now) * norm;
-                if (RR) yv = float(static_cast<T>(yv));
-                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
-                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
-                h0 = h1; h1 = h2; h2 = h3;
+                sn[0 * (2 * H) + e] = an[0 * H + e]; sn[0 * (2 * H) + H + e] = h0;
+                sn[1 * (2 * H) + e] = an[1 * H + e]; sn[1 * (2 * H) + H + e] = h1;
+                sn[2 * (2 * H) + e] = an[2 * H + e]; sn[2 * (2 * H) + H + e] = h2;
             }
-            sn[0 * (2 * H) + e] = an[0 * H + e]; sn[0 * (2 * H) + H + e] = h0;
-            sn[1 * (2 * H) + e] = an[1 * H + e]; sn[1 * (2 * H) + H + e] = h1;
-            sn[2 * (2 * H) + e] = an[2 * H + e]; sn[2 * (2 * H) + H + e] = h2;
-            """,
-        header: rowHeader,
-        ensureRowContiguous: false)
+            threadgroup_clear(uint(ltid), uint(TG), order, wl_ord);
+            """
+    }
 
     /// 2D-parallel capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...8`,
     /// `KS == 4`): `grid.y` parallelizes across rows `t = 0..<ROWS` with `ROWS`-specialized
@@ -3988,17 +4140,23 @@ extension Inkling2Kernels {
         name: "inkling2_post_mlp_cap2d",
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag"],
         outputNames: ["out", "rt", "sn"],
-        source: """
+        source: postMLPCapture2DSource,
+        header: rowHeader,
+        ensureRowContiguous: false)
+
+    static var postMLPCapture2DSource: String {
+        return """
             const int e = int(thread_position_in_grid.x);
             const int t = int(threadgroup_position_in_grid.y);
+            // The whole threadgroup returns here, before it uses threadgroup memory.
             if (t >= min(ROWS, max(1, liveRows[0]))) return;
             const bool sib = (ROWS == 3 || ROWS == 4) && (sibFlag[0] != 0);
             const int ltid = int(thread_index_in_threadgroup);
             const int startRow = (ROWS <= 4) ? 0 : max(0, t - 3);
             const int nLive = (ROWS <= 4) ? (t + 1) : (t - startRow + 1);
             constexpr int MAXW = ROWS < 4 ? ROWS : 4;
-            threadgroup int order[PACK_PLAN ? 1 : MAXW][PACK_PLAN ? 1 : TOPK];
-            threadgroup float wl_ord[MAXW][TOPK];
+            alignas(16) threadgroup int order[PACK_PLAN ? 1 : MAXW][PACK_PLAN ? 1 : TOPK];
+            alignas(16) threadgroup float wl_ord[MAXW][TOPK];
             if constexpr (PACK_PLAN) {
                 (void)idx;
                 if (ltid < nLive * TOPK) {
@@ -4017,43 +4175,45 @@ extension Inkling2Kernels {
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (e >= H) return;
-            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
-            const device T* ye = y + e;
-            auto combineRow = [&](int slot) -> T {
-                float sum = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < TOPK; k++) {
-                    const int pslot = PACK_PLAN ? ((startRow + slot) * TOPK + k) : order[slot][k];
-                    sum += float(ye[size_t(pslot) * H]) * wl_ord[slot][k];
-                }
-                return static_cast<T>(sum);
-            };
-            T h0, h1, h2, h3;
-            if (t == 0) { h0 = mp[mpe]; h1 = mp[mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
-            else if (ROWS == 2 || t == 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
-            else if (sib && t == ROWS - 1 && ROWS == 4 && sibFlag[0] == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(ROWS - 1); }
-            else if (sib && t == ROWS - 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(ROWS - 1); }
-            else if (ROWS == 3 || t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
-            else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }
-            const float4 c4 = ((const device float4*)cw)[e];
-            const float norm = 1.0f / metal::precise::sqrt(float(5));
-            float acc = fma(float(h0), c4.x, 0.0f);
-            acc = fma(float(h1), c4.y, acc);
-            acc = fma(float(h2), c4.z, acc);
-            const float now = float(h3);
-            acc = fma(now, c4.w, acc);
-            float yv = (acc + now) * norm;
-            if (RR) yv = float(static_cast<T>(yv));
-            out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
-            if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
-            const size_t base = size_t(t) * 3;
-            sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
-            sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
-            sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
-            """,
-        header: rowHeader,
-        ensureRowContiguous: false)
+            // Padding threads (e >= H) skip the element work but still reach the clear.
+            if (e < H) {
+                const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                const device T* ye = y + e;
+                auto combineRow = [&](int slot) -> T {
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) {
+                        const int pslot = PACK_PLAN ? ((startRow + slot) * TOPK + k) : order[slot][k];
+                        sum += float(ye[size_t(pslot) * H]) * wl_ord[slot][k];
+                    }
+                    return static_cast<T>(sum);
+                };
+                T h0, h1, h2, h3;
+                if (t == 0) { h0 = mp[mpe]; h1 = mp[mps1 + mpe]; h2 = mp[2 * mps1 + mpe]; h3 = combineRow(0); }
+                else if (ROWS == 2 || t == 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(1); }
+                else if (sib && t == ROWS - 1 && ROWS == 4 && sibFlag[0] == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(ROWS - 1); }
+                else if (sib && t == ROWS - 1) { h0 = mp[mps1 + mpe]; h1 = mp[2 * mps1 + mpe]; h2 = combineRow(0); h3 = combineRow(ROWS - 1); }
+                else if (ROWS == 3 || t == 2) { h0 = mp[2 * mps1 + mpe]; h1 = combineRow(0); h2 = combineRow(1); h3 = combineRow(2); }
+                else { h0 = combineRow(0); h1 = combineRow(1); h2 = combineRow(2); h3 = combineRow(3); }
+                const float4 c4 = ((const device float4*)cw)[e];
+                const float norm = 1.0f / metal::precise::sqrt(float(5));
+                float acc = fma(float(h0), c4.x, 0.0f);
+                acc = fma(float(h1), c4.y, acc);
+                acc = fma(float(h2), c4.z, acc);
+                const float now = float(h3);
+                acc = fma(now, c4.w, acc);
+                float yv = (acc + now) * norm;
+                if (RR) yv = float(static_cast<T>(yv));
+                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                const size_t base = size_t(t) * 3;
+                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+            }
+            threadgroup_clear(uint(ltid), threads_per_threadgroup.x, order, wl_ord);
+            """
+    }
 
     /// 1D single-pass capture `postMLP` for single-batch verify (`b == 1`, `capture`, `ROWS in 2...8`,
     /// `KS == 4`): `tg = 64` (45 TGs at `H = 2880`), each channel thread computes `combineRow(t)` once
@@ -4063,14 +4223,18 @@ extension Inkling2Kernels {
         name: "inkling2_post_mlp_cap1d",
         inputNames: ["y", "idx", "wts", "mp", "cw", "res", "an", "liveRows", "sibFlag"],
         outputNames: ["out", "rt", "sn"],
-        source: capture1DSource(
-            """
+        source: capture1DSource(postMLPCapture1DBaseSource, anFirst: capture1DAnFirst),
+        header: rowHeader,
+        ensureRowContiguous: false)
+
+    static var postMLPCapture1DBaseSource: String {
+        return """
             const int e = int(thread_position_in_grid.x);
             const int ltid = int(thread_index_in_threadgroup);
             const int live = min(ROWS, max(1, liveRows[0]));
             const bool sib = (ROWS == 3 || ROWS == 4) && (sibFlag[0] != 0);
-            threadgroup int order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
-            threadgroup float wl_ord[ROWS][TOPK];
+            alignas(16) threadgroup int order[PACK_PLAN ? 1 : ROWS][PACK_PLAN ? 1 : TOPK];
+            alignas(16) threadgroup float wl_ord[ROWS][TOPK];
             if constexpr (PACK_PLAN) {
                 (void)idx;
                 if (ltid < live * TOPK) {
@@ -4101,41 +4265,43 @@ extension Inkling2Kernels {
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (e >= H) return;
-            const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
-            const device T* ye = y + e;
-            const float4 c4 = ((const device float4*)cw)[e];
-            const float norm = 1.0f / metal::precise::sqrt(float(5));
-            T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
-            T sh0 = h0, sh1 = h1, sh2 = h2;
-            for (int t = 0; t < live; t++) {
-                if (sib && t == ROWS - 1) { h0 = sh0; h1 = sh1; h2 = sh2; }
-                float sum = 0.0f;
-                #pragma unroll
-                for (int k = 0; k < TOPK; k++) {
-                    const int slot = PACK_PLAN ? (t * TOPK + k) : order[t][k];
-                    sum += float(ye[size_t(slot) * H]) * wl_ord[t][k];
+            // Padding threads (e >= H) skip the element work but still reach the clear.
+            if (e < H) {
+                const int mps1 = int(mp_strides[1]), mpe = e * int(mp_strides[2]);
+                const device T* ye = y + e;
+                const float4 c4 = ((const device float4*)cw)[e];
+                const float norm = 1.0f / metal::precise::sqrt(float(5));
+                T h0 = mp[mpe], h1 = mp[mps1 + mpe], h2 = mp[2 * mps1 + mpe];
+                T sh0 = h0, sh1 = h1, sh2 = h2;
+                for (int t = 0; t < live; t++) {
+                    if (sib && t == ROWS - 1) { h0 = sh0; h1 = sh1; h2 = sh2; }
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < TOPK; k++) {
+                        const int slot = PACK_PLAN ? (t * TOPK + k) : order[t][k];
+                        sum += float(ye[size_t(slot) * H]) * wl_ord[t][k];
+                    }
+                    const T h3 = static_cast<T>(sum);
+                    float acc = fma(float(h0), c4.x, 0.0f);
+                    acc = fma(float(h1), c4.y, acc);
+                    acc = fma(float(h2), c4.z, acc);
+                    const float now = float(h3);
+                    acc = fma(now, c4.w, acc);
+                    float yv = (acc + now) * norm;
+                    if (RR) yv = float(static_cast<T>(yv));
+                    out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
+                    if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
+                    const size_t base = size_t(t) * 3;
+                    sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
+                    sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
+                    sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
+                    h0 = h1; h1 = h2; h2 = h3;
+                    if (sib && t == min(sibFlag[0], ROWS - 2) - 1) { sh0 = h0; sh1 = h1; sh2 = h2; }
                 }
-                const T h3 = static_cast<T>(sum);
-                float acc = fma(float(h0), c4.x, 0.0f);
-                acc = fma(float(h1), c4.y, acc);
-                acc = fma(float(h2), c4.z, acc);
-                const float now = float(h3);
-                acc = fma(now, c4.w, acc);
-                float yv = (acc + now) * norm;
-                if (RR) yv = float(static_cast<T>(yv));
-                out[size_t(t) * H + e] = static_cast<T>(res[size_t(t) * H + e] + yv);
-                if constexpr (WRITE_RT) rt[size_t(t) * H + e] = h3;
-                const size_t base = size_t(t) * 3;
-                sn[(base + 0) * (2 * H) + e] = an[(base + 0) * H + e]; sn[(base + 0) * (2 * H) + H + e] = h1;
-                sn[(base + 1) * (2 * H) + e] = an[(base + 1) * H + e]; sn[(base + 1) * (2 * H) + H + e] = h2;
-                sn[(base + 2) * (2 * H) + e] = an[(base + 2) * H + e]; sn[(base + 2) * (2 * H) + H + e] = h3;
-                h0 = h1; h1 = h2; h2 = h3;
-                if (sib && t == min(sibFlag[0], ROWS - 2) - 1) { sh0 = h0; sh1 = h1; sh2 = h2; }
             }
-            """),
-        header: rowHeader,
-        ensureRowContiguous: false)
+            threadgroup_clear(uint(ltid), threads_per_threadgroup.x, order, wl_ord);
+            """
+    }
 
     /// `DARKBLOOM_INKLING2_CAP1D_AN_FIRST` (default 1): `inkling2_post_mlp_cap1d` copies the carried
     /// state `an` (an input) into the first half of `sn` for all live rows up front, its loads
@@ -4147,8 +4313,8 @@ extension Inkling2Kernels {
     static let capture1DAnFirst = Inkling2Env.bool(
         "DARKBLOOM_INKLING2_CAP1D_AN_FIRST", default: true)
 
-    private static func capture1DSource(_ src: String) -> String {
-        guard capture1DAnFirst else { return src }
+    static func capture1DSource(_ src: String, anFirst: Bool) -> String {
+        guard anFirst else { return src }
         var s = replacingOnce(
             src, "T sh0 = h0, sh1 = h1, sh2 = h2;\n",
             """

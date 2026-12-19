@@ -237,6 +237,38 @@ final class CBv2SamplingPipelineTests: XCTestCase {
         }
     }
 
+    func testOutOfVocabularyHistoryLeavesOtherRowsCountsAlone() throws {
+        // Window 1, so each row's first commit evicts its seeded history.
+        func spec(_ id: UInt64, _ prompt: [Int]) -> CBv2SamplerRow {
+            row(
+                id: id, temperature: 1, repetitionPenalty: 2, repetitionContextSize: 1,
+                prompt: prompt)
+        }
+        func counts(_ rows: [CBv2SamplerRow], commit: [Int32]) throws -> (
+            before: [[Float]], after: [[Float]]
+        ) {
+            let pipeline = LogitsPipelineV2(vocabSize: vocab)
+            pipeline.setRows(rows)
+            let before = try XCTUnwrap(pipeline.repetitionWindowCountsForTesting)
+            pipeline.commit(sampledTokens: MLXArray(commit))
+            let after = try XCTUnwrap(pipeline.repetitionWindowCountsForTesting)
+            return (
+                rows.indices.map { before[$0].asArray(Float.self) },
+                rows.indices.map { after[$0].asArray(Float.self) }
+            )
+        }
+        let control = try counts([spec(2, [3])], commit: [7]).after[0]
+
+        for first in [[vocab], [], [0]] {
+            let pair = try counts([spec(1, first), spec(2, [3])], commit: [5, 7])
+            XCTAssertEqual(pair.after[1], control, "first history \(first)")
+            // Only a real token 0 leaves the window and decrements column 0.
+            let (zeroBefore, zeroAfter) = (pair.before[0][0], pair.after[0][0])
+            let expectedZero = first == [0] ? zeroBefore - 1 : zeroBefore
+            XCTAssertEqual(zeroAfter, expectedZero, "first history \(first)")
+        }
+    }
+
     func testMidFlightRebuildMatchesIncrementalState() {
         // Committing tokens step by step must land in the same state as
         // rebuilding with those tokens as outputTokens (membership churn).

@@ -115,7 +115,7 @@ enum TurboQuantMetalKernels {
         float sq = val * val;
         float norm_sq = simd_sum(sq);
         // For Dim > 32, need threadgroup reduction
-        threadgroup float shared_norm[32];  // up to 32 SIMD groups (dim <= 1024)
+        alignas(16) threadgroup float shared_norm[32];  // up to 32 SIMD groups (dim <= 1024)
         uint sg_id = d / 32;
         if (d % 32 == 0) {
             shared_norm[sg_id] = norm_sq;
@@ -134,7 +134,7 @@ enum TurboQuantMetalKernels {
 
         // --- Step 4: Rotate (y = Π · x_unit) via shared memory matmul ---
         // Each thread d computes: y[d] = Σ_j rotation[d * Dim + j] * x_unit[j]
-        threadgroup float shared_unit[1024];  // max Dim = 1024
+        alignas(16) threadgroup float shared_unit[1024];  // max Dim = 1024
         shared_unit[d] = unit_val;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -160,7 +160,7 @@ enum TurboQuantMetalKernels {
 
         // Pack bits, use threadgroup shared memory to avoid atomic contention
         // Each thread writes its index bits to shared, then thread 0 per word writes output
-        threadgroup uint shared_packed[64];  // max PackedWidth = 64 words
+        alignas(16) threadgroup uint shared_packed[64];  // max PackedWidth = 64 words
         if (d < PackedWidth) shared_packed[d] = 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -203,6 +203,9 @@ enum TurboQuantMetalKernels {
         if (d == 0) {
             norms_out[row] = corrected_norm;
         }
+        threadgroup_clear(
+            thread_index_in_threadgroup, threads_per_threadgroup.x,
+            shared_norm, shared_unit, shared_packed);
         """
 
     /// Fused WHT encode kernel: norm + WHT rotation + quantize + pack (NO norm correction).
@@ -235,7 +238,7 @@ enum TurboQuantMetalKernels {
         // --- Step 2: Compute L2 norm (SIMD reduction) ---
         float sq = val * val;
         float norm_sq = simd_sum(sq);
-        threadgroup float shared_norm[32];
+        alignas(16) threadgroup float shared_norm[32];
         uint sg_id = d / 32;
         if (d % 32 == 0) {
             shared_norm[sg_id] = norm_sq;
@@ -273,7 +276,7 @@ enum TurboQuantMetalKernels {
 
         // Phase 2: Cross-SIMD-group butterfly via shared memory (stages 5..LogDim-1)
         // Only needed when Dim > 32, these stages cross SIMD group boundaries
-        threadgroup float shared_buf[1024];  // max Dim = 1024
+        alignas(16) threadgroup float shared_buf[1024];  // max Dim = 1024
         if (log_dim_u > 5u) {
             shared_buf[d] = wht_val;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -318,7 +321,7 @@ enum TurboQuantMetalKernels {
         uint shift = bit_offset % 32;
         uint masked = idx & ((1u << Bits) - 1u);
 
-        threadgroup uint shared_packed[64];
+        alignas(16) threadgroup uint shared_packed[64];
         if (d < PackedWidth) shared_packed[d] = 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -343,6 +346,9 @@ enum TurboQuantMetalKernels {
         if (d == 0) {
             norms_out[row] = norm_val;
         }
+        threadgroup_clear(
+            thread_index_in_threadgroup, threads_per_threadgroup.x,
+            shared_norm, shared_buf, shared_packed);
         """
 
     /// Quantize, pack, and norm-correct pre-rotated calibrated vectors.
@@ -372,7 +378,7 @@ enum TurboQuantMetalKernels {
         uint shift = bit_offset % 32;
         uint masked = idx & ((1u << Bits) - 1u);
 
-        threadgroup uint shared_packed[64];
+        alignas(16) threadgroup uint shared_packed[64];
         if (d < PackedWidth) shared_packed[d] = 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -395,7 +401,7 @@ enum TurboQuantMetalKernels {
         float centroid_val = codebook[idx] * scale[d];
         float recon_sq = centroid_val * centroid_val;
         float recon_norm_sq = simd_sum(recon_sq);
-        threadgroup float shared_norm[32];
+        alignas(16) threadgroup float shared_norm[32];
         uint sg_id = d / 32;
         if (d % 32 == 0) {
             shared_norm[sg_id] = recon_norm_sq;
@@ -412,6 +418,8 @@ enum TurboQuantMetalKernels {
             float raw_norm = norms_in[row];
             norms_out[row] = (recon_norm > 1e-8f) ? (raw_norm / recon_norm) : raw_norm;
         }
+        threadgroup_clear(
+            thread_index_in_threadgroup, threads_per_threadgroup.x, shared_packed, shared_norm);
         """
 
     /// TurboFlashAttention Pass 1: Per-block partial attention with online softmax.
@@ -638,7 +646,7 @@ enum TurboQuantMetalKernels {
 
         float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
         if (ApplyRotation != 0) {
-            threadgroup float shared_out[Dim];
+            alignas(16) threadgroup float shared_out[Dim];
             for (uint i = 0; i < DIMS_PER_LANE; i++) {
                 uint d = lane + i * 32;
                 if (d < Dim) shared_out[d] = o[i] * inv_l;
@@ -654,6 +662,8 @@ enum TurboQuantMetalKernels {
                     output[q_idx * Dim + d] = acc;
                 }
             }
+            // ApplyRotation is a template constant, so every thread reaches this.
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, shared_out);
         } else {
             for (uint i = 0; i < DIMS_PER_LANE; i++) {
                 uint d = lane + i * 32;
@@ -1498,7 +1508,7 @@ enum TurboQuantMetalKernels {
         float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
 
         // Gather normalized output into threadgroup shared memory for rotation
-        threadgroup float shared_out[Dim];
+        alignas(16) threadgroup float shared_out[Dim];
         for (uint i = 0; i < DIMS_PER_LANE; i++) {
             uint d = lane + i * 32;
             if (d < Dim) {
@@ -1520,6 +1530,7 @@ enum TurboQuantMetalKernels {
                 output[q_idx * Dim + d] = acc;
             }
         }
+        threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, shared_out);
         """
 
     /// Value aggregation kernel: weighted sum of codebook-quantized values.
@@ -1633,6 +1644,7 @@ enum TurboQuantKernelOps {
                 inputNames: ["input", "rotation", "boundaries", "codebook"],
                 outputNames: ["packed_out", "norms_out"],
                 source: TurboQuantMetalKernels.fusedEncodeSource,
+                header: ThreadgroupScratch.metalSource,
                 ensureRowContiguous: true
             )
             lock.lock()
@@ -1697,6 +1709,7 @@ enum TurboQuantKernelOps {
                 inputNames: ["input", "wht_signs", "boundaries"],
                 outputNames: ["packed_out", "norms_out"],
                 source: TurboQuantMetalKernels.fusedEncodeWHTSource,
+                header: ThreadgroupScratch.metalSource,
                 ensureRowContiguous: true
             )
             lock.lock()
@@ -1799,6 +1812,7 @@ enum TurboQuantKernelOps {
                 ],
                 outputNames: ["output"],
                 source: TurboQuantMetalKernels.turboFlashSinglePassSource,
+                header: ThreadgroupScratch.metalSource,
                 ensureRowContiguous: true
             )
             lock.lock()
@@ -2065,6 +2079,7 @@ enum TurboQuantKernelOps {
                     ],
                     outputNames: ["output"],
                     source: TurboQuantMetalKernels.turboFlashPass2FusedRotSource,
+                    header: ThreadgroupScratch.metalSource,
                     ensureRowContiguous: true
                 )
             } else {
@@ -2123,6 +2138,7 @@ enum TurboQuantKernelOps {
                 inputNames: ["rotated", "norms_in", "scale", "boundaries", "codebook"],
                 outputNames: ["packed_out", "norms_out"],
                 source: TurboQuantMetalKernels.fusedQuantizePackScaledSource,
+                header: ThreadgroupScratch.metalSource,
                 ensureRowContiguous: true
             )
             lock.lock()

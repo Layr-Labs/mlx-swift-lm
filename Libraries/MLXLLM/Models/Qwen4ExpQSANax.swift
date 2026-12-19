@@ -105,7 +105,7 @@ enum Qwen4ExpQSANax {
         source: source,
         // MLX appends the kernel's template line right after the header,
         // which ends in a #define: keep its trailing newline.
-        header: header,
+        header: ThreadgroupScratch.metalSource + header,
         ensureRowContiguous: false)
 
     private static let header = #"""
@@ -115,7 +115,7 @@ enum Qwen4ExpQSANax {
 
         """#
 
-    private static let source = #"""
+    static let source = #"""
             // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
             // Tensor-unit fragments (MLX NAX layout): each lane holds rows (fm, fm + 8)
             // x columns (fn .. fn + 3) of a 16x16 fragment. Rows are the GQA heads of
@@ -124,7 +124,7 @@ enum Qwen4ExpQSANax {
             constexpr int TDH = 8;      // 16-wide head-dim fragments per half
             constexpr int SB = 8;       // blocks (4 tokens each) per step: 32 keys
             constexpr int PV_K = PV_TERMS == 2 ? 32 : 16;
-            threadgroup float xchg[2][8 * 32];
+            alignas(16) threadgroup float xchg[2][8 * 32];
 
             const int tq = int(threadgroup_position_in_grid.x);
             const int kvh = int(threadgroup_position_in_grid.y);
@@ -401,5 +401,6 @@ enum Qwen4ExpQSANax {
                 *(device vec<bfloat, 8>*)(o + 32 * jj) = w;
               }
             }
+            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, xchg);
         """#
 }

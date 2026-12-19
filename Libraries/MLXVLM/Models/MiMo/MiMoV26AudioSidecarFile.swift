@@ -4,11 +4,12 @@
 import CryptoKit
 import Foundation
 import MLXLLM
+import MLXLMCommon
 
 #if canImport(Darwin)
-    import Darwin
+import Darwin
 #else
-    import Glibc
+import Glibc
 #endif
 
 public enum MiMoV26AudioSidecarError: Error, Equatable, Sendable {
@@ -35,6 +36,8 @@ final class MiMoV26AudioSidecarDescriptor {
     private let parent: MiMoV26AudioSidecarDescriptor?
     private let directory: Bool
     private let handle: FileHandle
+    /// Set by `authenticate`: every later read is checked against its chunk digests.
+    private var authenticated: ChunkVerifiedWeightFile?
     var fd: Int32 { handle.fileDescriptor }
 
     init(url: URL, directory: Bool, parent: MiMoV26AudioSidecarDescriptor? = nil) throws {
@@ -74,11 +77,11 @@ final class MiMoV26AudioSidecarDescriptor {
             throw MiMoV26AudioSidecarError.unsafeFile
         }
         #if canImport(Darwin)
-            let modified = value.st_mtimespec
-            let changed = value.st_ctimespec
+        let modified = value.st_mtimespec
+        let changed = value.st_ctimespec
         #else
-            let modified = value.st_mtim
-            let changed = value.st_ctim
+        let modified = value.st_mtim
+        let changed = value.st_ctim
         #endif
         return .init(
             device: String(value.st_dev), inode: String(value.st_ino), bytes: bytes,
@@ -107,6 +110,11 @@ final class MiMoV26AudioSidecarDescriptor {
         }
         try validate()
         var result = Data(count: count)
+        if let authenticated {
+            try result.withUnsafeMutableBytes { try authenticated.read(into: $0, at: offset) }
+            try validate()
+            return result
+        }
         var completed = 0
         try result.withUnsafeMutableBytes { bytes in
             while completed < count {
@@ -131,7 +139,7 @@ final class MiMoV26AudioSidecarDescriptor {
         expected: String, isCancelled: () -> Bool,
         checkpoint: (Int) throws -> Void
     ) throws -> String {
-        var hash = SHA256()
+        var builder = WeightFileChunkDigests.Builder()
         var offset = 0
         guard !isCancelled() else { throw MiMoV26AudioSidecarError.cancelled }
         try validate()
@@ -140,14 +148,17 @@ final class MiMoV26AudioSidecarDescriptor {
             let count = min(1 << 20, state.bytes - offset)
             let bytes = try read(
                 offset: offset, count: count, maximum: 1 << 20, isCancelled: isCancelled)
-            hash.update(data: bytes)
+            bytes.withUnsafeBytes { builder.update($0) }
             offset += count
             if offset.isMultiple(of: 64 << 20) || offset == state.bytes { try checkpoint(offset) }
         }
         try validate()
         guard !isCancelled() else { throw MiMoV26AudioSidecarError.cancelled }
-        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        let (chunks, sha256) = builder.finalize()
+        let digest = sha256.map { String(format: "%02x", $0) }.joined()
         guard digest == expected else { throw MiMoV26AudioSidecarError.wrongPayload }
+        authenticated = try ChunkVerifiedWeightFile(
+            duplicating: fd, path: url.path, chunks: chunks)
         return digest
     }
 }
@@ -324,5 +335,19 @@ final class MiMoV26AudioSidecarSource {
     func validate() throws {
         try configurationFile.validate()
         try payload.validate()
+    }
+
+    /// The header was parsed before authentication: read it again from the
+    /// authenticated bytes and require the same length and digest.
+    func requireAuthenticatedHeader(isCancelled: () -> Bool) throws {
+        let prefix = try payload.read(offset: 0, count: 8, maximum: 8, isCancelled: isCancelled)
+        let length = prefix.enumerated().reduce(UInt64(0)) {
+            $0 | UInt64($1.element) << (8 * $1.offset)
+        }
+        let header = try payload.read(
+            offset: 8, count: headerBytes, maximum: 1 << 20, isCancelled: isCancelled)
+        guard length == UInt64(headerBytes), mimoAudioDigest(header) == headerSHA256 else {
+            throw MiMoV26AudioSidecarError.invalidHeader
+        }
     }
 }
