@@ -86,7 +86,7 @@ extension KernelTests {
                         pairsOnly: pairsOnly, hoist: hoist, deferLiveRows: deferLiveRows)
                 )
             }
-            + layerSources
+            + layerSources + combinePostMLPSources + prefillFusionSources
 
         @Test(arguments: sources)
         func kernelClearsEveryArrayAfterItsLastUse(kernel: String, body: String) throws {
@@ -235,7 +235,18 @@ extension KernelTests {
 
         /// Threadgroup scalars derived from the request are zeroed after their
         /// last use, between two barriers (the clear that follows starts with one).
-        @Test(arguments: [("plan", Inkling2Kernels.planSource, "ink2_items")])
+        @Test(arguments: [
+            ("plan", Inkling2Kernels.planSource, "ink2_items"),
+            ("MoE prefill fast plan", Inkling2MoEPrefill.planFastSource, "ntiles"),
+            (
+                "certified router", Inkling2ExactFP32.routerCertNaxSource(diag: false),
+                "tg_totalExp"
+            ),
+            (
+                "certified router, diagnostics",
+                Inkling2ExactFP32.routerCertNaxSource(diag: true), "tg_totalExp"
+            ),
+        ])
         func kernelZeroesItsThreadgroupScalar(kernel: String, body: String, name: String) throws {
             let code = ThreadgroupClearAssertions.withoutComments(body)
             let zero = try #require(code.range(of: "threadgroup_zero_span(&\(name), 1u,"))
@@ -697,6 +708,159 @@ extension KernelTests {
                 "\(kernel)")
             try ThreadgroupClearAssertions.expectClearsEveryArray(
                 kernel, code.replacing(/\breturn;/, with: ""))
+        }
+
+        /// The post-MLP combine kernels. Their closures' `return`s are not the
+        /// kernel's, so they are removed before the checks.
+        static let combinePostMLPSources: [(String, String)] = {
+            var sources: [(String, String)] = []
+            for packedSSM in [false, true] {
+                for prefetch in [false, true] {
+                    sources.append(
+                        (
+                            "MoE prefill combine post-MLP packed \(packedSSM) prefetch \(prefetch)",
+                            Inkling2MoEPrefill.combinePostMLPSource(
+                                packedSSM: packedSSM, prefetch: prefetch
+                            )
+                            .replacing(/\breturn vec<T, 4>\([^;]*\);/, with: "")
+                        ))
+                }
+                for res16 in [false, true] {
+                    sources.append(
+                        (
+                            "MoE prefill combine post-MLP u4 packed \(packedSSM) res16 \(res16)",
+                            Inkling2MoEPrefill.combinePostMLPU4Source(
+                                packedSSM: packedSSM, res16: res16)
+                        ))
+                }
+            }
+            return sources
+        }()
+
+        /// The stage-fusion, residual-mix and gate-input prefill kernels, with
+        /// every variant whose source differs.
+        static let prefillFusionSources: [(String, String)] = {
+            var sources: [(String, String)] = [
+                ("stage RMS norm cast", Inkling2StageFusion.rmsNormCastSource),
+                ("stage RMS norm cast, three gates", Inkling2StageFusion.rmsNormCast3Source),
+                ("stage message gate staged", Inkling2StageFusion.messageGateStagedSource),
+                (
+                    "stage message gate staged, three gates",
+                    Inkling2StageFusion.messageGateStaged3Source
+                ),
+                ("loop message preparation", Inkling2ResidualMix.prepareLoopMessagesSource),
+                ("gate input, three gates", Inkling2GateInput.threeGateSource),
+                ("gate input factored", Inkling2GateInput.factored1Source),
+                ("gate input factored, three gates", Inkling2GateInput.factored3Source),
+            ]
+            for threeGates in [false, true] {
+                for reindex in [false, true] {
+                    sources.append(
+                        (
+                            "stage message gate factored three gates \(threeGates) reindex \(reindex)",
+                            Inkling2StageFusion.makeFactoredStagedBody(
+                                threeGates: threeGates, reindex: reindex)
+                        ))
+                }
+            }
+            for states in 1 ... 5 {
+                for res16 in [false, true] {
+                    sources.append(
+                        (
+                            "post-attention MLP norm \(states) states res16 \(res16)",
+                            Inkling2ResidualMix.postAttnMlpNormSource(states: states, res16: res16)
+                        ))
+                    sources.append(
+                        (
+                            "post-attention MLP gate \(states) states res16 \(res16)",
+                            Inkling2ResidualMix.postAttnMlpGateSource(states: states, res16: res16)
+                        ))
+                }
+                sources.append(
+                    (
+                        "attention mix, three gates, \(states) states",
+                        Inkling2ResidualMix.attnMixGate3Source(states: states)
+                    ))
+                sources.append(
+                    (
+                        "attention mix, shared gate, \(states) states",
+                        Inkling2ResidualMix.attnMixGate3SharedSource(states: states)
+                    ))
+            }
+            return sources
+        }()
+
+        /// The norm-cast mix covers every state count and every output count.
+        @Test(arguments: 1 ... Inkling2ResidualMix.maximumStates)
+        func normCastClearsEveryArrayAfterItsLastUse(states: Int) throws {
+            for outputs in 1 ... Inkling2ResidualMix.maximumQueries {
+                try ThreadgroupClearAssertions.expectClearsEveryArray(
+                    "norm cast \(states) states \(outputs) outputs",
+                    Inkling2ResidualMix.normCastSource(states: states, outputs: outputs))
+            }
+        }
+
+        static let guardedColumnSources: [(String, String, String)] =
+            combinePostMLPSources.map { ($0.0, $0.1, "if (n < N) {") }
+            + [
+                (
+                    "stage message gate staged", Inkling2StageFusion.messageGateStagedSource,
+                    "if (gn<C) {"
+                )
+            ]
+            + [false, true].flatMap { threeGates in
+                [false, true].map { reindex in
+                    (
+                        "stage message gate factored three gates \(threeGates) reindex \(reindex)",
+                        Inkling2StageFusion.makeFactoredStagedBody(
+                            threeGates: threeGates, reindex: reindex),
+                        "if (gn0<C) {"
+                    )
+                }
+            }
+
+        /// Threads past the last column skip the columns instead of returning, so
+        /// no `return` follows the guard and the clear is the kernel's last
+        /// statement: every thread of the threadgroup reaches it.
+        @Test(arguments: guardedColumnSources)
+        func guardedColumnsStillReachTheClear(kernel: String, body: String, guardLine: String)
+            throws
+        {
+            let code = ThreadgroupClearAssertions.withoutComments(body)
+            let branch = try #require(code.range(of: guardLine), "\(kernel)")
+            #expect(code[branch.upperBound...].firstMatch(of: /\breturn\b/) == nil, "\(kernel)")
+            let clear = try #require(
+                code.range(of: "threadgroup_clear(", options: .backwards), "\(kernel)")
+            #expect(branch.upperBound <= clear.lowerBound, "\(kernel)")
+            let tail = code[clear.lowerBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            #expect(tail.hasSuffix(");") && tail.filter { $0 == ";" }.count == 1, "\(kernel)")
+        }
+
+        /// The message-gate norm sizes `sy` by comparing its arrays' exact byte sum
+        /// with `messageGateNormSyTgLimit`, so they stay unaligned and are zeroed
+        /// element by element, between two barriers, at the end of the kernel. Its
+        /// only return is the whole threadgroup's, before the arrays are declared.
+        @Test func stageMessageGateNormZeroesItsUnalignedArrays() throws {
+            let body = Inkling2StageFusion.messageGateNormSource
+            let code = ThreadgroupClearAssertions.withoutComments(body)
+            #expect(ThreadgroupClearAssertions.declaredArrays(code) == ["sg", "sh", "sy"])
+            #expect(!code.contains("alignas"))
+            #expect(!code.contains("threadgroup_clear("))
+            let zeroing = try #require(
+                code.firstMatch(
+                    of:
+                        /threadgroup_barrier\(mem_flags::mem_threadgroup\);\s*threadgroup_zero_span\(&sg\[0\]\[0\], uint\(BM\*K\),[^;]*\);\s*threadgroup_zero_span\(&sh\[0\]\[0\], uint\(BM\*32\),[^;]*\);\s*threadgroup_zero_span\(sy, uint\(SY_TG\?\(BM\*SIMDS\*32\):1\),[^;]*\);\s*threadgroup_barrier\(mem_flags::mem_threadgroup\);/
+                ))
+            #expect(
+                code[zeroing.range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty)
+            let first = try #require(code.firstMatch(of: /\b(sg|sh|sy)\b/))
+            let exits = code.matches(of: /\breturn\b/)
+            #expect(exits.count == 1)
+            for exit in exits {
+                #expect(exit.range.upperBound <= first.range.lowerBound)
+            }
+            #expect(body.contains("The whole threadgroup returns here"))
         }
 
         @Test func kernelHeadersCarryTheScratchHelpers() {

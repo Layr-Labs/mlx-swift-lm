@@ -25,6 +25,28 @@ extension KernelTests {
                 }
             }
 
+        /// The NAX prefill kernels for Inkling 2's experts, GEMMs and certified router.
+        static let inkling2PrefillSources: [(String, String)] =
+            [
+                ("Inkling2 MoE prefill fast plan", Inkling2MoEPrefill.planFastSource),
+                ("Inkling2 MoE prefill dequantization check", Inkling2MoEPrefill.deqCheckSource),
+                ("Inkling2 MoE prefill combine", Inkling2MoEPrefill.combineSource),
+                ("Inkling2 MoE prefill scale histogram", Inkling2MoEPrefill.scaleHistSource),
+                ("Inkling2 prefill gate down", Inkling2PrefillGEMM.gate1DownSource),
+                ("Inkling2 prefill three-gate down", Inkling2PrefillGEMM.gate3DownSource),
+                (
+                    "Inkling2 prefill shared three-gate down",
+                    Inkling2PrefillGEMM.gate3DownSharedSource
+                ),
+                ("Inkling2 prefill split-K GEMM", Inkling2PrefillGEMM.splitKSource),
+            ]
+            + [false, true].map { diag in
+                (
+                    "Inkling2 certified router diag \(diag)",
+                    Inkling2ExactFP32.routerCertNaxSource(diag: diag)
+                )
+            }
+
         static let sources: [(String, String)] =
             [
                 ("tile scan", MiMoV26NAXMetalSources.scanSource),
@@ -39,7 +61,7 @@ extension KernelTests {
                     Qwen4ExpQSANax.source.replacing(/\{ return [^;]*; \}/, with: "{}")
                 ),
                 ("Inkling2 MoE prefill plan", Inkling2MoEPrefill.planSource),
-            ] + kdaPrefillSources
+            ] + kdaPrefillSources + inkling2PrefillSources
 
         @Test(arguments: sources)
         func kernelClearsEveryArrayAfterItsLastUse(kernel: String, body: String) throws {

@@ -929,8 +929,8 @@ def:
             The Inkling 2 kernels zero their threadgroup arrays and request-derived threadgroup scalars
             before each threadgroup exits (`ThreadgroupScratch.metalSource`). Kernels whose host code
             models their threadgroup bytes exactly (paged attention, the fused routers, the fused mix
-            and down projection, the tiled exact FP32 product) keep their arrays unaligned and zero
-            them element by element.
+            and down projection, the message gate norm, the tiled exact FP32 product) keep their arrays
+            unaligned and zero them element by element.
           globs:
             - "Libraries/MLXLLM/Models/Inkling2/**"
             - "Tests/MLXLMTests/Inkling2*.swift"
@@ -1015,8 +1015,10 @@ def:
             attention order for cluster requests without changing standalone defaults.
             The NAX tile scan (`MiMoV26NAXMetalSources.scanSource`, shared with Qwen4Exp and ModelOpt)
             and the other NAX-gated kernels with threadgroup arrays (the ModelOpt and GLM5 Next routes,
-            GLM5 Next KDA and sparse prefill, Nemotron Super SSD, Qwen4Exp HC/QSA NAX and the Inkling 2
-            MoE prefill plan) zero those arrays before the threadgroup exits (`NAXScratchClearTests`).
+            GLM5 Next KDA and sparse prefill, Nemotron Super SSD, Qwen4Exp HC/QSA NAX, and the Inkling 2
+            MoE prefill, prefill GEMM and certified router kernels) zero those arrays before the
+            threadgroup exits (`NAXScratchClearTests`). Weight tiles and weight decode tables handed to
+            the NAX loaders hold no request data and are left as they are.
           globs:
             - "Libraries/MLXLLM/Models/MiMo/**"
             - "changelog.d/nax-threadgroup-scratch-clear.md"

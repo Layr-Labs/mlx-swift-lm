@@ -12,8 +12,8 @@
   work item clears its arrays before it returns. Planned launches still return
   before they touch threadgroup memory.
 - The paged attention kernels (split, fused, sequential and their
-  8-simdgroup forms), the fused routers and the fused mix and down projection
-  zero their arrays with element stores (`threadgroup_zero_span`), so their
+  8-simdgroup forms), the fused routers, the fused mix and down projection and
+  the message gate norm zero their arrays with element stores (`threadgroup_zero_span`), so their
   host threadgroup byte models stay exact. A threadgroup that is not the last
   to arrive skips the final merge or selection instead of returning. In the
   prefill kernel, which needs Neural Accelerators, each simdgroup zeroes its
