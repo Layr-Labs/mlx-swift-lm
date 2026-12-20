@@ -27,12 +27,17 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
         case fixed(Int)
         case recompute
 
+        /// Lossless, width-one, target-only text serving on a grid-sensitive
+        /// model requires a proven fixed prefill grid (`widthOneText`).
+        /// Concurrent, MTP, and quantized-KV/checkpoint serving keep
+        /// `.ordinary` historical checkpoints.
         static func select(
             _ config: CBv2SchedulerConfig, needsGrid: Bool, hasMTP: Bool,
             quantizedCheckpoint: Bool, quantizedPages: Bool
         ) -> Self {
-            guard needsGrid else { return .ordinary }
-            guard !hasMTP, !quantizedCheckpoint, !quantizedPages else { return .recompute }
+            guard needsGrid, config.maxConcurrentRequests == 1,
+                !hasMTP, !quantizedCheckpoint, !quantizedPages
+            else { return .ordinary }
             return widthOneText(config)
         }
 

@@ -1113,18 +1113,32 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             let needsGrid =
                 (model as? any CBv2HistoricalAttentionCheckpointProviding)?
                 .cbv2RequiresHistoricalPrefillGrid == true
-            let codec = CBv2CompleteCheckpointCodec(
-                identity: completePrefixCache.identity, layerKinds: layerKinds,
-                recurrentSpec: nil, kvDTypes: segmentedPool.layerDTypes,
-                assistant: nil, admission: admission, pagedConfig: pagedCheckpointConfig,
-                checkpointQuantization: checkpointQuantization,
-                historicalPrefillPolicy: .select(
-                    schedulerConfig, needsGrid: needsGrid, hasMTP: mtpDriver != nil,
-                    quantizedCheckpoint: checkpointQuantization != nil,
-                    quantizedPages: pagedCheckpointConfig.quantization != nil))
-            self.completePrefixCache = completePrefixCache
-            self.completeCheckpointCodec = codec
-            self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)
+            let policy = CBv2CompleteCheckpointCodec.HistoricalPrefillPolicy.select(
+                schedulerConfig, needsGrid: needsGrid, hasMTP: mtpDriver != nil,
+                quantizedCheckpoint: checkpointQuantization != nil,
+                quantizedPages: pagedCheckpointConfig.quantization != nil)
+            if policy == .recompute {
+                // Do not bind a store whose codec skips every capture and rejects
+                // every restore: leaving completePrefixCache nil lets callers
+                // (e.g. EngineV2Bridge) close the store instead of advertising an
+                // inactive ready tier.
+                log.info(
+                    "CBv2 complete prefix cache disabled: HistoricalPrefillPolicy.recompute (maxConcurrentRequests=\(schedulerConfig.maxConcurrentRequests, privacy: .public))"
+                )
+                self.completePrefixCache = nil
+                self.completeCheckpointCodec = nil
+                self.completeCheckpointCapture = nil
+            } else {
+                let codec = CBv2CompleteCheckpointCodec(
+                    identity: completePrefixCache.identity, layerKinds: layerKinds,
+                    recurrentSpec: nil, kvDTypes: segmentedPool.layerDTypes,
+                    assistant: nil, admission: admission, pagedConfig: pagedCheckpointConfig,
+                    checkpointQuantization: checkpointQuantization,
+                    historicalPrefillPolicy: policy)
+                self.completePrefixCache = completePrefixCache
+                self.completeCheckpointCodec = codec
+                self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)
+            }
         } else {
             self.completePrefixCache = nil
             self.completeCheckpointCodec = nil
