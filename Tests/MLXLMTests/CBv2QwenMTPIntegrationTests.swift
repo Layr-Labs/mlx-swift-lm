@@ -1840,7 +1840,8 @@ struct CBv2QwenMTPIntegrationTests {
             #expect((metrics.depthSelections[5] ?? 0) > 0)
             #expect(model.capturedVerifyWidths.contains(6))
         }
-        #expect(model.topTwoCalls == metrics.rounds)
+        // Fixed depth without diagnostics needs only the target argmax.
+        #expect(model.topTwoCalls == 0)
         #expect(
             mtp.admissionForTesting.fixedBytesPerRequest
                 == 16 * (depth + 1))

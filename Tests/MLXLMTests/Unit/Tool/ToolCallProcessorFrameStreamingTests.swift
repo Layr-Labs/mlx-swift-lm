@@ -199,7 +199,10 @@ extension UnitTests {
             let processor = ToolCallProcessor(format: .json)
             #expect(processor.processChunk("<tool") == nil)
             #expect(processor.processEOS(returnBufferedText: true) == "<tool")
-            #expect(processor.parseFailureCount == 1)
+            // A proper prefix never opened a frame. EOS releases it as text.
+            #expect(processor.parseFailureCount == 0)
+            #expect(processor.toolCalls.isEmpty)
+            #expect(processor.processChunk("again") == "again")
         }
 
         @Test func endOfSequenceInTheNormalStateDoesNothing() {

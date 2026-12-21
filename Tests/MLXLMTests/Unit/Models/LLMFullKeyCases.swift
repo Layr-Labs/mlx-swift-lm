@@ -506,6 +506,7 @@ extension UnitTests {
                     "normTopkProb=true",
                     "numExperts=0",
                     "numExpertsPerTok=0",
+                    "outputHeadSize=nil",
                     "partialRotaryFactor=0.25",
                     "resolvedLayerTypes[0]=full_attention",
                     "resolvedLayerTypes[1]=linear_attention",

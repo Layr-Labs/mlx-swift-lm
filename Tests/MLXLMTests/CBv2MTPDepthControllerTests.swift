@@ -55,7 +55,8 @@ struct CBv2MTPDepthControllerTests {
                 drafter: MTPControllerTestDrafter(target: model, targetPrefixAcceptance: true),
                 config: CBv2MTPConfig(
                     enabled: true, maxDraftTokens: 1,
-                    maxSpeculativeBatch: 1, fixedDraftTokens: nil)))
+                    maxSpeculativeBatch: 1, fixedDraftTokens: nil,
+                    maxAutomaticRectangularTokens: 2, requestProbeDepth: nil)))
         record(
             driver, decision: begin(driver), actualDepth: 0,
             wallTimeNanos: 12_000_000, finalizedPlainWork: true)
@@ -127,7 +128,7 @@ struct CBv2MTPDepthControllerTests {
                 config: CBv2MTPConfig(
                     enabled: true, maxDraftTokens: 1,
                     maxSpeculativeBatch: 1, fixedDraftTokens: nil,
-                    maxAutomaticRectangularTokens: 2)))
+                    maxAutomaticRectangularTokens: 2, requestProbeDepth: nil)))
         record(
             driver, decision: begin(driver), actualDepth: 0,
             wallTimeNanos: 12_000_000, finalizedPlainWork: true)

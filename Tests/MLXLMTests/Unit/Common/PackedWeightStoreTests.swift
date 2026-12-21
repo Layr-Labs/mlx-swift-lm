@@ -520,7 +520,7 @@ extension UnitTests {
             }
             #expect(
                 throws: PackedWeightFormatError.identityMismatch(
-                    "safetensors inventory or headers changed")
+                    "safetensors inventory, generation or headers changed")
             ) {
                 try PackedWeightValidator.validateIdentity(
                     header: header, modelType: "qwen4_moe_text", configDigest: "cfg",
