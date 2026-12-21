@@ -118,7 +118,8 @@ public enum CompletionReserve {
     /// JSON-encode a single value from a parsed JSON schema enum.
     private static func jsonEncode(_ value: Any) -> String? {
         guard
-            let data = WritableJSON.data(withJSONObject: value, options: .fragmentsAllowed),
+            let data = try? JSONSerialization.data(
+                withJSONObject: value, options: .fragmentsAllowed),
             let str = String(data: data, encoding: .utf8)
         else {
             return nil

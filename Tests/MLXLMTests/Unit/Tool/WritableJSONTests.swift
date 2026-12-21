@@ -28,7 +28,8 @@ extension UnitTests {
             ]
             for (name, value, options) in values {
                 #expect(!WritableJSON.isWritable(value, options: options), "\(name)")
-                #expect(WritableJSON.data(withJSONObject: value, options: options) == nil, "\(name)")
+                #expect(
+                    WritableJSON.data(withJSONObject: value, options: options) == nil, "\(name)")
             }
         }
 
@@ -52,7 +53,8 @@ extension UnitTests {
                 let text = #"<tool_call>{"name":"f","arguments":"# + arguments + "}</tool_call>"
                 #expect(parser.parse(content: text, tools: nil) == nil, "\(arguments)")
             }
-            let finite = #"<tool_call>{"name":"f","arguments":{"x":-1.7976931348623157e308}}</tool_call>"#
+            let finite =
+                #"<tool_call>{"name":"f","arguments":{"x":-1.7976931348623157e308}}</tool_call>"#
             let call = try #require(parser.parse(content: finite, tools: nil))
             #expect(call.function.arguments["x"] == .double(-1.7976931348623157e308))
         }
@@ -61,9 +63,11 @@ extension UnitTests {
         func executeWithInfiniteArguments() async {
             struct Input: Codable { let x: Double }
             let tool = Tool<Input, String>(
-                name: "f", description: "f", parameters: [.required("x", type: .double, description: "x")]
+                name: "f", description: "f",
+                parameters: [.required("x", type: .double, description: "x")]
             ) { _ in "" }
-            let call = ToolCall(function: .init(name: "f", arguments: ["x": JSONValue.double(-.infinity)]))
+            let call = ToolCall(
+                function: .init(name: "f", arguments: ["x": JSONValue.double(-.infinity)]))
             await #expect(throws: EncodingError.self) { try await call.execute(with: tool) }
         }
     }
