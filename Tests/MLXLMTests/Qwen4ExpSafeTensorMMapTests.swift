@@ -294,6 +294,36 @@ final class Qwen4ExpSafeTensorMMapTests: XCTestCase {
         }
     }
 
+    /// The table's folder replaced, after the verified read, by a link to a copy with one
+    /// table byte changed: the path no longer names the verified file, so it is not mapped.
+    func testATableWhoseFolderWasReplacedAfterTheVerifiedReadIsNotMapped() throws {
+        let (url, _, tableStart) = try makeTable()
+        let ranges = try Qwen4ExpPLETableRanges.byteRanges(
+            inSnapshot: url.deletingLastPathComponent())
+        let verified = try ChunkVerifiedWeightFile.measuring(
+            url: url, blockRanges: ranges["model.safetensors"] ?? [])
+        let folder = url.deletingLastPathComponent()
+        let aside = folder.appendingPathExtension("verified")
+        let other = folder.appendingPathExtension("other")
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: aside)
+            try? FileManager.default.removeItem(at: other)
+        }
+        try FileManager.default.copyItem(at: folder, to: other)
+        try flipByte(other.appendingPathComponent("model.safetensors"), at: tableStart + 7)
+        try FileManager.default.moveItem(at: folder, to: aside)
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: other)
+
+        XCTAssertThrowsError(
+            try Qwen4ExpSafeTensorMMap(url: url, advise: false, source: verified.file)
+        ) { error in
+            XCTAssertTrue(
+                String(describing: error).contains("not the file that was verified"), "\(error)")
+        }
+        // Without a verified source the path is mapped as before.
+        XCTAssertNoThrow(try Qwen4ExpSafeTensorMMap(url: url, advise: false, source: nil))
+    }
+
     private func makeSafeTensor(
         entries: [String: Any],
         payload: Data

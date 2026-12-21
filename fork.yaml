@@ -563,6 +563,21 @@ def:
         Loaders that open model files themselves, including the ParoQuant loader's configuration and
         generation configuration reads, read through `weightFileContents(of:)`, so a process that installs
         a `WeightFileSources` opener serves them its verified bytes (`WeightFileChunksTests`).
+        A process that verified a model directory can also install a `WeightFileSnapshots` resolver.
+        `loadWeights` then chooses its shards from that snapshot's verified file names (its verified
+        `model.safetensors.index.json`, or the conventional names) instead of listing the directory
+        again, and reads each shard, header included, only through the snapshot's source for it
+        (`MLX.loadArraysAndMetadata(source:url:)`); a component that loads on first use reads the same
+        sources. A verified index or shard that cannot be read fails the load. The Flint, Gemma 4
+        assistant and standalone Qwen MTP loaders take their file lists from the snapshot the same way.
+        Without a resolver, or for a directory it does not know, loads list the directory as before
+        (`WeightFileSnapshotTests`, `ModelComponentTests`). A `WeightFileDigestSource` names the file its
+        verifying pass read (`measuredFile`, device and inode), and the Qwen4 SSD n-gram table maps a
+        verified file only when its path still names that file, so a folder replaced after the read fails
+        the load instead of mapping other bytes (`Qwen4ExpSafeTensorMMapTests`). Shard prefetch and the
+        table's header reads open without waiting on a FIFO and skip anything but a regular file. The
+        packed and memory-mapped weight loaders, which read files by path, load only weights that have
+        no verified source.
       globs:
         - "Libraries/MLXLMCommon/*.swift"
         - "Libraries/MLXLMCommon/ParoQuant/PairwiseRotation.swift"
@@ -570,6 +585,8 @@ def:
         - "Libraries/MLXLMCommon/ParoQuant/ParoQuantLoader.swift"
         - "changelog.d/residual-rmsnorm-m4-opt-in.md"
         - "Tests/MLXLMTests/ResidualRMSNormM4GateTests.swift"
+        - "Tests/MLXLMTests/ModelComponentTests.swift"
+        - "Tests/MLXLMTests/WeightFileSnapshotTests.swift"
         - "Tests/MLXLMTests/ReasoningEventEmitterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/StopStringFilterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/VideoReaderRetryTests.swift"
