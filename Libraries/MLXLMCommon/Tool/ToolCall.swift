@@ -189,7 +189,16 @@ extension ToolCall {
             jsonData = Data(exact.utf8)
         } else {
             let jsonObject = function.arguments.mapValues { $0.anyValue }
-            jsonData = try JSONSerialization.data(withJSONObject: jsonObject)
+            // A parser can read a number past the range of a double as an
+            // infinity, which Foundation's writer raises for instead of throwing.
+            guard let data = WritableJSON.data(withJSONObject: jsonObject) else {
+                throw EncodingError.invalidValue(
+                    jsonObject,
+                    .init(
+                        codingPath: [],
+                        debugDescription: "tool call arguments are not writable JSON"))
+            }
+            jsonData = data
         }
 
         // Decode the Input type from the JSON data
