@@ -1355,18 +1355,6 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         loop.start()
     }
 
-    /// Structural safety check for the (backend, prefix-cache) pairing,
-    /// enforced by `init` as a precondition: a backend whose donated
-    /// snapshot views reference RECYCLABLE storage
-    /// (`CBv2KVBackend.requiresMaterializedSnapshots`, e.g. the paged
-    /// slabs) must never feed a `PrefixCacheV2` configured with
-    /// `materializeOnDonate: false` — its entries would silently decay
-    /// into other requests' bytes once the donor's pages are recycled.
-    /// Returns the violation description, or nil when the pairing is safe.
-    /// Custom `CBv2PrefixCache` implementations cannot be inspected
-    /// structurally; they own this obligation themselves (see the
-    /// `requiresMaterializedSnapshots` contract doc). Internal so tests
-    /// can assert the rule without tripping the precondition.
     /// False when the drafter states token tables of its own
     /// (`CBv2MTPAssistantTokenTableProviding`) that do not fit the output of a
     /// model that states its tables (`CBv2TokenTables.assistantFits`).
@@ -1381,6 +1369,18 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         return stated.assistantFits(targetLogitsWidth: target.logitsWidth)
     }
 
+    /// Structural safety check for the (backend, prefix-cache) pairing,
+    /// enforced by `init` as a precondition: a backend whose donated
+    /// snapshot views reference RECYCLABLE storage
+    /// (`CBv2KVBackend.requiresMaterializedSnapshots`, e.g. the paged
+    /// slabs) must never feed a `PrefixCacheV2` configured with
+    /// `materializeOnDonate: false` — its entries would silently decay
+    /// into other requests' bytes once the donor's pages are recycled.
+    /// Returns the violation description, or nil when the pairing is safe.
+    /// Custom `CBv2PrefixCache` implementations cannot be inspected
+    /// structurally; they own this obligation themselves (see the
+    /// `requiresMaterializedSnapshots` contract doc). Internal so tests
+    /// can assert the rule without tripping the precondition.
     static func prefixCachePairingViolation(
         backend: CBv2KVBackend, prefixCache: CBv2PrefixCache?
     ) -> String? {

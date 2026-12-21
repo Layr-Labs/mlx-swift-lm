@@ -26,9 +26,12 @@
   held to. `EngineV2` runs plain decode, with the reason in
   `mtpInactiveReason`, when a drafter's stated tables do not fit the output of
   a model that states its tables.
-- The DSpark certified draft selection drafts id 0, not -1, for a row with no
-  candidate (a NaN bound). The drafter configuration refuses non-positive
-  sizes and head counts and an out-of-range `loop_config` instead of trapping.
+- The DSpark certified draft selection, and the row-limit selection that
+  shares its reduction, draft id 0, not -1, for a row with no candidate (a NaN
+  bound). The drafter configuration refuses non-positive sizes and head counts
+  and an out-of-range `loop_config` instead of trapping.
 - Tests: `CBv2TokenIDBoundsTests`,
   `CBv2SamplingTests.testOutOfVocabularyHistoryLeavesOtherRowsCountsAlone`,
-  `Inkling2DSparkTokenRangeTests`.
+  `Inkling2DSparkTokenRangeTests`,
+  `Inkling2DSparkCertifiedTests.rowWithoutCandidatesDraftsIdZero` and
+  `rowLimitRowWithoutCandidatesDraftsIdZero`.

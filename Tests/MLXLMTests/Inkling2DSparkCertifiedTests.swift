@@ -136,6 +136,33 @@ struct Inkling2DSparkCertifiedTests {
         }
     }
 
+    /// The row-limit selection shares the select kernel's reduction, so a row
+    /// with no candidate drafts id 0 there too, at every step.
+    @Test(arguments: [0, 1, 2, 3])
+    func rowLimitRowWithoutCandidatesDraftsIdZero(step: Int) throws {
+        try Inkling2Kernels.$override.withValue(true) {
+            let unembedding = Self.unembedding(scale: 0.05)
+            let head = try Inkling2CertifiedHead(weight: unembedding) { $0 }
+            let selector = Inkling2DSparkCertifiedUnembed(
+                head: head, cap: 30, vocabularySize: Self.vocabulary, dtype: .bfloat16)
+            let rows = (MLXRandom.normal([2, Self.hidden], key: MLXRandom.key(5)) * 4)
+                .asType(.bfloat16)
+            let bounds = head.proxyBounds(rows, proxy: .int6, envelope: selector.identity)
+            let nan = MLXArray([Float](repeating: .nan, count: Self.padded)).reshaped(1, -1)
+            let bias = concatenated(
+                [nan, MLXArray.zeros([1, Self.padded])], axis: 0
+            ).asType(.bfloat16)
+            let selection = selector.selectWithRowSkip(
+                rows: rows, lower: bounds.lower, upper: bounds.upper, bias: bias, step: step,
+                previousProbability: MLXArray.ones([2]),
+                previousRowCount: MLXArray([Int32(step + 1), Int32(step + 1)]),
+                parameters: MLXArray.zeros([20]))
+            let tokens = selection.ids.asArray(Int32.self)
+            #expect(tokens[0] == 0)
+            #expect((0 ..< Int32(Self.vocabulary)).contains(tokens[1]))
+        }
+    }
+
     /// The real drafter binds the target's certified head when it has one and
     /// reads the full unembedding when it does not.
     @Test(arguments: [true, false])
