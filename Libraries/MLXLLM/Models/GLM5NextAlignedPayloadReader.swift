@@ -1,6 +1,10 @@
 // Copyright © 2026 Eigen Labs.
 
+#if canImport(Darwin)
 import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 import MLXLMCommon
 
@@ -54,7 +58,7 @@ enum GLM5NextAlignedPayloadReader {
         descriptor: Int32, fileSize: Int, offset: Int, count: Int,
         chunks: WeightFileChunkDigests? = nil,
         checkUnchanged: () throws -> Void,
-        readCall: Read = { Darwin.pread($0, $1, $2, $3) }
+        readCall: Read = { systemPread($0, $1, $2, $3) }
     ) throws -> Data {
         let alignment = chunks?.chunkSize ?? alignmentBytes
         guard alignment % alignmentBytes == 0, maximumScratchRequestBytes % alignment == 0,
@@ -116,4 +120,12 @@ enum GLM5NextAlignedPayloadReader {
         }
         return data
     }
+}
+
+private func systemPread(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t) -> Int {
+    #if canImport(Darwin)
+    Darwin.pread(fd, bytes, count, offset)
+    #else
+    Glibc.pread(fd, bytes, count, offset)
+    #endif
 }

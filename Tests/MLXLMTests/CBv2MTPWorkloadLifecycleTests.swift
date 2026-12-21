@@ -25,7 +25,8 @@ struct CBv2MTPWorkloadLifecycleTests {
 
     @Test(arguments: [1, 2, 4])
     func reusedNumericCohortRequiresFreshChainedBaseline(width: Int) throws {
-        let driver = try makeDriver()
+        // Request probing deliberately retains round costs across cohorts.
+        let driver = try makeDriver(requestProbeDepth: nil)
         let rows = (0 ..< width).map { CBv2RequestID(UInt64($0 + 1)) }
         calibrate(driver, rows: rows)
         for index in 0 ..< 8 {
@@ -167,13 +168,16 @@ struct CBv2MTPWorkloadLifecycleTests {
         #expect(begin(driver, rows: rows).depth == 1)
     }
 
-    private func makeDriver(fixedDepth: Int? = nil) throws -> CBv2MTPRoundDriver {
+    private func makeDriver(
+        fixedDepth: Int? = nil, requestProbeDepth: Int? = CBv2MTPConfig.envRequestProbeDepth
+    ) throws -> CBv2MTPRoundDriver {
         let model = LifecycleModel()
         return try #require(CBv2MTPRoundDriver.build(
             model: model, drafter: LifecycleDrafter(target: model),
             config: CBv2MTPConfig(enabled: true, maxDraftTokens: 1,
                                   maxSpeculativeBatch: 4, fixedDraftTokens: fixedDepth,
-                                  maxAutomaticRectangularTokens: 8)))
+                                  maxAutomaticRectangularTokens: 8,
+                                  requestProbeDepth: requestProbeDepth)))
     }
 
     private func begin(_ driver: CBv2MTPRoundDriver, rows: [CBv2RequestID]) -> CBv2MTPDepthDecision {

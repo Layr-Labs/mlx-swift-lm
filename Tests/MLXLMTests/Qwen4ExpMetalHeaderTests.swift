@@ -4,61 +4,37 @@ import XCTest
 
 @testable import MLXLMCommon
 
-/// Packaging evidence only: these tests do not initialize or execute a GPU.
+/// The preambles compiled into the binary: these tests do not initialize or execute a GPU.
 final class Qwen4ExpMetalHeaderTests: XCTestCase {
-    func testPackagedLookupCannotUseADeveloperFallback() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let resources = root.appendingPathComponent("Probe.app/Contents/Resources")
-        let developer = root.appendingPathComponent("developer")
-        let relative = "mlx-swift-lm_MLXLMCommon.bundle/Qwen4Metal/gemm.metal"
-        for directory in [resources, developer] {
-            let file = directory.appendingPathComponent(relative)
-            try FileManager.default.createDirectory(
-                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try "same kernel".write(to: file, atomically: true, encoding: .utf8)
-        }
-        let executable = root.appendingPathComponent("Probe.app/Contents/MacOS/probe")
+    func testEveryPreambleIsCompiledIn() throws {
+        XCTAssertNoThrow(try Qwen4ExpMetalHeaders.validateResources())
+        XCTAssertEqual(Qwen4ExpMetalHeaders.gemm, EmbeddedMetalSources.qwen4Gemm)
         XCTAssertEqual(
-            try Qwen4ExpMetalResources.load(
-                "gemm", executableURL: executable,
-                developmentSearchRoots: [developer]), "same kernel")
-        try FileManager.default.removeItem(at: resources.appendingPathComponent(relative))
-        XCTAssertThrowsError(
-            try Qwen4ExpMetalResources.load(
-                "gemm", executableURL: executable,
-                developmentSearchRoots: [developer]))
+            Qwen4ExpMetalHeaders.quantizedUtils, EmbeddedMetalSources.qwen4QuantizedUtils)
+        XCTAssertEqual(Qwen4ExpMetalHeaders.quantized, EmbeddedMetalSources.qwen4Quantized)
     }
 
-    func testDevelopmentCopiesMustAgree() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let directories = [root.appendingPathComponent("a"), root.appendingPathComponent("b")]
-        for (index, directory) in directories.enumerated() {
-            let file = directory.appendingPathComponent(
-                "mlx-swift-lm_MLXLMCommon.bundle/Qwen4Metal/gemm.metal")
-            try FileManager.default.createDirectory(
-                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try "kernel \(index)".write(to: file, atomically: true, encoding: .utf8)
+    /// Threadgroup memory is not cleared between threadgroups on every GPU, so
+    /// every threadgroup array a kernel declares must be cleared by that kernel.
+    /// The preamble native Qwen4 kernels compile declares none: the 17 arrays in
+    /// `quantized` are all in MLX template kernels that `quantizedHelpers` drops.
+    func testCompiledPreambleDeclaresNoThreadgroupArrays() throws {
+        let array = try NSRegularExpression(
+            pattern: #"\bthreadgroup\s+(?!\s*\*)[A-Za-z_][\w:<>, ]*?\s+[A-Za-z_]\w*\s*\["#)
+        func arrays(_ source: String) -> Int {
+            array.numberOfMatches(in: source, range: NSRange(source.startIndex..., in: source))
         }
-        XCTAssertThrowsError(
-            try Qwen4ExpMetalResources.load(
-                "gemm", executableURL: nil,
-                developmentSearchRoots: directories))
-    }
-
-    func testContentsResourcesBundleLayoutIsFound() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appendingPathComponent(
-            "mlx-swift-lm_MLXLMCommon.bundle/Contents/Resources/Qwen4Metal/gemm.metal")
-        try FileManager.default.createDirectory(
-            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try "nested kernel".write(to: file, atomically: true, encoding: .utf8)
-        XCTAssertEqual(
-            try Qwen4ExpMetalResources.load(
-                "gemm", executableURL: nil, developmentSearchRoots: [root]),
-            "nested kernel")
+        let helpers = Qwen4ExpMetalHeaders.quantizedHelpers
+        XCTAssertTrue(Qwen4ExpMetalHeaders.quantized.hasPrefix(helpers))
+        XCTAssertFalse(helpers.contains("[[kernel]]"))
+        XCTAssertEqual(arrays(Qwen4ExpMetalHeaders.quantized), 17)
+        for (name, source) in [
+            ("gemm", Qwen4ExpMetalHeaders.gemm),
+            ("quantized_utils", Qwen4ExpMetalHeaders.quantizedUtils),
+            ("quantized helpers", helpers),
+        ] {
+            XCTAssertEqual(arrays(source), 0, name)
+        }
     }
 
     func testPackagedPreamblesMatchPinnedMLXBytes() {

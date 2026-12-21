@@ -1,6 +1,7 @@
 // Inkling 2 routed-expert combine straight from the sorted expert rows.
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// `bf16(sum_k fp32(expert_k) * w_k)` read from the SORTED expert rows through
 /// the inverse permutation, without the unsort gather, the FP32 widening copy
@@ -86,7 +87,7 @@ enum Inkling2ExpertSort {
     static let block = 1024
 
     private static let load = """
-        threadgroup uchar local[BLK];
+        alignas(16) threadgroup uchar local[BLK];
         const uint n = uint(ids_shape[0]);
         const uint t = thread_position_in_threadgroup.x;
         const uint b = threadgroup_position_in_grid.y;
@@ -102,21 +103,33 @@ enum Inkling2ExpertSort {
         name: "inkling2_expert_sort_count",
         inputNames: ["ids"],
         outputNames: ["counts"],
-        source: load + """
+        source: countSource,
+        header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true
+    )
+
+    static var countSource: String {
+        return load + """
             uint c = 0;
             for (uint i = 0; i < count; ++i) {
                 c += local[i] == t ? 1u : 0u;
             }
             counts[b * E + t] = c;
-            """,
-        ensureRowContiguous: true
-    )
+            threadgroup_clear(t, E, local);
+            """
+    }
 
     private static let scatterKernel = MLXFast.metalKernel(
         name: "inkling2_expert_sort_scatter",
         inputNames: ["ids", "counts"],
         outputNames: ["order", "sorted_ids", "inverse"],
-        source: load + """
+        source: scatterSource,
+        header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true
+    )
+
+    static var scatterSource: String {
+        return load + """
             const uint blocks = uint(counts_shape[0]) / E;
             uint w = 0;
             for (uint blk = 0; blk < blocks; ++blk) {
@@ -135,9 +148,9 @@ enum Inkling2ExpertSort {
                     ++w;
                 }
             }
-            """,
-        ensureRowContiguous: true
-    )
+            threadgroup_clear(t, E, local);
+            """
+    }
 
     static func supported(_ indices: MLXArray, experts: Int) -> Bool {
         enabled && indices.dtype == .uint32 && experts <= 256 && experts % 32 == 0

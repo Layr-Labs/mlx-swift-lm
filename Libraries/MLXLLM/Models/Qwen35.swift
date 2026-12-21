@@ -57,6 +57,7 @@ public struct Qwen35TextConfiguration: Codable, Sendable {
     // Port of omlx commit 696d90a: patches/mlx_lm_mtp/qwen35_model.py
     // `_patch_text_model_args` attaches this from config.json at runtime.
     var mtpNumHiddenLayers: Int = 0
+    public var outputHeadSize: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -228,7 +229,7 @@ public struct Qwen35TextConfiguration: Codable, Sendable {
 
     public var cbv2Capabilities: CBv2ModelCapabilities {
         var capabilities = CBv2ModelCapabilities.initialRecurrentTarget
-        capabilities.supportsMTP = true
+        capabilities.supportsMTP = outputHeadSize == nil
         capabilities.supportsPagedKV = true
         capabilities.requiresNativePagedKV = true
         capabilities.supportsCompactRecurrentMTPReplay = true
@@ -275,6 +276,7 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     private var fusedInProj: Linear?
     private var fusedInputSourceSignature: [MLXArray]?
     private var fusedInputPermanentlyIneligible = false
+    private static let projectionCheck = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN35_GDN_PROJECTION_CHECK"] != "0"
     /// Qwen4 multirow decode: the last step's batched states and the row
     /// views it staged (see `cbv2Recurrent`). Not a module parameter.
     private let qwen4RowBatch = Qwen4GDNRowBatch()
@@ -460,10 +462,16 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             fusedInputPermanentlyIneligible = true
             return nil
         }
-        // Qwen4 reads the projections' noGrad sets; Qwen 3.5/3.6 keeps the
-        // tree walk. The two can differ once a projection's module has been
-        // explicitly frozen and then unfrozen (see
-        // `testFrozenCheckMatchesTheTreeWalk`); inference never does that.
+        if qkNormalization != .qwen4L2, Self.projectionCheck {
+            let frozen = noGrad()
+            let projections: [(String, QuantizedLinear)] = [
+                ("in_proj_qkv", qkv), ("in_proj_z", z), ("in_proj_b", b), ("in_proj_a", a),
+            ]
+            for (key, projection) in projections where !frozen.contains(key) {
+                guard projection.trainableParameters().flattened().isEmpty else { return nil }
+            }
+            return (qkv, z, b, a)
+        }
         guard
             Qwen35GDNFrozenCheck.usesNoGrad(qwen4: qkNormalization == .qwen4L2)
                 ? inputProjectionsFrozenByNoGrad(qkv, z, b, a)
@@ -714,7 +722,15 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         if qkNormalization == .qwen35RMSScaled, case .silu = norm.gateActivation,
             Qwen35DecodeFusions.isEnabled
         {
-            // qwen3_5: `Qwen3NextRMSNormGated`'s silu tail as one compiled kernel.
+            // qwen3_5: the norm and its silu tail as one kernel
+            // (`GatedDeltaOutputNorm`) on decode-shaped calls, else the tail
+            // as one compiled kernel after the fast RMSNorm; the same values.
+            if Qwen35DecodeFusions.isEnabledV2,
+                let fused = GatedDeltaOutputNorm.apply(
+                    out, gate: gate, weight: norm.weight, eps: norm.eps)
+            {
+                return fused
+            }
             let normed = MLXFast.rmsNorm(out, weight: norm.weight, eps: norm.eps)
             return Qwen35DecodeFusions.gatedSiluNormTail(
                 normed: normed, gate: gate, dtype: out.dtype)
@@ -781,6 +797,29 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         return (fused.q, fused.k)
     }
 
+    /// `fusedConvolution` and `fusedNormalizedQK` as one kernel
+    /// (`GatedDeltaConvolutionQKNorm`, the same values) for decode-shaped
+    /// Qwen 3.5 chunks: the convolution input, the normalized q and k, and v
+    /// `[B, S, Hv, Dv]`; nil elsewhere.
+    private func fusedConvolutionNormalizedQK(_ convState: MLXArray, _ qkv: MLXArray) -> (
+        convInput: MLXArray, q: MLXArray, k: MLXArray, v: MLXArray
+    )? {
+        guard qkNormalization == .qwen35RMSScaled, Qwen35DecodeFusions.isEnabledV2,
+            conv1d.bias == nil, !(inProjQKV is HadamardQuantizedLinear),
+            qkv.ndim == 3, convDim == 2 * keyDim + valueDim
+        else { return nil }
+        let constants = Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: qkv.dtype)
+        guard
+            let fused = GatedDeltaConvolutionQKNorm.apply(
+                state: convState, inputs: qkv, weight: conv1d.weight, heads: numKHeads,
+                dim: headKDim, qScale: constants.q, kScale: constants.k, eps: 1e-6)
+        else { return nil }
+        return (
+            fused.convInput, fused.q, fused.k,
+            fused.v.reshaped(qkv.dim(0), qkv.dim(1), numVHeads, headVDim)
+        )
+    }
+
     // MARK: - _processChunk (MTP helper)
 
     /// Process one time-chunk of the linear-attention layer.
@@ -809,6 +848,15 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     ) -> (out: MLXArray, newConvState: MLXArray, newSsmState: MLXArray) {
         let B = qkv.dim(0)
         let S = qkv.dim(1)
+
+        if let joint = fusedConvolutionNormalizedQK(convState, qkv) {
+            let nKeep = convKernelSize - 1
+            let newConvState = joint.convInput[0..., (joint.convInput.dim(1) - nKeep)...]
+            let (out, newSsmState) = applyGatedDelta(
+                q: joint.q, k: joint.k, v: joint.v, a: a, b: b,
+                state: ssmState, mask: mask)
+            return (out, newConvState, newSsmState)
+        }
 
         typealias P = Qwen4ExpDecodeProfile
         let fused = P.substage(
@@ -1195,8 +1243,7 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             ?? cbv2Recurrent(inputs, states: states)
         for (row, evaluation) in recurrentState.enumerated() {
             do {
-                try evaluation.stage(
-                    modelLayerIndex: modelLayerIndex, conv: rows[row].conv!, ssm: rows[row].ssm!)
+                try evaluation.stage(modelLayerIndex: modelLayerIndex, state: rows[row])
             } catch {
                 preconditionFailure(
                     "Qwen35 CBv2 recurrent stage failed at layer \(modelLayerIndex): \(error)")
@@ -1272,6 +1319,10 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     }
 
     /// `cbv2Forward` for given input states (nil: zeros); the caller stages the new states.
+    /// When the rows are exactly the previous batched step's rows in order, the
+    /// previous step's batched tensors are taken as they are instead of joining
+    /// their one-row views again (`CBv2RecurrentBatchCarry`): same values, no
+    /// copy of every row's state per layer per step.
     func cbv2Recurrent(_ inputs: MLXArray, states: [CBv2RecurrentLayerState?]) -> (
         output: MLXArray, states: [CBv2RecurrentLayerState]
     ) {
@@ -1287,21 +1338,6 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             "gdn.proj", { projectInputs(projectionInput, B: B, S: S) },
             arrays: { [$0.0, $0.1, $0.2, $0.3] })
 
-        var convRows: [MLXArray] = []
-        var ssmRows: [MLXArray] = []
-        convRows.reserveCapacity(B)
-        ssmRows.reserveCapacity(B)
-        for state in states {
-            convRows.append(
-                state?.conv
-                    ?? MLXArray.zeros(
-                        [1, convKernelSize - 1, convDim], dtype: inputs.dtype))
-            ssmRows.append(
-                state?.ssm
-                    ?? MLXArray.zeros(
-                        [1, numVHeads, headVDim, headKDim], dtype: .float32))
-        }
-
         // Qwen4 multirow decode: when every row hands back exactly the row
         // views the previous step staged, in the same order, that step's
         // batched states are these rows' states; reuse them instead of
@@ -1309,12 +1345,34 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         let reused =
             B > 1 && qkNormalization == .qwen4L2 && Qwen4GDNRowBatch.enabled
             ? qwen4RowBatch.batched(for: states) : nil
-        let convState =
-            reused?.conv
-            ?? (convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0))
-        let ssmState =
-            reused?.ssm
-            ?? (ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0))
+        var ssmRows: [MLXArray] = []
+        let convState: MLXArray
+        let ssmState: MLXArray
+        if let reused {
+            convState = reused.conv
+            ssmState = reused.ssm
+        } else if qkNormalization == .qwen35RMSScaled,
+            let carried = CBv2RecurrentBatchCarry.carried(states)
+        {
+            convState = carried.conv
+            ssmState = carried.ssm
+        } else {
+            var convRows: [MLXArray] = []
+            convRows.reserveCapacity(B)
+            ssmRows.reserveCapacity(B)
+            for state in states {
+                convRows.append(
+                    state?.conv
+                        ?? MLXArray.zeros(
+                            [1, convKernelSize - 1, convDim], dtype: inputs.dtype))
+                ssmRows.append(
+                    state?.ssm
+                        ?? MLXArray.zeros(
+                            [1, numVHeads, headVDim, headKDim], dtype: .float32))
+            }
+            convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
+            ssmState = ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0)
+        }
         // Qwen4 one-token step: conv, q/k norm, gates, recurrence and gated
         // norm in one launch (`Qwen4ExpGDNFusedStep`, the same values).
         // Rows whose batched states were not reused hand the launch their own
@@ -1369,9 +1427,15 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         let (out, newConvState, newSsmState) = processChunk(
             qkv: qkv, a: a, b: b,
             convState: convState, ssmState: ssmState, mask: nil)
-        let rows = (0 ..< B).map { row in
-            CBv2RecurrentLayerState(
-                conv: newConvState[row ..< row + 1], ssm: newSsmState[row ..< row + 1])
+        let rows: [CBv2RecurrentLayerState]
+        if qkNormalization == .qwen35RMSScaled, CBv2RecurrentBatchCarry.enabled, B > 1 {
+            let origin = CBv2RecurrentBatchOrigin(conv: newConvState, ssm: newSsmState)
+            rows = (0 ..< B).map { CBv2RecurrentLayerState(origin: origin, row: $0) }
+        } else {
+            rows = (0 ..< B).map { row in
+                CBv2RecurrentLayerState(
+                    conv: newConvState[row ..< row + 1], ssm: newSsmState[row ..< row + 1])
+            }
         }
         if qkNormalization == .qwen4L2 {
             if B > 1 && Qwen4GDNRowBatch.enabled {
@@ -1439,6 +1503,18 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                     ?? MLXArray.zeros(
                         [1, numVHeads, headVDim, headKDim], dtype: .float32))
         }
+        let replayStacks = !exactTargetVerify && qkNormalization == .qwen4L2
+            && Qwen4ExpGDNDeferred.replayWindow(rows: B, positions: S)
+        if B > 1, replayStacks,
+            let normed = qwen4MultirowDeferredVerify(
+                qkv: qkv, z: z, a: a, b: b, modelLayerIndex: modelLayerIndex,
+                recurrentState: recurrentState, preferCapturedStacks: preferCapturedStacks)
+        {
+            let projectionOutInput = Qwen4ExpStageRepeat.chained(
+                "gdn.vout", normed
+            ) { self.qwen4Linear(self.outProj, $0) }
+            return qwen4Linear(outProj, projectionOutInput)
+        }
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         let ssmState = ssmRows.count == 1 ? ssmRows[0] : concatenated(ssmRows, axis: 0)
 
@@ -1489,8 +1565,14 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                     ? fused.stateStack.reshaped(S, numVHeads, headVDim, headKDim)
                     : ssmStacks[row ..< row + 1].reshaped(S, numVHeads, headVDim, headKDim)
                 do {
-                    try evaluation.stageCaptured(
-                        modelLayerIndex: modelLayerIndex, conv: conv, ssm: ssm, positions: S)
+                    if replayStacks {
+                        try Qwen4ExpGDNDeferred.stageAsReplay(
+                            evaluation, modelLayerIndex: modelLayerIndex, positions: S,
+                            convStack: conv, ssmStack: ssm)
+                    } else {
+                        try evaluation.stageCaptured(
+                            modelLayerIndex: modelLayerIndex, conv: conv, ssm: ssm, positions: S)
+                    }
                 } catch {
                     preconditionFailure(
                         "Qwen35 CBv2 captured stage failed at layer \(modelLayerIndex): \(error)")
@@ -1697,9 +1779,14 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                     ?? cohortSSMStacks?[row]
                     ?? concatenated(ssmStates.map { $0[row ..< (row + 1)] }, axis: 0)
                 do {
-                    try evaluation.stageCaptured(
-                        modelLayerIndex: modelLayerIndex,
-                        conv: convStack, ssm: ssmStack, positions: S)
+                    if replayStacks {
+                        try Qwen4ExpGDNDeferred.stageAsReplay(
+                            evaluation, modelLayerIndex: modelLayerIndex, positions: S,
+                            convStack: convStack, ssmStack: ssmStack)
+                    } else {
+                        try evaluation.stageCaptured(
+                            modelLayerIndex: modelLayerIndex, conv: convStack, ssm: ssmStack, positions: S)
+                    }
                 } catch {
                     preconditionFailure(
                         "Qwen35 CBv2 captured stage failed at layer "
@@ -2043,6 +2130,10 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     let normTopkProb: Bool
     let numExperts: Int
     let topK: Int
+    private let qwen4ModelType: String?
+    private let qwen4HiddenSize: Int
+    private let qwen4MoeIntermediateSize: Int
+    private let qwen4SharedExpertIntermediateSize: Int
     private let useQwen4AffineQMM: Bool
     private let routerFinalizer: Qwen35A3BRouterFinalizer
     private let compiledQwen4DecodeLock = NSLock()
@@ -2066,11 +2157,16 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     init(
         _ args: Qwen35TextConfiguration,
         fuseGateUp: Bool = true,
-        weightedReductionProfile: SwitchGLUWeightedReductionProfile = .qwen35ProductionSwiGLU
+        weightedReductionProfile: SwitchGLUWeightedReductionProfile = .qwen35ProductionSwiGLU,
+        qwen4ModelType: String? = nil
     ) {
         self.normTopkProb = args.normTopkProb
         self.numExperts = args.numExperts
         self.topK = args.numExpertsPerTok
+        self.qwen4ModelType = qwen4ModelType
+        self.qwen4HiddenSize = args.hiddenSize
+        self.qwen4MoeIntermediateSize = args.moeIntermediateSize
+        self.qwen4SharedExpertIntermediateSize = args.sharedExpertIntermediateSize
         self.useQwen4AffineQMM = weightedReductionProfile == .qwen4ProductionSwiGLU
         self.routerFinalizer =
             weightedReductionProfile == .qwen4ProductionSwiGLU
@@ -2221,7 +2317,7 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         // Qwen4 decode, one or two rows: after the router GEMV, the whole
         // block in two launches (router softmax/top-8 folded into the front).
         if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
-            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
+            Qwen4ExpExactSharedGate.enabled(),
             numExperts == 256, topK == 8, normTopkProb, Qwen4ExpRowOwnedRouter.enabled(),
             Qwen4ExpFusedRouter.isEnabled, x.ndim == 3,
             !Qwen4ExpMoEDecodeFolds.routesInOwnLaunch(
@@ -2257,6 +2353,21 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         let flatX = flattened.x
         let flatIndices = flattened.indices
         let flatScores = flattened.scores
+        // Flash-Next folds only where the parent takes the `weightedExpertSum`
+        // branch (`flatIndices.size < 64`); wider rows stay on the parent path.
+        // The switch is checked first so the off path does no geometry or
+        // hardware-family lookup at all.
+        let allowFlashNext =
+            Qwen4ExpMoEDecodeFolds.isFlashNextEnabled
+            && flatIndices.size < 64
+            && (Qwen4ExpMoEDecodeFolds.flashNextQualificationOverride
+                ?? Qwen4ExpMoEDecodeFolds.flashNextGeometryQualified(
+                    modelType: qwen4ModelType, hidden: qwen4HiddenSize,
+                    intermediate: qwen4MoeIntermediateSize, experts: numExperts, topK: topK,
+                    sharedIntermediate: qwen4SharedExpertIntermediateSize))
+        let foldIndices =
+            allowFlashNext && flatIndices.dtype == .int32
+            ? flatIndices.asType(.uint32) : flatIndices
         func routedExperts() -> MLXArray {
             switchMLP.callAndWeightedReduce(
                 flatX, flatIndices, weights: flatScores.asType(x.dtype),
@@ -2268,7 +2379,7 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         // routed experts' gate/up and SwiGLU in one launch, then the down
         // projections, weighted sum and gated shared combine in one more.
         if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
-            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
+            Qwen4ExpExactSharedGate.enabled(),
             flatIndices.size < 64 || qwen4BatchedDecode || qwen4CohortVerify,
             flatIndices.ndim == 2,
             flatIndices.dim(0)
@@ -2276,13 +2387,15 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
                     multirow: qwen4BatchedDecode || qwen4CohortVerify),
             let front = Qwen4ExpMoEDecodeFolds.moeFront(
                 x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
-                sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: flatIndices,
-                multirow: qwen4BatchedDecode || qwen4CohortVerify),
+                sharedGate: sharedExpertGate, switchMLP: switchMLP, flatIndices: foldIndices,
+                multirow: qwen4BatchedDecode || qwen4CohortVerify,
+                allowFlashNext: allowFlashNext),
             let tail = Qwen4ExpMoEDecodeFolds.tail(
                 swiglu: front.swiglu, sharedDown: sharedExpert.downProj, routed: front.routed,
-                down: front.down, flatIndices: flatIndices,
+                down: front.down, flatIndices: foldIndices,
                 weights: flatScores.asType(x.dtype), gateLogit: front.gateLogit,
-                outputShape: tokenShape, multirow: qwen4BatchedDecode || qwen4CohortVerify)
+                outputShape: tokenShape, multirow: qwen4BatchedDecode || qwen4CohortVerify,
+                allowFlashNext: allowFlashNext)
         {
             return tail
         }
@@ -2292,17 +2405,18 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         // weighted sum and the shared combine in one more
         // (`Qwen4ExpMoEDecodeFolds`, the separate launches' values).
         if useQwen4AffineQMM, !exactTargetVerify, Qwen4ExpFusions.isEnabled,
-            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0",
+            Qwen4ExpExactSharedGate.enabled(),
             flatIndices.size < 64,
             let front = Qwen4ExpMoEDecodeFolds.sharedExpertFront(
                 x, gate: sharedExpert.gateProj, up: sharedExpert.upProj,
-                sharedGate: sharedExpertGate)
+                sharedGate: sharedExpertGate, allowFlashNext: allowFlashNext)
         {
             let weights = flatScores.asType(x.dtype)
             if let tail = Qwen4ExpMoEDecodeFolds.tail(
                 swiglu: front.swiglu, sharedDown: sharedExpert.downProj, switchMLP: switchMLP,
-                flatX: flatX, flatIndices: flatIndices, weights: weights,
-                gateLogit: front.gateLogit, outputShape: tokenShape)
+                flatX: flatX, flatIndices: foldIndices, weights: weights,
+                gateLogit: front.gateLogit, outputShape: tokenShape,
+                allowFlashNext: allowFlashNext)
             {
                 return tail
             }
@@ -2310,7 +2424,8 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             let routedRows = switchMLP(flatX, flatIndices)
             if let folded = Qwen4ExpMoEDecodeFolds.combine(
                 routed: routedRows, scores: weights, sharedGate: front.gateLogit,
-                shared: sharedY, outputShape: tokenShape)
+                shared: sharedY, outputShape: tokenShape,
+                allowFlashNext: allowFlashNext)
             {
                 return folded
             }
@@ -2346,14 +2461,49 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
             exactTargetVerify
             ? qwen35A3BExactTimewiseProjection(sharedExpertGate, x)
             : (useQwen4AffineQMM
-                && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_EXACT_SHARED_GATE"] != "0"
+                && Qwen4ExpExactSharedGate.enabled()
                 ? Qwen4ExpAffineQMM.apply(sharedExpertGate, x) : sharedExpertGate(x))
         if useQwen4AffineQMM && Qwen4ExpFusions.isEnabled {
+            return Qwen4ExpFusions.sharedExpertCombine(combined, sharedGate, sharedY)
+        }
+        // qwen3_5: the same compiled kernel (the same ops at their dtypes, so
+        // the same values) in place of a sigmoid, a multiply and an add.
+        if !useQwen4AffineQMM, Qwen35DecodeFusions.isEnabledV2 {
             return Qwen4ExpFusions.sharedExpertCombine(combined, sharedGate, sharedY)
         }
         sharedY = sigmoid(sharedGate) * sharedY
 
         return combined + sharedY
+    }
+}
+
+extension Qwen35SparseMoeBlock {
+    /// One-stream decode (`[1, 1, D]`): the block's output before its sum, for
+    /// `Qwen35ExpertTail` to finish with the next residual norm; nil where the
+    /// kernel does not cover the call (the caller runs `callAsFunction`). The
+    /// routing and projections are `callAsFunction`'s, unchanged.
+    func decodeTailParts(_ x: MLXArray) -> Qwen35ExpertTail.Parts? {
+        guard !useQwen4AffineQMM, Qwen35DecodeFusions.isEnabledV2,
+            x.ndim == 3, x.dim(0) == 1, x.dim(1) == 1,
+            !Qwen35BatchDecodeProjection.applies(x), !Qwen35BatchDecodeProjection.exactApplies(x),
+            !(switchMLP.downProjection is Qwen35TensorParallelSwitchLinear),
+            !(sharedExpert.downProj is any Qwen35TensorParallelPackedPartial),
+            Qwen35ExpertTail.supports(width: x.dim(-1), experts: topK, dtype: x.dtype)
+        else { return nil }
+        let gates = MLX.softmax(gate(x), axis: -1, precise: true)
+        let (inds, scores) = routerFinalizer(gates)
+        let flattened = qwen35FlattenMoEInputs(x: x, indices: inds, scores: scores)
+        // `callAndWeightedReduce`'s one-stream path is
+        // `weightedExpertSum(callAsFunction(x, indices), weights)`.
+        let rows = switchMLP(flattened.x, flattened.indices)
+        let weights = flattened.scores.asType(x.dtype)
+        guard rows.dtype == x.dtype, rows.dim(-1) == x.dim(-1), rows.size == topK * x.dim(-1)
+        else { return nil }
+        let shared = sharedExpert.qwen35TargetVerify(x, exact: false)
+        let sharedGate = sharedExpertGate(x)
+        guard shared.dtype == x.dtype, sharedGate.dtype == x.dtype else { return nil }
+        return Qwen35ExpertTail.Parts(
+            rows: rows, weights: weights, sharedGate: sharedGate, shared: shared)
     }
 }
 
@@ -2627,15 +2777,49 @@ final class Qwen35DecoderLayer: Module {
     /// residual stream and its own feed-forward output, still to be added by
     /// the next layer's input norm (or the final norm). Every value is the one
     /// `cbv2Forward` computes.
+    /// A layer's output still to be added to the residual stream by the next
+    /// residual norm: an array, or a sparse block's parts before their sum
+    /// (`Qwen35ExpertTail` adds them in the norm's kernel).
+    enum Pending {
+        case add(MLXArray)
+        case experts(Qwen35ExpertTail.Parts)
+
+        /// The value to add, as the unfused ops write it.
+        var value: MLXArray {
+            switch self {
+            case .add(let add): return add
+            case .experts(let parts): return parts.output
+            }
+        }
+    }
+
+    /// `residualNorm` for a pending output of either kind.
+    static func residualNorm(_ x: MLXArray, _ pending: Pending?, _ norm: RMSNorm) -> (
+        MLXArray, MLXArray
+    ) {
+        switch pending {
+        case .experts(let parts)
+        where type(of: norm) == RMSNorm.self && norm.weight.dtype == x.dtype
+            && parts.shared.dtype == x.dtype:
+            return Qwen35ExpertTail.apply(x, parts, weight: norm.weight, eps: norm.eps)
+        case .experts(let parts):
+            return residualNorm(x, parts.output, norm)
+        case .add(let add):
+            return residualNorm(x, add, norm)
+        case nil:
+            return residualNorm(x, nil as MLXArray?, norm)
+        }
+    }
+
     func cbv2ForwardResidual(
-        _ residual: MLXArray, pending: MLXArray?,
+        _ residual: MLXArray, pending: Pending?,
         modelLayerIndex: Int,
         attentionCache: (any CBv2AttendingLayerCache)?,
         recurrentState: [CBv2RecurrentStateEvaluation],
         positionIds: MLXArray? = nil,
         captureRecurrentWindow: Bool = false,
         exactTargetVerify: Bool = false
-    ) -> (residual: MLXArray, pending: MLXArray) {
+    ) -> (residual: MLXArray, pending: Pending) {
         let (x, normalizedInput) = Self.residualNorm(residual, pending, inputLayerNorm)
         let r: MLXArray
         if isLinear {
@@ -2661,6 +2845,11 @@ final class Qwen35DecoderLayer: Module {
         let (h, normalized) = Self.residualNorm(x, r, postAttentionLayerNorm)
         let feedForward: MLXArray
         if let sparse = mlp as? Qwen35SparseMoeBlock {
+            if !exactTargetVerify, !captureRecurrentWindow,
+                let parts = sparse.decodeTailParts(normalized)
+            {
+                return (h, .experts(parts))
+            }
             feedForward = sparse(
                 normalized, exactTargetVerify: exactTargetVerify)
         } else if let dense = mlp as? Qwen3NextMLP {
@@ -2669,7 +2858,7 @@ final class Qwen35DecoderLayer: Module {
         } else {
             preconditionFailure("Qwen35 decoder has an unsupported MLP module")
         }
-        return (h, feedForward)
+        return (h, .add(feedForward))
     }
 
     /// A prompt chunk's stream between layer phases (`cbv2Forward` or `cbv2ForwardResidual`).
@@ -2990,7 +3179,7 @@ public class Qwen35TextModelInner: Module {
         ) {
             Qwen35BatchDecodeScope.$deferRowParallelCast.withValue(true) {
                 var residual = inputEmbeddings ?? embedTokens(inputs)
-                var pending: MLXArray?
+                var pending: Qwen35DecoderLayer.Pending?
                 var attentionIndex = 0
                 let submissionStride = Qwen35LayerSubmission.stride
                 let observer = Qwen35LayerSubmission.observer
@@ -3016,11 +3205,16 @@ public class Qwen35TextModelInner: Module {
                         exactTargetVerify: captureRecurrentWindow && exactTargetVerify)
                     if let observer {
                         // The layer's output h = x + T(r), as the next residual norm sums it.
-                        observer(modelLayerIndex, residual + pending!.asType(residual.dtype))
+                        observer(modelLayerIndex, residual + pending!.value.asType(residual.dtype))
                     } else if submissionStride > 0, (modelLayerIndex + 1) % submissionStride == 0,
                         modelLayerIndex + 1 < layers.count
                     {
-                        asyncEval(residual, pending!)
+                        switch pending! {
+                        case .add(let add): asyncEval(residual, add)
+                        case .experts(let parts):
+                            asyncEval(
+                                residual, parts.rows, parts.weights, parts.sharedGate, parts.shared)
+                        }
                     }
                 }
                 let (hidden, normalized) = Qwen35DecoderLayer.residualNorm(residual, pending, norm)
@@ -3068,12 +3262,12 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         self.model = Qwen35TextModelInner(args)
 
         if !args.tieWordEmbeddings {
-            _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabularySize, bias: false)
+            _lmHead.wrappedValue = Linear(args.hiddenSize, args.outputHeadSize ?? args.vocabularySize, bias: false)
         }
 
         // Attach MTP head only when enabled and config declares MTP layers.
         // omlx: `if n_mtp > 0 and is_mtp_active(): self.mtp = q35.MTPModule(args)`
-        if args.mtpNumHiddenLayers > 0 && _qwen35MTPEnabled {
+        if args.mtpNumHiddenLayers > 0 && _qwen35MTPEnabled && args.outputHeadSize == nil {
             _mtp.wrappedValue = Qwen35MTPModule(args)
         }
     }

@@ -27,6 +27,18 @@ import MLXLMCommon
 /// stage A. `DARKBLOOM_QWEN4_SPARSE_ROWS_SELECT_BATCH=0` (also
 /// `false/no/off`, read once) keeps each row's selection in its own call; an
 /// on word extends it to Flash-Next where stage A runs.
+///
+/// Two bounded, default-OFF arms on the wide selection, both exact-model/
+/// chip gated in the caller:
+/// - `DARKBLOOM_QWEN4_QSA_BATCHED_HEADPACK=1` hands multirow selection to the
+///   batched coalesced head-packed kernel (`Qwen4ExpBatchedHeadpack`), which
+///   has the per-row wide kernel's bits; an unchecked kind falls back to
+///   `Qwen4ExpWideSelect`, then the narrow kernel.
+/// - `DARKBLOOM_QWEN4_QSA_POOLED_OVERLAY_BATCH=1` (requires batched headpack
+///   plus the reviewed W12E pair `QSA_HEADPACK_SCORE=32`, `QSA_POOLED_OVERLAY=1`)
+///   lets a row carry its overlay blocks; unverified overlay kinds still run
+///   the parent selection over the exact merged base+overlay key bank and the
+///   parent paths' outputs are unchanged.
 enum Qwen4ExpBatchedSparseSelect {
     static let environmentKey = "DARKBLOOM_QWEN4_SPARSE_ROWS_SELECT_BATCH"
 
@@ -66,8 +78,10 @@ enum Qwen4ExpBatchedSparseSelect {
     /// with `N >= 512` (and past the 512-block budget for `L > 1`).
     static func eligible(
         decodeSelector: Bool, indexQueries: MLXArray, pooled: MLXArray, maskQOffset: Int,
-        indexerHeadDim: Int, environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        indexerHeadDim: Int, totalBlocks: Int? = nil,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
+        let blocks = totalBlocks ?? pooled.dim(1)
         guard decodeSelector,
             Qwen4ExpNativeIndexer.matchesScoreGeometry(
                 queryHeads: indexQueries.ndim == 4 ? indexQueries.dim(2) : 0,
@@ -79,8 +93,9 @@ enum Qwen4ExpBatchedSparseSelect {
             (1 ... Qwen4ExpDecodeSelector.maxQueries).contains(indexQueries.dim(1)),
             indexQueries.dim(2) == heads, indexQueries.dim(3) == headDim,
             pooled.ndim == 3, pooled.dim(0) == 1, pooled.dim(2) == headDim,
-            pooled.dim(1) >= topK,
-            indexQueries.dim(1) == 1 || (pooled.dim(1) > topK && (maskQOffset + 1) / 4 > topK)
+            pooled.dim(1) > 0, pooled.dim(1) <= blocks,
+            blocks >= topK,
+            indexQueries.dim(1) == 1 || (blocks > topK && (maskQOffset + 1) / 4 > topK)
         else { return false }
         let dtype = Qwen4ExpNativeSparseGQA.activationType(indexQueries.dtype)
         return Qwen4ExpNativeSparseGQA.matchesDtype(dtype)
@@ -164,7 +179,7 @@ enum Qwen4ExpBatchedSparseSelect {
         }
     }
 
-    private static let topKKernel = MLXFast.metalKernel(
+    static let topKKernel = MLXFast.metalKernel(
         name: "darkbloom_qwen4_qsa_topk_ascending_rows",
         inputNames: ["scores", "row_blocks"], outputNames: ["indices"], source: topKSource,
         header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
@@ -178,13 +193,21 @@ enum Qwen4ExpBatchedSparseSelect {
         let dtype: DType
         /// `[rows, 4, queryTokens, 128]`.
         let queries: MLXArray
-        /// One `[1, 1, N_r, 128]` view per row, padded to `bindings` by
-        /// repeating row 0's.
+        /// One `[1, 1, N_r, 128]` base-pooled view per row, padded to
+        /// `bindings` by repeating row 0's. For an overlay row `N_r` is its
+        /// base blocks.
         let keys: [MLXArray]
         /// `[maxBlocks, N_0, maskQOffset_0, N_1, ...]`.
         let params: MLXArray
         let blocks: [Int]
         let maxBlocks: Int
+        /// Per-row overlay views padded to `bindings`, only when an overlay
+        /// arm is active (`nil` on the parent path).
+        let overlays: [MLXArray]?
+        /// Per-row base blocks (overlay start); `nil` without `overlays`.
+        let rowBases: [Int]?
+        /// Per-row mask offsets, only kept for the exact merged fallback.
+        let maskQOffsets: [Int]?
 
         /// Total flattened query rows across the batch (`rows * queryTokens`).
         var totalQueries: Int { rows * queryTokens }
@@ -197,13 +220,18 @@ enum Qwen4ExpBatchedSparseSelect {
     }
 
     /// The one-row calls' operands (`Qwen4ExpDecodeSelector.scores`), every
-    /// row's in one launch.
+    /// row's in one launch. `overlays`, when present, gives each row either
+    /// its base+overlay view (`baseBlocks` base blocks in `pooled`, `count`
+    /// overlay blocks) or nil for a base-only row; `blocks` and `params` then
+    /// carry the total block count.
     static func operands(
-        indexQueries: [MLXArray], pooled: [MLXArray], maskQOffsets: [Int]
+        indexQueries: [MLXArray], pooled: [MLXArray], maskQOffsets: [Int],
+        overlays: [Qwen4ExpBatchedRowOverlay?]? = nil
     ) -> Operands {
         let rows = indexQueries.count
         guard let bindings = bindingClass(rows: rows), pooled.count == rows,
-            maskQOffsets.count == rows, rows > 0
+            maskQOffsets.count == rows, rows > 0,
+            overlays == nil || overlays?.count == rows
         else { preconditionFailure("Qwen4 batched sparse select: \(rows) rows") }
         let queryTokens = indexQueries[0].dim(1)
         precondition(
@@ -213,39 +241,130 @@ enum Qwen4ExpBatchedSparseSelect {
         let dtype = Qwen4ExpNativeSparseGQA.activationType(indexQueries[0].dtype)
         let queries = concatenated(
             indexQueries.map { $0.transposed(0, 2, 1, 3).asType(dtype) }, axis: 0)
-        var keys = pooled.map { $0.reshaped([1, 1, $0.dim(1), headDim]).asType(dtype) }
-        let blocks = pooled.map { $0.dim(1) }
-        let maxBlocks = blocks.max()!
+        let baseKeys = pooled.map { $0.reshaped([1, 1, $0.dim(1), headDim]).asType(dtype) }
+        guard let overlays else {
+            var keys = baseKeys
+            let blocks = pooled.map { $0.dim(1) }
+            let maxBlocks = blocks.max()!
+            keys.append(contentsOf: repeatElement(keys[0], count: bindings - rows))
+            let params = MLXArray(
+                [Int32(maxBlocks)]
+                    + zip(blocks, maskQOffsets).flatMap { [Int32($0), Int32(clamping: $1)] })
+            return Operands(
+                rows: rows, queryTokens: queryTokens, bindings: bindings, dtype: dtype,
+                queries: queries, keys: keys, params: params, blocks: blocks,
+                maxBlocks: maxBlocks, overlays: nil, rowBases: nil, maskQOffsets: nil)
+        }
+        var blocks: [Int] = []
+        var rowBases: [Int] = []
+        var overlayKeys: [MLXArray] = []
+        blocks.reserveCapacity(rows)
+        rowBases.reserveCapacity(rows)
+        overlayKeys.reserveCapacity(rows)
+        for row in 0 ..< rows {
+            let base = pooled[row].dim(1)
+            if let ov = overlays[row] {
+                precondition(
+                    ov.baseBlocks == base && ov.count > 0
+                        && ov.overlay.ndim == 3 && ov.overlay.dim(0) == 1
+                        && ov.overlay.dim(2) == headDim && ov.overlay.dim(1) >= ov.count
+                        && ov.baseBlocks + ov.count == (maskQOffsets[row] + queryTokens) / 4,
+                    "Qwen4 batched sparse select: overlay row shape")
+                blocks.append(ov.baseBlocks + ov.count)
+                rowBases.append(ov.baseBlocks)
+                overlayKeys.append(
+                    ov.overlay.reshaped([1, 1, ov.overlay.dim(1), headDim]).asType(dtype))
+            } else {
+                blocks.append(base)
+                rowBases.append(base)
+                overlayKeys.append(baseKeys[row])
+            }
+        }
+        var keys = baseKeys
         keys.append(contentsOf: repeatElement(keys[0], count: bindings - rows))
+        overlayKeys.append(
+            contentsOf: repeatElement(overlayKeys[0], count: bindings - rows))
+        let maxBlocks = blocks.max()!
         let params = MLXArray(
             [Int32(maxBlocks)]
                 + zip(blocks, maskQOffsets).flatMap { [Int32($0), Int32(clamping: $1)] })
         return Operands(
             rows: rows, queryTokens: queryTokens, bindings: bindings, dtype: dtype,
-            queries: queries, keys: keys, params: params, blocks: blocks, maxBlocks: maxBlocks)
+            queries: queries, keys: keys, params: params, blocks: blocks,
+            maxBlocks: maxBlocks, overlays: overlayKeys, rowBases: rowBases,
+            maskQOffsets: maskQOffsets)
     }
 
-    /// Every row's narrow scores `[1, rows * L, maxBlocks]` fp32 (row r, query
+    /// Every row's scores `[1, rows * L, maxBlocks]` fp32 (row r, query
     /// col's first `N_r` columns are its scores; the rest are never written or
     /// read) and its 512 blocks `[1, rows * L, 512]` int32 ascending.
     /// `indexQueries` `[1, L, 4, 128]`, `pooled` `[1, N_r, 128]`, each
     /// `eligible`. `wide` (`Qwen4ExpWideSelect`, opt-in): the wide kernels
     /// where their kind is verified, the same scores and blocks.
+    /// `batchedHeadpack` (opt-in `Qwen4ExpBatchedHeadpack`, requires `wide`):
+    /// the batched coalesced head-packed kernels where their kind is verified;
+    /// `overlays` rows otherwise run the parent selection over the merged key
+    /// bank.
     static func select(
-        indexQueries: [MLXArray], pooled: [MLXArray], maskQOffsets: [Int], wide: Bool = false
+        indexQueries: [MLXArray], pooled: [MLXArray], maskQOffsets: [Int], wide: Bool = false,
+        wideAdaptive: Bool = false, overlays: [Qwen4ExpBatchedRowOverlay?]? = nil,
+        batchedHeadpack: Int? = nil, keyMajorBank: Int? = nil, longBank: ObjectIdentifier? = nil,
+        bitmap: Bool = false, score3Bank: ObjectIdentifier? = nil
     ) -> (scores: MLXArray, selected: MLXArray) {
         select(
-            operands(indexQueries: indexQueries, pooled: pooled, maskQOffsets: maskQOffsets),
-            wide: wide)
+            operands(indexQueries: indexQueries, pooled: pooled, maskQOffsets: maskQOffsets,
+                     overlays: overlays),
+            wide: wide, wideAdaptive: wideAdaptive, batchedHeadpack: batchedHeadpack,
+            keyMajorBank: keyMajorBank,
+            longBank: longBank, bitmap: bitmap, score3Bank: score3Bank)
     }
 
     /// `select` from prepared operands.
-    static func select(_ operands: Operands, wide: Bool = false) -> (
+    static func select(
+        _ operands: Operands, wide: Bool = false, wideAdaptive: Bool = false,
+        batchedHeadpack: Int? = nil,
+        keyMajorBank: Int? = nil, longBank: ObjectIdentifier? = nil,
+        bitmap: Bool = false, score3Bank: ObjectIdentifier? = nil
+    ) -> (
         scores: MLXArray, selected: MLXArray
     ) {
+        if let variant = batchedHeadpack, wide, !bitmap, longBank == nil, keyMajorBank == nil,
+            Qwen4ExpBatchedHeadpack.verified(
+                dtype: operands.dtype, bindings: operands.bindings, variant: variant,
+                overlays: operands.overlays != nil)
+        {
+            Qwen4ExpBatchedHeadpackInvocation.record()
+            return Qwen4ExpBatchedHeadpack.select(operands, variant: variant)
+        }
+        if operands.overlays != nil {
+            return selectMergedOverlay(operands, wide: wide, wideAdaptive: wideAdaptive)
+        }
         if wide, Qwen4ExpWideSelect.verified(dtype: operands.dtype, bindings: operands.bindings) {
             Qwen4ExpWideSelectInvocation.record()
-            return Qwen4ExpWideSelect.select(operands)
+            let subtiles =
+                wideAdaptive
+                ? Qwen4ExpWideSelect.adaptiveSubtilesPerSimdgroup(
+                    rows: operands.rows, maxBlocks: operands.maxBlocks)
+                : Qwen4ExpWideSelect.defaultSubtilesPerSimdgroup
+            return Qwen4ExpWideSelect.select(
+                operands, subtilesPerSimdgroup: subtiles, keyMajorBank: keyMajorBank,
+                longBank: longBank, bitmap: bitmap)
+        }
+        // Keep plain's single-stage parent top-k. Never rescue a failed wide verdict.
+        if !wide, let bank = keyMajorBank, (0 ..< 10).contains(bank),
+            operands.queryTokens == 1, Qwen4ExpWideSelect.keyMajorEligible(operands)
+        {
+            let scores = Qwen4ExpWideSelect.plainKeyMajorScores(operands, bank: bank)
+            let selected =
+                longTopKSelection(scores, operands, longBank: longBank)
+                ?? narrowSelection(scores, operands)
+            return (scores, selected)
+        }
+        if !wide, !bitmap, !wideAdaptive, longBank == nil, keyMajorBank == nil,
+            let score3Bank, let active = Qwen4ExpScore3.current,
+            let packed = active.select(operands, bank: score3Bank)
+        {
+            return packed
         }
         let tiles =
             (operands.maxBlocks + Qwen4ExpDecodeSelector.scoreBlocksPerThreadgroup - 1)
@@ -257,12 +376,94 @@ enum Qwen4ExpBatchedSparseSelect {
             grid: (tiles * Qwen4ExpDecodeSelector.scoreThreads, operands.rows, 1),
             threadGroup: (Qwen4ExpDecodeSelector.scoreThreads, 1, 1),
             outputShapes: [[1, totalQueries, operands.maxBlocks]], outputDTypes: [.float32])[0]
-        let selected = topKKernel(
-            [scores, operands.rowBlocks],
+        if !wide, !bitmap, !wideAdaptive, longBank == nil, keyMajorBank == nil,
+            let score3Bank, let selected = Qwen4ExpScore3.current?.rank(scores, operands, bank: score3Bank)
+        {
+            return (scores, selected)
+        }
+        // Explicit P0 uses the narrow scorer. A wide self-check failure
+        // must still fall back to the original narrow reducer.
+        if bitmap, !wide {
+            let partitions = Qwen4ExpDecodeSelector.topKPartitions(blocks: operands.maxBlocks)
+            if let kernel = Qwen4ExpBlockBitmap.kernel(
+                rows: operands.rows, width: operands.queryTokens, blocks: operands.blocks,
+                partitions: partitions)
+            {
+                return (scores, Qwen4ExpWideSelect.reduceBlocks(
+                    scores: scores, counts: operands.rowBlocks, totalRows: totalQueries,
+                    partitions: partitions, replacement: kernel))
+            }
+        }
+        let selected =
+            longTopKSelection(scores, operands, longBank: longBank)
+            ?? narrowSelection(scores, operands)
+        return (scores, selected)
+    }
+
+    static func longTopKSelection(
+        _ scores: MLXArray, _ operands: Operands, longBank: ObjectIdentifier?
+    ) -> MLXArray? {
+        guard let longBank else { return nil }
+        return Qwen4ExpLongTopK.current?.select(scores, operands, bank: longBank, wide: false)
+    }
+
+    static func narrowSelection(_ scores: MLXArray, _ operands: Operands) -> MLXArray {
+        narrowBlocks(scores: scores, counts: operands.rowBlocks, totalQueries: operands.totalQueries)
+    }
+
+    static func narrowBlocks(scores: MLXArray, counts: MLXArray, totalQueries: Int) -> MLXArray {
+        topKKernel(
+            [scores, counts],
             grid: (Qwen4ExpDecodeSelector.topKThreads * totalQueries, 1, 1),
             threadGroup: (Qwen4ExpDecodeSelector.topKThreads, 1, 1),
             outputShapes: [[1, totalQueries, topK]], outputDTypes: [.int32])[0]
-        return (scores, selected)
+    }
+
+    /// Overlay rows when neither the batched headpack kind nor another arm
+    /// took them: the parent selection over each row's exact merged key bank
+    /// (base pooled rows then the overlay's first `count` rows), the same
+    /// bytes the one-row overlay path scores.
+    private static func selectMergedOverlay(
+        _ operands: Operands, wide: Bool, wideAdaptive: Bool = false
+    ) -> (
+        scores: MLXArray, selected: MLXArray
+    ) {
+        var merged: [MLXArray] = []
+        merged.reserveCapacity(operands.bindings)
+        for row in 0 ..< operands.rows {
+            let key = operands.keys[row]
+            let total = operands.blocks[row]
+            let base = operands.rowBases?[row] ?? total
+            let count = total - base
+            if count > 0, let overlays = operands.overlays, row < overlays.count {
+                merged.append(
+                    concatenated([key, overlays[row][0..., 0..., 0..<count, 0...]], axis: 2))
+            } else {
+                merged.append(key)
+            }
+        }
+        merged.append(
+            contentsOf: repeatElement(merged[0], count: operands.bindings - operands.rows))
+        let fallback = Operands(
+            rows: operands.rows, queryTokens: operands.queryTokens,
+            bindings: operands.bindings, dtype: operands.dtype, queries: operands.queries,
+            keys: merged, params: operands.params, blocks: operands.blocks,
+            maxBlocks: operands.maxBlocks, overlays: nil, rowBases: nil,
+            maskQOffsets: operands.maskQOffsets)
+        if wide,
+            Qwen4ExpWideSelect.verified(
+                dtype: fallback.dtype, bindings: fallback.bindings)
+        {
+            Qwen4ExpWideSelectInvocation.record()
+            let subtiles =
+                wideAdaptive
+                ? Qwen4ExpWideSelect.adaptiveSubtilesPerSimdgroup(
+                    rows: fallback.rows, maxBlocks: fallback.maxBlocks)
+                : Qwen4ExpWideSelect.defaultSubtilesPerSimdgroup
+            return Qwen4ExpWideSelect.select(
+                fallback, subtilesPerSimdgroup: subtiles)
+        }
+        return select(fallback)
     }
 
     // MARK: Self-check

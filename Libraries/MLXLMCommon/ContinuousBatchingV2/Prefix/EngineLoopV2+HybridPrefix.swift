@@ -68,10 +68,12 @@ extension EngineLoopV2 {
             // The cap is provenance for the manifest; the boundary rule is
             // position alignment alone, whatever chunk produced the range,
             // unless the model's prefill output depends on the partition.
+            // Set only while the canonical grid is on (`canonicalPartition`).
+            let partition = rec.canonicalPartition
             let capture = geometry.record(
                 range: range, cap: cap, promptLength: rec.request.promptTokens.count,
                 packed: step.packedPrefixRows.contains(id),
-                chunkGrid: recurrentCheckpointChunkGrid)
+                chunkGrid: recurrentCheckpointChunkGrid, partition: partition)
             recurrentCheckpointGeometry[id] = geometry
             if !geometry.isArmed { rec.shortCheckpointCaptureDisarmed = true }
             recurrentGeometryObserverForTesting?(
@@ -85,14 +87,23 @@ extension EngineLoopV2 {
                 completeCheckpointCapture?.store.recordRecurrentCaptureDisarmed(
                     packedAt: range.lowerBound)
             }
-            guard capture,
-                CBv2PrefixCheckpointStride.current.admits(
+            let captureBoundary =
+                capture
+                && CBv2PrefixCheckpointStride.current.admits(
                     boundary: range.upperBound, chunk: recurrentCheckpointChunkGrid ?? cap,
                     promptLength: rec.request.promptTokens.count,
-                    forkTarget: rec.request.prefixCheckpointTargetTokens),
+                    forkTarget: rec.request.prefixCheckpointTargetTokens)
+            let promptEndSubBlock = CBv2RecurrentCheckpointGeometry.shouldCapturePromptEndSubBlock(
+                geometry: geometry, range: range, cap: cap,
+                promptLength: rec.request.promptTokens.count,
+                chunkGrid: recurrentCheckpointChunkGrid,
+                enabled: CBv2HybridPrefixCache.promptEndSubBlockDefaultEnabled,
+                boundaryCaptured: captureBoundary)
+            guard captureBoundary || promptEndSubBlock,
                 let layers = recurrentStates[id]?.confirmedStateSnapshot()
             else { continue }
-            if let completeCheckpointCapture, !completeCheckpointCapture.codec.historicalRecurrent,
+            if captureBoundary, let completeCheckpointCapture,
+                !completeCheckpointCapture.codec.historicalRecurrent,
                 range.upperBound < rec.request.promptTokens.count,
                 rec.request.permitsDurableHybridCheckpoint(layerKinds: layerKinds)
             {
@@ -160,7 +171,12 @@ extension EngineLoopV2 {
                     spec: spec, layers: layers, assistant: assistant, qwen4: qwen4,
                     mediaIdentity: rec.request.hybridPrefixIdentity,
                     mediaTargetOnly: rec.request.usesTargetOnlyMediaCheckpoint,
-                    mediaSideStateRequired: !causalMediaCheckpoints))
+                    mediaSideStateRequired: !causalMediaCheckpoints,
+                    mediaFirstTokenOffset:
+                        CBv2Request.sharedMediaPrefixDefaultEnabled
+                        && rec.request.qualifiesForSharedMediaPrefixReuse
+                        ? rec.request.hybridMediaFirstTokenOffset : nil,
+                    allowsSubBlockBoundary: promptEndSubBlock || partition != nil))
         }
         // Detach on the sole evaluator of the live graph. Publication/drop
         // may then wait for these events on another queue without a graph race.
@@ -183,8 +199,7 @@ extension EngineLoopV2 {
         throws
     {
         guard let request = scheduler.record(for: requestID)?.request,
-            checkpoint.mediaIdentity == request.hybridPrefixIdentity,
-            checkpoint.mediaTargetOnly == request.usesTargetOnlyMediaCheckpoint,
+            checkpoint.isMediaCompatible(with: request),
             request.permitsHybridCheckpoint(
                 layerKinds: layerKinds, causalMedia: causalMediaCheckpoints),
             let spec = (model as? any CBv2RecurrentSteppableModel)?.recurrentStateSpec,
@@ -215,7 +230,7 @@ extension EngineLoopV2 {
             // one does (`mtpTakeHistoryState` installs at its first
             // observation): the context is installed once, before any suffix
             // observation, and checks the restored tokens against the prompt.
-            if request.prefixCacheEnabled,
+            if request.allowsSharedPrefixCache,
                 let historical = completeCheckpointCapture?.codec.assistant
                     as? any CBv2HistoricalMTPPrefixCheckpointCoding,
                 historical as AnyObject === mtp.drafter as AnyObject
@@ -260,6 +275,24 @@ extension EngineLoopV2 {
         let hasHybrid = hybridPrefixCache?.hasStagedCheckpoints(requestID: rec.id) == true
         guard hasComplete || hasHybrid else { return nil }
         let normalFinish: Bool
+        // An Exact Turn Continuation keeps what it finished: a cancelled one
+        // publishes its staged grid boundaries, each a complete exact state,
+        // with the prompt cut at the deepest of them.
+        if !hasComplete, rec.request.isContinuation, case .cancelled = reason,
+            let cache = hybridPrefixCache,
+            let highest = cache.highestStagedPosition(requestID: rec.id),
+            highest > 0, highest <= min(rec.numComputedTokens, rec.request.promptTokens.count),
+            rec.request.permitsHybridCheckpoint(
+                layerKinds: layerKinds, causalMedia: causalMediaCheckpoints)
+        {
+            var partial = CBv2DonationIntent(
+                requestID: rec.id, tokens: Array(rec.request.promptTokens.prefix(highest)),
+                cacheSalt: rec.request.checkpointCacheSalt,
+                receiptID: rec.request.prefixCacheReceiptID)
+            partial.allowsHybridPublication = true
+            partial.allowsCompletePublication = false
+            return partial
+        }
         switch reason {
         case .stop, .length: normalFinish = rec.generatedTokenCount > 0
         case .cancelled, .error, .terminal: normalFinish = false
@@ -282,6 +315,14 @@ extension EngineLoopV2 {
         }
         intent.allowsCompletePublication = hasComplete && normalFinish
         intent.allowsHybridPublication = allowsHybrid
+        if allowsHybrid, CBv2Request.sharedMediaPrefixDefaultEnabled,
+            rec.request.qualifiesForSharedMediaPrefixReuse,
+            let first = rec.request.hybridMediaFirstTokenOffset, first > 0
+        {
+            intent.sharedMediaPrefix = .init(
+                cacheSalt: rec.request.cacheSalt, through: first,
+                mediaIdentity: rec.request.hybridPrefixIdentity)
+        }
         return intent
     }
 }

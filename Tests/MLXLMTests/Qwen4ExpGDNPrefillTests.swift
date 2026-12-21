@@ -351,4 +351,134 @@ final class Qwen4ExpGDNPrefillTests: XCTestCase {
             XCTAssertFalse(Qwen4ExpGDNPrefill.applies(gdn, MLXArray.zeros([1, 64, 256])))
         }
     }
+
+    // MARK: Sliding-window prework opt-in
+
+    func testPreworkSlidingSwitchAcceptsExactOne() {
+        let flag = Qwen4ExpGDNPrefillPreworkSliding.envFlag
+        XCTAssertEqual(flag, "DARKBLOOM_QWEN4_GDN_PREWORK_SLIDING")
+        XCTAssertFalse(Qwen4ExpGDNPrefillPreworkSliding.isEnabled(environment: [:]))
+        for on in ["1", " 1 ", "\t1\n"] {
+            XCTAssertTrue(Qwen4ExpGDNPrefillPreworkSliding.isEnabled(environment: [flag: on]), on)
+        }
+        for off in ["", "0", "2", "01", "true", "on", "yes", " 0 ", "1x"] {
+            XCTAssertFalse(
+                Qwen4ExpGDNPrefillPreworkSliding.isEnabled(environment: [flag: off]), off)
+        }
+    }
+
+    /// The sliding prework writes the parent kernel's q, k and v bits for
+    /// contiguous, row-strided (the fused projection's slice) and
+    /// channel-strided window views of 17, 18, 19, 33, 64, 300 and 2,048 rows;
+    /// with its switch off the parent launch runs and no sliding call is counted.
+    func testPreworkSlidingKeepsTheParentBits() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        let (hk, hv, d) = (16, 32, 128)
+        let channels = 2 * hk * d + hv * d
+        XCTAssertFalse(
+            Qwen4ExpGDNPrefillPreworkSliding.selected(
+                keyHeads: hk, valueHeads: hv, keyDim: 64, valueDim: 64),
+            "a head width the probe does not cover stays on the parent")
+        XCTAssertTrue(
+            Qwen4ExpGDNPrefillPreworkSliding.selected(
+                keyHeads: hk, valueHeads: hv, keyDim: d, valueDim: d),
+            "the 17-row probe matches the parent at the A3B geometry")
+        let weight = (MLXRandom.normal([channels, 4, 1], key: MLXRandom.key(1_861)) * 0.5)
+            .asType(.bfloat16)
+        for steps in [17, 18, 19, 33, 64, 300, 2_048] {
+            let keys = MLXRandom.split(key: MLXRandom.key(UInt64(1_860 + steps)), into: 2)
+            let fused = (MLXRandom.normal([1, steps, channels + 64], key: keys[0]) * 0.5)
+                .asType(.bfloat16)
+            let rowStrided = fused[0..., 0..., 0 ..< channels]
+            let wide = (MLXRandom.normal([1, steps, channels * 2], key: keys[0]) * 0.5)
+                .asType(.bfloat16)
+            let state = (MLXRandom.normal([1, 3, channels], key: keys[1]) * 0.3)
+                .asType(.bfloat16)
+            let inputs: [(String, MLXArray)] = [
+                ("rowStrided", rowStrided), ("contiguous", contiguous(rowStrided)),
+                ("channelStrided", wide[0..., 0..., .stride(by: 2)]),
+            ]
+            for (label, qkv) in inputs {
+                let parent = try XCTUnwrap(
+                    Qwen4ExpGDNPrefillPrework.$enabledOverride.withValue(true) {
+                        Qwen4ExpGDNPrefillPreworkSliding.$enabledOverride.withValue(false) {
+                            Qwen4ExpGDNPrefillPrework.apply(
+                                convState: state, qkv: qkv, weight: weight, bias: nil,
+                                keyHeads: hk, valueHeads: hv, keyDim: d, valueDim: d)
+                        }
+                    }, "S=\(steps) \(label)")
+                Qwen4ExpGDNPrefillPreworkSliding.resetInvocationCount()
+                let sliding = try XCTUnwrap(
+                    Qwen4ExpGDNPrefillPrework.$enabledOverride.withValue(true) {
+                        Qwen4ExpGDNPrefillPreworkSliding.$enabledOverride.withValue(true) {
+                            Qwen4ExpGDNPrefillPrework.apply(
+                                convState: state, qkv: qkv, weight: weight, bias: nil,
+                                keyHeads: hk, valueHeads: hv, keyDim: d, valueDim: d)
+                        }
+                    }, "S=\(steps) \(label)")
+                XCTAssertEqual(
+                    Qwen4ExpGDNPrefillPreworkSliding.invocationCount(), 1,
+                    "S=\(steps) \(label): the sliding launch ran once")
+                eval(parent.q, parent.k, parent.v, sliding.q, sliding.k, sliding.v)
+                XCTAssertEqual(bits(sliding.q), bits(parent.q), "q S=\(steps) \(label)")
+                XCTAssertEqual(bits(sliding.k), bits(parent.k), "k S=\(steps) \(label)")
+                XCTAssertEqual(bits(sliding.v), bits(parent.v), "v S=\(steps) \(label)")
+            }
+        }
+    }
+
+    /// Prompt chunks of 17, 18, 19, 40 and 29 rows followed by six decode steps
+    /// give the same outputs and committed conv and recurrent states with the
+    /// sliding prework on as with it off.
+    func testPreworkSlidingConvStateCarriesAcrossChunksAndIntoDecode() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        let gdn = try qwen4GDN(seed: 51)
+        let widths = [17, 18, 19, 40, 29, 1, 1, 1, 1, 1, 1]
+        let inputs = widths.enumerated().map { index, width in
+            (MLXRandom.normal([1, width, 256], key: MLXRandom.key(UInt64(1_880 + index))) * 0.5)
+                .asType(.bfloat16)
+        }
+        eval(inputs)
+        func run(sliding: Bool) throws -> [MLXArray] {
+            try Qwen4ExpGDNPrefill.$enabledOverride.withValue(true) {
+                try Qwen4ExpGDNPrefillPrework.$enabledOverride.withValue(true) {
+                    try Qwen4ExpGDNPrefillPreworkSliding.$enabledOverride.withValue(sliding) {
+                        var state: CBv2RecurrentLayerState? = nil
+                        var outputs: [MLXArray] = []
+                        for input in inputs {
+                            let result: (output: MLXArray, states: [CBv2RecurrentLayerState])
+                            if input.dim(1) > 16 {
+                                result = try XCTUnwrap(
+                                    Qwen4ExpGDNPrefill.recurrent(gdn, input, states: [state]))
+                            } else {
+                                result = gdn.cbv2Recurrent(input, states: [state])
+                            }
+                            eval(result.output, result.states[0].conv!, result.states[0].ssm!)
+                            state = result.states[0]
+                            outputs += [
+                                result.output, result.states[0].conv!, result.states[0].ssm!,
+                            ]
+                        }
+                        return outputs
+                    }
+                }
+            }
+        }
+        Qwen4ExpGDNPrefillPreworkSliding.resetInvocationCount()
+        let sliding = try run(sliding: true)
+        XCTAssertEqual(
+            Qwen4ExpGDNPrefillPreworkSliding.invocationCount(), 5,
+            "five prompt chunks reach the sliding prework")
+        Qwen4ExpGDNPrefillPreworkSliding.resetInvocationCount()
+        let parent = try run(sliding: false)
+        XCTAssertEqual(
+            Qwen4ExpGDNPrefillPreworkSliding.invocationCount(), 0,
+            "with the switch off the parent launch runs")
+        XCTAssertEqual(sliding.count, parent.count)
+        for (index, (a, b)) in zip(sliding, parent).enumerated() {
+            XCTAssertEqual(bits(a), bits(b), "call \(index / 3) part \(index % 3)")
+        }
+    }
 }

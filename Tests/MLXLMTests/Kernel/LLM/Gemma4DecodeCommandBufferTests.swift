@@ -60,6 +60,14 @@ extension KernelTests {
             #expect(Gemma4DecodeCommandBuffers.limits.megabytes == 1 << 20)
         }
 
+        @Test func processLimitsMatchSelectedTrial() {
+            let raw = ProcessInfo.processInfo.environment[Gemma4DecodeCommandBuffers.operationsKey]
+            let selected = Gemma4DecodeCommandBuffers.operations(raw)
+            #expect(Gemma4DecodeCommandBuffers.configuredLimits?.operations == selected)
+            #expect(Gemma4DecodeCommandBuffers.trialOperations == 400)
+            #expect(Gemma4DecodeCommandBuffers.limits(for: 400).operations == 400)
+        }
+
         @Test func operationsKnob() {
             #expect(Gemma4DecodeCommandBuffers.defaultOperations == 100)
             #expect(Gemma4DecodeCommandBuffers.operations(nil) == 100)
@@ -83,7 +91,7 @@ extension KernelTests {
                     .reshaped(rows, width)
                 let expected = model(tokens, cache: nil)
                 eval(expected)
-                for operations in [400, 1000] {
+                for operations in [100, Gemma4DecodeCommandBuffers.trialOperations, 1000] {
                     let limits = GPU.CommandBufferLimits(operations: operations, megabytes: 1 << 20)
                     let actual = GPU.withCommandBufferLimits(limits) {
                         let logits = model(tokens, cache: nil)

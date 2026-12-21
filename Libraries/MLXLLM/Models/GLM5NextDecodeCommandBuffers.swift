@@ -1,5 +1,6 @@
 // Copyright © 2026 Eigen Labs.
 
+import Foundation
 import MLX
 import MLXLMCommon
 
@@ -13,7 +14,49 @@ import MLXLMCommon
 /// by the step-scratch envelope. Prefill chunks, and MTP rounds that carry
 /// one, keep the defaults. Results do not depend on the partitioning.
 public enum GLM5NextDecodeCommandBuffers {
-    /// Nemotron Super's measured value: 100 operations per command buffer;
-    /// the input bound (1 TiB) never triggers.
-    public static let limits = GPU.CommandBufferLimits(operations: 100, megabytes: 1 << 20)
+    /// Nemotron Super's measured value: 100 operations per command buffer; the
+    /// input bound (1 TiB) never triggers.
+    public static let parentOperations = 100
+
+    /// `DARKBLOOM_GLM5NEXT_DECODE_CB_OPS`: operations per command buffer for
+    /// plain decode steps. A positive integer sets the limit; unset,
+    /// unparseable, zero or negative keeps `parentOperations`. Read once per
+    /// process.
+    public static let decodeOperationsKey = "DARKBLOOM_GLM5NEXT_DECODE_CB_OPS"
+    /// `DARKBLOOM_GLM5NEXT_MTP_CB_OPS`: operations per command buffer for MTP
+    /// rounds (decode and verification rows). A positive integer sets the
+    /// limit; unset, unparseable, zero or negative keeps `parentOperations`.
+    /// Read once per process.
+    public static let speculativeOperationsKey = "DARKBLOOM_GLM5NEXT_MTP_CB_OPS"
+
+    static func resolvedDecodeOperations(environment: [String: String]) -> Int? {
+        FamilyInferenceTuning.commandBufferOperations(
+            environment[decodeOperationsKey], parent: parentOperations)
+    }
+
+    static func resolvedSpeculativeOperations(environment: [String: String]) -> Int? {
+        FamilyInferenceTuning.commandBufferOperations(
+            environment[speculativeOperationsKey], parent: parentOperations)
+    }
+
+    public static let decodeOperations = resolvedDecodeOperations(
+        environment: ProcessInfo.processInfo.environment)
+    public static let speculativeOperations = resolvedSpeculativeOperations(
+        environment: ProcessInfo.processInfo.environment)
+
+    /// The parent limit, kept for callers that name it directly.
+    public static let limits = GPU.CommandBufferLimits(
+        operations: parentOperations, megabytes: FamilyInferenceTuning.commandBufferInputMegabytes)
+
+    /// Limits plain decode steps take; nil leaves MLX's defaults.
+    public static let decodeLimits: GPU.CommandBufferLimits? = decodeOperations.map {
+        GPU.CommandBufferLimits(
+            operations: $0, megabytes: FamilyInferenceTuning.commandBufferInputMegabytes)
+    }
+
+    /// Limits MTP rounds take; nil leaves MLX's defaults.
+    public static let speculativeLimits: GPU.CommandBufferLimits? = speculativeOperations.map {
+        GPU.CommandBufferLimits(
+            operations: $0, megabytes: FamilyInferenceTuning.commandBufferInputMegabytes)
+    }
 }

@@ -1507,10 +1507,13 @@ extension KernelTests {
         /// earlier output follows the constraint, and the engine reports the
         /// first fault (`sealedFirst`: a watchdog won before the column failed;
         /// otherwise the failed column seals native completion itself).
-        @Test(arguments: [false, true])
-        func protectedPagedEngineStopsGrammarVerificationOnAFault(sealedFirst: Bool) async throws {
+        @Test(arguments: [false, true], [false, true])
+        func protectedPagedEngineStopsGrammarVerificationOnAFault(
+            sealedFirst: Bool, batchedGrammarVerification: Bool
+        ) async throws {
             let h = try NativeHarness(
-                projectionSign: 1, sampled: true, constrainedSpeculation: true)
+                projectionSign: 1, sampled: true, constrainedSpeculation: true,
+                batchedGrammarVerification: batchedGrammarVerification)
             // A faulted engine is retained for restart only; keep its owners too.
             defer { _ = Unmanaged.passRetained(h) }
             let tracking = try #require(h.engine.loopForTesting.nativeShutdownState)
@@ -1526,16 +1529,18 @@ extension KernelTests {
                     throw GrammarColumnFailure()
                 }
             }
+            let constraint = SequenceConstraint(forced)
             let stream = try h.engine.submit(
                 .init(
                     id: .init(2011), promptTokens: prompt,
                     sampling: .init(temperature: 0), maxTokens: forced.count,
-                    tokenConstraint: SequenceConstraint(forced)))
+                    tokenConstraint: constraint))
             var tokens: [Int] = []
             for await event in stream {
                 if case .delta(_, let values, _) = event { tokens += values }
             }
             #expect(injected)
+            #expect((constraint.previewCount > 0) == batchedGrammarVerification)
             #expect(tokens.count < forced.count && tokens == Array(forced.prefix(tokens.count)))
             guard case .incomplete(let fault)? = tracking.outcome else {
                 Issue.record("a fault mid-walk was not reported")
@@ -1548,9 +1553,10 @@ extension KernelTests {
         /// Admitted together, a sampled grammar-verified row and a plain row share
         /// rectangular rounds: the constrained row follows its constraint, the
         /// plain row keeps its exact greedy stream, and drafting stays active.
-        @Test func protectedRectangularEngineBatchesAGrammarVerifiedRowWithAPlainRow()
-            async throws
-        {
+        @Test(arguments: [false, true])
+        func protectedRectangularEngineBatchesAGrammarVerifiedRowWithAPlainRow(
+            batchedGrammarVerification: Bool
+        ) async throws {
             let fixture = try Fixture(layers: 4, targetNoise: true, binaryHead: true)
             let process = ProcessBudget()
             let factory = try GLM5NextMTPExecution(
@@ -1574,7 +1580,8 @@ extension KernelTests {
                 mtpConfig: .init(
                     enabled: true, maxDraftTokens: 2, maxSpeculativeBatch: 2,
                     fixedDraftTokens: 2, verificationMode: .rectangular,
-                    constrainedSpeculation: true),
+                    constrainedSpeculation: true,
+                    batchedGrammarVerification: batchedGrammarVerification),
                 processMemoryOwner: process, nativeCompletionTracking: true,
                 nativeExecutionContract: resources.contract)
             #expect(engine.mtpInactiveReason == nil)
@@ -1584,11 +1591,12 @@ extension KernelTests {
             engine.loopForTesting.onEngineQueueSync {
                 engine.loopForTesting.suspendStepExecutionAtCountForTesting = 0
             }
+            let constraint = SequenceConstraint(forced)
             let constrained = try engine.submit(
                 .init(
                     id: .init(2021), promptTokens: prompts[0],
                     sampling: .init(temperature: 1, seed: 5), maxTokens: forced.count,
-                    tokenConstraint: SequenceConstraint(forced)))
+                    tokenConstraint: constraint))
             let plain = try engine.submit(
                 .init(
                     id: .init(2022), promptTokens: prompts[1],
@@ -1608,6 +1616,7 @@ extension KernelTests {
             let outcome = await engine.shutdownReportingNativeCompletion()
             #expect(tokens == forced && plainTokens == expectedPlain)
             #expect(metrics.rectangularVerificationRounds > 0 && metrics.proposedTokens > 0)
+            #expect((constraint.previewCount > 0) == batchedGrammarVerification)
             guard case .quiescent = outcome else {
                 Issue.record(
                     "a mixed grammar-verified rectangular batch left native work: \(outcome)")
@@ -1654,6 +1663,13 @@ extension KernelTests {
             let fallbackTokenID: Int
             let tokens: [Int]
             let allowsChainedDecode: Bool
+            private let lock = NSLock()
+            private var previews = 0
+            var previewCount: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return previews
+            }
             init(_ tokens: [Int], chains: Bool = false) {
                 self.tokens = tokens
                 maxTokens = tokens.count
@@ -1665,6 +1681,13 @@ extension KernelTests {
             }
             func nextState(state: Int, tokenID: Int) -> Int? {
                 tokens.indices.contains(state) && tokens[state] == tokenID ? state + 1 : nil
+            }
+            var allowsSpeculativeGrammarPreview: Bool { true }
+            func previewNextState(state: Int, tokenID: Int) -> Int? {
+                lock.lock()
+                previews += 1
+                lock.unlock()
+                return tokens.indices.contains(state) && tokens[state] == tokenID ? state + 1 : nil
             }
         }
 
@@ -2743,7 +2766,7 @@ extension KernelTests {
                 binaryHead: Bool = false, executionPolicy: GLM5NextExecutionPolicy = .reference,
                 sampled: Bool = false, noiseAmplitude: Double = 0.35,
                 capacityBytes: Int = 128 << 20, submitsEveryDraftStepEarly: Bool = true,
-                constrainedSpeculation: Bool = false
+                constrainedSpeculation: Bool = false, batchedGrammarVerification: Bool = false
             ) throws {
                 fixture = try Fixture(
                     layers: 4, mtpProjectionSign: projectionSign, targetNoise: targetNoise,
@@ -2787,7 +2810,8 @@ extension KernelTests {
                         enabled: true, maxDraftTokens: verification.depth,
                         maxSpeculativeBatch: 1, fixedDraftTokens: verification.depth,
                         verificationMode: verification.engineMode,
-                        constrainedSpeculation: constrainedSpeculation),
+                        constrainedSpeculation: constrainedSpeculation,
+                        batchedGrammarVerification: batchedGrammarVerification),
                     processMemoryOwner: process, nativeCompletionTracking: true,
                     nativeExecutionContract: resources.contract)
                 #expect(engine.mtpInactiveReason == nil)

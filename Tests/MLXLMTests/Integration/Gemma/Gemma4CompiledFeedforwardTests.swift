@@ -96,6 +96,12 @@ struct Gemma4CompiledFeedforwardTests {
             compare(layer, input(rows: rows))
         }
         let experts = try #require(layer.modules().compactMap { $0 as? SwitchGLU }.first)
+        #expect(experts.suppliesHostRowIndices, "Gemma 4 decode gathers take host row indices")
+        let rows = input(rows: 2)
+        experts.suppliesHostRowIndices = false
+        let deviceRows = layer.feedforward(rows, isExpertPrefill: false)
+        experts.suppliesHostRowIndices = true
+        expectExact(layer.feedforward(rows, isExpertPrefill: false), deviceRows)
         for enabled in [false, true, false] {
             experts.suppliesHostRowIndices = enabled
             compare(layer, input(rows: 2))
@@ -132,7 +138,7 @@ struct Gemma4CompiledFeedforwardTests {
             (1, 1, true), (1, 2, true), (2, 2, true), (3, 2, true),
             (4, 2, true), (8, 2, true), (8, 1, true), (16, 1, true),
             (1, 3, true), (2, 3, true), (3, 3, false), (1, 4, false),
-            (9, 2, false), (17, 1, false),
+            (17, 2, false), (33, 1, false),
         ] {
             layer.invalidateCompiledTraces()
             let x = input(rows: rows, sequenceWidth: width)
@@ -175,7 +181,7 @@ struct Gemma4CompiledFeedforwardTests {
             (1, 1, true), (4, 1, true), (7, 1, true), (1, 2, true), (3, 2, true),
             (8, 1, true), (4, 2, true), (12, 1, true), (16, 1, true), (8, 2, true),
             (1, 3, true), (2, 3, true), (3, 3, false),
-            (17, 1, false), (9, 2, false),
+            (33, 1, false), (17, 2, false),
         ] {
             layer.invalidateCompiledTraces()
             let x = input(rows: rows, sequenceWidth: width)
@@ -319,9 +325,24 @@ struct Gemma4CompiledFeedforwardTests {
         compare(layer, x)
     }
 
+    @Test func largerSortedBatchesRespectRollback() {
+        typealias Cache = Gemma4CompiledFeedforwardCache
+        #expect(Cache.resolveMaxCompiledRows(nil) == 32)
+        #expect(Cache.resolveMaxCompiledRows("16") == 16)
+        #expect(Cache.resolveMaxCompiledRows("999") == 64)
+        Cache.$sortedOverrideForTesting.withValue(true) {
+            for limit in [16, 32, 64] {
+                Cache.$maxRowsOverrideForTesting.withValue(limit) {
+                    #expect(Cache.admitsShape(rows: limit, width: 1, topK: 8))
+                    #expect(!Cache.admitsShape(rows: limit + 1, width: 1, topK: 8))
+                }
+            }
+        }
+    }
+
     @Test func unsupportedInputsAndTrainingKeepEagerExecution() throws {
         let layer = try layer()
-        compare(layer, input(rows: 17))
+        compare(layer, input(rows: 33))
         compare(layer, input(rows: 8, dtype: .float32))
         compare(layer, input(rows: 2, dtype: .float32))
         compare(layer, input(rows: 2, dtype: .float16))

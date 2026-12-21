@@ -19,6 +19,14 @@ private struct EnableGemmaFusions: SuiteTrait, TestScoping {
 /// kernels alone, one decoder layer, and a whole model's logits.
 @Suite("Gemma 4 fused norm chains", .tags(.kernel), .serialized, EnableGemmaFusions())
 struct Gemma4FusedNormsTests {
+    @Test func serviceInjectionAndRollback() {
+        let key = "DARKBLOOM_GEMMA4_FUSED_NORMS"
+        #expect(!Gemma4FusedNorms.enabled(environment: [:]))
+        #expect(Gemma4FusedNorms.enabled(environment: [key: "1"]))
+        #expect(!Gemma4FusedNorms.enabled(environment: [key: "0"]))
+        #expect(!Gemma4FusedNorms.enabled(environment: [key: "true"]))
+    }
+
     private static let eps: Float = 1e-6
 
     /// Byte parity is promised only where the mean form is measured
@@ -125,6 +133,35 @@ struct Gemma4FusedNormsTests {
         let w = (MLXRandom.normal([width], key: MLXRandom.key(seed)) / 4 + 1).asType(dtype)
         eval(w)
         return w
+    }
+
+    @Test func fusedQKVKeepsProjectionBits() throws {
+        let layer = Gemma4DecoderLayer(try configuration(moe: false, layers: 1), layerIdx: 0)
+        try randomize(layer, seed: 499)
+        quantize(model: layer) { _, _ in (groupSize: 64, bits: 8, mode: .affine) }
+        let attention = layer.selfAttn
+        let x = random([3, 1, 128], 700, .bfloat16)
+        let reference = attention.projectQKV(x, useBatchDecodeProjection: true)
+        try #require(try attention.prepareFusedQKV(enabled: true))
+        let fused = attention.projectQKV(x, useBatchDecodeProjection: true)
+        #expect(bytes(reference.qRaw) == bytes(fused.qRaw))
+        #expect(bytes(reference.kRaw) == bytes(fused.kRaw))
+        #expect(bytes(reference.vRaw) == bytes(fused.vRaw))
+        attention.ancestorDidUpdateParameters(keys: ["k_proj.weight"])
+        #expect(!attention.hasFusedQKV)
+    }
+
+    @Test func fusedGateUpKeepsProjectionBits() throws {
+        let layer = Gemma4DecoderLayer(try configuration(moe: false, layers: 1), layerIdx: 0)
+        try randomize(layer, seed: 502)
+        quantize(model: layer) { _, _ in (groupSize: 64, bits: 8, mode: .affine) }
+        let x = random([3, 1, 128], 700, .bfloat16)
+        let reference = bytes(layer.mlp(x))
+        try #require(try layer.mlp.prepareFusedGateUp())
+        #expect(reference == bytes(layer.mlp(x)))
+        layer.mlp.ancestorDidUpdateParameters(keys: ["gate_proj.weight"])
+        #expect(!layer.mlp.hasFusedGateUp)
+        #expect(reference == bytes(layer.mlp(x)))
     }
 
     private func bytes(_ x: MLXArray) -> Data {

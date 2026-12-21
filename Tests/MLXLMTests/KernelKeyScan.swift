@@ -38,6 +38,7 @@ enum KernelKeyScan {
         let resolved: String
         /// The value's code with its bindings substituted (see `Resolution`).
         let leaf: String
+        var literalPrefix: String? = nil
 
         var fileName: String { String(file.split(separator: "/").last ?? "") }
         var location: String { "\(file):\(line)" }
@@ -720,16 +721,48 @@ enum KernelKeyScan {
         return false
     }
 
-    /// The `name:` and `source:` arguments of every `metalKernel(` call.
+    /// Follow the local Metal factories too. Two take an unlabeled name first.
     static func kernelArguments(_ lexed: Lexed) -> [(call: Int, argument: Range<Int>)] {
         var out: [(call: Int, argument: Range<Int>)] = []
-        for m in matches(#"\bmetalKernel\s*\("#, in: lexed) {
+        let nax = lexed.masked.contains("func build(name: String, source: String, header: String)")
+        let factory = nax ? "build" : #"Qwen4ExpPrefillMoENax\.build"#
+        let pattern =
+            #"\b(metalKernel|pageKernel|makeScanV3Kernel|makeOneGroupSB20i|"# + factory + #")\s*\("#
+        var forwarded: [Range<Int>: Set<String>] = [:]
+        let calls = matches(pattern, in: lexed)
+        for m in calls {
+            guard let whole = m[0], let symbol = m[1] else { continue }
+            let name = lexed.text(symbol)
+            let start = lexed.lineStarts[lexed.line(of: whole.lowerBound) - 1]
+            guard lexed.collapsed(start ..< whole.lowerBound).hasSuffix("func"),
+                calls.contains(where: { $0[1].map(lexed.text) == name && $0[1] != symbol }),
+                let brace = lexed.maskedBytes[whole.upperBound...].firstIndex(of: 123),
+                let end = lexed.closing(brace)
+            else { continue }
+            forwarded[brace ..< end] =
+                name == "pageKernel" || name == "build" ? ["name", "source"] : ["name"]
+        }
+        for m in calls {
             guard let whole = m[0], let close = lexed.closing(whole.upperBound - 1) else {
                 continue
             }
+            let start = lexed.lineStarts[lexed.line(of: whole.lowerBound) - 1]
+            if lexed.collapsed(start ..< whole.lowerBound).hasSuffix("func") { continue }
             let open = whole.upperBound - 1
+            if let symbol = m[1],
+                ["makeScanV3Kernel", "makeOneGroupSB20i"].contains(lexed.text(symbol))
+            {
+                out.append(
+                    (whole.lowerBound, whole.upperBound ..< lexed.argumentEnd(whole.upperBound)))
+            }
             for label in matches(#"\b(?:name|source)\s*:"#, in: lexed, range: open ..< close) {
                 guard let at = label[0], lexed.enclosingOpen(at.lowerBound) == open else {
+                    continue
+                }
+                let value = at.upperBound ..< lexed.argumentEnd(at.upperBound)
+                if forwarded.contains(where: {
+                    $0.key.contains(open) && $0.value.contains(lexed.collapsed(value))
+                }) {
                     continue
                 }
                 out.append(
@@ -959,7 +992,7 @@ enum KernelKeyScan {
         var fileBindings: [String: Bindings] = [:]
         func add(
             _ file: String, _ lexed: Lexed, _ kind: Site.Kind, _ name: String, _ value: Range<Int>,
-            at: Int
+            at: Int, literalPrefix: String? = nil
         ) {
             let expression = lexed.collapsed(value)
             let line = lexed.line(of: at)
@@ -969,7 +1002,8 @@ enum KernelKeyScan {
             sites.append(
                 Site(
                     file: file, line: line, kind: kind, name: name, expression: expression,
-                    resolved: resolution.annotated, leaf: resolution.leaf))
+                    resolved: resolution.annotated, leaf: resolution.leaf,
+                    literalPrefix: literalPrefix))
         }
 
         for file in files {
@@ -1044,10 +1078,13 @@ enum KernelKeyScan {
                     && !literal.interpolations.isEmpty
                     && !isDiagnostic(source, literal.range.lowerBound)
                 {
+                    let start = literal.content.lowerBound
+                    let prefix = source.text(start ..< min(start + 64, literal.content.upperBound))
                     for interpolation in literal.interpolations {
                         add(
                             owner, source, .interpolation, "", interpolation,
-                            at: interpolation.lowerBound)
+                            at: interpolation.lowerBound,
+                            literalPrefix: prefix)
                     }
                 }
                 for reference in references(source, in: region) {

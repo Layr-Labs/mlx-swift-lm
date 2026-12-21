@@ -166,15 +166,21 @@ extension KernelTests {
         }
 
         /// The tile builder runs one thread per expert. Flash-Next keeps its
-        /// kernel name and its source text byte for byte (checksum of the
-        /// source before the expert count became a parameter).
-        @Test func flashNextBuilderSourceIsUnchanged() {
+        /// kernel name. Without its aligned arrays and closing scratch clear,
+        /// its source is the source from before the expert count became a
+        /// parameter, byte for byte (checksum).
+        @Test func flashNextBuilderSourceDiffersOnlyByTheScratchClear() {
             #expect(Qwen4ExpGatherQMM.expertCount == 512)
             #expect(qwen4GatherBuilderName(experts: 512) == "qwen4_build_sorted_expert_tiles_e512")
             #expect(qwen4GatherBuilderName(experts: 256) == "qwen4_build_sorted_expert_tiles_e256")
-            let flashNext = qwen4GatherBuilderSource(experts: 512)
-            #expect(flashNext.utf8.count == 2963)
-            #expect(Support.fnv1a64(flashNext) == 0xC869_0FFE_6199_8551)
+            let clear =
+                "\nthreadgroup_clear(\n"
+                + "    lid, expert_count, segment_starts, inclusive_tile_offsets, violation_votes);"
+            let original =
+                Support.withoutScratchClear(qwen4GatherBuilderSource(experts: 512), clear: clear)
+                ?? ""
+            #expect(original.utf8.count == 2963)
+            #expect(Support.fnv1a64(original) == 0xC869_0FFE_6199_8551)
             #expect(
                 qwen4GatherBuilderSource(experts: 256).contains(
                     "constexpr uint expert_count = 256;"))

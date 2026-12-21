@@ -9,8 +9,10 @@
 #
 # The archive holds .build without what no test step reads: SwiftPM's bare
 # clones (repositories), each target's <Target>.build directory (object
-# files), ModuleCache, index, Modules, the host tools (-tool) and the .dSYM
-# bundles. It keeps the test bundle, the build database, the checkouts and
+# files), ModuleCache, index, Modules, the host tools (-tool), the .dSYM
+# bundles and the executable products (BenchCBv2, mlx-server and the rest:
+# about 0.9 GiB that no test or coverage step runs). It keeps the test bundle,
+# the resource bundles, the build database, the checkouts and
 # workspace-state.json. zstd level 9 with a 2 GiB window: every test shard
 # downloads the archive, so its size beats the build job's few seconds of
 # packing (d-inference measured 400 to 265 MiB for about 7 s).
@@ -34,6 +36,12 @@ if [[ $1 == pack ]]; then
     printf '%s\n' "$developer_dir" > .build/fork-tests-developer-dir.txt
     mkdir -p "$(dirname "$archive")"
     start=$(date +%s)
+    # Each executable product has a <name>.product folder beside its binary.
+    executables=()
+    for product in .build/*-apple-*/*/*.product; do
+        [[ -d $product ]] || continue
+        executables+=(-o -path "${product%.product}" -o -path "${product%.product}-entitlement.plist")
+    done
     find .build \( -path .build/repositories \
         -o -path '.build/*-apple-*/*/ModuleCache' \
         -o -path '.build/*-apple-*/*/index' \
@@ -41,7 +49,8 @@ if [[ $1 == pack ]]; then
         -o -path '.build/*-apple-*/*/Modules-tool' \
         -o -path '.build/*-apple-*/*/*.build' \
         -o -path '.build/*-apple-*/*/*-tool' \
-        -o -path '.build/*-apple-*/*/*-tool.product' \
+        -o -path '.build/*-apple-*/*/*.product' \
+        ${executables[@]+"${executables[@]}"} \
         -o -name '*.dSYM' \) -prune -o \( -type f -o -type l \) -print0 \
         | tar --null -T - -cf - \
         | zstd -T0 -9 --long=31 -q -f -o "$archive"

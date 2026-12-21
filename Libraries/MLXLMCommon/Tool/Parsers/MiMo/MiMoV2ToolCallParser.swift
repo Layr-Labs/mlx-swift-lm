@@ -117,7 +117,7 @@ public struct MiMoV2ToolCallParser: ToolCallParser, Sendable {
         }
         if type == "string" { return .string(raw) }
         guard ["integer", "number", "boolean", "object", "array", "null"].contains(type),
-            let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
+            let decoded = GeneratedJSON.decoded(JSONValue.self, from: Data(raw.utf8))
         else { return nil }
         switch (type, decoded) {
         case ("integer", .int), ("number", .int), ("number", .double),
@@ -145,7 +145,7 @@ public struct MiMoV2ToolCallParser: ToolCallParser, Sendable {
         ])
         let others = types.subtracting(["string"])
         guard !others.isEmpty,
-            let decoded = try? JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
+            let decoded = GeneratedJSON.decoded(JSONValue.self, from: Data(raw.utf8))
         else { return .string(raw) }
         guard types.contains("string") else { return decoded }
         switch decoded {

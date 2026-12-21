@@ -15,6 +15,50 @@ extension KernelTests {
     struct Inkling2KernelsTests {
         static let companionCounts = [0, 1, 3, 7, 15, 31, 63]
 
+        @Test func fewRowGateDownMatchesSegmented() throws {
+            try Inkling2Kernels.$override.withValue(true) {
+                for n in [1, 3] {
+                    let weights = (0..<n).map {
+                        MLXRandom.normal([64, 4608], key: MLXRandom.key(UInt64(81 + $0))).asType(.bfloat16)
+                    }
+                    for rows in [2, 3, 5, 8] {
+                        let x = MLXRandom.normal([n, rows, 4608], key: MLXRandom.key(19)).asType(.bfloat16)
+                        for dtype in [DType.bfloat16, .float32] {
+                            let actual = Inkling2Kernels.$gateFewOverride.withValue(true) {
+                                Inkling2Kernels.gateDownFew(x, weights: weights, outType: dtype)
+                            }
+                            let result = try #require(actual)
+                            let expected = try #require(Inkling2Kernels.segmentedProduct(
+                                (0..<n).map { x[$0] }, (0..<n).map {
+                                    Inkling2Kernels.Segment(input: $0, weight: weights[$0])
+                                }, outType: dtype))
+                            #expect(Inkling2ProjectionFusionTests.bitsEqual(result, expected))
+                        }
+                    }
+                }
+            }
+        }
+
+        @Test func fewRowRouterMatchesSegmented() throws {
+            let w = MLXRandom.normal([128, 2304], key: MLXRandom.key(42)).asType(.bfloat16)
+            try Inkling2Kernels.$override.withValue(true) {
+                for rows in [1, 2, 3, 4, 8, 9] {
+                    let x = MLXRandom.normal([rows, 2304], key: MLXRandom.key(77)).asType(.bfloat16)
+                    let actual = Inkling2Kernels.$gateFewOverride.withValue(true) {
+                        Inkling2Kernels.routerFew(x, weight: w)
+                    }
+                    guard (2...8).contains(rows) else {
+                        #expect(actual == nil)
+                        continue
+                    }
+                    let reference = try #require(Inkling2Kernels.segmentedProduct(
+                        [x], [Inkling2Kernels.Segment(input: 0, weight: w)], outType: .float32))
+                    let result = try #require(actual)
+                    #expect(Self.bitsEqual(result, reference))
+                }
+            }
+        }
+
         static func bitsEqual(_ a: MLXArray, _ b: MLXArray) -> Bool {
             a.shape == b.shape
                 && arrayEqual(a.asType(.float32), b.asType(.float32)).item(Bool.self)

@@ -400,6 +400,71 @@ struct Inkling2PagedEngineTests {
         }
     }
 
+    @Test func largePrefillScheduleGuard() {
+        func selected(_ length: Int, batch: Int = 1, width: Int = 2304, dtype: DType = .bfloat16) -> Bool {
+            Inkling2TextModel.boundPrefill(
+                batch: batch, length: length, width: width, dtype: dtype)
+        }
+        #expect(selected(1024))
+        #expect(selected(2048))
+        #expect(!selected(1023))
+        #expect(!selected(2048, batch: 4))
+        #expect(!selected(2048, width: 128))
+        #expect(!selected(2048, dtype: .float32))
+    }
+
+    @Test func boundedPrefillRollback() {
+        let key = "DARKBLOOM_INKLING2_BOUNDED_PREFILL"
+        let resolve = Inkling2TextModel.resolveBoundedPrefill(environment:)
+        #expect(!resolve([:]))
+        #expect(!resolve([key: "0"]))
+        #expect(!resolve([key: " OFF "]))
+        #expect(resolve([key: "1"]))
+        #expect(resolve([key: " yes ", "DARKBLOOM_INKLING2_DECODE_CB_OPS": "0"]))
+        for override in [
+            "DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE", "DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST",
+            Inkling2Model.prefillCommandBufferOperationsKey,
+        ] {
+            #expect(!resolve([key: "1", override: "0"]))
+            #expect(resolve([key: "1", override: " "]))
+        }
+    }
+
+    @Test func boundedPrefillKeepsCaptureAndNextDecode() throws {
+        let model = try Self.model(dtype: .bfloat16)
+        let kinds = model.cbv2LayerKinds
+        let paged = try PagedKVBackend(
+            layerKinds: kinds,
+            config: .init(
+                capacityBytes: 96 << 20, dtype: .bfloat16, maxPrefillChunk: 64,
+                nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20,
+                layerDTypes: Array(repeating: .bfloat16, count: kinds.count)))
+        let tokens = MLXArray(Self.prompt(7, count: 24).map { Int32($0) }).reshaped(1, -1)
+        func run(_ bounded: Bool) throws -> [MLXArray] {
+            let request = try Self.directRequest(model, paged)
+            defer { paged.release(request.rows.map { Optional($0) }) }
+            let evaluation = try request.state.bind()
+            let (hidden, captured) = Inkling2TextModel.$boundPrefillOverride.withValue(bounded) {
+                Inkling2PrefillStep.$active.withValue(true) {
+                    model.cbv2Hidden(
+                        tokens, inputEmbedding: nil, cache: request.caches.map { $0 as KVCache },
+                        recurrentState: [evaluation], positionIds: nil, capture: [1, 5, 9])
+                }
+            }
+            let outputs = try [hidden] + [1, 5, 9].map { i in try #require(captured[i]) }
+            eval(try evaluation.evaluate() + outputs)
+            try evaluation.commit()
+            request.rebind()
+            let next = try Self.directStep(model, request, [3])
+            try next.evaluation.commit()
+            try request.state.release()
+            return outputs + [next.logits]
+        }
+        let control = try run(false)
+        let candidate = try run(true)
+        for (a, b) in zip(control, candidate) { #expect(arrayEqual(a, b).item(Bool.self)) }
+    }
+
     /// Records each attention call's `isPrefill` and forwards to the model's core.
     final class FlagRecorder: Inkling2PagedAttentionCore {
         let inner: any Inkling2PagedAttentionCore

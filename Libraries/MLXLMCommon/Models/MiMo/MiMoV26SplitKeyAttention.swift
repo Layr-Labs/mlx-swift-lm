@@ -111,12 +111,14 @@ enum MiMoV26SplitKeyAttention {
         name: "mimo_splitkey_matrix_qk",
         inputNames: ["queries", "keys", "values", "scale", "sinks"],
         outputNames: ["partials", "sums", "maxs"],
-        source: MiMoV26SplitKeyAttentionMetalSources.pass1, ensureRowContiguous: false)
+        source: MiMoV26SplitKeyAttentionMetalSources.pass1, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: false)
     private static let second = MLXFast.metalKernel(
         name: "mimo_splitkey_native_merge",
         inputNames: ["partials", "sums", "maxs"], outputNames: ["out"],
         // The already-qualified FP32-partial core merge is reused byte-for-byte.
-        source: MiMoV26DecodeRowsMetalSources.pass2, ensureRowContiguous: true)
+        source: MiMoV26DecodeRowsMetalSources.pass2, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true)
 
     /// Optional encoding seam, not model/row eligibility or a reservation.
     /// No production caller is installed by this packet.
@@ -128,23 +130,27 @@ enum MiMoV26SplitKeyAttention {
         guard requested, MiMoV26NAXGatherQMM.gpuStream(stream),
             MiMoV26NAXGatherQMM.naxAvailable
         else { return nil }
-        let architecture = GPU.deviceInfo().architecture
-        guard architecture.hasPrefix("applegpu_"), let deviceClass = architecture.last else {
+        #if os(Linux)
             return nil
-        }
-        let overrideText =
-            ProcessInfo.processInfo.environment["MLX_SDPA_BLOCKS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard overrideText.isEmpty || Int(overrideText) != nil else { return nil }
-        guard
-            let plan = makePlan(
+        #else
+            let architecture = GPU.deviceInfo().architecture
+            guard architecture.hasPrefix("applegpu_"), let deviceClass = architecture.last else {
+                return nil
+            }
+            let overrideText =
+                ProcessInfo.processInfo.environment["MLX_SDPA_BLOCKS"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard overrideText.isEmpty || Int(overrideText) != nil else { return nil }
+            guard
+                let plan = makePlan(
+                    queries: q, keys: k, values: v, scale: scale,
+                    mask: mask, sinks: sinks, deviceClass: deviceClass,
+                    blockOverride: Int(overrideText) ?? 0)
+            else { return nil }
+            return encode(
                 queries: q, keys: k, values: v, scale: scale,
-                mask: mask, sinks: sinks, deviceClass: deviceClass,
-                blockOverride: Int(overrideText) ?? 0)
-        else { return nil }
-        return encode(
-            queries: q, keys: k, values: v, scale: scale,
-            sinks: sinks, plan: plan, stream: stream)
+                sinks: sinks, plan: plan, stream: stream)
+        #endif
     }
 
     /// Native qualification seam. matrixScores=false uses the pinned scalar

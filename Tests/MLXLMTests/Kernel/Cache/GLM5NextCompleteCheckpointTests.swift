@@ -261,6 +261,8 @@ extension KernelTests {
         @Test(arguments: [3, 4, 5, 15, 16, 17])
         func realTargetRoundTripsFullStateAcrossPageAndPoolBoundaries(position: Int) async throws {
             let runtime = try Runtime(model: model(layers: position == 4 ? 45 : 4))
+            #expect(runtime.codec.nativePagedBinding == nil)
+            #expect(!runtime.codec.emitsTokenByteTopologies)
             let outcome = Result {
                 try runtime.engine.loopForTesting.onEngineQueueSync {
                     let donor = CBv2RequestID(601)
@@ -281,6 +283,7 @@ extension KernelTests {
                     #expect(
                         manifest.backendLayout == CBv2CompleteCheckpointManifest.glm5NextPagedLayout
                     )
+                    #expect(manifest.tokenByteTopologies == nil)
                     #expect(manifest.glm5NextState?.physicalPosition == position)
                     #expect(manifest.glm5NextState?.acceptedFrontier == position)
                     #expect(

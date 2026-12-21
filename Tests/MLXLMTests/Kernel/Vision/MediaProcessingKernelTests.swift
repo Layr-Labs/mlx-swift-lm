@@ -369,6 +369,33 @@ extension KernelTests {
             }
         }
 
+        /// A reference movie keeps its samples in another file. Read from its
+        /// own bytes, it is not self-contained; the movie it points at is.
+        @Test
+        func referenceMovieIsNotSelfContained() async throws {
+            let folder = try MediaKernelTestMovie.makeFolder()
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let source = folder.appendingPathComponent("source.mov")
+            try await MediaKernelTestMovie.write(
+                colors: [(255, 0, 0), (0, 0, 255)], endSeconds: 2, to: source)
+            let asset = AVURLAsset(url: source)
+            let movie = AVMutableMovie()
+            try await movie.insertTimeRange(
+                CMTimeRange(start: .zero, duration: asset.load(.duration)), of: asset,
+                at: .zero, copySampleData: false)
+            let reference = folder.appendingPathComponent("reference.mov")
+            try movie.writeHeader(
+                to: reference, fileType: .mov, options: .truncateDestinationToMovieHeaderOnly)
+
+            let own = try await MediaProcessing.metadata(
+                for: MemoryBackedVideoAsset(videoData: Data(contentsOf: source)))
+            #expect(own.isSelfContained, "the movie that holds its samples")
+            let referring = try await MediaProcessing.metadata(
+                for: MemoryBackedVideoAsset(videoData: Data(contentsOf: reference)))
+            #expect(!referring.isSelfContained, "the movie whose samples are elsewhere")
+            #expect(referring.tracks.count == 1, "its video track still loads")
+        }
+
         @Test
         func movieAssetIsSampled() async throws {
             let folder = try MediaKernelTestMovie.makeFolder()

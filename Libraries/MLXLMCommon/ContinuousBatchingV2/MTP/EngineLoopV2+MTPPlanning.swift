@@ -33,40 +33,61 @@ extension EngineLoopV2 {
         // Opted-in native media is target-only for its complete immutable
         // request lifetime, including text tails, preemption and recompute.
         mtp?.registerTargetOnlyMedia(rec.request)
-        if mtp?.requiresTargetOnlyMedia(rec.request) == true { return false }
+        return mtpIneligibility(rec).isEmpty
+    }
+
+    /// Every whole-request gate of `mtpHistoryEligible` that the row fails.
+    /// Reads only; no allocation.
+    func mtpIneligibility(_ rec: CBv2ScheduledRequest) -> CBv2MTPIneligibility {
         let sampling = rec.request.sampling
-        let samplingEligible =
-            sampling.temperature == 0
-            || (mtp?.targetPrefixAcceptance == true && sampler.supportsMTPTargetPrefix)
-        let constraintEligible =
-            rec.request.tokenConstraint == nil || grammarMTPEnabled
-            || mtpSpanConstraint(rec) != nil
-        // A reasoning budget keeps the whole request target-only: no drafts
-        // and no assistant history. The prompt-length limit is a plan-time
-        // gate instead (`mtpClampedPlanDecision`).
-        guard rec.request.reasoningBudget == nil,
-            constraintEligible,
-            samplingEligible,
-            mtpLogprobRowEligible(rec),
-            mtpLogitBiasEligible(rec),
-            mtpRepetitionPenaltyEligible(rec),
-            mtpPenaltiesEligible(rec),
-            rec.request.stopStrings.isEmpty
-                || mtp?.config.effectiveStopStringSpeculation == true
-        else { return false }
-        // The current multimodal seam does not return trusted pre-norm
-        // hidden rows from embedding-spliced forwards. Only persistent-history
-        // drafters require those rows; stateless Gemma keeps its established
-        // frozen-KV multimodal path.
-        let hasMultimodalSpans =
-            multimodalByID[rec.id]?.spans.isEmpty == false
-        if !Self.mtpMultimodalHistoryEligible(
-            hasSpans: hasMultimodalSpans,
-            tracksPersistentHistory: mtp?.tracksPersistentHistory == true)
-        {
-            return false
-        }
-        return true
+        return Self.mtpIneligibility(
+            targetOnlyMedia: mtp?.requiresTargetOnlyMedia(rec.request) == true,
+            // A reasoning budget keeps the whole request target-only: no drafts
+            // and no assistant history.
+            reasoningBudget: rec.request.reasoningBudget != nil,
+            constraintEligible: rec.request.tokenConstraint == nil || grammarMTPEnabled
+                || mtpSpanConstraint(rec) != nil,
+            samplingEligible: sampling.temperature == 0
+                || (mtp?.targetPrefixAcceptance == true && sampler.supportsMTPTargetPrefix),
+            logprobs: !mtpLogprobRowEligible(rec),
+            logitBias: !mtpLogitBiasEligible(rec),
+            repetitionPenalty: !mtpRepetitionPenaltyEligible(rec),
+            penaltiesEligible: mtpPenaltiesEligible(rec),
+            stopStringsEligible: rec.request.stopStrings.isEmpty
+                || mtp?.config.effectiveStopStringSpeculation == true,
+            // The current multimodal seam does not return trusted pre-norm
+            // hidden rows from embedding-spliced forwards. Only persistent-history
+            // drafters require those rows; stateless Gemma keeps its established
+            // frozen-KV multimodal path.
+            multimodalHistoryEligible: Self.mtpMultimodalHistoryEligible(
+                hasSpans: multimodalByID[rec.id]?.spans.isEmpty == false,
+                tracksPersistentHistory: mtp?.tracksPersistentHistory == true))
+    }
+
+    static func mtpIneligibility(
+        targetOnlyMedia: Bool, reasoningBudget: Bool, constraintEligible: Bool,
+        samplingEligible: Bool, logprobs: Bool, logitBias: Bool, repetitionPenalty: Bool,
+        penaltiesEligible: Bool, stopStringsEligible: Bool, multimodalHistoryEligible: Bool
+    ) -> CBv2MTPIneligibility {
+        var reasons: CBv2MTPIneligibility = []
+        if targetOnlyMedia { reasons.insert(.media) }
+        if reasoningBudget { reasons.insert(.reasoningBudget) }
+        if !constraintEligible { reasons.insert(.grammar) }
+        if !samplingEligible { reasons.insert(.sampling) }
+        if logprobs { reasons.insert(.logprobs) }
+        if logitBias { reasons.insert(.logitBias) }
+        if repetitionPenalty { reasons.insert(.repetitionPenalty) }
+        if !penaltiesEligible { reasons.insert(.penalties) }
+        if !stopStringsEligible { reasons.insert(.stopStrings) }
+        if !multimodalHistoryEligible { reasons.insert(.multimodalHistory) }
+        return reasons
+    }
+
+    /// Once per request, at its first token and only with an MTP round
+    /// driver: the whole-request gates it fails, on its exported timing.
+    func stampMTPIneligibility(_ rec: CBv2ScheduledRequest) {
+        guard mtp != nil, rec.timing.mtpIneligibilityBits == 0 else { return }
+        rec.timing.mtpIneligibility = mtpIneligibility(rec)
     }
 
     /// Presence/frequency penalties live in the sampler's incremental row
@@ -191,6 +212,18 @@ extension EngineLoopV2 {
         case none
     }
 
+    private func mtpCachedStorageEligible(
+        for id: CBv2RequestID, state: [CBv2SequenceKV?]
+    ) -> Bool {
+        if let single = mtpPlanSingleStorageEligible, single.id == id {
+            return single.eligible
+        }
+        if let cached = mtpPlanStorageEligibleByID[id] {
+            return cached
+        }
+        return Self.mtpStorageEligible(state)
+    }
+
     private func mtpPlanAction(
         for rec: CBv2ScheduledRequest, recordSkips: Bool
     ) -> CBv2MTPPlanAction {
@@ -198,7 +231,7 @@ extension EngineLoopV2 {
         guard mtpHistoryEligible(rec) else { return .none }
         let depth = mtp.planDepth
         guard let state = kvStates[rec.id] else { return .none }
-        guard Self.mtpStorageEligible(state) else {
+        guard mtpCachedStorageEligible(for: rec.id, state: state) else {
             if recordSkips { mtp.recordSkip("kv_unsupported") }
             return .none
         }
@@ -217,10 +250,41 @@ extension EngineLoopV2 {
         // Verify writes 1+k entries at [C-1, C-1+k]. A seed only pays off
         // when a full round can follow after its one generated token.
         switch mtp.validatedCarry(for: rec) {
-        case .valid:
+        case .valid(let carry):
             guard remainingToLength >= depth else {
                 if recordSkips { mtp.recordSkip("max_tokens") }
                 return .none
+            }
+            let extK = Self.mtpLookupExtendK
+            if extK > depth,
+                CBv2PromptSAM.enabled,
+                Self.mtpPromptLookupEnabled,
+                Self.mtpLookupSkipDSparkEnabled,
+                mtpPlanSingleStorageEligible?.id == rec.id,
+                scheduler.running.count == 1,
+                mtp.planDepthLimitForTesting == nil,
+                mtp.drafter is any CBv2MTPExternalDraftBypassing,
+                mtp.config.acceptance == .exact,
+                mtp.config.verificationMode == .rectangularExact,
+                rec.request.sampling.temperature < LogitsPipelineV2.greedyEpsilon,
+                rec.request.tokenConstraint == nil,
+                rec.request.stopStrings.isEmpty,
+                rec.request.sampling.topLogprobs == 0,
+                remainingToLength >= extK + 1,
+                1 + extK <= scheduler.config.maxBatchedTokensPerStep,
+                capacity?.hasHeadroom(
+                    additionalTokens: rec.capacityTokensForChunk(
+                        start: rec.numComputedTokens, count: 1 + extK)) ?? true
+            {
+                let proposal = Self.mtpPromptLookup(
+                    rec.tokens, carry: carry.token, minK: depth, maxK: extK,
+                    requestID: rec.id, store: mtp.promptSuffixStore)
+                mtp.storePlannedLookup(
+                    id: rec.id, tokensCount: rec.tokens.count, carryToken: carry.token,
+                    minK: depth, proposal: proposal)
+                if let proposal {
+                    return .round(k: proposal.count)
+                }
             }
             return .round(k: depth)
         case .stale:
@@ -399,7 +463,15 @@ extension EngineLoopV2 {
             let verificationLimit = mtp.maximumAutomaticDepth(plannedDecodeRows: rows.count)
             let offered = depth
             let marginalDepth: Int
-            if eligibleRows.count > 1, mtp.usesBatchDepth {
+            if mtp.verifyWidthPlannerEnabled {
+                marginalDepth = mtp.verifyWidthMarginalDepth(
+                    rows: eligibleRows.map {
+                        (id: $0.id, remainingTokens: $0.request.maxTokens - $0.generatedTokenCount)
+                    },
+                    fixedTokenRows: rows.count - eligibleRows.count,
+                    offeredDepth: offered,
+                    verificationLimit: verificationLimit)
+            } else if eligibleRows.count > 1, mtp.usesBatchDepth {
                 marginalDepth = mtp.batchMarginalDepth(
                     rows: eligibleRows.map {
                         (id: $0.id, remainingTokens: $0.request.maxTokens - $0.generatedTokenCount)
@@ -422,22 +494,57 @@ extension EngineLoopV2 {
             }
             lower(to: marginalDepth, reason: "marginal_policy")
         }
+        if mtp.usesFastAdaptiveDepth, !decision.isExploration, depth > 0, !eligibleRows.isEmpty {
+            let verificationLimit = mtp.maximumAutomaticDepth(plannedDecodeRows: rows.count)
+            let adaptiveDepth: Int
+            if eligibleRows.count == 1 {
+                let rec = eligibleRows[0]
+                adaptiveDepth = mtp.fastAdaptiveDepth(
+                    singleRowID: rec.id,
+                    remainingTokens: rec.request.maxTokens - rec.generatedTokenCount,
+                    offeredDepth: depth,
+                    verificationLimit: verificationLimit)
+            } else {
+                adaptiveDepth = mtp.fastAdaptiveDepth(
+                    rows: eligibleRows.map {
+                        (id: $0.id, remainingTokens: $0.request.maxTokens - $0.generatedTokenCount)
+                    },
+                    offeredDepth: depth,
+                    verificationLimit: verificationLimit)
+            }
+            lower(to: adaptiveDepth, reason: "fast_adaptive")
+        }
         if depth > 0 {
-            lower(
-                to: Self.mtpDepthWithinOutputBudget(
+            let tailDepth: Int
+            if eligibleRows.count == 1 {
+                let remaining =
+                    eligibleRows[0].request.maxTokens - eligibleRows[0].generatedTokenCount
+                tailDepth = remaining > 1 ? min(depth, remaining - 1) : 0
+            } else {
+                tailDepth = Self.mtpDepthWithinOutputBudget(
                     offeredDepth: depth,
                     remainingTokens: eligibleRows.map {
                         $0.request.maxTokens - $0.generatedTokenCount
-                    }),
-                reason: "tail_depth")
+                    })
+            }
+            lower(to: tailDepth, reason: "tail_depth")
         }
         if depth > 0 {
-            let eligibleIDs = Set(eligibleRows.map(\.id))
             let stepTokens = rows.count + eligibleRows.count * depth
-            let capacityTokens = rows.reduce(0) { total, rec in
-                let count = 1 + (eligibleIDs.contains(rec.id) ? depth : 0)
-                return total
-                    + rec.capacityTokensForChunk(start: rec.numComputedTokens, count: count)
+            let capacityTokens: Int
+            if eligibleRows.count == rows.count {
+                capacityTokens = rows.reduce(0) { total, rec in
+                    total
+                        + rec.capacityTokensForChunk(
+                            start: rec.numComputedTokens, count: 1 + depth)
+                }
+            } else {
+                let eligibleIDs = Set(eligibleRows.map(\.id))
+                capacityTokens = rows.reduce(0) { total, rec in
+                    let count = 1 + (eligibleIDs.contains(rec.id) ? depth : 0)
+                    return total
+                        + rec.capacityTokensForChunk(start: rec.numComputedTokens, count: count)
+                }
             }
             if stepTokens > scheduler.config.maxBatchedTokensPerStep {
                 lower(to: 0, reason: "step_token_budget")
@@ -476,43 +583,81 @@ extension EngineLoopV2 {
     /// Select one controller depth for all decode rows in the scheduler plan.
     /// Chunked-prefill neighbors do not change the controller batch bucket.
     func beginMTPPlan() {
+        mtpPlanSingleStorageEligible = nil
+        if !mtpPlanStorageEligibleByID.isEmpty {
+            mtpPlanStorageEligibleByID.removeAll(keepingCapacity: true)
+        }
         guard let mtp else { return }
         let rows = mtpPlanDecodeRows()
+        if rows.count == 1 {
+            let rec = rows[0]
+            let eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
+            mtpPlanSingleStorageEligible = (rec.id, eligible)
+        } else if rows.count > 1 {
+            for rec in rows {
+                mtpPlanStorageEligibleByID[rec.id] =
+                    kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
+            }
+        }
         let batchRows = CBv2StepProfiler.time("v2.plan.mtp.batchRows") { mtpDraftBatchRows(rows) }
         let withinBatchGate = batchRows.count <= mtp.config.maxSpeculativeBatch
         let grammarHoldsPlain = mtpGrammarCohortHoldsPlain(rows)
         if grammarHoldsPlain { mtp.recordControllerFallback("grammar_cohort") }
         let canSpeculate = CBv2StepProfiler.time("v2.plan.mtp.canSpeculate") {
-            withinBatchGate && !grammarHoldsPlain && mtpRowsCanSpeculate(batchRows)
+            withinBatchGate && !grammarHoldsPlain
+                && !batchRows.isEmpty
+                && batchRows.allSatisfy { rec in
+                    guard mtpBasicEligible(rec), let state = kvStates[rec.id] else { return false }
+                    return mtpCachedStorageEligible(for: rec.id, state: state)
+                }
         }
         CBv2StepProfiler.time("v2.plan.mtp.begin") {
             mtp.beginPlan(
                 plannedDecodeRows: rows.count, canSpeculate: canSpeculate,
                 rowIDs: rows.map(\.id))
         }
-        let eligibleRows = mtpPlanEligibleRows(rows)
+        let eligibleRows: [CBv2ScheduledRequest] =
+            (batchRows.count == rows.count && canSpeculate)
+            ? rows
+            : rows.filter { rec in
+                guard mtpBasicEligible(rec), let state = kvStates[rec.id] else { return false }
+                return mtpCachedStorageEligible(for: rec.id, state: state)
+            }
         _ = mtpClampedPlanDecision(
             mtp.planDecision, rows: rows, eligibleRows: eligibleRows, driver: mtp
         ) { depth, reason in
             mtp.clampPlanDepth(to: depth, reason: reason)
         }
-        if mtp.planDepth > 0,
-            eligibleRows.contains(where: { !mtp.hasValidCarry(for: $0) })
-        {
-            // Seeding is step-global. Keep existing persistent histories
-            // resident and perform one ordinary hidden-returning target step
-            // for every eligible row rather than destroying their carries.
-            mtp.forceSynchronizedSeed()
-            mtp.recordControllerFallback("synchronized_seed")
+        if mtp.planDepth > 0 {
+            let carryMissingRows = eligibleRows.filter { !mtp.hasValidCarry(for: $0) }.count
+            let carryReadyRows = eligibleRows.count - carryMissingRows
+            if carryMissingRows > 0 {
+                // Default seeding is step-global: one hidden-returning target
+                // step for every eligible row keeps their histories resident.
+                // The opt-in keeps the positive depth for a mixed plan.
+                let mixedCarryRounds =
+                    config.mtpMixedCarryRounds ?? CBv2MTPMixedCarryRounds.envEnabled
+                if CBv2MTPMixedCarryRounds.defersSynchronizedSeed(
+                    enabled: mixedCarryRounds, carryReadyRows: carryReadyRows,
+                    carryMissingRows: carryMissingRows)
+                {
+                    mtp.recordMixedCarryCohortPlan()
+                } else {
+                    mtp.forceSynchronizedSeed()
+                    mtp.recordControllerFallback("synchronized_seed")
+                }
+            }
         }
 
         for rec in rows {
-            let storageEligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
-            if mtpBasicEligible(rec), kvStates[rec.id] != nil, !storageEligible {
+            let storageEligible =
+                kvStates[rec.id].map { mtpCachedStorageEligible(for: rec.id, state: $0) } ?? false
+            let basicEligible = mtpBasicEligible(rec)
+            if basicEligible, kvStates[rec.id] != nil, !storageEligible {
                 mtp.recordSkip("kv_unsupported")
             }
             let keepsHistory = mtp.tracksPersistentHistory && mtpHistoryEligible(rec)
-            if (!mtpBasicEligible(rec) && !keepsHistory) || !storageEligible
+            if (!basicEligible && !keepsHistory) || !storageEligible
                 || (mtp.planDepth == 0 && !mtp.tracksPersistentHistory)
             {
                 mtp.invalidateCarry(rec.id)
@@ -603,7 +748,7 @@ extension EngineLoopV2 {
             hybridPrefixCache != nil || completeCheckpointCapture?.codec.assistant != nil,
             (mtp.drafter as? any CBv2MTPPrefixCheckpointDrafter)?.checkpointsNonSpeculatingRows
                 == true,
-            rec.request.prefixCacheEnabled, !rec.request.hasOutOfBandCheckpointInput,
+            rec.request.allowsSharedPrefixCache, !rec.request.hasOutOfBandCheckpointInput,
             rec.preemptionCount == 0
         else { return false }
         // The final prompt token alone is a decode row whose state is released.

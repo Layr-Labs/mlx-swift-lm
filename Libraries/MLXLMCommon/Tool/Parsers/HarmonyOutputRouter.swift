@@ -227,7 +227,7 @@ package struct HarmonyOutputRouter {
     /// `arguments` keys).
     private func strictJSONObject(_ text: String) -> [String: JSONValue]? {
         guard !text.isEmpty, let data = text.data(using: .utf8) else { return nil }
-        guard let value = try? JSONDecoder().decode(JSONValue.self, from: data),
+        guard let value = GeneratedJSON.decoded(JSONValue.self, from: data),
             case .object(let object) = value
         else {
             return nil

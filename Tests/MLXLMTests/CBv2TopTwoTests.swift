@@ -70,6 +70,49 @@ struct CBv2TopTwoTests {
         check(MLXArray(values).reshaped([1, 1, values.count]))
     }
 
+    @Test(arguments: [
+        ("partial", cbv2TopTwoPartialSource), ("finalize", cbv2TopTwoFinalizeSource),
+    ])
+    func kernelsClearTheirScratchAfterItsLastUse(kernel: String, body: String) throws {
+        try ThreadgroupScratchSourceCheck.expectClearsEveryArray(body, kernel: kernel)
+    }
+
+    @Test(arguments: [DType.float16, .bfloat16, .float32])
+    func clearingScratchKeepsOutputsBitIdentical(_ dtype: DType) {
+        let partial = MLXFast.metalKernel(
+            name: "darkbloom_qwen35_mtp_top2_partial_uncleared",
+            inputNames: ["logits"], outputNames: ["partial_ids", "partial_values"],
+            source: ThreadgroupScratchSourceCheck.uncleared(cbv2TopTwoPartialSource),
+            header: cbv2TopTwoHeader, ensureRowContiguous: false)
+        let finalize = MLXFast.metalKernel(
+            name: "darkbloom_qwen35_mtp_top2_finalize_uncleared",
+            inputNames: ["partial_ids", "partial_values"], outputNames: ["top_ids", "top_values"],
+            source: ThreadgroupScratchSourceCheck.uncleared(cbv2TopTwoFinalizeSource),
+            header: cbv2TopTwoHeader, ensureRowContiguous: false)
+        for rows in [1, 9] {
+            // Coarse values give many exact ties; NaNs and infinities land in several stripes.
+            let vocabulary = 248_320
+            let values = (0 ..< rows * vocabulary).map { (i: Int) -> Float in
+                if i % 50_021 == 7 { return .nan }
+                if i % 70_001 == 3 { return .infinity }
+                return Float((i &* 2_654_435_761) % 1_013) / 8 - 60
+            }
+            let logits = MLXArray(values).reshaped([1, rows, vocabulary]).asType(dtype)
+            let partials = partial(
+                [logits], grid: (rows * 32 * 256, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[rows, 32, 2], [rows, 32, 2]], outputDTypes: [.int32, .float32])
+            let expected = finalize(
+                partials, grid: (rows * 32, 1, 1), threadGroup: (32, 1, 1),
+                outputShapes: [[rows, 2], [rows, 2]], outputDTypes: [.int32, .float32])
+            let actual = cbv2TopTwoRows(logits)
+            eval(expected[0], expected[1], actual.ids, actual.values)
+            #expect(actual.ids.asArray(Int32.self) == expected[0].asArray(Int32.self))
+            #expect(
+                actual.values.asArray(Float.self).map(\.bitPattern)
+                    == expected[1].asArray(Float.self).map(\.bitPattern))
+        }
+    }
+
     @Test func retainedPolicyReductionIsUsedWithoutRecomputation() async throws {
         let model = TinyTestModel.make(seed: 88, fullAttentionOnly: true)
         let engine = EngineV2(

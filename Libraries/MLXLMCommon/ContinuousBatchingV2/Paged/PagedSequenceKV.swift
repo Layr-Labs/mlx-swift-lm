@@ -52,6 +52,15 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     private(set) var reservedPages: Int
     /// Hard bound on `absoluteOffset` (from the request's maxLength).
     public let maxLength: Int
+    /// Pages of this row's reservation whose charge was transferred to a
+    /// shared-radix cache node on publication (or credited for a shared prefix
+    /// adopted from the cache). Release unreserves `reservedPages - credit`.
+    /// Zero on every ordinary row, preserving the parent byte-for-byte.
+    private(set) var sharedPageCredit: Int = 0
+    /// Token frontier through which this row's pages are shared with cache
+    /// nodes or a fork. Rollback may not cross it, so a public rollback cannot
+    /// overwrite an immutable shared page in place.
+    private(set) var sharedPrefixProtectedThrough: Int = 0
     /// The prompt length the row was admitted with (`PagedKVBackend
     /// .makeSequenceState`); nil for rows made another way. Read only by
     /// Qwen4's charged prefill mirror, which holds the prompt and nothing more.
@@ -152,8 +161,125 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         self.reservedPages = reservedPages
     }
 
+    /// A borrowed cursor over `owner`'s pages for ONE window computed ahead of
+    /// the verify pass that will decide whether it counts
+    /// (`PagedLayerCache.speculativeWindowView`). It owns no page and no
+    /// reservation: `owner.reserveAhead` already put every page it can write
+    /// into the table copied here, so `ensurePage` never allocates through it,
+    /// and dropping it has nothing to give back.
+    private init(aheadOf owner: PagedSequenceKV, plan: PagedSelectedGather.Plan) {
+        pool = owner.pool
+        groupKey = owner.groupKey
+        serial = owner.pool.nextRowSerial()
+        windowSize = nil
+        ringPages = nil
+        maxLength = owner.maxLength
+        // No allocation through a view: the table is already complete.
+        reservedPages = owner.table.count
+        isAheadView = true
+        table = owner.table
+        tableVersion = owner.tableVersion
+        selectedGatherPlan = plan
+        selectedGatherPlanVersion = owner.tableVersion
+        absoluteOffset = owner.absoluteOffset
+        writtenHighWater = owner.absoluteOffset
+    }
+
     deinit {
-        assert(released, "[PagedSequenceKV] leaked without release — pages still allocated")
+        assert(
+            released || isAheadView,
+            "[PagedSequenceKV] leaked without release — pages still allocated")
+    }
+
+    // MARK: - One window ahead
+
+    /// True only for `init(aheadOf:)` rows.
+    private(set) var isAheadView = false
+
+    /// Pages for `count` tokens past the frontier, allocated now and WITHOUT
+    /// moving the cursor: the part of `reserveNativeWriteSlots` that the next
+    /// window would do, one round early. It extends the same page plan and
+    /// never goes past it: the pages must lie inside the reservation admission
+    /// granted this row and inside its length bound, and the window in flight
+    /// plus this one must fit the speculative headroom. A step-owned pool has
+    /// no ticket for a window nobody planned, a row with frozen or copy-on-write
+    /// storage may share its pages, and a ring would overwrite live history:
+    /// all of those are refused before anything changes.
+    ///
+    /// The pages belong to this row like any other: the real window reuses them
+    /// (`ensurePage` finds them in the table), a rollback frees them with the
+    /// rejected tail, and `releaseStorage` frees what is left.
+    func reserveAhead(count n: Int) -> PagedSequenceKV? {
+        let size = pool.config.pageSize
+        guard n > 0, !released, !isAheadView, !pool.usesStepOwnedAttention,
+            groupKey.quantization == nil, !groupKey.isAsymmetric,
+            windowSize == nil, ringPages == nil, baseOffset == 0, frozenHighWater == 0,
+            immutableCopyScratch == nil, !pool.writeValidation.isFaulted,
+            absoluteOffset > 0, absoluteOffset + n <= maxLength,
+            (absoluteOffset + n - 1) / size < reservedPages,
+            absoluteOffset + n - (speculativeBase ?? absoluteOffset) <= speculativeHeadroom
+        else { return nil }
+        for logical in (absoluteOffset / size) ... ((absoluteOffset + n - 1) / size) {
+            _ = ensurePage(logicalPage: logical)
+        }
+        return PagedSequenceKV(aheadOf: self, plan: cachedSelectedGatherPlan())
+    }
+
+    /// Pure preflight check matching `reserveAhead(at:count:)` after pages up to
+    /// `start - 1` have been written, so callers can avoid partial mutations.
+    func canReserveAhead(at start: Int, count n: Int) -> Bool {
+        let size = pool.config.pageSize
+        return start >= absoluteOffset && n > 0 && !released && !isAheadView
+            && !pool.usesStepOwnedAttention
+            && groupKey.quantization == nil && !groupKey.isAsymmetric
+            && windowSize == nil && ringPages == nil && baseOffset == 0 && frozenHighWater == 0
+            && immutableCopyScratch == nil && !pool.writeValidation.isFaulted
+            && absoluteOffset > 0 && start + n <= maxLength
+            && (start + n - 1) / size < reservedPages
+            && start + n - (speculativeBase ?? absoluteOffset) <= speculativeHeadroom
+    }
+
+    /// `reserveAhead` for a window that follows windows computed ahead
+    /// themselves (a pair lead past its first attention layer): the pages for
+    /// `[start, start + n)`, where `[absoluteOffset, start)` belongs to those
+    /// earlier windows, whose pages are already in the table. The returned
+    /// view's cursor is `start`. The same refusals as `reserveAhead`.
+    func reserveAhead(at start: Int, count n: Int) -> PagedSequenceKV? {
+        let size = pool.config.pageSize
+        guard start > absoluteOffset, n > 0, !released, !isAheadView,
+            !pool.usesStepOwnedAttention,
+            groupKey.quantization == nil, !groupKey.isAsymmetric,
+            windowSize == nil, ringPages == nil, baseOffset == 0, frozenHighWater == 0,
+            immutableCopyScratch == nil, !pool.writeValidation.isFaulted,
+            absoluteOffset > 0, start + n <= maxLength,
+            (start + n - 1) / size < reservedPages,
+            // Every position the window reads before its own is on a page.
+            (start - 1) / size < table.count,
+            start + n - (speculativeBase ?? absoluteOffset) <= speculativeHeadroom
+        else { return nil }
+        for logical in (start / size) ... ((start + n - 1) / size) {
+            _ = ensurePage(logicalPage: logical)
+        }
+        let view = PagedSequenceKV(aheadOf: self, plan: cachedSelectedGatherPlan())
+        view.absoluteOffset = start
+        view.writtenHighWater = start
+        return view
+    }
+
+    /// Whether `view` still describes the next `count` tokens of this row: same
+    /// frontier, same pages. Pages the row added after the view was made (for
+    /// windows further ahead, `reserveAhead(at:count:)`) do not matter: only
+    /// the ones the view read and wrote, up to its cursor, must be the row's.
+    func matchesAhead(_ view: PagedSequenceKV, count: Int) -> Bool {
+        guard view.isAheadView, view.pool === pool, view.groupKey == groupKey, !released,
+            !pool.usesStepOwnedAttention, !pool.writeValidation.isFaulted,
+            immutableCopyScratch == nil, frozenHighWater == 0,
+            view.absoluteOffset == absoluteOffset + count, view.absoluteOffset <= maxLength
+        else { return false }
+        if view.tableVersion == tableVersion { return view.table == table }
+        let covered: Int = (view.absoluteOffset + pool.config.pageSize - 1) / pool.config.pageSize
+        guard covered <= view.table.count, covered <= table.count else { return false }
+        return view.table[0 ..< covered] == table[0 ..< covered]
     }
 
     /// Pages this row holds at most at its bound, `maxLength` (a windowed
@@ -161,6 +287,27 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     var pagesAtMaximumLength: Int {
         let pages = (maxLength + pool.config.pageSize - 1) / pool.config.pageSize
         return ringPages.map { min(pages, $0) } ?? pages
+    }
+
+    /// Transfer part of this row's reservation charge to a cache-owned node
+    /// (or record a prefix credited by the cache on adoption). The pool
+    /// reservation itself is conserved until release/eviction; this is only
+    /// the row-side bookkeeping that keeps release balanced.
+    func grantSharedPageCredit(_ pages: Int) {
+        precondition(
+            !released && pages >= 0 && sharedPageCredit + pages <= reservedPages,
+            "[PagedSequenceKV] shared page credit \(pages) exceeds reservation")
+        sharedPageCredit += pages
+    }
+
+    /// Raise the immutable shared-prefix floor after caching pages through a
+    /// page-aligned token frontier. Writes above the frontier stay private;
+    /// rollback into it is refused.
+    func protectSharedPrefix(through tokenCount: Int) {
+        guard !released, tokenCount > 0,
+            tokenCount % pool.config.pageSize == 0, tokenCount <= maxLength
+        else { return }
+        sharedPrefixProtectedThrough = max(sharedPrefixProtectedThrough, tokenCount)
     }
 
     /// Raises the reservation once the pool reserved and backed the added
@@ -454,6 +601,9 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         precondition(
             absoluteOffset - n >= frozenHighWater,
             "rollback cannot cross the frozen high-water")
+        precondition(
+            absoluteOffset - n >= sharedPrefixProtectedThrough,
+            "rollback cannot cross the protected shared prefix")
         if let base = speculativeBase {
             // Confirmed history is NOT recoverable by rewinding the counter:
             // the round's writes already overwrote the ring slots behind the
@@ -496,6 +646,157 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         }
         // Windowed rings keep their pages; the rolled-back slots are
         // overwritten before they can re-enter any attendable range.
+    }
+
+    /// True when this row's backing storage can execute dynamic-tree sibling
+    /// verification for an upcoming `tokens`-token verification window and
+    /// compact the winning sibling branch via `promoteSiblingBranch(span:)`.
+    /// Step-owned attention authorizes linear speculative writes separately;
+    /// sibling promotion has no read/write ticket during finalization.
+    /// Rejects quantized KV groups and rows whose live segments (plus any new
+    /// pages that appending `tokens` may allocate) exceed
+    /// `PagedLayerCache.modelAttentionMaximumBindings`.
+    public func supportsSiblingVerification(appending tokens: Int) -> Bool {
+        guard !pool.usesStepOwnedAttention, groupKey.quantization == nil else { return false }
+        let group = pool.group(groupKey)
+        guard let layout = group.segmentLayout else { return true }
+        let pageSize = pool.config.pageSize
+        let nextPages = (absoluteOffset + max(0, tokens) + pageSize - 1) / pageSize
+        let effectivePages = ringPages.map { min(nextPages, $0) } ?? nextPages
+        let extraPages = max(0, effectivePages - table.count)
+        var segmentIDs = Set<Int>()
+        segmentIDs.reserveCapacity(PagedLayerCache.modelAttentionMaximumBindings + 1)
+        for page in table {
+            segmentIDs.insert(layout.segmentIndex(page: page))
+            if segmentIDs.count > PagedLayerCache.modelAttentionMaximumBindings {
+                return false
+            }
+        }
+        return segmentIDs.count + extraPages <= PagedLayerCache.modelAttentionMaximumBindings
+    }
+
+    /// Promote the sibling (last physical slot, `absoluteOffset - 1`) into its logical
+    /// slot `pos + s` (`absoluteOffset - 1 - span`) in physical KV storage (SWA-wrap and
+    /// segment-pool safe), then retreat `absoluteOffset` by `span` via `rollback(span)`.
+    /// `span = k - s`: 1 for W=3, 2 for the W=4 root fork, 1 for the W=4 depth-1 fork.
+    public func promoteSiblingBranch(span: Int) {
+        precondition(
+            groupKey.quantization == nil,
+            "[PagedSequenceKV] promoteSiblingBranch(span:) is not supported on quantized KV groups (native recent buffer would be left stale)"
+        )
+        let srcPos = absoluteOffset - 1
+        let dstPos = absoluteOffset - 1 - span
+        precondition(
+            span >= 1 && dstPos >= baseOffset && dstPos >= oldestValidPosition,
+            "[PagedSequenceKV] promoteSiblingBranch underflow (\(absoluteOffset), span \(span), oldestValid \(oldestValidPosition))"
+        )
+        let (kSrc, vSrc) = gatherRange(start: srcPos, count: 1)
+        let s = pool.config.pageSize
+        let dstLogical = dstPos / s
+        let dstPage = ringPages.map { table[dstLogical % $0] } ?? table[dstLogical]
+        let dstSlot = dstPage * Int32(s) + Int32(dstPos % s)
+        pool.writeTokens(
+            group: groupKey, slots: [dstSlot],
+            keys: kSrc.squeezed(axis: 0), values: vSrc.squeezed(axis: 0))
+        rollback(span)
+    }
+
+    /// `DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH` (default OFF; 1 = opt-in): promote every
+    /// eligible row of one storage group with one gather and one write over
+    /// all rows' slots (the same transfer kernels and bytes as the per-row
+    /// path), instead of one gather and one write per row.
+    private static let siblingPromotionBatchedFromEnvironment: Bool = CBv2MTPEnv.bool(
+        "DARKBLOOM_INKLING2_SIB_PROMOTE_BATCH", default: false)
+    @TaskLocal public static var siblingPromotionBatchedOverride: Bool? = nil
+    public static var siblingPromotionBatched: Bool {
+        siblingPromotionBatchedOverride ?? siblingPromotionBatchedFromEnvironment
+    }
+
+    /// `promoteSiblingBranch(span:)` for a set of rows. Rows that share a segmented,
+    /// unquantized, symmetric group are copied together: all source slots are
+    /// gathered in one dispatch per segment behind the group's write fence,
+    /// then written to their destination slots; each row then rolls back `span`.
+    /// Every other row takes the per-row path.
+    public static func promoteSiblingBranch(rows: [any CBv2SequenceKV], span: Int) {
+        guard siblingPromotionBatched else {
+            for row in rows { row.promoteSiblingBranch(span: span) }
+            return
+        }
+        var batches:
+            [ObjectIdentifier: (pool: PagedKVPool, key: PagedKVGroupKey, rows: [PagedSequenceKV])] =
+                [:]
+        var order: [ObjectIdentifier] = []
+        for row in rows {
+            guard let paged = row as? PagedSequenceKV, paged.batchedPromotionEligible(span: span)
+            else {
+                row.promoteSiblingBranch(span: span)
+                continue
+            }
+            let id = ObjectIdentifier(paged.pool.group(paged.groupKey))
+            if batches[id] == nil {
+                batches[id] = (paged.pool, paged.groupKey, [])
+                order.append(id)
+            }
+            batches[id]!.rows.append(paged)
+        }
+        for id in order {
+            let batch = batches[id]!
+            if batch.rows.count == 1 {
+                batch.rows[0].promoteSiblingBranch(span: span)
+                continue
+            }
+            var sources: [Int32] = []
+            var targets: [Int32] = []
+            sources.reserveCapacity(batch.rows.count)
+            targets.reserveCapacity(batch.rows.count)
+            for row in batch.rows {
+                let src = row.absoluteOffset - 1
+                let dst = row.absoluteOffset - 1 - span
+                sources.append(row.physicalSlot(position: src))
+                targets.append(row.physicalSlot(position: dst))
+            }
+            let gathered = batch.pool.gatherSlots(group: batch.key, slots: sources)
+            batch.pool.writeTokens(
+                group: batch.key, slots: targets,
+                keys: gathered[0].squeezed(axis: 0), values: gathered[1].squeezed(axis: 0))
+            for row in batch.rows { row.rollback(span) }
+        }
+    }
+
+    /// Synchronize (`eval`) every distinct storage group's `writeFence` for the
+    /// given rows after in-place KV compaction (e.g. `promoteSiblingBranch`),
+    /// ensuring compacted KV writes are visible before prefix-cache publication,
+    /// checkpoint capture, or terminal release.
+    public static func synchronizeWriteFences(rows: [any CBv2SequenceKV]) {
+        var fences: [MLXArray] = []
+        var seen = Set<ObjectIdentifier>()
+        for row in rows {
+            guard let paged = row as? PagedSequenceKV else { continue }
+            let group = paged.pool.group(paged.groupKey)
+            if seen.insert(ObjectIdentifier(group)).inserted {
+                fences.append(group.writeFence)
+            }
+        }
+        if !fences.isEmpty { eval(fences) }
+    }
+
+    /// Unquantized symmetric segmented row outside step-owned attention, whose
+    /// promotion source and destination are resident (gatherRange's checks).
+    func batchedPromotionEligible(span: Int) -> Bool {
+        let dstPos = absoluteOffset - 1 - span
+        return groupKey.quantization == nil && !groupKey.isAsymmetric
+            && !pool.usesStepOwnedAttention
+            && pool.group(groupKey).segmentLayout != nil
+            && span >= 1 && dstPos >= baseOffset
+            && dstPos >= oldestValidPosition
+    }
+
+    /// The pool slot (`page * pageSize + slot`) holding `position`.
+    func physicalSlot(position: Int) -> Int32 {
+        let s = pool.config.pageSize
+        let logical = position / s
+        let page = ringPages.map { table[logical % $0] } ?? table[logical]
+        return page * Int32(s) + Int32(position % s)
     }
 
     // MARK: - Writes
@@ -863,7 +1164,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// rows). Returns the first slot.
     func gatherSelectedBlocks(
         _ selected: MLXArray, queryOffset: Int, keyTokens: Int,
-        into batch: PagedSelectedBlockBatch
+        into batch: PagedSelectedBlockBatch, slotsPerThreadgroup: Int = 1
     ) -> Int {
         let queries = selected.ndim == 3 ? selected.dim(1) : 0
         precondition(canGatherSelectedBlocks(queries: queries, into: batch))
@@ -872,7 +1173,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         return PagedSelectedBlockGather.gather(
             group: group, plan: plan, selected: selected,
             queryOffset: queryOffset, keyTokens: keyTokens, length: absoluteOffset,
-            into: batch, vectorized: gatherV2)
+            into: batch, vectorized: gatherV2, slotsPerThreadgroup: slotsPerThreadgroup)
     }
 
     /// Oldest absolute position this row still physically holds.
@@ -992,6 +1293,18 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     var supportsRangeCovering: Bool {
         supportsQwen4SelectedGather && ringPages == nil && !pool.usesStepOwnedAttention
             && PagedCoveringRangeGather.accepts(group: pool.group(groupKey))
+    }
+
+    /// Cached `PagedSelectedGather.Plan` keyed by `tableVersion` so repeated
+    /// decode/verify steps within the same page do not rebuild the page-table
+    /// `MLXArray`.
+    func cachedSelectedGatherPlan() -> PagedSelectedGather.Plan {
+        let group = pool.group(groupKey)
+        if selectedGatherPlanVersion != tableVersion || selectedGatherPlan == nil {
+            selectedGatherPlan = PagedSelectedGather.prepare(group: group, pages: table)
+            selectedGatherPlanVersion = tableVersion
+        }
+        return selectedGatherPlan!
     }
 
     /// `gatherRange(start:count:)` of a windowless, unquantized row of a
@@ -1314,7 +1627,8 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// handle and releases it through the normal table lifecycle.
     func adoptSharedPages(
         _ handles: [PagedKVPageHandle], storedThrough: Int, cursor: Int,
-        frozenThrough: Int
+        frozenThrough: Int, sharedReservationCredit: Int = 0,
+        protectSharedPrefixThrough: Int? = nil
     ) {
         precondition(windowSize == nil, "shared-page adoption is full-attention only")
         precondition(
@@ -1326,9 +1640,14 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         precondition(cursor >= 0 && cursor <= storedThrough)
         precondition(frozenThrough == 0 || frozenThrough == storedThrough)
         precondition(frozenThrough == 0 ? cursor == storedThrough : cursor <= frozenThrough)
+        precondition(
+            protectSharedPrefixThrough.map { $0 > 0 && $0 <= storedThrough } ?? true)
         for handle in handles {
             precondition(handle.group == groupKey && pool.isValid(handle))
         }
+        precondition(
+            sharedReservationCredit >= 0
+                && sharedReservationCredit <= reservedPages)
         table = handles.map(\.page)
         rebuildSegmentRefCounts()
         invalidateDevicePageTable()
@@ -1336,6 +1655,13 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         absoluteOffset = cursor
         writtenHighWater = storedThrough
         frozenHighWater = frozenThrough
+        if let protectSharedPrefixThrough {
+            sharedPrefixProtectedThrough = max(
+                sharedPrefixProtectedThrough, protectSharedPrefixThrough)
+        }
+        if sharedReservationCredit > 0 {
+            grantSharedPageCredit(sharedReservationCredit)
+        }
     }
 
     /// Imported pages have one exclusive owner. Their final page may be
@@ -1433,6 +1759,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
     /// discipline — releases happen on the engine thread between steps).
     /// A release-without-host-sync fast path would race silently.
     func releaseStorage() {
+        precondition(!isAheadView, "[PagedSequenceKV] a borrowed view owns no storage")
         guard !released else { return }
         released = true
         nativeRecentOwner = nil
@@ -1458,7 +1785,7 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         selectedGatherPlanVersion = -1
         invalidateDevicePageTable()
         tableVersion += 1
-        pool.unreserve([groupKey: reservedPages])
+        pool.unreserve([groupKey: reservedPages - sharedPageCredit])
         immutableCopyScratch = nil
     }
 }

@@ -81,11 +81,17 @@ extension UnitTests {
                 expanded == [
                     1, 200_005, 200_054, 200_054, 200_054, 200_010, 7, 200_005, 200_054, 200_010,
                 ])
-            #expect(throws: VLMError.self) {
+            #expect(
+                throws: VLMError.mediaPlaceholderMismatch(
+                    "More image placeholders in the prompt than images")
+            ) {
                 try Inkling2Processor.expandPlaceholders(
                     tokens, imageTokenId: 200_054, tokenCounts: [3])
             }
-            #expect(throws: VLMError.self) {
+            #expect(
+                throws: VLMError.mediaPlaceholderMismatch(
+                    "Prompt has 2 image placeholders but 3 images")
+            ) {
                 try Inkling2Processor.expandPlaceholders(
                     tokens, imageTokenId: 200_054, tokenCounts: [3, 1, 2])
             }

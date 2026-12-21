@@ -75,6 +75,85 @@ enum Qwen4ExpHCFold {
         let injectBlocks = width / 128 / split
         return (hidden / 256) % downBlocks == 0 && (hidden / 128) % injectBlocks == 0
     }
+
+    /// `DARKBLOOM_QWEN4_HC_FOLD_OPT`: 0B-spill `uint2` PFW + tight TGP (`8.4/16.1K` vs `31.5K`) + `uint2` loads.
+    static let optEnvironmentKey = "DARKBLOOM_QWEN4_HC_FOLD_OPT"
+    enum OptMode: Sendable { case off, race, force }
+    static let optMode: OptMode = {
+        let r = Qwen4ExpEnvironment.snapshot[optEnvironmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if r == "force" { return .force }
+        if ["1", "true", "on", "yes", "race", "auto"].contains(r) { return .race }
+        return .off
+    }()
+    private static let optLock = NSLock()
+    nonisolated(unsafe) private static var optChecked = false
+    nonisolated(unsafe) private static var optSelected = false
+    static var useOptimized: Bool { optLock.withLock { optSelected } }
+
+    static func preCheckOptimized(norm: Qwen4ExpRMSNorm, down: Linear, injection: Linear) {
+        guard optMode != .off, Device.defaultDevice().deviceType == .gpu else { return }
+        if optLock.withLock({ let d = optChecked; optChecked = true; return d }) { return }
+        guard let bank = Qwen4ExpHCHybrid.compatible(down: down, injection: injection),
+            let dB = bank.down.biases, let iB = bank.injection.biases,
+            bank.down.bits == 8, bank.injection.bits == 8, bank.width == 8192, bank.rows == 256
+        else { return }
+        let H = 2048, W = bank.width, R = bank.rows, S = 16
+        let eps = MLXArray([norm.eps]), inv = MLXArray([Float(1.0 / Double(H))])
+        let hdr = qwen4HCHybridHeader + "\n" + qwen4HCFoldRaceHeader + "\n" + qwen4HCFoldHeader + "\n"
+        let ins = ["hyper", "branch", "inject", "weight", "eps", "inv", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"]
+        let outs = ["hidden", "normed", "combined"]
+        let stockK = MLXFast.metalKernel(name: "qwen4_hc_fold_opt_ref_r\(R)", inputNames: ins, outputNames: outs, source: qwen4HCNormHybridFoldStockSource(rows: R), header: hdr, ensureRowContiguous: true)
+        let optK = MLXFast.metalKernel(name: "qwen4_hc_fold_opt_cand_r\(R)", inputNames: ins, outputNames: outs, source: qwen4HCNormHybridFoldOptSource(rows: R), header: hdr, ensureRowContiguous: true)
+        func run(_ k: MLXFast.MLXFastKernel, _ h: MLXArray, _ b: MLXArray, _ g: MLXArray, _ dw: MLXArray, _ t: Int, _ rpt: Int, _ pfw: Bool, _ res: Bool) -> [MLXArray] {
+            k([h, b, g, norm.weight, eps, inv, dw, bank.down.scales, dB, bank.injection.weight, bank.injection.scales, iB],
+              template: [("T", DType.bfloat16), ("WT", norm.weight.dtype), ("H", H), ("RESIDUAL", res), ("DOWN_BITS", 8), ("INJECT_BITS", 8), ("K", W), ("STAGED", 240), ("WARM", false), ("SPLIT", S), ("IRPT", 1), ("RPT", rpt), ("PFW", pfw)],
+              grid: (32 * S, R / rpt + 4, t), threadGroup: (32 * S, 1, 1),
+              outputShapes: [res ? [1, t, W] : [1], [1, t, W], [1, t, R + 4]], outputDTypes: [.bfloat16, .bfloat16, .bfloat16])
+        }
+        let won: Bool = (try? withError { fault -> Bool in
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            func mk(_ t: Int, _ s: UInt64, _ sc: Float) -> (MLXArray, MLXArray, MLXArray) {
+                ((MLXRandom.normal([1, t, W], key: MLXRandom.key(s)) * sc).asType(.bfloat16),
+                 (MLXRandom.normal([1, t, H], key: MLXRandom.key(s + 1)) * sc).asType(.bfloat16),
+                 sigmoid(MLXRandom.normal([1, t, 4], key: MLXRandom.key(s + 2))).asType(.bfloat16))
+            }
+            for (ci, c) in [(1, 2, true), (2, 4, false), (3, 8, false)].enumerated() {
+                for res in [true, false] {
+                    for (si, sc) in [Float(0.03), Float(2.5)].enumerated() {
+                        let (h, b, g) = mk(c.0, UInt64(0x4843_4600 + ci * 16 + (res ? 8 : 0) + si * 3), sc)
+                        let ref = run(stockK, h, res ? b : h, res ? g : h, bank.down.weight, c.0, c.1, c.2, res)
+                        let cand = run(optK, h, res ? b : h, res ? g : h, bank.down.weight, c.0, c.1, c.2, res)
+                        guard ref.count == 3, cand.count == 3 else { return false }
+                        try fault.check()
+                        var ch: [MLXArray] = []
+                        for i in (res ? 0 : 1) ..< 3 { ch.append(all(ref[i].view(dtype: .uint16) .== cand[i].view(dtype: .uint16))) }
+                        try checkedEval(ch)
+                        for x in ch where !x.item(Bool.self) { return false }
+                    }
+                }
+            }
+            if optMode == .force { return true }
+            let pb = 8
+            var banks: [MLXArray] = []
+            for i in 0 ..< (3 * pb) { banks.append(bank.down.weight + MLXArray(UInt32(truncatingIfNeeded: (i + 1) * 0x0101_0101))) }
+            func raceCold(_ lbl: String, _ t: Int, _ rpt: Int, _ pfw: Bool, _ cut: Double) throws -> Bool {
+                let (h, b, g) = mk(t, UInt64(0x4843_5000 + t * 8), 1.5)
+                try checkedEval(banks + [h, b, g])
+                try checkedEval(run(stockK, h, b, g, banks[0], t, rpt, pfw, true) + run(optK, h, b, g, banks[0], t, rpt, pfw, true))
+                try fault.check()
+                return try Qwen4ExpKernelChoice.preferAlternative(lbl, outputs: pb, timeGraphConstruction: false, trials: 16, cutoff: cut, run: { alt, i in
+                    let k = alt ? optK : stockK
+                    var ys: [MLXArray] = []
+                    for j in 0 ..< pb { ys.append(run(k, h, b, g, banks[i * pb + j], t, rpt, pfw, true)[2]) }
+                    return ys
+                })
+            }
+            guard try raceCold("hc fold opt T=1 RPT=2 PFW", 1, 2, true, 0.985) else { return false }
+            return try raceCold("hc fold opt T=2 RPT=4 guard", 2, 4, false, 1.005)
+        }) ?? false
+        optLock.withLock { optSelected = won }
+        FileHandle.standardError.write(Data("[qwen4-hc-fold-opt] 0B-spill+8.4K/16.1K-TGP+u2: \(optMode == .force ? "forced" : (won ? "selected" : "kept stock"))\n".utf8))
+    }
 }
 
 /// Folded wide launches built (tests).
@@ -87,6 +166,22 @@ enum Qwen4ExpHCFoldInvocation {
 
 /// The fold's helper: `hc_qdot`'s 8-bit branch over weight bytes already in
 /// registers (the same arithmetic).
+private let qwen4HCFoldRaceHeader = """
+template <typename T, int N, int bits>
+inline float hc_load_vector_regs(const thread T* x, thread float* xt) {
+ float s = 0.0f; for (int i = 0; i < N; ++i) { s += x[i]; xt[i] = x[i]; } return s;
+}
+template <typename T, bool RES>
+inline T hc_stream_value(const device T* hr, const device T* br, const thread T* g, int h, int s, int j) {
+ if (RES) { T w = br[j] * g[s]; return hr[s * h + j] + w; }
+ return hr[s * h + j];
+}
+template <typename T, typename WT>
+inline T hc_normed_value(T h, float r, const device WT* w, int p) {
+ return T((float(h) * r) * (1.0f + float(w[p])));
+}
+"""
+
 let qwen4HCFoldHeader = """
 
     /// `hc_qdot`'s 8-bit branch over weight bytes already in registers (the same arithmetic).
@@ -102,13 +197,60 @@ let qwen4HCFoldHeader = """
         for (int i = 0; i < N; ++i) accum += xt[i] * w[i];
         return scale * accum + sum * bias;
     }
+
+    template <int N, int bits>
+    inline float hc_qdot_u2_regs(uint2 w2, const thread float* xt, float sc, float bi, float sum) {
+     static_assert(bits == 8 && N == 8, "u2r");
+     const uchar4 lo = as_type<uchar4>(w2.x), hi = as_type<uchar4>(w2.y);
+     float a = 0.0f;
+     a += xt[0]*lo.x; a += xt[1]*lo.y; a += xt[2]*lo.z; a += xt[3]*lo.w;
+     a += xt[4]*hi.x; a += xt[5]*hi.y; a += xt[6]*hi.z; a += xt[7]*hi.w;
+     return sc * a + sum * bi;
+    }
+
+    template <int N, int bits>
+    inline float hc_qdot_u2(const device uint8_t* w, const thread float* xt, float sc, float bi, float sum) {
+     static_assert(bits == 8 && (N == 4 || N == 8), "u2");
+     if (N == 8) return hc_qdot_u2_regs<8, 8>(*(const device uint2*)w, xt, sc, bi, sum);
+     const uchar4 lo = as_type<uchar4>(*(const device uint*)w);
+     float a = 0.0f;
+     a += xt[0]*lo.x; a += xt[1]*lo.y; a += xt[2]*lo.z; a += xt[3]*lo.w;
+     return sc * a + sum * bi;
+    }
+
     """
 
-/// The folded wide body for a `rows`-row down bank (`Qwen4ExpHCFold`); the
-/// same inputs, outputs, launch shape and STAGED as
-/// `qwen4HCNormHybridWideSource`, plus the RPT (down rows a threadgroup) and
-/// PFW (weight prefetch) templates.
 func qwen4HCNormHybridFoldSource(rows: Int) -> String {
+    Qwen4ExpHCFold.useOptimized
+        ? qwen4HCNormHybridFoldOptSource(rows: rows)
+        : qwen4HCNormHybridFoldStockSource(rows: rows)
+}
+
+func qwen4HCNormHybridFoldOptSource(rows: Int) -> String {
+    var t = qwen4HCNormHybridFoldStockSource(rows: rows)
+    func sub(_ a: String, _ b: String) {
+        precondition(t.components(separatedBy: a).count == 2, "HC fold opt anchor")
+        t = t.replacingOccurrences(of: a, with: b)
+    }
+    let alignment = t.contains("alignas(16) threadgroup float staged_q") ? "alignas(16) " : ""
+    sub(alignment + "threadgroup float staged_q[STAGED * 32];",
+        "constexpr int DS = RPT*(K/256-K/(256*SPLIT)), IS = IRPT*(K/128-K/(128*SPLIT)), US = DS>IS?DS:IS;\nstatic_assert(US <= STAGED, \"staged\");\nalignas(16) threadgroup float staged_q[US * 32];")
+    sub("uint8_t wq[PFW ? NQ : 1][PFW ? RPT : 1][VPT];", "uint2 wq[PFW ? NQ : 1][PFW ? RPT : 1];")
+    sub("for (int q = 0; q < NQ; ++q) {\n        const int b = int(sg) * NQ + q;\n        const int k = b * BLOCK;\n        for (int i = 0; i < VPT; ++i) {\n            const int p = k + int(lane) * VPT + i;\n            hb[q][i]",
+        "#pragma unroll\n    for (int q = 0; q < NQ; ++q) {\n        const int b = int(sg) * NQ + q;\n        const int k = b * BLOCK;\n        #pragma unroll\n        for (int i = 0; i < VPT; ++i) {\n            const int p = k + int(lane) * VPT + i;\n            hb[q][i]")
+    sub("for (int row = 0; row < RPT; ++row) {\n                for (int i = 0; i < VPT; ++i) {\n                    wq[PFW ? q : 0][PFW ? row : 0][i] = wp[row * ROW_BYTES + i];\n                }",
+        "#pragma unroll\n            for (int row = 0; row < RPT; ++row) {\n                wq[PFW ? q : 0][PFW ? row : 0] = *(const device uint2*)(wp + row * ROW_BYTES);")
+    sub("for (int q = 0; q < NQ; ++q) {\n        const int b = int(sg) * NQ + q;\n        const int k = b * BLOCK;\n        for (int i = 0; i < VPT; ++i) {\n            const int p = k + int(lane) * VPT + i;\n            xb[i]",
+        "#pragma unroll\n    for (int q = 0; q < NQ; ++q) {\n        const int b = int(sg) * NQ + q;\n        const int k = b * BLOCK;\n        #pragma unroll\n        for (int i = 0; i < VPT; ++i) {\n            const int p = k + int(lane) * VPT + i;\n            xb[i]")
+    sub("for (int row = 0; row < RPT; ++row) {\n            const float qv = PFW\n                ? hc_qdot_regs<VPT, DOWN_BITS>(",
+        "#pragma unroll\n        for (int row = 0; row < RPT; ++row) {\n            const float qv = PFW\n                ? hc_qdot_u2_regs<VPT, DOWN_BITS>(")
+    sub(": hc_qdot<VPT, DOWN_BITS>(", ": hc_qdot_u2<VPT, DOWN_BITS>(")
+    sub("q = hc_qdot<VPT, INJECT_BITS>(", "q = hc_qdot_u2<VPT, INJECT_BITS>(")
+    sub("q = hc_qdot_safe<VPT, INJECT_BITS>(", "q = hc_qdot_u2<VPT, INJECT_BITS>(")
+    return t
+}
+
+func qwen4HCNormHybridFoldStockSource(rows: Int) -> String {
     """
     const uint tg = threadgroup_position_in_grid.y;
     const uint tok = threadgroup_position_in_grid.z;
@@ -125,9 +267,9 @@ func qwen4HCNormHybridFoldSource(rows: Int) -> String {
     for (int s = 0; s < 4; ++s) {
         inject_row[s] = RESIDUAL ? T(inject[size_t(tok) * 4 + s]) : T(0);
     }
-    threadgroup float hc_part[4 * NSIMD];
-    threadgroup float staged_q[STAGED * 32];
-    threadgroup float lead_q[(RPT > 4 ? RPT : 4) * 32];
+    alignas(16) threadgroup float hc_part[4 * NSIMD];
+    alignas(16) threadgroup float staged_q[STAGED * 32];
+    alignas(16) threadgroup float lead_q[(RPT > 4 ? RPT : 4) * 32];
     constexpr int GROUPS = K / 64;
 
     if (tg < uint(QUADS)) {
@@ -251,113 +393,120 @@ func qwen4HCNormHybridFoldSource(rows: Int) -> String {
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg >= uint(RPT)) return;
-        {
+        if (sg < uint(RPT)) {
             const int row = int(sg);
+            // Owned exit wipes: after the barrier above, thread (row, lane) is the only
+            // reader of lead_q[row * 32 + lane] and of its staged_q column.
             float acc = lead_q[row * 32 + int(lane)];
+            \(KernelScratch.owned("lead_q", at: "row * 32 + int(lane)", as: "float"))
             for (int b = NQ; b < NB; ++b) {
                 acc += staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)];
+                \(KernelScratch.owned("staged_q", at: "(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)", as: "float"))
             }
             acc = simd_sum(acc);
             if (lane == 0) combined[size_t(tok) * \(rows + 4) + out_row + row] = T(acc);
         }
-        return;
-    }
-
-    constexpr int IPF = hc_pack_factor<INJECT_BITS>();
-    constexpr int IBP = hc_bytes_per_pack<INJECT_BITS>();
-    constexpr int IROW_BYTES = K * IBP / IPF;
-    constexpr int VPT = IPF;
-    constexpr int BLOCK = VPT * 32;
-    constexpr int SCALE_STEP = 64 / VPT;
-    constexpr int NB = K / BLOCK;
-    constexpr int NE = NB / SPLIT;
-    static_assert(VPT == 4 && H % BLOCK == 0 && (H / BLOCK) % NE == 0,
-        "HC fold: one norm thread an inject lane, a SIMD group's blocks in one stream");
-    // This SIMD group's NE blocks lie in one stream (H / BLOCK blocks a stream).
-    const int s = (int(sg) * NE * BLOCK) / H;
-    T hb[NE][VPT];
-    for (int e = 0; e < NE; ++e) {
-        const int b = int(sg) * NE + e;
-        const int k = b * BLOCK;
-        float total = 0.0f;
-        for (int i = 0; i < VPT; ++i) {
-            const int p = k + int(lane) * VPT + i;
-            hb[e][i] = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, p - s * H);
-            float y = static_cast<float>(hb[e][i]);
-            float sq = y * y;
-            total = sq + total;
-        }
-        // Lane l is thread l of the block's virtual SIMD group.
-        const float partial = simd_sum(total);
-        if (lane == 0) {
-            hc_part[s * NSIMD + (b % (H / BLOCK))] = partial;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float r;
-    {
-        float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
-        float sum = simd_sum(value);
-        float mean = sum * inv[0];
-        float shifted = mean + eps[0];
-        r = metal::precise::rsqrt(shifted);
-    }
-    float result[4] = {0.0f};
-    float xv[VPT];
-    T xb[VPT];
-    for (int e = 0; e < NE; ++e) {
-        const int b = int(sg) * NE + e;
-        const int k = b * BLOCK;
-        const device uint8_t* wp = (const device uint8_t*)inject_w
-            + int(lane) * IBP + k * IBP / IPF;
-        const device T* sp = inject_s + int(lane) / SCALE_STEP + k / 64;
-        const device T* bp = inject_b + int(lane) / SCALE_STEP + k / 64;
-        for (int i = 0; i < VPT; ++i) {
-            const int p = k + int(lane) * VPT + i;
-            xb[i] = hc_normed_value<T, WT>(hb[e][i], r, weight, p);
-        }
-        float sum = hc_load_vector_regs<T, VPT, INJECT_BITS>(xb, xv);
-        for (int row = 0; row < IRPT; ++row) {
-            float q;
-            if (b < NB - 1) {
-                q = hc_qdot<VPT, INJECT_BITS>(
-                    wp + (irow0 + row) * IROW_BYTES,
-                    xv,
-                    float(sp[(irow0 + row) * GROUPS]),
-                    float(bp[(irow0 + row) * GROUPS]),
-                    sum);
-            } else {
-                q = hc_qdot_safe<VPT, INJECT_BITS>(
-                    wp + (irow0 + row) * IROW_BYTES,
-                    xv,
-                    float(sp[(irow0 + row) * GROUPS]),
-                    float(bp[(irow0 + row) * GROUPS]),
-                    sum);
+    } else {
+        constexpr int IPF = hc_pack_factor<INJECT_BITS>();
+        constexpr int IBP = hc_bytes_per_pack<INJECT_BITS>();
+        constexpr int IROW_BYTES = K * IBP / IPF;
+        constexpr int VPT = IPF;
+        constexpr int BLOCK = VPT * 32;
+        constexpr int SCALE_STEP = 64 / VPT;
+        constexpr int NB = K / BLOCK;
+        constexpr int NE = NB / SPLIT;
+        static_assert(VPT == 4 && H % BLOCK == 0 && (H / BLOCK) % NE == 0,
+            "HC fold: one norm thread an inject lane, a SIMD group's blocks in one stream");
+        // This SIMD group's NE blocks lie in one stream (H / BLOCK blocks a stream).
+        const int s = (int(sg) * NE * BLOCK) / H;
+        T hb[NE][VPT];
+        for (int e = 0; e < NE; ++e) {
+            const int b = int(sg) * NE + e;
+            const int k = b * BLOCK;
+            float total = 0.0f;
+            for (int i = 0; i < VPT; ++i) {
+                const int p = k + int(lane) * VPT + i;
+                hb[e][i] = hc_stream_value<T, RESIDUAL>(hyper_row, branch_row, inject_row, H, s, p - s * H);
+                float y = static_cast<float>(hb[e][i]);
+                float sq = y * y;
+                total = sq + total;
             }
-            if (sg == 0) {
-                result[row] += q;
-            } else {
-                staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;
+            // Lane l is thread l of the block's virtual SIMD group.
+            const float partial = simd_sum(total);
+            if (lane == 0) {
+                hc_part[s * NSIMD + (b % (H / BLOCK))] = partial;
             }
         }
-    }
-    if (sg == 0) {
-        for (int row = 0; row < IRPT; ++row) {
-            lead_q[row * 32 + int(lane)] = result[row];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float r;
+        {
+            float value = (lane < uint(NSIMD)) ? hc_part[s * NSIMD + int(lane)] : 0.0f;
+            float sum = simd_sum(value);
+            float mean = sum * inv[0];
+            float shifted = mean + eps[0];
+            r = metal::precise::rsqrt(shifted);
+        }
+        float result[4] = {0.0f};
+        float xv[VPT];
+        T xb[VPT];
+        for (int e = 0; e < NE; ++e) {
+            const int b = int(sg) * NE + e;
+            const int k = b * BLOCK;
+            const device uint8_t* wp = (const device uint8_t*)inject_w
+                + int(lane) * IBP + k * IBP / IPF;
+            const device T* sp = inject_s + int(lane) / SCALE_STEP + k / 64;
+            const device T* bp = inject_b + int(lane) / SCALE_STEP + k / 64;
+            for (int i = 0; i < VPT; ++i) {
+                const int p = k + int(lane) * VPT + i;
+                xb[i] = hc_normed_value<T, WT>(hb[e][i], r, weight, p);
+            }
+            float sum = hc_load_vector_regs<T, VPT, INJECT_BITS>(xb, xv);
+            for (int row = 0; row < IRPT; ++row) {
+                float q;
+                if (b < NB - 1) {
+                    q = hc_qdot<VPT, INJECT_BITS>(
+                        wp + (irow0 + row) * IROW_BYTES,
+                        xv,
+                        float(sp[(irow0 + row) * GROUPS]),
+                        float(bp[(irow0 + row) * GROUPS]),
+                        sum);
+                } else {
+                    q = hc_qdot_safe<VPT, INJECT_BITS>(
+                        wp + (irow0 + row) * IROW_BYTES,
+                        xv,
+                        float(sp[(irow0 + row) * GROUPS]),
+                        float(bp[(irow0 + row) * GROUPS]),
+                        sum);
+                }
+                if (sg == 0) {
+                    result[row] += q;
+                } else {
+                    staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;
+                }
+            }
+        }
+        if (sg == 0) {
+            for (int row = 0; row < IRPT; ++row) {
+                lead_q[row * 32 + int(lane)] = result[row];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < uint(IRPT)) {
+            const int row = int(sg);
+            // Owned exit wipes: after the barrier above, thread (row, lane) is the only
+            // reader of lead_q[row * 32 + lane] and of its staged_q column.
+            float acc = lead_q[row * 32 + int(lane)];
+            \(KernelScratch.owned("lead_q", at: "row * 32 + int(lane)", as: "float"))
+            for (int b = NE; b < NB; ++b) {
+                acc += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
+                \(KernelScratch.owned("staged_q", at: "(row * (NB - NE) + (b - NE)) * 32 + int(lane)", as: "float"))
+            }
+            acc = simd_sum(acc);
+            if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + irow0 + row] = T(acc);
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg >= uint(IRPT)) return;
-    {
-        const int row = int(sg);
-        float acc = lead_q[row * 32 + int(lane)];
-        for (int b = NE; b < NB; ++b) {
-            acc += staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)];
-        }
-        acc = simd_sum(acc);
-        if (lane == 0) combined[size_t(tok) * \(rows + 4) + \(rows) + irow0 + row] = T(acc);
-    }
+    // hc_part's last reads come before the second barrier above, in both branches.
+    \(KernelScratch.clear("hc_part", barrier: false))
     """
 }
 
@@ -396,7 +545,9 @@ enum Qwen4ExpHCFoldRPT8 {
         if let enabledOverride { return enabledOverride }
         let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        return ["1", "true", "yes", "on"].contains(raw ?? "")
+        if ["0", "false", "no", "off"].contains(raw ?? "") { return false }
+        if ["1", "true", "yes", "on"].contains(raw ?? "") { return true }
+        return modelType.hasPrefix("qwen4_moe")
     }
 
     /// The self-check and tests only: true takes 8 rows wherever they fit (no
@@ -543,6 +694,7 @@ enum Qwen4ExpHCFoldRPT8 {
         plans: (Int, Bool) -> Qwen4ExpHCFused.Plan?, norm: Qwen4ExpRMSNorm, down: Linear,
         injection: Linear
     ) -> (checked: Int, failed: Int) {
+        Qwen4ExpHCFold.preCheckOptimized(norm: norm, down: down, injection: injection)
         var checked = 0
         var failed = 0
         for (tokens, folded) in [(minTokens, false), (8, true)] {

@@ -162,6 +162,14 @@ extension Gemma4Model: CBv2IdleWakeModel {
     public var cbv2IdleWakeCoalesce: Bool { languageModel.cbv2IdleWakeCoalesce }
 }
 
+/// The text-factory `gemma4` wrapper takes certified-token offers through its
+/// text tower (`Gemma4TextModel`), whose `applyLMHead` fulfills them.
+extension Gemma4Model: CBv2CertifiedTokenModel {
+    public var cbv2SupportsCertifiedTokens: Bool { languageModel.cbv2SupportsCertifiedTokens }
+    public var cbv2CertifiedVocabularySize: Int { languageModel.cbv2CertifiedVocabularySize }
+    public func cbv2WarmCertifiedTokens() { languageModel.cbv2WarmCertifiedTokens() }
+}
+
 // MARK: - Chat conventions
 
 extension Gemma4Model {

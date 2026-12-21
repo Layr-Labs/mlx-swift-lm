@@ -231,16 +231,20 @@ extension ModelOptNVFP4NAXExperts {
         name: "modelopt_nvfp4_nax_route",
         inputNames: ["idx", "params"],
         outputNames: ["order", "inverse", "tiles_a", "count_a", "tiles_b", "count_b"],
-        source: """
-            threadgroup uint counts[NSG * E];
-            threadgroup uint bases[E];
-            threadgroup uint totals[3 * NSG];
-            glm5r_route<E, NSG, KB, BMA, BMB, TWO>(
-                idx, params, order, inverse, tiles_a, count_a, tiles_b, count_b, counts,
-                bases, totals, thread_index_in_threadgroup, simdgroup_index_in_threadgroup,
-                thread_index_in_simdgroup);
-            """,
-        header: routeHeader, ensureRowContiguous: true)
+        source: routeSource, header: ThreadgroupScratch.metalSource + routeHeader,
+        ensureRowContiguous: true)
+
+    static let routeSource = """
+        alignas(16) threadgroup uint counts[NSG * E];
+        alignas(16) threadgroup uint bases[E];
+        alignas(16) threadgroup uint totals[3 * NSG];
+        glm5r_route<E, NSG, KB, BMA, BMB, TWO>(
+            idx, params, order, inverse, tiles_a, count_a, tiles_b, count_b, counts,
+            bases, totals, thread_index_in_threadgroup, simdgroup_index_in_threadgroup,
+            thread_index_in_simdgroup);
+        threadgroup_clear(
+            thread_index_in_threadgroup, threads_per_threadgroup.x, counts, bases, totals);
+        """
 
     /// The stable counting sort of `route` in one threadgroup of `NSG`
     /// simdgroups. Simdgroup s owns rows `[s·chunk, (s+1)·chunk)`: it

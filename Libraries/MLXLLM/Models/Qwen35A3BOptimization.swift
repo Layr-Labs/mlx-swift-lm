@@ -507,96 +507,102 @@ private func qwen35A3BGuardedRouterFinalizer(
 /// tournament preserves MLX argPartition's ascending selected order and its
 /// BF16 denominator accumulation. This primitive is unchecked by design: the
 /// artifact contract and model construction route prove E256/K8/BF16 once.
+let qwen35A3BRowOwnedRouterSource = """
+        constexpr int N = 256;
+        constexpr int TOPK = 8;
+        constexpr int SIMD_GROUPS = 8;
+        constexpr int LOCAL_CANDIDATES = SIMD_GROUPS * TOPK;
+
+        uint row = threadgroup_position_in_grid.x;
+        uint simd_gid = simdgroup_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+
+        alignas(16) threadgroup float local_probabilities[LOCAL_CANDIDATES];
+        alignas(16) threadgroup int local_indices[LOCAL_CANDIDATES];
+        alignas(16) threadgroup float merged_probabilities[TOPK];
+        alignas(16) threadgroup int merged_indices[TOPK];
+
+        int expert = int(simd_gid) * 32 + int(lane);
+        float candidate_probability = float(probabilities[row * N + expert]);
+        int candidate_index = expert;
+
+        _Pragma("unroll")
+        for (int rank = 0; rank < TOPK; ++rank) {
+            float winner_probability = simd_max(candidate_probability);
+            float winner_index_value = simd_max(
+                candidate_probability == winner_probability
+                    ? float(candidate_index) : -1.0f);
+            int winner_index = int(winner_index_value);
+            if (lane == 0) {
+                int destination = int(simd_gid) * TOPK + rank;
+                local_probabilities[destination] = winner_probability;
+                local_indices[destination] = winner_index;
+            }
+            if (candidate_index == winner_index) {
+                candidate_probability = -INFINITY;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (simd_gid == 0) {
+            int slot0 = int(lane);
+            int slot1 = int(lane) + 32;
+            float probability0 = local_probabilities[slot0];
+            float probability1 = local_probabilities[slot1];
+            int index0 = local_indices[slot0];
+            int index1 = local_indices[slot1];
+
+            _Pragma("unroll")
+            for (int rank = 0; rank < TOPK; ++rank) {
+                bool take1 = probability1 > probability0
+                    || (probability1 == probability0 && index1 > index0);
+                float lane_probability = take1 ? probability1 : probability0;
+                int lane_index = take1 ? index1 : index0;
+                float winner_probability = simd_max(lane_probability);
+                float winner_index_value = simd_max(
+                    lane_probability == winner_probability
+                        ? float(lane_index) : -1.0f);
+                int winner_index = int(winner_index_value);
+                if (lane == 0) {
+                    merged_probabilities[rank] = winner_probability;
+                    merged_indices[rank] = winner_index;
+                }
+                if (lane_index == winner_index) {
+                    if (take1) { probability1 = -INFINITY; }
+                    else { probability0 = -INFINITY; }
+                }
+            }
+
+            if (lane == 0) {
+                bfloat rounded_denominator = bfloat(0.0f);
+                _Pragma("unroll")
+                for (int output = 0; output < TOPK; ++output) {
+                    rounded_denominator = bfloat(
+                        float(rounded_denominator)
+                            + merged_probabilities[TOPK - 1 - output]);
+                }
+                _Pragma("unroll")
+                for (int output = 0; output < TOPK; ++output) {
+                    int source = TOPK - 1 - output;
+                    int destination = int(row) * TOPK + output;
+                    expert_ids[destination] = uint(merged_indices[source]);
+                    route_scores[destination] = bfloat(
+                        merged_probabilities[source]
+                            / float(rounded_denominator));
+                }
+            }
+        }
+        threadgroup_clear(
+            simd_gid * 32 + lane, 256, local_probabilities, local_indices,
+            merged_probabilities, merged_indices);
+    """
+
 private let qwen35A3BRowOwnedRouterKernel = MLXFast.metalKernel(
     name: "qwen35_a3b_row_owned_top8_bf16_exact",
     inputNames: ["probabilities"],
     outputNames: ["expert_ids", "route_scores"],
-    source: """
-            constexpr int N = 256;
-            constexpr int TOPK = 8;
-            constexpr int SIMD_GROUPS = 8;
-            constexpr int LOCAL_CANDIDATES = SIMD_GROUPS * TOPK;
-
-            uint row = threadgroup_position_in_grid.x;
-            uint simd_gid = simdgroup_index_in_threadgroup;
-            uint lane = thread_index_in_simdgroup;
-
-            threadgroup float local_probabilities[LOCAL_CANDIDATES];
-            threadgroup int local_indices[LOCAL_CANDIDATES];
-            threadgroup float merged_probabilities[TOPK];
-            threadgroup int merged_indices[TOPK];
-
-            int expert = int(simd_gid) * 32 + int(lane);
-            float candidate_probability = float(probabilities[row * N + expert]);
-            int candidate_index = expert;
-
-            _Pragma("unroll")
-            for (int rank = 0; rank < TOPK; ++rank) {
-                float winner_probability = simd_max(candidate_probability);
-                float winner_index_value = simd_max(
-                    candidate_probability == winner_probability
-                        ? float(candidate_index) : -1.0f);
-                int winner_index = int(winner_index_value);
-                if (lane == 0) {
-                    int destination = int(simd_gid) * TOPK + rank;
-                    local_probabilities[destination] = winner_probability;
-                    local_indices[destination] = winner_index;
-                }
-                if (candidate_index == winner_index) {
-                    candidate_probability = -INFINITY;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (simd_gid == 0) {
-                int slot0 = int(lane);
-                int slot1 = int(lane) + 32;
-                float probability0 = local_probabilities[slot0];
-                float probability1 = local_probabilities[slot1];
-                int index0 = local_indices[slot0];
-                int index1 = local_indices[slot1];
-
-                _Pragma("unroll")
-                for (int rank = 0; rank < TOPK; ++rank) {
-                    bool take1 = probability1 > probability0
-                        || (probability1 == probability0 && index1 > index0);
-                    float lane_probability = take1 ? probability1 : probability0;
-                    int lane_index = take1 ? index1 : index0;
-                    float winner_probability = simd_max(lane_probability);
-                    float winner_index_value = simd_max(
-                        lane_probability == winner_probability
-                            ? float(lane_index) : -1.0f);
-                    int winner_index = int(winner_index_value);
-                    if (lane == 0) {
-                        merged_probabilities[rank] = winner_probability;
-                        merged_indices[rank] = winner_index;
-                    }
-                    if (lane_index == winner_index) {
-                        if (take1) { probability1 = -INFINITY; }
-                        else { probability0 = -INFINITY; }
-                    }
-                }
-
-                if (lane == 0) {
-                    bfloat rounded_denominator = bfloat(0.0f);
-                    _Pragma("unroll")
-                    for (int output = 0; output < TOPK; ++output) {
-                        rounded_denominator = bfloat(
-                            float(rounded_denominator)
-                                + merged_probabilities[TOPK - 1 - output]);
-                    }
-                    _Pragma("unroll")
-                    for (int output = 0; output < TOPK; ++output) {
-                        int source = TOPK - 1 - output;
-                        int destination = int(row) * TOPK + output;
-                        expert_ids[destination] = uint(merged_indices[source]);
-                        route_scores[destination] = bfloat(
-                            merged_probabilities[source]
-                                / float(rounded_denominator));
-                    }
-                }
-            }
-        """,
+    source: qwen35A3BRowOwnedRouterSource,
+    header: ThreadgroupScratch.metalSource,
     ensureRowContiguous: true)
 
 func qwen35A3BRowOwnedRoute(

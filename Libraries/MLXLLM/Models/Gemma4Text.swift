@@ -793,7 +793,17 @@ private func gemma4AttentionFallback(
 
 // MARK: - Attention
 
-class Gemma4Attention: Module {
+private let gemma4FusedQKVEnabled: Bool = {
+    let raw = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_FUSED_QKV"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+    return raw != "0" && raw != "false" && raw != "off"
+}()
+
+class Gemma4Attention: Module, ParameterUpdateObserving {
+    private let fusedQKV = FusedQuantizedLinearProjectionCache()
+    var hasFusedQKV: Bool { fusedQKV.isPrepared }
+
     let config: Gemma4TextConfiguration
     let layerIdx: Int
     let layerType: String
@@ -884,6 +894,107 @@ class Gemma4Attention: Module {
         }
 
         super.init()
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        let touchesQKV = Self.touchesQKVParameters(parameters.flattened().map(\.0))
+        defer {
+            if touchesQKV {
+                fusedQKV.invalidate()
+            }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        let touchesQKV = key == "q_proj" || key == "k_proj" || key == "v_proj"
+        defer {
+            if touchesQKV {
+                fusedQKV.invalidate()
+            }
+        }
+        try super.updateModule(key: key, value)
+    }
+
+    func ancestorDidUpdateParameters(keys: [String]) {
+        if Self.touchesQKVParameters(keys) {
+            fusedQKV.invalidate()
+        }
+    }
+
+    private static func touchesQKVParameters(_ keys: [String]) -> Bool {
+        keys.contains {
+            $0.hasPrefix("q_proj.") || $0.hasPrefix("k_proj.") || $0.hasPrefix("v_proj.")
+                || $0 == "q_proj" || $0 == "k_proj" || $0 == "v_proj"
+        }
+    }
+
+    /// Coalesce `q_proj` + `k_proj` (+ `v_proj` when present) into one
+    /// zero-extra-RAM `QuantizedLinear` backed by zero-copy row-slice views.
+    @discardableResult
+    func prepareFusedQKV(enabled: Bool = gemma4FusedQKVEnabled) throws -> Bool {
+        guard tensorParallel == nil, !usesSharedKV, let kProj else { return false }
+        if let vProj {
+            return try fusedQKV.prepare(enabled: enabled, linears: [qProj, kProj, vProj]) { views in
+                try self.update(
+                    modules: ModuleChildren(values: [
+                        "q_proj": .value(views[0]),
+                        "k_proj": .value(views[1]),
+                        "v_proj": .value(views[2]),
+                    ]),
+                    verify: [])
+            }
+        }
+        return try fusedQKV.prepare(enabled: enabled, linears: [qProj, kProj]) { views in
+            try self.update(
+                modules: ModuleChildren(values: [
+                    "q_proj": .value(views[0]),
+                    "k_proj": .value(views[1]),
+                ]),
+                verify: [])
+        }
+    }
+
+    /// Project `(qRaw, kRaw, vRaw)` via the fused QKV projection when prepared,
+    /// keeping `k_eq_v` (`vProj == nil`) zero-copy (`vRaw == kRaw`).
+    func projectQKV(
+        _ x: MLXArray, useBatchDecodeProjection: Bool
+    ) -> (qRaw: MLXArray, kRaw: MLXArray, vRaw: MLXArray) {
+        let qDim = nHeads * effectiveHeadDim
+        let kvDim = nKvHeads * effectiveHeadDim
+        if let fused = fusedQKV.fused {
+            let combined =
+                useBatchDecodeProjection
+                ? Gemma4BatchDecodeProjection.linear(fused, x)
+                : fused(x)
+            if vProj != nil {
+                let parts = split(combined, indices: [qDim, qDim + kvDim], axis: -1)
+                return (parts[0], parts[1], parts[2])
+            } else {
+                let parts = split(combined, indices: [qDim], axis: -1)
+                return (parts[0], parts[1], parts[1])
+            }
+        }
+        guard let kProj else {
+            preconditionFailure("Gemma4 non-shared layers require k_proj")
+        }
+        let qRaw =
+            useBatchDecodeProjection ? Gemma4BatchDecodeProjection.linear(qProj, x) : qProj(x)
+        let kRaw =
+            useBatchDecodeProjection ? Gemma4BatchDecodeProjection.linear(kProj, x) : kProj(x)
+        let vRaw: MLXArray
+        if let vProj {
+            vRaw =
+                useBatchDecodeProjection ? Gemma4BatchDecodeProjection.linear(vProj, x) : vProj(x)
+        } else {
+            vRaw = kRaw
+        }
+        return (qRaw, kRaw, vRaw)
     }
 
     func callAsFunction(
@@ -1091,11 +1202,13 @@ class Gemma4Attention: Module {
         let queryInput = lastQueryCache == nil ? x : x[0..., outputStart..., 0...]
         let queryLength = queryInput.dim(1)
 
-        let projectedQueries = Gemma4BatchDecodeProjection.linear(qProj, queryInput)
+        let projected = lastQueryCache == nil && hasFusedQKV && tensorParallel == nil && !training
+            ? projectQKV(x, useBatchDecodeProjection: true) : nil
+        let projectedQueries = projected?.qRaw ?? Gemma4BatchDecodeProjection.linear(qProj, queryInput)
         if lastQueryCache == nil, !usesSharedKV,
             let rotation = fusedPrologueRotation(projectedQueries),
             let result = forwardV2FusedPrologue(
-                x, projectedQueries: projectedQueries, layerCache: layerCache,
+                x, projectedQueries: projectedQueries, projectedKV: projected, layerCache: layerCache,
                 rotation: rotation, outputStart: outputStart)
         {
             return result
@@ -1139,10 +1252,12 @@ class Gemma4Attention: Module {
         }
 
         // Snapshot the per-row absolute offsets BEFORE updateAndAttend
-        // advances the rows (`+ 0` = graph-safe copy, same convention as
-        // gemma4CapturePositionOffset). KV-shared consumers of this layer
-        // reuse this exact snapshot via the returned PositionOffset.
-        let capturedOffsets = layerCache.positionOffsets + 0
+        // advances the rows. A CBv2 layer cache advances by assigning a new
+        // array, never by mutating this one, so the reference is the
+        // pre-update snapshot without a copy kernel. KV-shared consumers of
+        // this layer reuse this exact snapshot via the returned PositionOffset.
+        let capturedOffsets = PagedLayerCache.skipNoOps && layerCache is PagedLayerCache
+            ? layerCache.positionOffsets : layerCache.positionOffsets + 0
         let captured = Gemma4.PositionOffset.batch(capturedOffsets)
 
         // The frontier query sits `outputStart` positions past the chunk's
@@ -1154,7 +1269,7 @@ class Gemma4Attention: Module {
             : .batch(capturedOffsets + Int32(outputStart))
         queries = gemma4ApplyRotaryPosition(rope, to: queries, offset: queryPositionOffset)
 
-        let kRaw = Gemma4BatchDecodeProjection.linear(kProj, x).reshaped(
+        let kRaw = (projected?.kRaw ?? Gemma4BatchDecodeProjection.linear(kProj, x)).reshaped(
             B, L, nKvHeads, effectiveHeadDim)
         var k = kNorm(kRaw)
         k = k.transposed(0, 2, 1, 3)
@@ -1165,7 +1280,7 @@ class Gemma4Attention: Module {
         // the legacy path.
         var v: MLXArray
         if let vProj {
-            v = Gemma4BatchDecodeProjection.linear(vProj, x).reshaped(
+            v = (projected?.vRaw ?? Gemma4BatchDecodeProjection.linear(vProj, x)).reshaped(
                 B, L, nKvHeads, effectiveHeadDim)
         } else {
             v = kRaw
@@ -1240,7 +1355,8 @@ class Gemma4Attention: Module {
     /// `forwardV2` with the q/k/v norms and RoPE as one kernel; the same
     /// values as the unfused path, bit for bit.
     private func forwardV2FusedPrologue(
-        _ x: MLXArray, projectedQueries: MLXArray, layerCache: any CBv2AttendingLayerCache,
+        _ x: MLXArray, projectedQueries: MLXArray,
+        projectedKV: (qRaw: MLXArray, kRaw: MLXArray, vRaw: MLXArray)?, layerCache: any CBv2AttendingLayerCache,
         rotation: Gemma4FusedNorms.Rotation, outputStart: Int
     ) -> (MLXArray, Gemma4SharedKVState, Gemma4.PositionOffset)? {
         guard let kProj, let kNorm else {
@@ -1250,9 +1366,9 @@ class Gemma4Attention: Module {
         // The pre-update snapshot, as in `forwardV2`.
         let capturedOffsets = layerCache.positionOffsets + 0
         let captured = Gemma4.PositionOffset.batch(capturedOffsets)
-        let projectedKeys = Gemma4BatchDecodeProjection.linear(kProj, x)
+        let projectedKeys = projectedKV?.kRaw ?? Gemma4BatchDecodeProjection.linear(kProj, x)
         let projectedValues =
-            vProj.map { Gemma4BatchDecodeProjection.linear($0, x) } ?? projectedKeys
+            projectedKV?.vRaw ?? vProj.map { Gemma4BatchDecodeProjection.linear($0, x) } ?? projectedKeys
         guard projectedKeys.dtype == projectedQueries.dtype,
             projectedValues.dtype == projectedQueries.dtype
         else { return nil }
@@ -1357,7 +1473,7 @@ class Gemma4Experts: Module {
         let moeIntermediate = config.moeIntermediateSize ?? config.intermediateSize
         self.fuseWeightedUnsort = fuseWeightedUnsort
 
-        self._switchGLU.wrappedValue = SwitchGLU(
+        let switchGLU = SwitchGLU(
             inputDims: config.hiddenSize,
             hiddenDims: moeIntermediate,
             numExperts: numExperts,
@@ -1365,6 +1481,11 @@ class Gemma4Experts: Module {
             bias: false,
             weightedReductionProfile: .gemma4ProductionGeGLU
         )
+        // Decode gathers take their row indices from the host instead of one
+        // GPU `Arange` per projection: identical index values, so identical
+        // outputs (`Gemma4CompiledFeedforwardTests`).
+        switchGLU.suppliesHostRowIndices = PagedLayerCache.skipNoOps
+        self._switchGLU.wrappedValue = switchGLU
         super.init()
     }
 
@@ -1435,7 +1556,20 @@ class Gemma4Experts: Module {
 
 // MARK: - MLP
 
-class Gemma4MLP: Module {
+class Gemma4MLP: Module, ParameterUpdateObserving {
+    private static let fusedGateUpEnabled: Bool = {
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_FUSED_GATE_UP"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        else { return true }
+        return raw != "0" && raw != "false" && raw != "off"
+    }()
+
+    private let fusedGateUp = FusedQuantizedLinearProjectionCache()
+    var hasFusedGateUp: Bool { fusedGateUp.isPrepared }
+    var fusedGateUpProjection: QuantizedLinear? { fusedGateUp.fused }
+
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
@@ -1452,12 +1586,71 @@ class Gemma4MLP: Module {
         super.init()
     }
 
+    @discardableResult
+    func prepareFusedGateUp() throws -> Bool {
+        guard gateProj.shape.0 == upProj.shape.0 else { return false }
+        return try fusedGateUp.prepare(
+            enabled: Self.fusedGateUpEnabled,
+            linears: [gateProj, upProj]
+        ) { views in
+            try self.update(
+                modules: ModuleChildren(values: [
+                    "gate_proj": .value(views[0]),
+                    "up_proj": .value(views[1]),
+                ]),
+                verify: [])
+        }
+    }
+
+    @discardableResult
+    override func update(
+        parameters: ModuleParameters, verify: VerifyUpdate,
+        path: [String] = [], modulePath: [String] = []
+    ) throws -> Self {
+        let touchesGateUp = Self.touchesGateUpParameters(parameters.flattened().map(\.0))
+        defer {
+            if touchesGateUp {
+                fusedGateUp.invalidate()
+            }
+        }
+        return try super.update(
+            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    override func updateModule(key: String, _ value: Any) throws {
+        let touchesGateUp = key == "gate_proj" || key == "up_proj"
+        defer {
+            if touchesGateUp {
+                fusedGateUp.invalidate()
+            }
+        }
+        try super.updateModule(key: key, value)
+    }
+
+    func ancestorDidUpdateParameters(keys: [String]) {
+        if Self.touchesGateUpParameters(keys) {
+            fusedGateUp.invalidate()
+        }
+    }
+
+    private static func touchesGateUpParameters(_ keys: [String]) -> Bool {
+        keys.contains {
+            $0.hasPrefix("gate_proj.") || $0.hasPrefix("up_proj.")
+                || $0 == "gate_proj" || $0 == "up_proj"
+        }
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         Gemma4BatchDecodeProjection.linear(downProj, activated(x))
     }
 
     private func activated(_ x: MLXArray) -> MLXArray {
-        gemma4GeluProduct(
+        if let fused = fusedGateUp.fused {
+            let combined = Gemma4BatchDecodeProjection.linear(fused, x)
+            let parts = split(combined, parts: 2, axis: -1)
+            return gemma4GeluProduct(parts[0], parts[1])
+        }
+        return gemma4GeluProduct(
             Gemma4BatchDecodeProjection.linear(gateProj, x),
             Gemma4BatchDecodeProjection.linear(upProj, x))
     }
@@ -1946,7 +2139,14 @@ public class Gemma4DecoderLayer: Module {
         else { return nil }
         var parameters = norms.map(\.weight) + [router.scale, router.perExpertScale]
         var modules: [Module] = [mlp, router, experts] + norms + expertState.modules
-        for projection in [mlp.gateProj, mlp.upProj, mlp.downProj, router.proj] {
+        let mlpProjections: [Linear]
+        if let fused = mlp.fusedGateUpProjection {
+            modules += [mlp.gateProj, mlp.upProj]
+            mlpProjections = [fused, mlp.downProj, router.proj]
+        } else {
+            mlpProjections = [mlp.gateProj, mlp.upProj, mlp.downProj, router.proj]
+        }
+        for projection in mlpProjections {
             guard let quantized = projection as? QuantizedLinear,
                 type(of: quantized) == QuantizedLinear.self,
                 quantized.mode == .affine, [4, 8].contains(quantized.bits),
@@ -1995,6 +2195,15 @@ public class Gemma4TextModelInner: Module {
     /// Multiplier applied to the token embeddings. A plain `Float`, not
     /// pre-rounded to bfloat16 like Gemma 3's scale.
     @_spi(GemmaEncoder) public let embedScale: Float
+    private static let scaledEmbeddingPolicy = Gemma4ScaledEmbeddingPolicy()
+
+    func scaledEmbedding(_ tokens: MLXArray) -> MLXArray {
+        Gemma4ScaledEmbeddingV1.apply(
+            tokens: tokens, embedding: embedTokens, embedScale: embedScale,
+            hidden: config.hiddenSize,
+            targetEligible: gemma4SupportsProductionExpertTopology(config),
+            policy: Self.scaledEmbeddingPolicy) ?? (embedTokens(tokens) * embedScale)
+    }
     let perLayerProjectionScale: Float
     let hiddenSizePerLayerInput: Int
 
@@ -2139,11 +2348,18 @@ public class Gemma4TextModelInner: Module {
         return (r.postNorm, r.preNorm!)
     }
 
-    private func forwardTrunk(
+    /// Ids outside the per-layer table read its row 0, as the VLM's
+    /// `getPerLayerInputs` does; the main lookup keeps the original id.
+    static func perLayerTokenIDs(_ inputs: MLXArray, rows: Int) -> MLXArray {
+        MLX.where(logicalAnd(inputs .>= 0, inputs .< rows), inputs, MLXArray.zeros(like: inputs))
+    }
+
+    fileprivate func forwardTrunk(
         _ inputs: MLXArray,
         cache: [KVCache]?,
         captureHook: ((Int, (MLXArray, MLXArray)) -> Void)?,
         capturePreNorm: Bool,
+        observeLayer: ((Int, MLXArray) -> Void)? = nil,
         inputEmbedding: MLXArray? = nil,
         imageTokenMask: MLXArray? = nil,
         schedulePrefill: Bool = false
@@ -2164,7 +2380,7 @@ public class Gemma4TextModelInner: Module {
                 inputEmbedding.ndim == 2
                 ? inputEmbedding.expandedDimensions(axis: 0) : inputEmbedding
         } else {
-            h = embedTokens(inputs) * embedScale
+            h = scaledEmbedding(inputs)
         }
 
         // Compute per-layer inputs (PLE)
@@ -2176,7 +2392,7 @@ public class Gemma4TextModelInner: Module {
         {
             // Token-based PLE
             let tokenPLE =
-                embedPerLayer(inputs)
+                embedPerLayer(Self.perLayerTokenIDs(inputs, rows: embedPerLayer.weight.dim(0)))
                 * Float(config.hiddenSizePerLayerInput).squareRoot()
 
             // [B, L, numLayers * hiddenSizePerLayerInput] -> [B, L, numLayers, hiddenSizePerLayerInput]
@@ -2314,7 +2530,8 @@ public class Gemma4TextModelInner: Module {
                 batchSize: h.dim(0),
                 sequenceLength: h.dim(1),
                 outputTailRows: outputTailRows,
-                hasCapableCache: fullCache[idx] is any CBv2LastQueryPrefillLayerCache)
+                hasCapableCache: (fullCache[idx] as? any CBv2LastQueryPrefillLayerCache)?
+                    .supportsLastQueryPrefill == true)
             let isExpertPrefill = gemma4AllowsWeightedExpertUnsort(schedulePrefill: schedulePrefill)
             let out: MLXArray
             let kvState: Gemma4SharedKVState
@@ -2352,6 +2569,7 @@ public class Gemma4TextModelInner: Module {
                 )
             }
             h = out
+            observeLayer?(idx, out)
             intermediates[idx] = (kvState, positionOffset)
             if let captureHook {
                 captureHook(idx, kvState.gemma4KeyValuePair)
@@ -2504,6 +2722,11 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
     /// Tensor parallel: the tied head projects this rank's vocabulary rows only.
     var tensorParallelHead: Gemma4TensorParallelHead?
 
+    /// Certified decode head, built on first use only when
+    /// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD` is on (`Gemma4CertifiedHead.swift`).
+    let certifiedHead = Gemma4ModelCertifiedHeadCell()
+    let certifiedTokenStats = Gemma4ModelCertifiedTokenStats()
+
     public init(_ config: Gemma4TextConfiguration) {
         let fuseWeightedUnsort = gemma4ShouldFuseWeightedUnsort(config)
         self.config = config
@@ -2526,6 +2749,18 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
         if !config.tieWordEmbeddings {
             self._lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
         }
+    }
+
+    /// Lifecycle hook (`LanguageModel.prepare()`): run the fused norm kernels'
+    /// readiness check before the first request when fused norms are enabled.
+    public func prepare() throws {
+        for layer in model.layers where layer.selfAttn.tensorParallel == nil {
+            _ = try layer.selfAttn.prepareFusedQKV()
+            _ = try layer.mlp.prepareFusedGateUp()
+        }
+        Gemma4FusedNorms.prepareObserverForTesting?()
+        guard Gemma4FusedNorms.isEnabled else { return }
+        _ = Gemma4FusedNorms.warmUp(width: config.hiddenSize, dtype: model.norm.weight.dtype)
     }
 
     public func prepare(
@@ -2576,6 +2811,11 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
     /// Apply the LM head (tied embedding or explicit `lm_head`) plus the
     /// configured final-logit softcap. Pure function of the post-norm hidden.
     func applyLMHead(_ hidden: MLXArray) -> MLXArray {
+        // Gate default off: this short-circuits before the request or the head
+        // is touched, so the parent projection runs byte-for-byte unchanged.
+        if Gemma4CertifiedHeadGate.enabled, let placeholder = certifiedLogits(hidden) {
+            return placeholder
+        }
         var out: MLXArray
         if let tensorParallelHead {
             out = tensorParallelHead.project(model.embedTokens, hidden)
@@ -2632,7 +2872,7 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
         var tensors: [String: MLXArray] = [:]
         for width in 1 ... 2 {
             let input = MLXArray(tokens.prefix(width).map(Int32.init)).reshaped([1, width])
-            let embedded = model.embedTokens(input) * model.embedScale
+            let embedded = model.scaledEmbedding(input)
             let normalized = layer.inputLayernorm(embedded)
             tensors["m\(width).embedding"] = embedded
             tensors["m\(width).normalized"] = normalized
@@ -2735,6 +2975,37 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
 }
 
 // MARK: - LoRA
+
+extension Gemma4TextModel: DFlashTargetModel {
+    public var dFlashVocabularySize: Int { vocabularySize }
+    public var dFlashHiddenSize: Int { config.hiddenSize }
+    public var dFlashLayerCount: Int { config.numHiddenLayers }
+
+    public func embedTokensForDFlash(_ tokens: MLXArray) -> MLXArray {
+        embedTokensForDrafter(tokens)
+    }
+
+    public func logitsForDFlashHidden(_ hidden: MLXArray) -> MLXArray { applyLMHead(hidden) }
+
+    public func forwardForDFlash(
+        _ inputs: MLXArray, cache: [KVCache]?, targetLayerIds: [Int]
+    ) throws -> DFlashTargetForward {
+        try DFlashTargetValidation.validateTargetLayerIds(targetLayerIds, layerCount: dFlashLayerCount)
+        guard inputs.ndim == 2, inputs.dim(1) > 0,
+            cache == nil || cache?.count == config.numHiddenLayers - config.numKvSharedLayers,
+            config.useBidirectionalAttention != "all", !Gemma4CertifiedHeadGate.enabled
+        else { throw Gemma4DFlashLoadError.invalidConfiguration("ineligible target forward") }
+        let selected = Set(targetLayerIds)
+        var captured = [Int: MLXArray]()
+        let result = model.forwardTrunk(
+            inputs, cache: cache, captureHook: nil, capturePreNorm: false,
+            observeLayer: { index, hidden in
+                if selected.contains(index) { captured[index] = hidden }
+            })
+        return DFlashTargetForward(
+            logits: applyLMHead(result.postNorm), hiddenStates: targetLayerIds.map { captured[$0]! })
+    }
+}
 
 extension Gemma4TextModel: LoRAModel {
     /// Decoder layers, not just attention: LoRA keys match the children of each
@@ -2881,13 +3152,24 @@ extension Gemma4TextModel: CBv2EmbeddingForwardable {
     /// VLM wrapper's `prepare` computes the same product before
     /// `maskedScatter`).
     public func scaledInputEmbeddings(_ inputs: MLXArray) -> MLXArray {
-        model.embedTokens(inputs) * model.embedScale
+        model.scaledEmbedding(inputs)
     }
 
     public func embeddingForward(
         _ inputs: MLXArray, inputEmbedding: MLXArray, cache: [KVCache]?
     ) -> MLXArray {
         applyLMHead(model(inputs, cache: cache, inputEmbedding: inputEmbedding))
+    }
+}
+
+/// Token ids index the main table directly, bounded by `vocab_size`. The
+/// per-layer table clamps ids to row 0, so it does not bound them.
+extension Gemma4TextModel: CBv2TokenTableProviding {
+    public var cbv2TokenTables: CBv2TokenTables? {
+        let rows = model.embedTokens.weight.dim(0)
+        return CBv2TokenTables(
+            directRowCounts: [min(config.vocabSize, rows)],
+            logitsWidth: lmHead?.weight.dim(0) ?? rows)
     }
 }
 
@@ -2928,13 +3210,258 @@ extension Gemma4TextModel: CBv2HistoricalAttentionCheckpointProviding {
 extension Gemma4TextModel: CBv2ModelCapabilityProviding {
     public var cbv2Capabilities: CBv2ModelCapabilities {
         var capabilities = CBv2ModelCapabilities.attentionOnly
-        capabilities.parallelArgMaxSampling = wave4.parallelArgMax
+        capabilities.parallelArgMaxSampling = Gemma4ParallelArgMax.overrideForTesting ?? wave4.parallelArgMax
         return capabilities
     }
 }
 
 extension Gemma4TextModel: CBv2IdleWakeModel {
-    public var cbv2WakesIdleEngine: Bool { wave4.idleWake }
-    public var cbv2IdleWakeLongBackoff: Bool { wave4.idleWake }
-    public var cbv2IdleWakeCoalesce: Bool { false }
+    public var cbv2WakesIdleEngine: Bool { Gemma4IdleWake.overrideForTesting ?? wave4.idleWake }
+    public var cbv2IdleWakeLongBackoff: Bool {
+        guard cbv2WakesIdleEngine else { return false }
+        let raw = ProcessInfo.processInfo.environment[Gemma4IdleWake.longBackoffKey]
+        return Gemma4IdleWake.longBackoffOverrideForTesting ?? (raw == nil || Gemma4IdleWake.isOn(raw))
+    }
+    public var cbv2IdleWakeCoalesce: Bool {
+        cbv2WakesIdleEngine && (Gemma4IdleWake.coalesceOverrideForTesting
+            ?? Gemma4IdleWake.isOn(ProcessInfo.processInfo.environment[Gemma4IdleWake.coalesceKey]))
+    }
+}
+
+// MARK: - ContinuousBatchingV2 certified LM head
+
+/// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD=1` opts Gemma 4 into the CBv2
+/// certified-token seam (`CBv2CertifiedTokenModel`). Unset or false keeps every
+/// step on the unchanged full projection: no head is built, no certified
+/// kernel compiles and no offer is taken.
+///
+/// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW=1` (default off) extends
+/// certification from one greedy row to multi-row decode steps (up to the
+/// device's safe MLX qmv row limit, at most 8 rows).
+/// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE=1` (default off) extends it to
+/// temperature-only sampled rows (the sampler's `softmax(F/T)/noise` race),
+/// certified through exact log-score bounds. With either option off, the
+/// corresponding offers fall back to the unchanged full projection.
+/// `DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK=1` makes every offer fall
+/// back to the full projection (tests).
+enum Gemma4CertifiedHeadGate {
+    static let environmentKey = "DARKBLOOM_GEMMA4_CERTIFIED_HEAD"
+    static let forceFallbackKey = "DARKBLOOM_GEMMA4_CERTIFIED_HEAD_FORCE_FALLBACK"
+    static let multiRowKey = "DARKBLOOM_GEMMA4_CERTIFIED_HEAD_MULTI_ROW"
+    static let temperatureKey = "DARKBLOOM_GEMMA4_CERTIFIED_HEAD_TEMPERATURE"
+    /// Largest decode batch the head may certify when the multi-row option is
+    /// on. Without it (default) only a single greedy row is certified.
+    static var maxRows: Int {
+        multiRowEnabled ? Gemma4CertifiedHead.maximumBatchRows : 1
+    }
+
+    static func parse(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        return gemma4TruthyFlag(raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    static let enabledInProcess: Bool = parse(
+        ProcessInfo.processInfo.environment[environmentKey])
+    static let forceFallbackInProcess: Bool = parse(
+        ProcessInfo.processInfo.environment[forceFallbackKey])
+    static let multiRowInProcess: Bool = parse(
+        ProcessInfo.processInfo.environment[multiRowKey])
+    static let temperatureInProcess: Bool = parse(
+        ProcessInfo.processInfo.environment[temperatureKey])
+
+    /// Tests only: override the process environment for one task.
+    @TaskLocal static var enabledOverride: Bool?
+    @TaskLocal static var forceFallbackOverride: Bool?
+    @TaskLocal static var multiRowOverride: Bool?
+    @TaskLocal static var temperatureOverride: Bool?
+
+    static var enabled: Bool { enabledOverride ?? enabledInProcess }
+    static var forceFallback: Bool { forceFallbackOverride ?? forceFallbackInProcess }
+    static var multiRowEnabled: Bool { multiRowOverride ?? multiRowInProcess }
+    static var temperatureEnabled: Bool { temperatureOverride ?? temperatureInProcess }
+
+    /// Shape/dtype/row/vocabulary preconditions for a placeholder
+    /// `[rows, 1, 1]` to stand for the full `[rows, 1, vocabularySize]`
+    /// product: a decode-shaped bf16 hidden with a matching vocabulary.
+    static func supportsGeometry(
+        shape: [Int], dtype: DType, requestRows: Int, requestVocabularySize: Int,
+        vocabularySize: Int, hiddenSize: Int
+    ) -> Bool {
+        guard Gemma4CertifiedHead.cachedDeviceIsGPU else { return false }
+        let rowLimit =
+            maxRows > 1
+            ? min(
+                maxRows,
+                Gemma4CertifiedHead.safeBatchRows(
+                    columns: hiddenSize, vocabulary: vocabularySize))
+            : maxRows
+        guard shape.count == 3, shape[0] == requestRows, shape[1] == 1,
+            shape[2] == hiddenSize, (1 ... rowLimit).contains(requestRows),
+            (1 ... rowLimit).contains(shape[0]), hiddenSize > 0, vocabularySize > 0,
+            requestVocabularySize == vocabularySize, dtype == .bfloat16
+        else { return false }
+        return true
+    }
+}
+
+/// Lock-protected counters for the certified seam, read by tests.
+final class Gemma4ModelCertifiedTokenStats: @unchecked Sendable {
+    struct Snapshot: Equatable {
+        var offers = 0
+        var certified = 0
+        var fallbacks = 0
+    }
+
+    private let lock = NSLock()
+    private var offers = 0
+    private var certified = 0
+    private var fallbacks = 0
+
+    func noteOffer() { lock.withLock { offers += 1 } }
+    func noteCertified() { lock.withLock { certified += 1 } }
+    func noteFallback() { lock.withLock { fallbacks += 1 } }
+
+    var snapshot: Snapshot {
+        lock.withLock { Snapshot(offers: offers, certified: certified, fallbacks: fallbacks) }
+    }
+
+    func reset() {
+        lock.withLock {
+            offers = 0
+            certified = 0
+            fallbacks = 0
+        }
+    }
+}
+
+/// Lazily built certified head of one model (built once, under a lock);
+/// a failed build stays a fallback on every step.
+final class Gemma4ModelCertifiedHeadCell: @unchecked Sendable {
+    private let lock = NSLock()
+    private var head: Gemma4CertifiedHead?
+    private var failed = false
+    private var builds = 0
+
+    func get(_ make: () throws -> Gemma4CertifiedHead) -> Gemma4CertifiedHead? {
+        lock.withLock {
+            if let head { return head }
+            if failed { return nil }
+            do {
+                let built = try make()
+                head = built
+                builds += 1
+                return built
+            } catch {
+                failed = true
+                return nil
+            }
+        }
+    }
+
+    var buildCount: Int { lock.withLock { builds } }
+    var isBuilt: Bool { lock.withLock { head != nil } }
+}
+
+extension Gemma4TextModel: CBv2CertifiedTokenModel {
+    public var cbv2SupportsCertifiedTokens: Bool {
+        Gemma4CertifiedHeadGate.enabled && certifiedHeadGeometrySupported
+    }
+
+    public var cbv2CertifiedVocabularySize: Int { config.vocabSize }
+
+    /// Builds the head and compiles its kernels at engine construction, never
+    /// on a request. A forced fallback builds nothing.
+    public func cbv2WarmCertifiedTokens() {
+        guard Gemma4CertifiedHeadGate.enabled, !Gemma4CertifiedHeadGate.forceFallback else {
+            return
+        }
+        certifiedHeadIfSupported()?.warm()
+    }
+
+    /// Tied-head module geometry the certified head can certify. Untied and
+    /// tensor-parallel heads always keep the full product.
+    var certifiedHeadGeometrySupported: Bool {
+        guard tensorParallelHead == nil, lmHead == nil, config.tieWordEmbeddings,
+            config.finalLogitSoftcapping.isFinite, config.finalLogitSoftcapping > 0
+        else { return false }
+        return Self.certifiedHeadSupportsEmbedding(
+            model.embedTokens, hiddenSize: config.hiddenSize, vocabularySize: config.vocabSize)
+    }
+
+    /// Gemma 4's tied head as the certified head certifies it: affine 8-bit
+    /// group-64 bf16 `QuantizedEmbedding`, hidden width and vocabulary
+    /// multiples of 256 / 8. Plain (bf16) embeddings, 4-bit and other modes
+    /// stay on the full product.
+    static func certifiedHeadSupportsEmbedding(
+        _ embedding: Embedding, hiddenSize: Int, vocabularySize: Int
+    ) -> Bool {
+        guard hiddenSize > 0, vocabularySize > 0, hiddenSize % 256 == 0,
+            vocabularySize % 8 == 0,
+            type(of: embedding) == QuantizedEmbedding.self,
+            let packed = embedding as? QuantizedEmbedding,
+            packed.mode == .affine, packed.bits == 8, packed.groupSize == 64,
+            packed.globalScale == nil,
+            packed.weight.dtype == .uint32, packed.weight.ndim == 2,
+            packed.scales.dtype == .bfloat16, packed.scales.ndim == 2,
+            let biases = packed.biases, biases.dtype == .bfloat16, biases.ndim == 2,
+            packed.weight.dim(0) == vocabularySize,
+            packed.weight.dim(1) * 32 / packed.bits == hiddenSize,
+            packed.scales.dim(0) == vocabularySize,
+            packed.scales.dim(1) == hiddenSize / 64,
+            biases.dim(0) == vocabularySize, biases.dim(1) == hiddenSize / 64
+        else { return false }
+        return true
+    }
+
+    func certifiedHeadIfSupported() -> Gemma4CertifiedHead? {
+        guard Gemma4CertifiedHeadGate.enabled, certifiedHeadGeometrySupported else { return nil }
+        return certifiedHead.get { try makeCertifiedHead() }
+    }
+
+    func makeCertifiedHead() throws -> Gemma4CertifiedHead {
+        let cap = config.finalLogitSoftcapping
+        return try Gemma4CertifiedHead(
+            embedding: model.embedTokens, softcap: cap,
+            softcapTransform: { grid in
+                gemma4CompiledLogitSoftcap(grid, MLXArray(cap))
+            })
+    }
+
+    /// Placeholder logits when this decode forward's offer is fulfilled from
+    /// `hidden` (`[B, 1, K]`); nil when the full product must run.
+    func certifiedLogits(_ hidden: MLXArray) -> MLXArray? {
+        guard let request = CBv2CertifiedTokenRequest.current, !request.isFulfilled else {
+            return nil
+        }
+        certifiedTokenStats.noteOffer()
+        let sampled = request.greedy.contains(false)
+        guard !Gemma4CertifiedHeadGate.forceFallback,
+            !Gemma4BatchDecodeProjection.active,
+            request.decodePhase,
+            !request.greedy.isEmpty, request.greedy.count == request.rows,
+            !sampled || Gemma4CertifiedHeadGate.temperatureEnabled,
+            Gemma4CertifiedHeadGate.supportsGeometry(
+                shape: hidden.shape, dtype: hidden.dtype, requestRows: request.rows,
+                requestVocabularySize: request.vocabularySize,
+                vocabularySize: vocabularySize, hiddenSize: config.hiddenSize),
+            let head = certifiedHeadIfSupported()
+        else {
+            certifiedTokenStats.noteFallback()
+            return nil
+        }
+        let selection = head.select(
+            hidden[0..., 0, 0...], greedy: request.greedy,
+            temperature: request.temperature, noise: request.noise)
+        // Unproven margin / tie / non-finite hidden: the head's fallback
+        // signal forces the full projection path unchanged.
+        guard selection.certified else {
+            certifiedTokenStats.noteFallback()
+            return nil
+        }
+        request.fulfill(
+            tokens: selection.tokens, nonFinite: selection.nonFinite,
+            candidateCounts: selection.candidateCounts)
+        certifiedTokenStats.noteCertified()
+        return MLXArray.zeros([hidden.dim(0), 1, 1], dtype: .float32)
+    }
 }

@@ -89,10 +89,60 @@ public protocol CBv2Qwen4GatheredCache: AnyObject {
     func clearQwen4IndexerState()
 }
 
+/// Default-OFF Qwen4 pooled-bank in-place append fence (`DARKBLOOM_QWEN4_QSA_POOLED_INPLACE`).
+/// The last `mutableInputs` append's `depends` fence is tracked weakly per
+/// cache so `innerState()` keeps async evaluation/readback ordered after the
+/// in-place write while existing cache types keep their storage layout. When
+/// the switch is OFF or no in-place append ran, the entry is absent and the
+/// parent path is unchanged.
+public enum CBv2Qwen4PooledWriteFence: Sendable {
+    private struct Entry {
+        weak var owner: AnyObject?
+        let fence: MLXArray
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var entries: [ObjectIdentifier: Entry] = [:]
+    /// Monotonic fast path: false until the first non-nil fence is stored, so
+    /// with `DARKBLOOM_QWEN4_QSA_POOLED_INPLACE` OFF neither getter nor setter
+    /// takes the lock or touches the map.
+    nonisolated(unsafe) private static var hasAnyFence = false
+
+    public static func fence(for owner: AnyObject) -> MLXArray? {
+        guard hasAnyFence else { return nil }
+        return lock.withLock {
+            entries = entries.filter { $0.value.owner != nil }
+            let key = ObjectIdentifier(owner)
+            guard let entry = entries[key], entry.owner === owner else {
+                entries.removeValue(forKey: key)
+                return nil
+            }
+            return entry.fence
+        }
+    }
+
+    public static func set(_ fence: MLXArray?, for owner: AnyObject) {
+        if fence == nil, !hasAnyFence { return }
+        lock.withLock {
+            entries = entries.filter { $0.value.owner != nil }
+            let key = ObjectIdentifier(owner)
+            if let fence {
+                entries[key] = Entry(owner: owner, fence: fence)
+                hasAnyFence = true
+            } else {
+                entries.removeValue(forKey: key)
+            }
+        }
+    }
+}
+
 extension CBv2Qwen4GatheredCache {
     package var keepsIndexCapacity: Bool {
         (self as? CBv2LayerCache)?.qwen4IndexCapacityV2
             ?? (self as? PagedLayerCache)?.qwen4IndexCapacityV2 ?? false
+    }
+    public var qwen4PooledWriteFence: MLXArray? {
+        get { CBv2Qwen4PooledWriteFence.fence(for: self as AnyObject) }
+        set { CBv2Qwen4PooledWriteFence.set(newValue, for: self as AnyObject) }
     }
     public var qwen4HasWriteFault: Bool { false }
     public func qwen4ValidateProjectedKV(keys: MLXArray, values: MLXArray) -> Bool {
@@ -106,6 +156,7 @@ extension CBv2Qwen4GatheredCache {
         qwen4IndexPositionIds = nil
         qwen4PooledIndexKeys = nil
         qwen4PooledIndexBlocks = 0
+        qwen4PooledWriteFence = nil
     }
 }
 
@@ -326,6 +377,55 @@ extension CBv2Qwen4IndexerRow {
         qwen4IndexPositionIds = snapshot.positionIds
         qwen4PooledIndexKeys = snapshot.pooledIndexKeys
         qwen4PooledIndexBlocks = snapshot.pooledIndexBlocks
+    }
+}
+
+/// Default-OFF opt-in: drop the single row's references to the QSA index
+/// capacity banks just before an in-place SliceUpdate append. The cache keeps
+/// the authoritative arrays; the row is re-harvested at the end of the same
+/// forward call. Without this, the row's previous-step reference keeps the
+/// old bank alive while MLX evaluates the append, forcing a full-bank copy.
+package enum Qwen4ExpQsaRowRefs: Sendable {
+    package static let dropFlag = "DARKBLOOM_QWEN4_QSA_DROP_ROW_REFS"
+
+    package static func dropEnabled(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[dropFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
+    }
+
+    package static func drop(
+        cache: CBv2Qwen4GatheredCache,
+        keys: Bool = false,
+        positions: Bool = false,
+        pooled: Bool = false,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) {
+        guard dropEnabled(environment: environment) else { return }
+        let row: CBv2Qwen4IndexerRow?
+        if let layer = cache as? CBv2LayerCache, layer.rows.count == 1 {
+            row = layer.rows[0] as? CBv2Qwen4IndexerRow
+        } else if let layer = cache as? PagedLayerCache, layer.rows.count == 1 {
+            row = layer.rows[0] as? CBv2Qwen4IndexerRow
+        } else {
+            row = nil
+        }
+        guard let row else { return }
+        if keys, let value = cache.qwen4IndexKeys, row.qwen4IndexKeys === value {
+            row.qwen4IndexKeys = nil
+        }
+        if positions, let value = cache.qwen4IndexPositionIds,
+            row.qwen4IndexPositionIds === value
+        {
+            row.qwen4IndexPositionIds = nil
+        }
+        if pooled, let value = cache.qwen4PooledIndexKeys,
+            row.qwen4PooledIndexKeys === value
+        {
+            row.qwen4PooledIndexKeys = nil
+        }
     }
 }
 

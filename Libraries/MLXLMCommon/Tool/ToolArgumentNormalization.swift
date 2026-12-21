@@ -17,36 +17,9 @@ enum ToolArgumentNormalization {
     static let maximumValueDepth = 63
 
     /// Whether `text` opens more than `maximumValueDepth` arrays and objects
-    /// at once, counted without recursion. Brackets inside JSON strings do not
-    /// count; malformed text is left to the parser.
+    /// at once, or holds a NUL (`GeneratedJSON.nestsTooDeeply`).
     static func nestsPastTheBound(_ text: String) -> Bool {
-        var depth = 0
-        var inString = false
-        var escaped = false
-        for byte in text.utf8 {
-            if inString {
-                if escaped {
-                    escaped = false
-                } else if byte == UInt8(ascii: "\\") {
-                    escaped = true
-                } else if byte == UInt8(ascii: "\"") {
-                    inString = false
-                }
-                continue
-            }
-            switch byte {
-            case UInt8(ascii: "\""):
-                inString = true
-            case UInt8(ascii: "["), UInt8(ascii: "{"):
-                depth += 1
-                if depth > maximumValueDepth { return true }
-            case UInt8(ascii: "]"), UInt8(ascii: "}"):
-                depth -= 1
-            default:
-                break
-            }
-        }
-        return false
+        GeneratedJSON.nestsTooDeeply(text.utf8, limit: maximumValueDepth)
     }
 
     static func normalize(_ call: ToolCall, tools: [[String: any Sendable]]?) -> ToolCall {
@@ -241,6 +214,8 @@ enum ToolArgumentNormalization {
         private var followed = false
         /// A step was refused: some part of the schema went unread.
         private(set) var exhausted = false
+        /// The `pattern` tests this reading may still run.
+        var patterns = ToolPatternWork()
 
         init(root: [String: any Sendable]?) { self.root = root }
 
@@ -516,7 +491,7 @@ enum ToolArgumentNormalization {
                         ? .maybe : .no)
             }
         }
-        parts.append(bounds(of: probe, schema))
+        parts.append(bounds(of: probe, schema, &references))
         if let not = schema["not"] {
             switch admission(of: probe, not, depth: depth + 1, &references) {
             case .yes: parts.append(.no)
@@ -584,8 +559,11 @@ enum ToolArgumentNormalization {
     }
 
     /// The numeric bounds for a number, the length bounds and `pattern` for
-    /// a string; a type probe only learns that some values may fail them.
-    private static func bounds(of probe: Probe, _ schema: [String: any Sendable]) -> Admission {
+    /// a string; a type probe only learns that some values may fail them. A
+    /// pattern the reading's work budget cannot decide is unknown.
+    private static func bounds(
+        of probe: Probe, _ schema: [String: any Sendable], _ references: inout References
+    ) -> Admission {
         let numeric = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"]
         let textual = ["minLength", "maxLength", "pattern"]
         let keys =
@@ -643,10 +621,9 @@ enum ToolArgumentNormalization {
             for key in present {
                 if key == "pattern" {
                     guard let pattern = schema[key] as? String,
-                        let regex = try? NSRegularExpression(pattern: pattern)
+                        let matched = references.patterns.test(pattern, text)
                     else { return .unknown }
-                    let range = NSRange(text.startIndex..., in: text)
-                    if regex.firstMatch(in: text, range: range) == nil { return .no }
+                    if !matched { return .no }
                 } else {
                     guard let limit = bound(key) else { return .unknown }
                     if key == "minLength" ? Double(length) < limit : Double(length) > limit {

@@ -130,104 +130,111 @@ enum PagedRowsVectorSDPA {
     // is compiled without fast math while this source is compiled with it:
     // the kernel's explicit `fast::exp` stays fast, its plain divide is
     // written `precise::divide`, and it has no other transcendental.
+    static let source = """
+        constexpr int BN = 32;
+        constexpr int BD = 32;
+        constexpr int qk_per_thread = D / BD;
+        constexpr int v_per_thread = D / BD;
+        typedef float U;
+
+        thread U qv[qk_per_thread];
+        thread U kv[qk_per_thread];
+        thread U o[v_per_thread];
+
+        alignas(16) threadgroup U outputs[BN * BD];
+        alignas(16) threadgroup U max_scores[BN];
+        alignas(16) threadgroup U sum_exp_scores[BN];
+
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const int q_batch_head_idx = int(threadgroup_position_in_grid.x);
+        const int row = q_batch_head_idx / HQ;
+        const int kv_head_idx = (q_batch_head_idx % HQ) / GQA;
+        const int N = counts[row];
+        const int total = int(k_shape[2]);
+        const size_t k_head_stride = size_t(total) * D;
+        const size_t k_seq_stride = D;
+        const int inner_k_stride = BN * int(k_seq_stride);
+        const int inner_v_stride = BN * int(k_seq_stride);
+
+        const device T* queries = q + q_batch_head_idx * D + simd_lid * qk_per_thread;
+        const device T* keys = k + kv_head_idx * k_head_stride
+            + (size_t(starts[row]) + simd_gid) * k_seq_stride + simd_lid * qk_per_thread;
+        const device T* values = v + kv_head_idx * k_head_stride
+            + (size_t(starts[row]) + simd_gid) * k_seq_stride + simd_lid * v_per_thread;
+        device T* o_ptr = out + q_batch_head_idx * D + simd_gid * v_per_thread;
+
+        for (int i = 0; i < qk_per_thread; i++) {
+          qv[i] = static_cast<U>(scale[0]) * queries[i];
+        }
+        for (int i = 0; i < v_per_thread; i++) {
+          o[i] = 0;
+        }
+
+        U max_score = -metal::numeric_limits<U>::max();
+        U sum_exp_score = 0;
+
+        for (int i = int(simd_gid); i < N; i += BN) {
+          for (int j = 0; j < qk_per_thread; j++) {
+            kv[j] = keys[j];
+          }
+          U score = 0;
+          for (int j = 0; j < qk_per_thread; j++) {
+            score += qv[j] * kv[j];
+          }
+          score = simd_sum(score);
+
+          U new_max = max(max_score, score);
+          U factor = fast::exp(max_score - new_max);
+          U exp_score = fast::exp(score - new_max);
+
+          max_score = new_max;
+          sum_exp_score = sum_exp_score * factor + exp_score;
+
+          for (int j = 0; j < v_per_thread; j++) {
+            o[j] = o[j] * factor + exp_score * values[j];
+          }
+
+          keys += inner_k_stride;
+          values += inner_v_stride;
+        }
+
+        if (simd_lid == 0) {
+          max_scores[simd_gid] = max_score;
+          sum_exp_scores[simd_gid] = sum_exp_score;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        max_score = max_scores[simd_lid];
+        U new_max = simd_max(max_score);
+        U factor = fast::exp(max_score - new_max);
+        sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
+
+        for (int i = 0; i < v_per_thread; i++) {
+          outputs[simd_lid * BD + simd_gid] = o[i];
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
+          // MLX's metallib is built without fast math: an IEEE divide.
+          o[i] = sum_exp_score == 0 ? o[i] : metal::precise::divide(o[i], sum_exp_score);
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (simd_lid == 0) {
+          for (int i = 0; i < v_per_thread; i++) {
+            o_ptr[i] = static_cast<T>(o[i]);
+          }
+        }
+
+        // The threadgroup is (BN * BD, 1, 1) of BD-wide simdgroups: every thread
+        // reaches this clear, and simd_gid * BD + simd_lid is its index.
+        threadgroup_clear(simd_gid * BD + simd_lid, BN * BD, outputs, max_scores, sum_exp_scores);
+        """
+
     private static let kernel = MLXFast.metalKernel(
         name: "cbv2_rows_sdpa_vector",
         inputNames: ["q", "k", "v", "starts", "counts", "scale"],
         outputNames: ["out"],
-        source: """
-            constexpr int BN = 32;
-            constexpr int BD = 32;
-            constexpr int qk_per_thread = D / BD;
-            constexpr int v_per_thread = D / BD;
-            typedef float U;
-
-            thread U qv[qk_per_thread];
-            thread U kv[qk_per_thread];
-            thread U o[v_per_thread];
-
-            threadgroup U outputs[BN * BD];
-            threadgroup U max_scores[BN];
-            threadgroup U sum_exp_scores[BN];
-
-            const uint simd_gid = simdgroup_index_in_threadgroup;
-            const uint simd_lid = thread_index_in_simdgroup;
-            const int q_batch_head_idx = int(threadgroup_position_in_grid.x);
-            const int row = q_batch_head_idx / HQ;
-            const int kv_head_idx = (q_batch_head_idx % HQ) / GQA;
-            const int N = counts[row];
-            const int total = int(k_shape[2]);
-            const size_t k_head_stride = size_t(total) * D;
-            const size_t k_seq_stride = D;
-            const int inner_k_stride = BN * int(k_seq_stride);
-            const int inner_v_stride = BN * int(k_seq_stride);
-
-            const device T* queries = q + q_batch_head_idx * D + simd_lid * qk_per_thread;
-            const device T* keys = k + kv_head_idx * k_head_stride
-                + (size_t(starts[row]) + simd_gid) * k_seq_stride + simd_lid * qk_per_thread;
-            const device T* values = v + kv_head_idx * k_head_stride
-                + (size_t(starts[row]) + simd_gid) * k_seq_stride + simd_lid * v_per_thread;
-            device T* o_ptr = out + q_batch_head_idx * D + simd_gid * v_per_thread;
-
-            for (int i = 0; i < qk_per_thread; i++) {
-              qv[i] = static_cast<U>(scale[0]) * queries[i];
-            }
-            for (int i = 0; i < v_per_thread; i++) {
-              o[i] = 0;
-            }
-
-            U max_score = -metal::numeric_limits<U>::max();
-            U sum_exp_score = 0;
-
-            for (int i = int(simd_gid); i < N; i += BN) {
-              for (int j = 0; j < qk_per_thread; j++) {
-                kv[j] = keys[j];
-              }
-              U score = 0;
-              for (int j = 0; j < qk_per_thread; j++) {
-                score += qv[j] * kv[j];
-              }
-              score = simd_sum(score);
-
-              U new_max = max(max_score, score);
-              U factor = fast::exp(max_score - new_max);
-              U exp_score = fast::exp(score - new_max);
-
-              max_score = new_max;
-              sum_exp_score = sum_exp_score * factor + exp_score;
-
-              for (int j = 0; j < v_per_thread; j++) {
-                o[j] = o[j] * factor + exp_score * values[j];
-              }
-
-              keys += inner_k_stride;
-              values += inner_v_stride;
-            }
-
-            if (simd_lid == 0) {
-              max_scores[simd_gid] = max_score;
-              sum_exp_scores[simd_gid] = sum_exp_score;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            max_score = max_scores[simd_lid];
-            U new_max = simd_max(max_score);
-            U factor = fast::exp(max_score - new_max);
-            sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
-
-            for (int i = 0; i < v_per_thread; i++) {
-              outputs[simd_lid * BD + simd_gid] = o[i];
-              threadgroup_barrier(mem_flags::mem_threadgroup);
-              o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
-              // MLX's metallib is built without fast math: an IEEE divide.
-              o[i] = sum_exp_score == 0 ? o[i] : metal::precise::divide(o[i], sum_exp_score);
-              threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-
-            if (simd_lid == 0) {
-              for (int i = 0; i < v_per_thread; i++) {
-                o_ptr[i] = static_cast<T>(o[i]);
-              }
-            }
-            """,
+        source: source,
+        header: ThreadgroupScratch.metalSource,
         ensureRowContiguous: true)
 
     private static let lock = NSLock()

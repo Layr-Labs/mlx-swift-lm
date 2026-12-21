@@ -79,7 +79,11 @@ struct Qwen4ExpMTPStateSpecsTests {
         #expect(specs.map(\.bytesPerToken) == [1024, 1024, 512, 24, 128, 16384, 4, 160])
         #expect(specs.map(\.allocationCount) == [2, 2, 3, 3, 4, 1, 1, 1])
         #expect(specs.map(\.tokenGranularity) == [256, 256, 8192, 8192, 8192, 1, 1, 1])
-        #expect(specs.map(\.tokenPadding) == [261, 261, 8197, 8197, 8197, 528, 528, 0])
+        // K/V and index families pad one allocation step plus the chained drafts.
+        let drafts = Qwen4ExpInlineMTPAssistant.maximumChainedDraftTokens
+        #expect(
+            specs.map(\.tokenPadding)
+                == [256 + drafts, 256 + drafts, 8192 + drafts, 8192 + drafts, 8192 + drafts, 528, 528, 0])
         #expect(specs.map(\.partitioned) == [false, false, false, false, false, true, true, false])
         #expect(Qwen4ExpInlineMTPAssistant.declaredBytesPerToken(specs) == 22_764)
         let withoutCopy = try #require(
@@ -647,7 +651,10 @@ struct Qwen4ExpMTPStateSpecsTests {
         #expect(tight.map(\.bytesPerToken) == [1024, 1024, 256, 12, 64, 20_480, 4, 160])
         #expect(tight.map(\.allocationCount) == [2, 2, 3, 3, 4, 1, 1, 1])
         #expect(tight.map(\.tokenGranularity) == [256, 256, 8192, 8192, 8192, 1, 1, 1])
-        #expect(tight.map(\.tokenPadding) == [261, 261, 8197, 8197, 8197, 448, 528, 0])
+        let drafts = A.maximumChainedDraftTokens
+        #expect(
+            tight.map(\.tokenPadding)
+                == [256 + drafts, 256 + drafts, 8192 + drafts, 8192 + drafts, 8192 + drafts, 448, 528, 0])
         #expect(
             tight.map(\.partitioned) == [false, false, false, false, false, false, true, false])
         #expect(A.declaredBytesPerToken(tight) == 25_800)
@@ -671,7 +678,9 @@ struct Qwen4ExpMTPStateSpecsTests {
                 configuration: a3bConfiguration(), layerCount: 1, elementBytes: 2,
                 contextCopy: true, index: native))
         #expect(partitioned.map(\.bytesPerToken) == [1024, 1024, 256, 12, 64, 16_384, 4, 160])
-        #expect(partitioned.map(\.tokenPadding) == [261, 261, 8197, 8197, 8197, 528, 528, 0])
+        #expect(
+            partitioned.map(\.tokenPadding)
+                == [256 + drafts, 256 + drafts, 8192 + drafts, 8192 + drafts, 8192 + drafts, 528, 528, 0])
         #expect(
             partitioned.map(\.partitioned) == [
                 false, false, false, false, false, true, true, false,

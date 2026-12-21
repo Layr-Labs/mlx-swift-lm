@@ -36,14 +36,27 @@ extension EngineV2 {
         }
         let maximumChunk = max(
             schedulerConfig.prefillChunkSize, schedulerConfig.soloPrefillStripeTokens ?? 0)
+        let sharedMediaPrefix: CBv2HybridSharedMediaPrefix? =
+            if CBv2Request.sharedMediaPrefixDefaultEnabled,
+                request.qualifiesForSharedMediaPrefixReuse,
+                let first = request.hybridMediaFirstTokenOffset, first > 0
+            {
+                .init(
+                    cacheSalt: request.cacheSalt, through: first,
+                    mediaIdentity: request.hybridPrefixIdentity)
+            } else {
+                nil
+            }
         guard
             let hit = cache.lookup(
                 tokens: request.promptTokens, cacheSalt: request.checkpointCacheSalt,
-                maximumChunkSize: maximumChunk)
+                maximumChunkSize: maximumChunk,
+                mediaIdentity: request.hybridPrefixIdentity,
+                mediaTargetOnly: request.usesTargetOnlyMediaCheckpoint,
+                matchMedia: true, sharedMediaPrefix: sharedMediaPrefix,
+                mediaFirstTokenOffset: request.hybridMediaFirstTokenOffset)
         else { return .init(adoption: nil, outcome: .miss, matchedTokens: 0) }
-        guard hit.checkpoint.mediaIdentity == request.hybridPrefixIdentity,
-            hit.checkpoint.mediaTargetOnly == request.usesTargetOnlyMediaCheckpoint
-        else {
+        guard hit.checkpoint.isMediaCompatible(with: request) else {
             cache.endAdoption(pin: hit.pin)
             return .init(adoption: nil, outcome: .skippedPolicy, matchedTokens: 0)
         }

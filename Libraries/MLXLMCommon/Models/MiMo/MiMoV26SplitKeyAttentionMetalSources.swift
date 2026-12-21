@@ -19,9 +19,9 @@ enum MiMoV26SplitKeyAttentionMetalSources {
           constexpr int DK = D / 8;
           typedef float U;
 
-          threadgroup T ktile[TILE * KLD];
-          threadgroup T vtile[TILE * VLD];
-          threadgroup U scores[BANDS * 64];
+          alignas(16) threadgroup T ktile[TILE * KLD];
+          alignas(16) threadgroup T vtile[TILE * VLD];
+          alignas(16) threadgroup U scores[BANDS * 64];
           const int kh = threadgroup_position_in_grid.x;
           const int block = threadgroup_position_in_grid.z;
           const int band = simdgroup_index_in_threadgroup;
@@ -152,5 +152,7 @@ enum MiMoV26SplitKeyAttentionMetalSources {
           for (int d = 0; d < V / 4; ++d) {
             partials[partial * V + valueLane * (V / 4) + d] = numerator[d];
           }
+          threadgroup_clear(
+              thread_index_in_threadgroup, threads_per_threadgroup.x, ktile, vtile, scores);
         """#
 }

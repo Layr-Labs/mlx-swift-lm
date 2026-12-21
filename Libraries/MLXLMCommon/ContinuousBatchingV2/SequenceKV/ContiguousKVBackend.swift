@@ -17,13 +17,39 @@ public struct CBv2ContiguousBackendConfig: Sendable {
     /// dtype assumed for admission estimates (actual allocation adopts the
     /// dtype of the first appended K/V).
     public var kvDType: DType
+    /// Grow fresh sliding-window buffers with retained tokens. Complete
+    /// checkpoint restoration retains its existing full-ring allocation.
+    public var elasticWindowStorage: Bool
+    /// Experimental request-local sparsity; canonical prefix reuse is disabled.
+    public var selectiveRetention: CBv2SelectiveKVPolicy?
+    /// Opt-in full-history streaming plan. nil (default) keeps the
+    /// parent contiguous rows and prefix reuse byte-for-byte.
+    public var longContextAttention: CBv2LongContextAttentionPlan?
 
     public init(
         bytesCapacity: Int,
-        kvDType: DType = .float16
+        kvDType: DType = .float16,
+        elasticWindowStorage: Bool = true,
+        selectiveRetention: CBv2SelectiveKVPolicy? = nil,
+        longContextAttention: CBv2LongContextAttentionPlan? = nil
     ) {
         self.bytesCapacity = bytesCapacity
         self.kvDType = kvDType
+        self.elasticWindowStorage = elasticWindowStorage
+            && ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_ELASTIC_WINDOW"] != "0"
+        self.selectiveRetention = selectiveRetention
+        self.longContextAttention = longContextAttention?.isQualified == true ? longContextAttention : nil
+    }
+
+    /// Select the streaming trial only for a caller-supplied model and physical chip.
+    public init(
+        bytesCapacity: Int, kvDType: DType = .float16, modelType: String, chipFamily: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        self.init(
+            bytesCapacity: bytesCapacity, kvDType: kvDType,
+            longContextAttention: CBv2LongContextAttentionArchitecture.resolve(
+                modelType: modelType, chipFamily: chipFamily, environment: environment))
     }
 }
 
@@ -45,10 +71,22 @@ public struct CBv2ContiguousBackendConfig: Sendable {
 public final class CBv2ContiguousKVBackend: CBv2KVBackend {
 
     public let config: CBv2ContiguousBackendConfig
-    public var prefixReuseBackend: CBv2PrefixReuseBackend { .contiguousUnquantized }
+    public var prefixReuseBackend: CBv2PrefixReuseBackend {
+        config.selectiveRetention == nil ? .contiguousUnquantized : .unknown
+    }
 
     private let lock = NSLock()
     private var live: [ObjectIdentifier: CBv2SequenceKV] = [:]
+    private var retiredSelectiveStatistics = CBv2SelectiveKVStatistics()
+
+    /// Completed rows only; never reads mutable state owned by a live forward.
+    /// Counters measure logical row storage, not physical allocator receipts.
+    public var selectiveKVStatistics: CBv2SelectiveKVStatistics? {
+        guard config.selectiveRetention != nil else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return retiredSelectiveStatistics
+    }
     /// Admission reservation per live row (estimated initial bytes),
     /// released with the row. NOTE: estimates assume `config.kvDType`; a
     /// model that caches wider elements (e.g. fp32) under-reserves until
@@ -64,6 +102,15 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
     var checkpointBeforeRegistration: (() throws -> Void)?
 
     public init(config: CBv2ContiguousBackendConfig) {
+        var config = config
+        // A query score cannot prove an omitted key irrelevant to future queries.
+        // Preserve native attention unless every older entry is retained.
+        if let policy = config.selectiveRetention,
+            policy.olderHistoryFraction != 1
+                || ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_SELECTIVE_KV"] == "0"
+        {
+            config.selectiveRetention = nil
+        }
         self.config = config
         self.liveBytesCapacity = config.bytesCapacity
     }
@@ -109,10 +156,13 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
             throw CBv2KVError.backendIneligible(
                 reason: "promptLength \(promptLength) exceeds maxLength \(maxLength)")
         }
+        let streamingIndices = streamingLayerIndices(layerKinds: layerKinds)
         let estimates = try rowEstimates(
             layerKinds: layerKinds, promptLength: promptLength, maxLength: maxLength)
-        let state = layerKinds.map { kind -> CBv2SequenceKV? in
-            makeRow(kind: kind, promptLength: promptLength, maxLength: maxLength)
+        let state = layerKinds.enumerated().map { index, kind -> CBv2SequenceKV? in
+            makeRow(
+                kind: kind, promptLength: promptLength, maxLength: maxLength,
+                streaming: streamingIndices?.contains(index) == true)
         }
         try registerReserving(
             state,
@@ -125,6 +175,10 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
         plan: CBv2PrefixReusePlan,
         layerKinds: [CBv2LayerKind], maxLength: Int
     ) throws -> [CBv2SequenceKV?] {
+        guard config.selectiveRetention == nil else {
+            throw CBv2KVError.backendIneligible(
+                reason: "selective working sets cannot adopt canonical prefixes")
+        }
         try validate(layerKinds: layerKinds)
         guard maxLength > 0, maxLength <= Int(Int32.max) else {
             throw CBv2KVError.backendIneligible(reason: "invalid prefix maximum length")
@@ -221,7 +275,8 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
                 return CBv2WindowedSequenceKV(
                     window: window, kvHeads: kind.kvHeads, headDim: kind.headDim,
                     valueHeadDim: kind.valueHeadDim,
-                    initialOffset: plan.replayStart)
+                    initialOffset: plan.replayStart,
+                    elasticStorage: config.elasticWindowStorage, maximumSequenceLength: maxLength)
             case .full:
                 let entry = prefix[index]!
                 if plan.strategy == .frozenFullReplay {
@@ -252,6 +307,9 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
         for row in state {
             guard let row else { continue }
             let key = ObjectIdentifier(row)
+            if let selective = live[key] as? CBv2SelectiveSequenceKV {
+                retiredSelectiveStatistics.add(selective.statistics)
+            }
             live.removeValue(forKey: key)
             reservations.removeValue(forKey: key)
         }
@@ -384,19 +442,35 @@ public final class CBv2ContiguousKVBackend: CBv2KVBackend {
         }
     }
 
-    private func makeRow(kind: CBv2LayerKind, promptLength: Int, maxLength: Int)
-        -> CBv2SequenceKV?
-    {
+    private func streamingLayerIndices(layerKinds: [CBv2LayerKind]) -> [Int]? {
+        guard let plan = config.longContextAttention else { return nil }
+        return plan.streamingLayerIndices(layerKinds: layerKinds)
+    }
+
+    private func makeRow(
+        kind: CBv2LayerKind, promptLength: Int, maxLength: Int, streaming: Bool = false
+    ) -> CBv2SequenceKV? {
         guard kind.sharesKVWithLayer == nil else { return nil }
         switch kind.attention {
         case .slidingWindow(let window):
             return CBv2WindowedSequenceKV(
                 window: window, kvHeads: kind.kvHeads, headDim: kind.headDim,
-                valueHeadDim: kind.valueHeadDim)
+                valueHeadDim: kind.valueHeadDim, elasticStorage: config.elasticWindowStorage,
+                maximumSequenceLength: maxLength)
         case .full:
-            return CBv2FullSequenceKV(
+            // A streamed full-history layer keeps every key; selective retention never applies.
+            if !streaming, let policy = config.selectiveRetention {
+                return CBv2SelectiveSequenceKV(
+                    promptLength: promptLength, maxLength: maxLength,
+                    kvHeads: kind.kvHeads, headDim: kind.headDim,
+                    valueHeadDim: kind.valueHeadDim, policy: policy)
+            }
+            let row = CBv2FullSequenceKV(
                 promptLength: promptLength, maxLength: maxLength,
-                kvHeads: kind.kvHeads, headDim: kind.headDim, valueHeadDim: kind.valueHeadDim)
+                kvHeads: kind.kvHeads, headDim: kind.headDim, valueHeadDim: kind.valueHeadDim,
+                growthStep: streaming ? CBv2LongContextAttentionPlan.growthStep : nil)
+            row.streamsFullHistory = streaming
+            return row
         }
     }
 

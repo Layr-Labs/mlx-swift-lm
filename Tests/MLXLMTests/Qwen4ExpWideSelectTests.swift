@@ -25,6 +25,245 @@ struct Qwen4ExpWideSelectTests {
     typealias Wide = Qwen4ExpWideSelect
     typealias Select = Qwen4ExpBatchedSparseSelect
 
+    @Test func keyMajorScoresFailClosed() {
+        var c = Qwen4ExpTextConfiguration()
+        c.modelType = "qwen4_moe"
+        c.layerTypes = (0 ..< 40).map { $0 % 4 == 3 ? "qwen_sparse_attention" : "linear_attention" }
+        c.hiddenLayers = 40
+        c.hiddenSize = 2048
+        c.attentionHeads = 16
+        c.numExperts = 256
+        c.numExpertsPerTok = 8
+        c.moeIntermediateSize = 512
+        c.sharedExpertIntermediateSize = 512
+        func accepts(
+            _ cfg: Qwen4ExpTextConfiguration, _ token: String? = "1", wide: String? = "1",
+            gpu: String = "Apple M5 Ultra", arch: String = "applegpu_g17d"
+        ) -> Bool {
+            var env: [String: String] = [:]
+            env[Wide.keyMajorKey] = token
+            env[Wide.environmentKey] = wide
+            return Wide.keyMajorRequested(cfg, environment: env, gpu: gpu, arch: arch)
+        }
+        #expect(accepts(c))
+        var narrow = [Wide.keyMajorKey: "1"]
+        func plain(_ env: [String: String]) -> Bool {
+            Wide.keyMajorRequested(
+                c, environment: env, gpu: "Apple M5 Ultra", arch: "applegpu_g17d", wide: false)
+        }
+        #expect(plain(narrow))
+        #expect(!plain([:]))
+        narrow[Wide.environmentKey] = "0"
+        #expect(!plain(narrow))
+        narrow[Wide.environmentKey] = "1"
+        #expect(!plain(narrow))
+        narrow[Wide.environmentKey] = nil
+        narrow["DARKBLOOM_QWEN4_PLAIN_LONGCTX_STACK"] = "1"
+        #expect(!plain(narrow))
+        c.layerTypes.swapAt(0, 3)
+        #expect(!accepts(c))
+        c.layerTypes.swapAt(0, 3)
+        #expect(!accepts(c, nil))
+        #expect(!accepts(c, wide: nil))
+        for token in ["0", "on", "yes", "1 ", "01", "2", ""] {
+            #expect(!accepts(c, token))
+            #expect(!accepts(c, wide: token))
+        }
+        #expect(!accepts(c, gpu: "Apple M5 Max"))
+        #expect(!accepts(c, arch: "applegpu_g17s"))
+        #expect(!accepts(c, arch: ""))
+        c.modelType = "qwen4_moe_text"
+        #expect(accepts(c))
+        c.modelType = "qwen4_exp_text"
+        #expect(!accepts(c))
+        c.modelType = "qwen4_moe"
+        c.hiddenLayers = 48
+        #expect(!accepts(c))
+        c.hiddenLayers = 40
+        c.indexerKVHeads = 2
+        #expect(!accepts(c))
+
+        func eligible(
+            _ width: Int, rows: Int = 3, bindings: Int = 4,
+            dtype: DType = .bfloat16, counts: [Int] = [513, 8_193, 98_304]
+        ) -> Bool {
+            Wide.keyMajorShape(
+                rows: rows, width: width, bindings: bindings, dtype: dtype, blocks: counts)
+        }
+        #expect(eligible(1))
+        #expect(eligible(2))
+        #expect(!eligible(0))
+        #expect(!eligible(3))
+        #expect(!eligible(2, rows: 2))
+        #expect(!eligible(2, rows: 4))
+        #expect(!eligible(2, bindings: 8))
+        #expect(!eligible(1, dtype: .float16))
+        #expect(!eligible(2, dtype: .float32))
+        #expect(!eligible(1, counts: [512, 1024, 513]))
+        #expect(!eligible(2, counts: [1024, 98_305, 514]))
+        #expect(!eligible(2, counts: [514, 515]))
+        typealias Collector = Qwen4ExpBatchedSparseQSA.Collector
+        func permit(
+            _ bank: Int?, rows: Int = 3, width: Int = 1, wide: Bool = true, select: Bool = true
+        ) -> Int? {
+            Collector(
+                rows: rows, width: width, selects: select, wide: wide,
+                keyMajorBank: bank).keyMajorBank
+        }
+        #expect(permit(nil) == nil)
+        #expect(permit(1, wide: false) == 1)
+        #expect(permit(1, width: 2, wide: false) == nil)
+        #expect(permit(1, select: false) == nil)
+        #expect(permit(1, rows: 4) == nil)
+        #expect(permit(1, width: 3) == nil)
+        #expect(permit(-1) == nil)
+        #expect(permit(10) == nil)
+        #expect(permit(0) == 0)
+        #expect(permit(9, width: 2) == 9)
+    }
+
+    @Test(
+        .enabled(
+            if: ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_B3_K_FIRST_TEST"] == "1"
+                && ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1"))
+    func keyMajorScoresMatchParent() throws {
+        try #require(Device.defaultDevice().deviceType == .gpu)
+        try #require(Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra")
+        try #require(GPU.deviceInfo().architecture == "applegpu_g17d")
+        try #require(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_B3_K_FIRST_TRACE"] == nil)
+        for width in [1, 2] {
+            for counts in [
+                [513, 576, 547], [1_024, 1_023, 1_031], [8_192, 8_191, 8_178],
+                [8_193, 8_189, 8_151], [12_500, 12_499, 12_481],
+                [32_768, 32_759, 32_755], [75_000, 74_999, 74_997],
+                [76_800, 76_791, 76_799], [98_304, 513, 9_217],
+            ] {
+                if width == 1 {
+                    let same = Wide.keyMajorParity(width: width, counts: counts, wide: false)
+                    try #require(same)
+                }
+                for subtiles in [1, 2] {
+                    let same = Wide.keyMajorParity(
+                        width: width, counts: counts, subtiles: subtiles, tied: subtiles == 1)
+                    try #require(same, "width \(width) blocks \(counts) subtiles \(subtiles)")
+                }
+            }
+        }
+    }
+
+    // Zero scores tie. At offsets 2054 and 2055, exactly 513 and 514
+    // blocks are visible. Descending-index tie breaks drop the lowest keys.
+    @Test(
+        .enabled(
+            if: ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_B3_K_FIRST_TEST"] == "1"
+                && ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1"))
+    func keyMajorMaskedTieOracle() throws {
+        try #require(Device.defaultDevice().deviceType == .gpu)
+        try #require(Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra")
+        try #require(GPU.deviceInfo().architecture == "applegpu_g17d")
+        try #require(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_B3_K_FIRST_TRACE"] == nil)
+        for n in [514, 8_193] {
+            let offset = 4 * n - 2
+            let first = ((n - 513) ... (n - 2)).map { Int32($0) }
+            let second = ((n - 512) ... (n - 1)).map { Int32($0) }
+            for width in [1, 2] {
+                let q = MLXArray.zeros([1, width, 4, 128], dtype: .bfloat16)
+                let k = MLXArray.zeros([1, n, 128], dtype: .bfloat16)
+                let op = Select.operands(
+                    indexQueries: [q, q, q], pooled: [k, k, k], maskQOffsets: [offset, offset, offset])
+                let expected = Array(repeating: width == 1 ? first : first + second, count: 3).flatMap { $0 }
+                for grid in [1, 2] {
+                    let batch = Wide.select(op, subtilesPerSimdgroup: grid, keyMajorBank: 0)
+                    try checkedEval(batch.selected)
+                    let actual = batch.selected.asArray(Int32.self)
+                    try #require(actual == expected)
+                }
+                if width == 1 {
+                    let plain = Select.select(op, keyMajorBank: 0)
+                    try checkedEval(plain.selected)
+                    let actual = plain.selected.asArray(Int32.self)
+                    try #require(actual == expected)
+                }
+            }
+        }
+    }
+
+    // Optional synthetic selector microbench. The diagnostic trace must be off.
+    // Use the same inputs for both arms. Measure score+top-k together and
+    // retain outputs through the timed interval before checking every bit.
+    @Test(
+        .enabled(
+            if: ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_B3_K_FIRST_BENCH"] == "1"
+                && ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1"))
+    func keyMajorSelectionBench() throws {
+        try #require(Device.defaultDevice().deviceType == .gpu)
+        try #require(Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra")
+        try #require(GPU.deviceInfo().architecture == "applegpu_g17d")
+        try #require(ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_QSA_B3_K_FIRST_TRACE"] == nil)
+        let prompts = [
+            [4118, 4119, 4119], [50070, 50038, 50023], [131188, 131113, 131095],
+            [300177, 300040, 300023],
+        ]
+        for (wide, width) in [(false, 1), (true, 1), (true, 2)] {
+            for offsets in prompts {
+                let counts = offsets.map { ($0 + width) / 4 }
+                let parity = Wide.keyMajorParity(width: width, counts: counts, wide: wide)
+                try #require(parity)
+                let queries: [MLXArray] = offsets.enumerated().map { i, _ in
+                    MLXRandom.normal([1, width, 4, 128], key: MLXRandom.key(UInt64(210 + i)))
+                        .asType(.bfloat16)
+                }
+                let pools: [MLXArray] = counts.enumerated().map { i, n in
+                    MLXRandom.normal([1, n, 128], key: MLXRandom.key(UInt64(910 + i)))
+                        .asType(.bfloat16)
+                }
+                let op = Select.operands(
+                    indexQueries: queries, pooled: pools, maskQOffsets: offsets)
+                try #require(Wide.keyMajorEligible(op))
+                eval([op.queries, op.params] + op.keys)
+                typealias Output = (scores: MLXArray, selected: MLXArray)
+                func equal(_ a: Output, _ b: Output) -> Bool {
+                    guard a.selected.asArray(Int32.self) == b.selected.asArray(Int32.self)
+                    else { return false }
+                    for (i, n) in counts.enumerated() {
+                        let positions = (i * width) ..< ((i + 1) * width)
+                        let x = a.scores[0, positions, 0 ..< n]
+                        let y = b.scores[0, positions, 0 ..< n]
+                        if x.asArray(Float.self).map(\.bitPattern)
+                            != y.asArray(Float.self).map(\.bitPattern)
+                        { return false }
+                    }
+                    return true
+                }
+                func run(_ bank: Int?) -> Output {
+                    if wide { return Wide.select(op, keyMajorBank: bank) }
+                    return Select.select(op, wide: false, keyMajorBank: bank)
+                }
+                let reference = run(nil)
+                eval(reference.scores, reference.selected)
+                let warm = run(0)
+                eval(warm.scores, warm.selected)
+                try #require(equal(reference, warm))
+                for cycle in 0 ..< 4 {
+                    for (index, bank) in ([nil, 0, 0, nil] as [Int?]).enumerated() {
+                        Stream().synchronize()
+                        let start = DispatchTime.now().uptimeNanoseconds
+                        let out = run(bank)
+                        eval(out.scores, out.selected)
+                        Stream().synchronize()
+                        let nanos = DispatchTime.now().uptimeNanoseconds - start
+                        try #require(equal(reference, out))
+                        let arm = bank == nil ? "A" : "B"
+                        let line = "QSA_SELECTOR_REFERENCE_V2 wide=\(wide ? 1 : 0) rows=3 width=\(width)"
+                            + " code_offset=\(offsets[0]) cycle=\(cycle) index=\(index)"
+                            + " arm=\(arm) ns=\(nanos) exact=1\n"
+                        try FileHandle.standardError.write(contentsOf: Data(line.utf8))
+                    }
+                }
+            }
+        }
+    }
+
     @Test func wideSelectionKeepsEveryRowsScoresAndBlocks() {
         let cases: [(DType, [Int])] = [
             (.bfloat16, [513]),

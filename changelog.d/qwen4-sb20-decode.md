@@ -1,0 +1,5 @@
+### Qwen4 SB20 lossless decode arm (W17-15)
+
+- Adds the default-OFF `DARKBLOOM_QWEN4_DECODE_MOE_SB20=1` production gate for exact `qwen4_moe`/`qwen4_moe_text` on Apple M5 Ultra, with canonical `1`/restoring `0` forwarding, parent checkpoint identity at parent-path values, and reviewed-profile drop on the reviewed on token.
+- Implements lossless 20-bit `(scale, bias)` packets in `Qwen4ExpSB20Interleaved` (meta exponent LUT and raw escape pairs; pack kernel re-decodes every pair and rejects on any `bad != 0`; GPU, bf16, equal-shape, multiple-of-2,048 and exact routed-shape guards) and reads them from the single-window decode one-group front (2–4 rows, none/sums/preps activation forms) and tail schedules after load-time bit checks and races. The dense path stays on any mismatch; unused packed groups are released; pair/wide/prefill/draft and B3 multirow paths are not ported.
+- Tests add `Qwen4ExpSB20InterleavedTests` (independent packet decode bit equality, guards, bank release, exact front/tail parity) and extend `Qwen4ExpProductionArmsTests`; docs updated in `docs/qwen4-kill-switches.md` and the provider references.

@@ -3,7 +3,9 @@
 # Documentation
 
 - [Complete-prefix checkpoint retention](../../docs/prefix-checkpoint-retention.md) -- captured frontier roles, byte ownership, actual-range continuation and focused validation
+- [Hybrid prefix publication dedup](../../docs/hybrid-prefix-publication-dedup.md) -- opt-in skip of an L1 resident publication already covered by a resident entry
 - [Runtime KV quantization](../../docs/runtime-kv-quantization.md) -- optional packed attention, native execution with compressed checkpoints, exact recent state and transfer ownership
+- [Checkpoint row encode fast path](../../docs/checkpoint-row-encode-fast-path.md) -- opt-in vectorized quantized row export with parent bytes and refusals
 - [Porting and implementing models](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/porting)
 - [MLXLLMCommon](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon) -- common API for LLM and VLM
 - [MLXLLM](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxllm) -- large language model example implementations

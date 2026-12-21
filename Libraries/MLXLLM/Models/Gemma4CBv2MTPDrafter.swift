@@ -36,7 +36,16 @@ struct Gemma4Wave4: Sendable {
 
     init(_ environment: [String: String]) {
         let master = environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"]
-        idleWake = (master ?? environment["DARKBLOOM_GEMMA4_IDLE_WAKE"]) == "1"
+        let wakeRaw = (master ?? environment["DARKBLOOM_GEMMA4_IDLE_WAKE"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if let wakeRaw, ["0", "false", "no", "off"].contains(wakeRaw) {
+            idleWake = false
+        } else if let wakeRaw, ["1", "true", "yes", "on"].contains(wakeRaw) {
+            idleWake = true
+        } else {
+            idleWake = true
+        }
         parallelArgMax = (master ?? environment["DARKBLOOM_GEMMA4_PARALLEL_ARGMAX"]) == "1"
         rectAttention = (master ?? environment["DARKBLOOM_GEMMA4_RECT_ATTENTION"]) == "1"
     }
@@ -78,6 +87,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     private let drafter: Gemma4AssistantDraftModel
     private let target: any Gemma4MTPTarget
     private let rectangularVerify: Bool
+    private let rowWidthOverride: Bool?
 
     /// Binds `drafter` to `target` (idempotent on the same target) so
     /// drafter/target compatibility validation runs here.
@@ -85,6 +95,20 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
         try drafter.bind(target: target)
         self.drafter = drafter
         self.target = target
+        rectangularVerify = Gemma4Wave4.current.rectangular(
+            target.mtpConfiguration, gpu: Qwen4ExpInexactOptIn.gpuName)
+        self.rowWidthOverride = nil
+    }
+
+    /// Tests inject the row-width choice instead of a process-wide override.
+    init(
+        drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
+        commitsAcceptedPrefixPerRow: Bool?
+    ) throws {
+        try drafter.bind(target: target)
+        self.drafter = drafter
+        self.target = target
+        self.rowWidthOverride = commitsAcceptedPrefixPerRow
         rectangularVerify = Gemma4Wave4.current.rectangular(
             target.mtpConfiguration, gpu: Qwen4ExpInexactOptIn.gpuName)
     }
@@ -111,7 +135,24 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
         rectangularVerify || Self.batchedAttention
     }
 
-    public var batchesVerifyColumnsAsDecodeRows: Bool { rectangularVerify }
+    private var columnsAsRowsOverride: Bool?
+
+    convenience init(
+        drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
+        batchesVerifyColumnsAsDecodeRows: Bool?
+    ) throws {
+        try self.init(drafter: drafter, target: target)
+        self.columnsAsRowsOverride = batchesVerifyColumnsAsDecodeRows
+    }
+
+    public var batchesVerifyColumnsAsDecodeRows: Bool {
+        if let forced = columnsAsRowsOverride ?? Gemma4MTPColumnsAsRows.overrideForTesting {
+            return forced
+        }
+        // Explicit Wave 4 routing, including its rollback, owns the complete window.
+        if Gemma4MTPColumnsAsRows.wave4Selected || rectangularVerify { return rectangularVerify }
+        return Gemma4MTPColumnsAsRows.enabled
+    }
 
     /// Opt in with `DARKBLOOM_GEMMA4_MTP_BATCHED_ATTENTION=1/true/yes/on`:
     /// paged full-attention layers (head dim 512, GQA 8) verify a rectangular
@@ -128,6 +169,12 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         else { return false }
         return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    /// `DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS`: a multi-row round commits each
+    /// row's own accepted prefix instead of the common minimum width.
+    public var commitsAcceptedPrefixPerRow: Bool {
+        rowWidthOverride ?? Gemma4MTPRowWidths.enabled
     }
 
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {

@@ -463,16 +463,20 @@ enum GLM5NextMoEPrefillKernel {
         name: "glm5_next_moe_prefill_route",
         inputNames: ["idx", "params"],
         outputNames: ["order", "inverse", "tiles_a", "count_a", "tiles_b", "count_b"],
-        source: """
-            threadgroup uint counts[NSG * E];
-            threadgroup uint bases[E];
-            threadgroup uint totals[3 * NSG];
-            glm5r_route<E, NSG, KB, BMA, BMB, TWO>(
-                idx, params, order, inverse, tiles_a, count_a, tiles_b, count_b, counts,
-                bases, totals, thread_index_in_threadgroup, simdgroup_index_in_threadgroup,
-                thread_index_in_simdgroup);
-            """,
-        header: routeHeader, ensureRowContiguous: true)
+        source: routeSource, header: ThreadgroupScratch.metalSource + routeHeader,
+        ensureRowContiguous: true)
+
+    static let routeSource = """
+        alignas(16) threadgroup uint counts[NSG * E];
+        alignas(16) threadgroup uint bases[E];
+        alignas(16) threadgroup uint totals[3 * NSG];
+        glm5r_route<E, NSG, KB, BMA, BMB, TWO>(
+            idx, params, order, inverse, tiles_a, count_a, tiles_b, count_b, counts,
+            bases, totals, thread_index_in_threadgroup, simdgroup_index_in_threadgroup,
+            thread_index_in_simdgroup);
+        threadgroup_clear(
+            thread_index_in_threadgroup, threads_per_threadgroup.x, counts, bases, totals);
+        """
 
     /// The pinned header with this shape's compile-time tile constants.
     /// Every replaced line must be present (a pinned-header update that

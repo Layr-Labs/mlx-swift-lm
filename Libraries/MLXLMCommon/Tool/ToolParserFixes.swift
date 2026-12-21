@@ -79,3 +79,30 @@ public enum ToolParserFixes {
 
     package static var isEnabled: Bool { override ?? enabledInProcess }
 }
+
+/// At a token limit, a held proper prefix of a Gemma start tag (`<|`,
+/// `<|tool_c`, `<start_`) is the answer's text, not a call the limit cut
+/// (`ToolCallProcessor.finishGemmaFrameAtLimit`): Gemma 4 writes `<|tool_call>`
+/// as one special token, so a partial one never opened a frame. It leaves as
+/// text and counts no failed or cut call (TC, 0.11.0); a stop already releases
+/// it so (`releaseHeldStartTag`).
+///
+/// `DARKBLOOM_GEMMA_HELD_START_AT_LIMIT_TEXT`: on unless `0`, `off`, `false`
+/// or `no`, which restores settling such a prefix as a cut call (its text
+/// dropped). Read once per process; tests set `override`.
+public enum GemmaHeldStartAtLimit {
+    public static let environmentKey = "DARKBLOOM_GEMMA_HELD_START_AT_LIMIT_TEXT"
+
+    public static let enabledInProcess = enabled(in: ProcessInfo.processInfo.environment)
+
+    static func enabled(in environment: [String: String]) -> Bool {
+        let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }
+
+    /// Tests only (nil: the process's setting).
+    @TaskLocal package static var override: Bool?
+
+    package static var isEnabled: Bool { override ?? enabledInProcess }
+}

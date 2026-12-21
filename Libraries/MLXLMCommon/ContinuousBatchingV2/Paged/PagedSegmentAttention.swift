@@ -37,6 +37,29 @@ enum PagedSegmentAttention {
             """
     }
 
+    /// `body` with the side-by-side pass A: one threadgroup holds every head
+    /// group of a kv head (`PagedAttentionKernel.sideBySideHeadsPerRound`). Its
+    /// scratch needs no initialization (`PagedAttentionMSL.partBodySide`).
+    static func sideBody(bindings: Int) -> String {
+        let pointers = (0 ..< bindings).map { "segment\($0)" }.joined(separator: ", ")
+        return """
+            const device int32_t* record = records + threadgroup_position_in_grid.y * STRIDE;
+            const cbv2::PagedSegmentAccessor<T, SEGMENTS> cache{
+                {\(pointers)}, value_offsets, record, (size_t)KVH * S * D};
+            const uint3 position(threadgroup_position_in_grid.x, record[0], record[1]);
+            if (thread_position_in_grid.x == 0 && thread_position_in_grid.y == 0) {
+                fence[0] = previous[0] + 1;
+            }
+            threadgroup float q_smem[GQA * D];
+            threadgroup float red_smem[NSG * HRED * (D + 2)];
+            cbv2::paged_attention_part_side_impl<T, D, S, GQA, HPT, NSG, PTOK, HRED, HAS_WRITE, HAS_SOFTCAP>(
+                q, knew, vnew, cache, seqinfo, seqinfo, params, KVH, 0, record[6],
+                q_smem, red_smem, partials, meta,
+                position, thread_position_in_threadgroup, simdgroup_index_in_threadgroup,
+                thread_index_in_simdgroup);
+            """
+    }
+
     private static func kernel(
         key: PagedAttentionKernelKey, bindings: Int, kvHeads: Int,
         source: String, allocatesScratch: Bool = false
@@ -50,7 +73,9 @@ enum PagedSegmentAttention {
                 name: name,
                 inputNames: inputNames(bindings: bindings, allocatesScratch: allocatesScratch),
                 outputNames: ["fence"] + (allocatesScratch ? ["partials", "meta"] : []),
-                source: body(bindings: bindings), header: source, ensureRowContiguous: true,
+                source: key.sideHeadsPerRound > 0
+                    ? sideBody(bindings: bindings) : body(bindings: bindings),
+                header: source, ensureRowContiguous: true,
                 mutableInputs: (allocatesScratch ? [] : ["partials", "meta"])
                     + (key.hasWrite ? (0 ..< bindings).map { "segment\($0)" } : []))
             kernels[name] = made
@@ -83,7 +108,8 @@ enum PagedSegmentAttention {
         sinks: MLXArray?, params: MLXArray, softcap: Bool, source: String,
         dispatchCache: PagedSegmentDispatchCache? = nil,
         zeroFilledScratch: Bool = false,
-        seqinfoCache: PagedSegmentSeqinfoCache? = nil
+        seqinfoCache: PagedSegmentSeqinfoCache? = nil,
+        sideBySideMinimumTokens: Int = PagedAttentionKernel.sideBySideMinimumTokens
     ) -> MLXArray {
         var q = queries.ndim == 4 ? queries.squeezed(axis: 2) : queries
         guard !group.writeValidation.isFaulted else { return q }
@@ -138,10 +164,14 @@ enum PagedSegmentAttention {
         var partials: MLXArray? =
             zeroFilledScratch ? MLXArray.zeros(partialsShape, dtype: .float32) : nil
         var meta: MLXArray? = zeroFilledScratch ? MLXArray.zeros([metaCount], dtype: .float32) : nil
+        let side = PagedAttentionKernel.sideBySideForDispatch(
+            headDim: d, gqa: gqa, maxAttendLength: maxLength,
+            minimumTokens: sideBySideMinimumTokens)
         let partKey = PagedAttentionKernelKey(
             pass: .part, dtype: dtype, headDim: d, pageSize: group.pageSize, gqa: gqa,
             simdgroups: nsg, hasSinks: false, hasSoftcap: softcap,
-            partitionTokens: ptok, hasWrite: newKeys != nil)
+            partitionTokens: ptok, hasWrite: newKeys != nil, sideHeadsPerRound: side ?? 0)
+        let threads = side == nil ? 32 * nsg : 32 * nsg * splits
         for (bucket, metadata) in zip(plan.buckets, prepared.metadata) {
             let segments = bucket.segmentIDs.map { group.segments[$0]! }
             let bindingCount = bucket.bindingClass
@@ -154,26 +184,27 @@ enum PagedSegmentAttention {
                 [q, k, v] + backing + [
                     seqinfo, params, group.writeFence, metadata.valueOffsets, metadata.records,
                 ]
-            let template: [(String, any KernelTemplateArg)] = [
+            var template: [(String, any KernelTemplateArg)] = [
                 ("T", dtype), ("D", d), ("S", group.pageSize),
                 ("KVH", kvh), ("GQA", gqa), ("HPT", hpt), ("NSG", nsg),
                 ("PTOK", ptok), ("HAS_WRITE", newKeys != nil),
                 ("HAS_SOFTCAP", softcap), ("SEGMENTS", bindingCount),
                 ("STRIDE", PagedSegmentDispatchPlan.recordStride),
             ]
+            if let side { template.append(("HRED", side)) }
             let grid = (kvh * splits * 32 * nsg, bucket.workCount, 1)
             if let partials, let meta {
                 group.writeFence =
                     kernel(
                         key: partKey, bindings: bindingCount, kvHeads: kvh, source: source)(
                         inputs + [partials, meta], template: template, grid: grid,
-                        threadGroup: (32 * nsg, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])[
+                        threadGroup: (threads, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])[
                         0]
             } else {
                 let outputs = kernel(
                     key: partKey, bindings: bindingCount, kvHeads: kvh, source: source,
                     allocatesScratch: true)(
-                        inputs, template: template, grid: grid, threadGroup: (32 * nsg, 1, 1),
+                        inputs, template: template, grid: grid, threadGroup: (threads, 1, 1),
                         outputShapes: [[1], partialsShape, [metaCount]],
                         outputDTypes: [.int32, .float32, .float32])
                 group.writeFence = outputs[0]
@@ -184,7 +215,9 @@ enum PagedSegmentAttention {
         let mergeKey = PagedAttentionKernelKey(
             pass: .merge, dtype: dtype, headDim: d, pageSize: group.pageSize, gqa: gqa,
             simdgroups: 1, hasSinks: sinks != nil, hasSoftcap: false, partitionTokens: ptok)
-        let mergeSinks = sinks ?? MLXArray.zeros([max(8, qh)], dtype: .float32)
+        let mergeSinks = sinks ?? (PagedLayerCache.skipNoOps
+            ? MLXArray([Float](repeating: 0, count: max(8, qh)))
+            : MLXArray.zeros([max(8, qh)], dtype: .float32))
         return mergeKernel(key: mergeKey, source: source)(
             [partials!, meta!, seqinfo, mergeSinks, group.writeFence],
             template: [("T", dtype), ("D", d), ("PTOK", ptok), ("HAS_SINKS", sinks != nil)],
@@ -238,8 +271,11 @@ enum PagedMTPBatchedColumns {
         ProcessInfo.processInfo.environment[
             "DARKBLOOM_NEMOTRON35_MTP_BATCHED_ATTENTION"] != "0"
 
-    static func eligible(queries: MLXArray, row: PagedSequenceKV, group: PagedKVGroup) -> Bool {
-        queries.dim(0) == 1 && (2 ... 8).contains(queries.dim(2))
+    static func eligible(
+        queries: MLXArray, row: PagedSequenceKV, group: PagedKVGroup,
+        allowSingleColumn: Bool = false
+    ) -> Bool {
+        queries.dim(0) == 1 && ((allowSingleColumn ? 1 : 2) ... 8).contains(queries.dim(2))
             && row.windowSize == nil && group.segmentLayout != nil
             && group.key.quantization == nil && !group.key.isAsymmetric
             && !row.isReleased && row.absoluteOffset >= row.frozenHighWater
@@ -251,9 +287,12 @@ enum PagedMTPBatchedColumns {
         queries: MLXArray, keys: MLXArray, values: MLXArray,
         row: PagedSequenceKV, group: PagedKVGroup,
         sinks: MLXArray?, params: MLXArray, softcap: Bool,
-        source: String, dispatchCache: PagedSegmentDispatchCache
+        source: String, dispatchCache: PagedSegmentDispatchCache,
+        allowSingleColumn: Bool = false
     ) -> (output: MLXArray, multiQuery: Bool) {
-        precondition(eligible(queries: queries, row: row, group: group))
+        precondition(
+            eligible(
+                queries: queries, row: row, group: group, allowSingleColumn: allowSingleColumn))
         let count = queries.dim(2)
         let heads = queries.dim(1)
         let width = queries.dim(3)
@@ -262,7 +301,8 @@ enum PagedMTPBatchedColumns {
         guard !group.writeValidation.isFaulted else { return (queries, false) }
         if PagedMultiQueryAttention.enabled,
             PagedMultiQueryAttention.eligible(
-                columns: count, queryHeads: heads, headDim: width, group: group)
+                columns: count, queryHeads: heads, headDim: width, group: group,
+                allowSingleColumn: allowSingleColumn)
         {
             // Item 24: the window's columns share ONE pass over the context.
             let batch = queries.transposed(0, 2, 1, 3).reshaped(count, heads, width)
@@ -317,7 +357,10 @@ enum PagedMultiQueryAttention {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var kernels: [String: MLXFast.MLXFastKernel] = [:]
 
-    static func eligible(columns: Int, queryHeads: Int, headDim: Int, group: PagedKVGroup) -> Bool {
+    static func eligible(
+        columns: Int, queryHeads: Int, headDim: Int, group: PagedKVGroup,
+        allowSingleColumn: Bool = false
+    ) -> Bool {
         let kvh = group.key.kvHeads
         guard group.segmentLayout != nil, !group.key.isAsymmetric, kvh > 0,
             queryHeads % kvh == 0, headDim == group.key.headDim, headDim % 32 == 0,
@@ -325,7 +368,7 @@ enum PagedMultiQueryAttention {
         else { return false }
         // One simdgroup per (column, query head of the kv head), at least one
         // column per threadgroup.
-        return (2 ... 8).contains(columns)
+        return ((allowSingleColumn ? 1 : 2) ... 8).contains(columns)
             && queryHeads / kvh
                 <= maximumPairs(
                     headDim: headDim,

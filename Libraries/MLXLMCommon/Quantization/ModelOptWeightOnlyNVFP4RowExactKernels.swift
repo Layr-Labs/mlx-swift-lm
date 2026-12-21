@@ -157,141 +157,146 @@ public enum ModelOptWeightOnlyNVFP4RowExact {
         name: "modelopt_weight_only_nvfp4_row_exact_matrix",
         inputNames: ["w", "scales", "x", "tensor_scale"],
         outputNames: ["y"],
-        source: """
-            constexpr int WK = 8;
-            constexpr int BK = 128;
-            constexpr int BN = 32;
-            constexpr short TN = BN / 8;
-            constexpr short TM = (V + 7) / 8;
-            constexpr int row_bytes = K / 2;
-            constexpr int row_scales = K / 16;
-            constexpr bool whole_blocks = (K % 32) == 0;
-            const uint simd_gid = simdgroup_index_in_threadgroup;
-            const uint simd_lid = thread_index_in_simdgroup;
-            const short qid = simd_lid / 4;
-            const short fm = (qid & 4) + ((simd_lid / 2) % 4);
-            const short fn = (qid & 2) * 2 + (simd_lid % 2) * 2;
-            const int y_col = threadgroup_position_in_grid.y * BN;
+        source: matrixSource, header: ThreadgroupScratch.metalSource + header)
 
-            // Rows past V repeat row V - 1; their columns are never stored.
-            const device T* xr[TM][2];
-            float2 C[TN][TM];
+    static let matrixSource = """
+        constexpr int WK = 8;
+        constexpr int BK = 128;
+        constexpr int BN = 32;
+        constexpr short TN = BN / 8;
+        constexpr short TM = (V + 7) / 8;
+        constexpr int row_bytes = K / 2;
+        constexpr int row_scales = K / 16;
+        constexpr bool whole_blocks = (K % 32) == 0;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const short qid = simd_lid / 4;
+        const short fm = (qid & 4) + ((simd_lid / 2) % 4);
+        const short fn = (qid & 2) * 2 + (simd_lid % 2) * 2;
+        const int y_col = threadgroup_position_in_grid.y * BN;
+
+        // Rows past V repeat row V - 1; their columns are never stored.
+        const device T* xr[TM][2];
+        float2 C[TN][TM];
+        MO_WO_UNROLL
+        for (short mt = 0; mt < TM; mt++) {
             MO_WO_UNROLL
-            for (short mt = 0; mt < TM; mt++) {
-                MO_WO_UNROLL
-                for (short j = 0; j < 2; j++) {
-                    xr[mt][j] = x + size_t(min(8 * mt + fn + j, V - 1)) * K + 4 * fm;
-                }
-                MO_WO_UNROLL
-                for (short t = 0; t < TN; t++) {
-                    C[t][mt] = float2(0);
-                }
+            for (short j = 0; j < 2; j++) {
+                xr[mt][j] = x + size_t(min(8 * mt + fn + j, V - 1)) * K + 4 * fm;
             }
-            const device uint* wl[TN];
-            const device uint8_t* sl[TN];
             MO_WO_UNROLL
             for (short t = 0; t < TN; t++) {
-                const int row = min(y_col + fm + 8 * t, N - 1);
-                wl[t] = (const device uint*)(
-                    (const device uint8_t*)w + size_t(row) * row_bytes + 2 * fn);
-                sl[t] = scales + size_t(row) * row_scales + fn / 4;
+                C[t][mt] = float2(0);
             }
+        }
+        const device uint* wl[TN];
+        const device uint8_t* sl[TN];
+        MO_WO_UNROLL
+        for (short t = 0; t < TN; t++) {
+            const int row = min(y_col + fm + 8 * t, N - 1);
+            wl[t] = (const device uint*)(
+                (const device uint8_t*)w + size_t(row) * row_bytes + 2 * fn);
+            sl[t] = scales + size_t(row) * row_scales + fn / 4;
+        }
 
-            for (int k = simd_gid * BK; k < K; k += WK * BK) {
-                MO_WO_UNROLL
-                for (short block = 0; block < 4; block++) {
-                    const int b = k + 32 * block;
-                    // The last block may hold 16 inputs: columns 0 to 3. A
-                    // missing column is zero on both sides, which adds nothing.
-                    const bool a_valid = whole_blocks ? b < K : b + 4 * fn < K;
-                    const bool b_valid = whole_blocks ? b < K : b + 4 * fm < K;
-                    if (whole_blocks && !a_valid) {
-                        break;
-                    }
-                    float4 xv[TM][2];
-                    MO_WO_UNROLL
-                    for (short mt = 0; mt < TM; mt++) {
-                        MO_WO_UNROLL
-                        for (short j = 0; j < 2; j++) {
-                            xv[mt][j] = b_valid ? mo_wo_load4(xr[mt][j] + b) : float4(0);
-                        }
-                    }
-                    uint q[TN];
-                    half s[TN];
-                    MO_WO_UNROLL
-                    for (short t = 0; t < TN; t++) {
-                        q[t] = a_valid ? wl[t][b / 8] : 0u;
-                        s[t] = a_valid ? mo_wo_e4m3(sl[t][b / 16]) : 0.0h;
-                    }
-                    MO_WO_UNROLL
-                    for (short i = 0; i < 4; i++) {
-                        float2 bf[TM];
-                        MO_WO_UNROLL
-                        for (short mt = 0; mt < TM; mt++) {
-                            bf[mt] = float2(xv[mt][0][i], xv[mt][1][i]);
-                        }
-                        MO_WO_UNROLL
-                        for (short t = 0; t < TN; t++) {
-                            const float2 a = mo_wo_pair(q[t], i, s[t]);
-                            MO_WO_UNROLL
-                            for (short mt = 0; mt < TM; mt++) {
-                                mo_wo_mma(C[t][mt], a, bf[mt]);
-                            }
-                        }
-                    }
+        for (int k = simd_gid * BK; k < K; k += WK * BK) {
+            MO_WO_UNROLL
+            for (short block = 0; block < 4; block++) {
+                const int b = k + 32 * block;
+                // The last block may hold 16 inputs: columns 0 to 3. A
+                // missing column is zero on both sides, which adds nothing.
+                const bool a_valid = whole_blocks ? b < K : b + 4 * fn < K;
+                const bool b_valid = whole_blocks ? b < K : b + 4 * fm < K;
+                if (whole_blocks && !a_valid) {
+                    break;
                 }
-            }
-
-            constexpr int tile_elems = TN * TM * 2;
-            threadgroup float partials[(WK - 1) * tile_elems * 32];
-            if (simd_gid > 0) {
-                threadgroup float* p = partials + (simd_gid - 1) * tile_elems * 32 + simd_lid;
-                MO_WO_UNROLL
-                for (short t = 0; t < TN; t++) {
-                    MO_WO_UNROLL
-                    for (short mt = 0; mt < TM; mt++) {
-                        MO_WO_UNROLL
-                        for (short j = 0; j < 2; j++) {
-                            p[((t * TM + mt) * 2 + j) * 32] = C[t][mt][j];
-                        }
-                    }
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (simd_gid == 0) {
-                for (int s = 0; s < WK - 1; s++) {
-                    const threadgroup float* p = partials + s * tile_elems * 32 + simd_lid;
-                    MO_WO_UNROLL
-                    for (short t = 0; t < TN; t++) {
-                        MO_WO_UNROLL
-                        for (short mt = 0; mt < TM; mt++) {
-                            MO_WO_UNROLL
-                            for (short j = 0; j < 2; j++) {
-                                C[t][mt][j] += p[((t * TM + mt) * 2 + j) * 32];
-                            }
-                        }
-                    }
-                }
+                float4 xv[TM][2];
                 MO_WO_UNROLL
                 for (short mt = 0; mt < TM; mt++) {
                     MO_WO_UNROLL
                     for (short j = 0; j < 2; j++) {
-                        if (8 * mt + fn + j < V) {
-                            device T* yr = y + size_t(8 * mt + fn + j) * N;
-                            MO_WO_UNROLL
-                            for (short t = 0; t < TN; t++) {
-                                const int out = y_col + fm + 8 * t;
-                                if (out < N) {
-                                    yr[out] = mo_wo_result<T>(
-                                        C[t][mt][j], SCALED, tensor_scale[0]);
-                                }
+                        xv[mt][j] = b_valid ? mo_wo_load4(xr[mt][j] + b) : float4(0);
+                    }
+                }
+                uint q[TN];
+                half s[TN];
+                MO_WO_UNROLL
+                for (short t = 0; t < TN; t++) {
+                    q[t] = a_valid ? wl[t][b / 8] : 0u;
+                    s[t] = a_valid ? mo_wo_e4m3(sl[t][b / 16]) : 0.0h;
+                }
+                MO_WO_UNROLL
+                for (short i = 0; i < 4; i++) {
+                    float2 bf[TM];
+                    MO_WO_UNROLL
+                    for (short mt = 0; mt < TM; mt++) {
+                        bf[mt] = float2(xv[mt][0][i], xv[mt][1][i]);
+                    }
+                    MO_WO_UNROLL
+                    for (short t = 0; t < TN; t++) {
+                        const float2 a = mo_wo_pair(q[t], i, s[t]);
+                        MO_WO_UNROLL
+                        for (short mt = 0; mt < TM; mt++) {
+                            mo_wo_mma(C[t][mt], a, bf[mt]);
+                        }
+                    }
+                }
+            }
+        }
+
+        constexpr int tile_elems = TN * TM * 2;
+        alignas(16) threadgroup float partials[(WK - 1) * tile_elems * 32];
+        if (simd_gid > 0) {
+            threadgroup float* p = partials + (simd_gid - 1) * tile_elems * 32 + simd_lid;
+            MO_WO_UNROLL
+            for (short t = 0; t < TN; t++) {
+                MO_WO_UNROLL
+                for (short mt = 0; mt < TM; mt++) {
+                    MO_WO_UNROLL
+                    for (short j = 0; j < 2; j++) {
+                        p[((t * TM + mt) * 2 + j) * 32] = C[t][mt][j];
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd_gid == 0) {
+            for (int s = 0; s < WK - 1; s++) {
+                const threadgroup float* p = partials + s * tile_elems * 32 + simd_lid;
+                MO_WO_UNROLL
+                for (short t = 0; t < TN; t++) {
+                    MO_WO_UNROLL
+                    for (short mt = 0; mt < TM; mt++) {
+                        MO_WO_UNROLL
+                        for (short j = 0; j < 2; j++) {
+                            C[t][mt][j] += p[((t * TM + mt) * 2 + j) * 32];
+                        }
+                    }
+                }
+            }
+            MO_WO_UNROLL
+            for (short mt = 0; mt < TM; mt++) {
+                MO_WO_UNROLL
+                for (short j = 0; j < 2; j++) {
+                    if (8 * mt + fn + j < V) {
+                        device T* yr = y + size_t(8 * mt + fn + j) * N;
+                        MO_WO_UNROLL
+                        for (short t = 0; t < TN; t++) {
+                            const int out = y_col + fm + 8 * t;
+                            if (out < N) {
+                                yr[out] = mo_wo_result<T>(
+                                    C[t][mt][j], SCALED, tensor_scale[0]);
                             }
                         }
                     }
                 }
             }
-            """,
-        header: header)
+        }
+        threadgroup_clear(
+            thread_index_in_threadgroup,
+            threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z,
+            partials);
+        """
 
     /// A simdgroup is four groups of eight lanes: lane `s` of a group runs
     /// partition `s` for the group's RS output rows.

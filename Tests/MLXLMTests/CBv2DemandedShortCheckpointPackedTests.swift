@@ -11,8 +11,10 @@ final class CBv2DemandedShortCheckpointPackedTests: XCTestCase {
             CBv2LayerKind(
                 attention: .full, headDim: 1, kvHeads: 1, queryHeads: 1, modelLayerIndex: 1)
         ]
+        // Both donors can publish concurrently. Leave room for both 24 MiB
+        // export scratch reservations alongside the live checkpoint charges.
         let backend = CBv2ContiguousKVBackend(
-            config: .init(bytesCapacity: 64 << 20, kvDType: .float32))
+            config: .init(bytesCapacity: 128 << 20, kvDType: .float32))
         var config = CBv2SchedulerConfig(
             maxConcurrentRequests: 3, maxBatchedTokensPerStep: 2_048,
             prefillChunkSize: 512, soloPrefillStripeTokens: 4_096,
@@ -97,6 +99,8 @@ final class CBv2DemandedShortCheckpointPackedTests: XCTestCase {
         }
         let packed = engine.packedPrefillActivity().didExecute
         store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(
+            engine.completeCheckpointCapture?.events.snapshot[.exportScratchUnavailable] ?? 0, 0)
         XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
         XCTAssertEqual(backend.bytesReserved, 0)
         await engine.shutdown()
