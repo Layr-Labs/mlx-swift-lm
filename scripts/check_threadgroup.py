@@ -33,7 +33,7 @@ from pathlib import Path
 DECL = re.compile(
     r'\bthreadgroup\s+(?:(?:volatile|const|alignas\(\d+\))\s+)*'
     r'[\w:]+(?:\s*<[^;{}>]+>)?\s+'
-    r'((?:\w+\s*(?:\[[^;\]]*\]\s*)*\s*,\s*)*\w+\s*(?:\[[^;\]]*\]\s*)*)'
+    r'(\w+\s*(?:\[[^;\]]*\]\s*)*(?:,\s*\w+\s*(?:\[[^;\]]*\]\s*)*)*)'
     r'(?:=[^;]*)?;')
 CALL = re.compile(
     r'\bthreadgroup_(clear|zero_span|zero_arrays|zero_array)\s*\(([^;]*)\)\s*;'

@@ -12,7 +12,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / 'Libraries'
 PAGED = ROOT / 'MLXLMCommon/ContinuousBatchingV2/Paged'
-DECL = re.compile(r'\bthreadgroup\s+(?:const\s+)?(\w+(?:<[^;<>]+>)?)\s+(\w+\s*(?:\[[^;]+?\])?(?:\s*,\s*\w+\s*(?:\[[^;]+?\])?)*)\s*;')
+DECL = re.compile(
+    r'\bthreadgroup\s+(?:const\s+)?(\w+(?:<[^;<>]+>)?)\s+'
+    r'(\w+\s*(?:\[[^;\]]*\]\s*)*(?:,\s*\w+\s*(?:\[[^;\]]*\]\s*)*)*);')
 # threadgroup_clear and threadgroup_zero_span come from ThreadgroupScratch; the exit
 # and owned forms from Inkling2Scratch.
 CALL = re.compile(
