@@ -421,10 +421,11 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
             strict: true,
             issueMatcher: { issue in
                 let text = issue.compactDescription
-                return text.contains("tiny fixture must allow rows up to 8")
-                    || text.contains("rows 2 must certify")
-                    || (text.hasPrefix("XCTAssertEqual failed") && text.hasSuffix(" - rows 2"))
-                    || text.hasPrefix("XCTUnwrap failed: expected non-nil value of type \"MLXArray\"")
+                return text.hasSuffix(" - tiny fixture must allow rows up to 8")
+                    || text.hasSuffix(" - rows 2 must certify")
+                    || text.hasSuffix(" - greedy certification count for rows 2")
+                    || text.hasSuffix(" - greedy fallback count for rows 2")
+                    || text.hasSuffix(" - missing greedy tokens for rows 2")
             })
         #endif
         XCTAssertGreaterThanOrEqual(maxRows, 8, "tiny fixture must allow rows up to 8")
@@ -435,9 +436,11 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
                 temperature: nil, noise: nil, multiRow: true, temperatureOption: false)
             XCTAssertEqual(outcome.stats.offers, 1, "rows \(rows)")
             XCTAssertTrue(outcome.request.isFulfilled, "rows \(rows) must certify")
-            XCTAssertEqual(outcome.stats.certified, 1, "rows \(rows)")
-            XCTAssertEqual(outcome.stats.fallbacks, 0, "rows \(rows)")
-            let tokens = try XCTUnwrap(outcome.request.tokens).asArray(Int32.self)
+            XCTAssertEqual(outcome.stats.certified, 1, "greedy certification count for rows \(rows)")
+            XCTAssertEqual(outcome.stats.fallbacks, 0, "greedy fallback count for rows \(rows)")
+            let tokens = try XCTUnwrap(
+                outcome.request.tokens, "missing greedy tokens for rows \(rows)"
+            ).asArray(Int32.self)
             let flags = try XCTUnwrap(outcome.request.nonFinite).asArray(Int32.self)
             XCTAssertEqual(tokens.count, rows)
             XCTAssertEqual(tokens, outcome.referenceTokens, "rows \(rows)")
@@ -867,9 +870,14 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: engine certifies no multi-row greedy steps; default off; 0.11.1",
-            strict: true, issueMatcher: { $0.compactDescription.hasPrefix("XCTAssertGreaterThan failed") })
+            strict: true,
+            issueMatcher: { issue in
+                let text = issue.compactDescription
+                return text.hasSuffix(" - engine must certify greedy steps")
+                    || text.hasSuffix(" - engine must certify multi-row steps, not only solo rows")
+            })
         #endif
-        XCTAssertGreaterThan(greedyCertified.certifiedSteps, 0)
+        XCTAssertGreaterThan(greedyCertified.certifiedSteps, 0, "engine must certify greedy steps")
         XCTAssertGreaterThan(
             greedyCertified.certifiedRows, greedyCertified.certifiedSteps,
             "engine must certify multi-row steps, not only solo rows")
