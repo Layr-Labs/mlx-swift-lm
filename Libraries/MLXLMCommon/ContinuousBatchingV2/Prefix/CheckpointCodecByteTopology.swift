@@ -4,8 +4,9 @@ extension CBv2CompleteCheckpointCodec {
     private static let topologyEnabled = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_CHECKPOINT_TOPOLOGY"] != "0"
     /// The loaded codec has target attention records to describe. Keep the
     /// producer and its pre-construction host reservation on the same boundary.
+    /// GLM full-state manifests forbid generic KV records even without a native binding.
     var emitsTokenByteTopologies: Bool {
-        Self.topologyEnabled && checkpointQuantization == nil
+        Self.topologyEnabled && checkpointQuantization == nil && glm5NextLayout == nil
             && nativePagedBinding == nil && contiguousLayout == nil
             && layerKinds.contains { $0.sharesKVWithLayer == nil }
     }
