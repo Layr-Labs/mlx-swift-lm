@@ -13,7 +13,9 @@
 
 import Foundation
 import MLX
+#if canImport(os)
 import os
+#endif
 
 package enum Qwen4ExpGDNBlockedSeq: Sendable {
     package static let envFlag = "DARKBLOOM_QWEN4_GDN_BLOCKED"
@@ -80,12 +82,14 @@ package enum Qwen4ExpGDNBlockedSeq: Sendable {
     }
 }
 
-private let gdnBlockedHeader = """
+private let gdnBlockedHeader = ThreadgroupScratch.metalSource + gdnBlockedIncludes
+
+private let gdnBlockedIncludes = """
     #include <metal_stdlib>
     using namespace metal;
     """
 
-private func gdnBlockedSeqSource(blockT: Int, valueBlock: Int = 32) -> String {
+func gdnBlockedSeqSource(blockT: Int, valueBlock: Int = 32) -> String {
     """
         constexpr int TB = \(blockT);
         constexpr int DB = \(valueBlock);
@@ -109,11 +113,11 @@ private func gdnBlockedSeqSource(blockT: Int, valueBlock: Int = 32) -> String {
         const int lane = tid % 32;
         const int d0 = lane * 4;
 
-        threadgroup InT k_s[TB][Dk + 8];
-        threadgroup InT q_s[TB][Dk + 8];
-        threadgroup InT v_s[TB][DB + 8];
-        threadgroup float g_s[TB];
-        threadgroup float b_s[TB];
+        alignas(16) threadgroup InT k_s[TB][Dk + 8];
+        alignas(16) threadgroup InT q_s[TB][Dk + 8];
+        alignas(16) threadgroup InT v_s[TB][DB + 8];
+        alignas(16) threadgroup float g_s[TB];
+        alignas(16) threadgroup float b_s[TB];
 
         const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
         const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
@@ -193,10 +197,11 @@ private func gdnBlockedSeqSource(blockT: Int, valueBlock: Int = 32) -> String {
                 state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
             for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
         }
+        threadgroup_clear(uint(tid), 256u, k_s, q_s, v_s, g_s, b_s);
     """
 }
 
-private func gdnDeferredSource(blockT: Int, valueBlock: Int = 32) -> String {
+func gdnDeferredSource(blockT: Int, valueBlock: Int = 32) -> String {
     """
         constexpr int TB = \(blockT);
         constexpr int DB = \(valueBlock);
@@ -220,12 +225,12 @@ private func gdnDeferredSource(blockT: Int, valueBlock: Int = 32) -> String {
         const int lane = tid % 32;
         const int d0 = lane * 4;
 
-        threadgroup InT k_s[TB][Dk + 8];
-        threadgroup InT q_s[TB][Dk + 8];
-        threadgroup InT v_s[TB][DB + 8];
-        threadgroup float g_s[TB];
-        threadgroup float b_s[TB];
-        threadgroup InT y_s[TB][DB];
+        alignas(16) threadgroup InT k_s[TB][Dk + 8];
+        alignas(16) threadgroup InT q_s[TB][Dk + 8];
+        alignas(16) threadgroup InT v_s[TB][DB + 8];
+        alignas(16) threadgroup float g_s[TB];
+        alignas(16) threadgroup float b_s[TB];
+        alignas(16) threadgroup InT y_s[TB][DB];
 
         const device InT* k_base = k + ((size_t)b * T * Hk + hk) * Dk;
         const device InT* q_base = q + ((size_t)b * T * Hk + hk) * Dk;
@@ -321,6 +326,7 @@ private func gdnDeferredSource(blockT: Int, valueBlock: Int = 32) -> String {
                 state_out + (((size_t)b * Hv + hv) * Dv + dv0 + dv) * Dk + d0;
             for (int i = 0; i < 4; ++i) S_out[i] = st[j][i];
         }
+        threadgroup_clear(uint(tid), 256u, k_s, q_s, v_s, g_s, b_s, y_s);
     """
 }
 
@@ -419,7 +425,11 @@ package enum Qwen4ExpGDNPacked: Sendable {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var decided: [GatedDeltaPrefill.Geometry: Bool] = [:]
+    #if canImport(os)
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4GDNPacked")
+    #else
+    private static let logger = LinuxLogger(subsystem: "darkbloom", category: "Qwen4GDNPacked")
+    #endif
 
     /// Whether `geometry` takes the packed kernel. The first call per
     /// geometry runs the probe and logs the outcome and its duration.
@@ -466,7 +476,9 @@ package enum Qwen4ExpGDNPacked: Sendable {
 /// prefill (T >= 64); decode and MTP verification keep the bit-exact kernels.
 /// Kill with DARKBLOOM_QWEN4_GDN_PIPELINED=0.
 package enum Qwen4ExpGDNPipelined: Sendable {
+    #if canImport(os)
     @TaskLocal package static var invocationCount: OSAllocatedUnfairLock<Int>?
+    #endif
     package static let envFlag = "DARKBLOOM_QWEN4_GDN_PIPELINED"
     package static let valueBlock = 16
     package static let threads = 128
@@ -503,7 +515,9 @@ package func gatedDeltaPipelined(
     let Dk = q.dim(3)
     let Hv = v.dim(2)
     let Dv = v.dim(3)
+    #if canImport(os)
     Qwen4ExpGDNPipelined.invocationCount?.withLock { $0 += 1 }
+    #endif
     let outputs = gdnPipelinedKernel(
         [q, k, v, g.asType(.float32), beta.asType(.float32), state, MLXArray(T)],
         template: [
@@ -520,7 +534,7 @@ package func gatedDeltaPipelined(
     return (outputs[0], outputs[1])
 }
 
-private let gdnPipelinedSource = #"""
+let gdnPipelinedSource = #"""
         constexpr int TB = 12;
         constexpr int DB = 16;
         constexpr int NT = 128;
@@ -532,12 +546,12 @@ private let gdnPipelinedSource = #"""
         const int rg = tid / 8;   // value row within the threadgroup
         const int seg = tid % 8;  // lane within the row
 
-        threadgroup InT k_s[TB][Dk];
-        threadgroup InT q_s[TB][Dk];
-        threadgroup float v_s[TB][DB];
-        threadgroup float g_s[TB];
-        threadgroup float b_s[TB];
-        threadgroup InT y_s[TB][DB];
+        alignas(16) threadgroup InT k_s[TB][Dk];
+        alignas(16) threadgroup InT q_s[TB][Dk];
+        alignas(16) threadgroup float v_s[TB][DB];
+        alignas(16) threadgroup float g_s[TB];
+        alignas(16) threadgroup float b_s[TB];
+        alignas(16) threadgroup InT y_s[TB][DB];
 
         const size_t krow = (size_t)Hk * Dk;
         const size_t vrow = (size_t)Hv * Dv;
@@ -1126,4 +1140,5 @@ private let gdnPipelinedSource = #"""
                 state_out + (((size_t)b * Hv + hv) * Dv + dv0 + rg) * Dk);
             for (int i = 0; i < 4; ++i) S_out[seg + 8 * i] = st[i];
         }
+        threadgroup_clear(uint(tid), uint(NT), k_s, q_s, v_s, g_s, b_s, y_s);
     """#

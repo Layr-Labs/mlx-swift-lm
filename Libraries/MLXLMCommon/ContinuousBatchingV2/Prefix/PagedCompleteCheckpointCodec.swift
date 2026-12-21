@@ -15,7 +15,8 @@ extension CBv2CompleteCheckpointCodec {
         }
         if glm5NextLayout != nil { try validateGLM5NextDonor(checkpoint: checkpoint, state: state) }
         let metadataPermit = try CBv2CheckpointManifestMemory.Permit(
-            admission: admission, position: checkpoint.position)
+            admission: admission, position: checkpoint.position,
+            includeTokenByteTopologies: emitsTokenByteTopologies)
         return try withExtendedLifetime(metadataPermit) {
             try makePagedExport(
                 checkpoint: checkpoint, state: state, tokens: tokens,
@@ -65,11 +66,11 @@ extension CBv2CompleteCheckpointCodec {
         }
         for spec in recurrentSpec?.layers ?? [] {
             guard let layer = checkpoint.layers[spec.modelLayerIndex], let conv = layer.conv,
-                let ssm = layer.ssm
+                spec.admitsSSM(layer.ssm)
             else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
             sources.append(
                 storage.map { .exported(conv, wire: $0.convolution) } ?? .array(conv))
-            sources.append(.array(ssm))
+            if let ssm = layer.ssm { sources.append(.array(ssm)) }
         }
         sources.append(contentsOf: try qwen4Arrays(checkpoint).map { .array($0) })
         if let assistant, !checkpoint.mediaTargetOnly {
@@ -96,6 +97,8 @@ extension CBv2CompleteCheckpointCodec {
             metadata: .init(
                 tokens: Array(tokens.prefix(checkpoint.position)), tensors: descriptors,
                 attentionLayers: glm5NextLayout?.attention.layers,
+                tokenByteTopologies: try checkpointTokenByteTopologies(
+                    descriptors: descriptors, position: checkpoint.position),
                 permit: metadataPermit))
         manifest.historicalPrefillGrid = historicalPrefillGrid
         _ = try manifest.validateStructure()

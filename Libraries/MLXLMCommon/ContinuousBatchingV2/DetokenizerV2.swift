@@ -87,7 +87,34 @@ public final class DetokenizerV2 {
         // past the limit until the holdback clears (PR#62 review).
         if stable.count == decoded.count,
             stable == emittedPrefix,
-            (decoded.last == UInt8(ascii: "\n") || segmentTokens.count >= maxSegmentTokens)
+            decoded.last == UInt8(ascii: "\n") || segmentTokens.count >= maxSegmentTokens
+        {
+            startNewSegment()
+        }
+        return emitted
+    }
+
+    /// Append several generated tokens (one committed MTP window, for
+    /// example) with one main decode plus a context decode on restart. For
+    /// append-only decodes (byte-level BPE) the concatenated emitted bytes
+    /// equal those of appending the tokens one at a time; a newline inside
+    /// the batch defers the segment restart to the batch boundary. The same
+    /// holdback, clean-boundary and soft-cap rules apply.
+    func append(contentsOf tokens: [Int]) -> String {
+        guard !tokens.isEmpty else { return "" }
+        if tokens.count == 1 { return append(tokens[0]) }
+        segmentTokens.append(contentsOf: tokens)
+        let decoded = decodeSegment()
+        let stable = Self.strippingTrailingReplacementRun(decoded)
+        let emitted = emit(upTo: stable)
+
+        // Same clean-boundary guard as `append(_:)`. A newline inside the
+        // batch waits for the next push instead of restarting mid-batch: the
+        // sequence stays in the segment, so its context and emitted prefix
+        // are unchanged for an append-only decode.
+        if stable.count == decoded.count,
+            stable == emittedPrefix,
+            decoded.last == UInt8(ascii: "\n") || segmentTokens.count >= maxSegmentTokens
         {
             startNewSegment()
         }

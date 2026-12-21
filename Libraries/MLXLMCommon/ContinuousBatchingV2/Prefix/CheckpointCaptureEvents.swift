@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 /// Where a durable checkpoint candidate went: the funnel (prepared, staged,
 /// exported) and every graceful refusal in capture, commit and publication.
@@ -42,7 +44,11 @@ enum CBv2CheckpointCaptureEvent: String, Sendable, CaseIterable {
 /// increment per checkpoint boundary, never per token). The debug log is off
 /// unless the subsystem's debug level is enabled.
 final class CBv2CheckpointCaptureEvents: @unchecked Sendable {
+    #if canImport(os)
     private static let log = Logger(subsystem: "darkbloom", category: "CBv2Checkpoint")
+    #else
+    private static let log = LinuxLogger(subsystem: "darkbloom", category: "CBv2Checkpoint")
+    #endif
     private let lock = NSLock()
     private var counts: [CBv2CheckpointCaptureEvent: Int] = [:]
     private var details: [CBv2CheckpointCaptureEvent: String] = [:]

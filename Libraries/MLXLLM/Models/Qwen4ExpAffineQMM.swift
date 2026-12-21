@@ -256,11 +256,18 @@ enum Qwen4ExpAffineQMM: Sendable {
     static func apply(
         _ linear: Linear, _ x: MLXArray,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot,
-        multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil
+        multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil,
+        packedHead: Qwen4ExpPackedHead? = nil
     ) -> MLXArray {
+        // Launch order of the prompt projections (`Qwen4ExpPrefillDense`).
+        if Qwen4ExpPrefillDense.active, multiToken == nil, multiTokenRows == nil,
+            packedHead == nil, let y = Qwen4ExpPrefillDense.apply(linear, x)
+        {
+            return y
+        }
         if let y = tryMatmul(
             x, linear, environment: environment, multiToken: multiToken,
-            multiTokenRows: multiTokenRows, tile: tile)
+            multiTokenRows: multiTokenRows, tile: tile, packedHead: packedHead)
         {
             Qwen4ExpAffineQMMInvocation.recordNative()
             return y
@@ -279,9 +286,17 @@ enum Qwen4ExpAffineQMM: Sendable {
             quantized.bias == nil, quantized.mode == .affine,
             let affineBiases = quantized.biases
         else { return (0, 0) }
-        return Qwen4ExpAffineQMV.preCheckTiles(
+        let stock = Qwen4ExpAffineQMV.preCheckTiles(
             weight: quantized.weight, scales: quantized.scales, biases: affineBiases,
             bits: quantized.bits, groupSize: quantized.groupSize)
+        if quantized.bits == 8 { Qwen4ExpVerifyTile8.probes?.add(quantized) }
+        // The R=4 tile's kinds of the same bank (own log line; stock counts only).
+        if Qwen4ExpTileQMV.enabledInProcess {
+            _ = Qwen4ExpTileR4.preCheck(
+                weight: quantized.weight, scales: quantized.scales, biases: affineBiases,
+                bits: quantized.bits, groupSize: quantized.groupSize)
+        }
+        return stock
     }
 
     static func applyMLP(gate: Linear, up: Linear, down: Linear, x: MLXArray) -> MLXArray {
@@ -298,7 +313,8 @@ enum Qwen4ExpAffineQMM: Sendable {
     static func tryMatmul(
         _ x: MLXArray, _ linear: Linear,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot,
-        multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil
+        multiToken: Bool? = nil, multiTokenRows: Int? = nil, tile: Bool? = nil,
+        packedHead: Qwen4ExpPackedHead? = nil
     ) -> MLXArray? {
         lock.lock()
         let dead = disabled || !isEnabled(environment: environment)
@@ -329,7 +345,39 @@ enum Qwen4ExpAffineQMM: Sendable {
         let xCompute = x.dtype == compute ? x : x.asType(compute)
         let inputDim = xCompute.dim(-1)
         let tokens = xCompute.dim(-2)
+        if tokens == 8, inputDim == 2048, tile == true, quantized.bits == 8,
+            packedHead == nil, multiToken == nil, multiTokenRows == nil,
+            let ticket = Qwen4ExpVerifyTile8.pair,
+            let y = ticket.apply(quantized, x)
+        {
+            return y
+        }
+        // Only ordinary BF16 projections in a captured target window. The
+        // checked launch returns BF16, so nativeOutput would be the identity.
+        if tile == true, quantized.bits == 8, packedHead == nil,
+            multiToken == nil, multiTokenRows == nil, (2 ... 4).contains(tokens),
+            let window = Qwen4ExpVerifyTile8.window,
+            tokens < tokenFloor(bits: 8, environment: environment)
+        {
+            if let y = window.apply(quantized, x, environment: environment) { return y }
+            // QuantizedLinear.shape below requires a two-dimensional weight.
+            guard packedWeight.ndim == 2 else { return nil }
+        }
         let outputDim = quantized.shape.0
+        if let packedHead, tile == true, Qwen4ExpTileQMV.enabledInProcess,
+            tokens < tokenFloor(bits: quantized.bits, environment: environment),
+            let y = packedHead.apply(quantized, x: xCompute, biases: affineBiases)
+        {
+            return Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
+        }
+        if tile == true, tokens < tokenFloor(bits: quantized.bits, environment: environment),
+            Qwen4ExpTileQMV.enabledInProcess,
+            let y = Qwen4ExpTileR4.apply(
+                x: xCompute, weight: packedWeight, scales: packedScales, biases: affineBiases,
+                bits: quantized.bits, groupSize: quantized.groupSize)
+        {
+            return Qwen4ExpActivation.nativeOutput(y, matching: x, compute: compute)
+        }
         if tokens < tokenFloor(bits: quantized.bits, environment: environment),
             let y = Qwen4ExpAffineQMV.tryMatmul(
                 x: xCompute,
@@ -488,10 +536,10 @@ private let affineQMMKernel: MLXFast.MLXFastKernel? = {
         ensureRowContiguous: true)
 }()
 
-private let qwen4AffineQMMSource = """
+let qwen4AffineQMMSource = """
     constexpr int BK_padded = (BK + 16 / sizeof(T));
-    threadgroup T Xs[BM * BK_padded];
-    threadgroup T Ws[BN * BK_padded];
+    alignas(16) threadgroup T Xs[BM * BK_padded];
+    alignas(16) threadgroup T Ws[BN * BK_padded];
     const int K_i = (int)K;
     const int N_i = (int)N;
     const int M_i = (int)M;
@@ -500,6 +548,10 @@ private let qwen4AffineQMMSource = """
         threadgroup_position_in_grid,
         simdgroup_index_in_threadgroup,
         thread_index_in_simdgroup);
+    threadgroup_clear(
+        thread_index_in_threadgroup,
+        threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z,
+        Xs, Ws);
     """
 
 private let qwen4QmmValueWrapper = """
@@ -588,15 +640,8 @@ private let qwen4QmmValueWrapper = """
 
     """
 
-private func qwen4AffineQMMHeader() -> String? {
-    let gemm = Qwen4ExpMetalHeaders.gemm
-    let quantizedUtils = Qwen4ExpMetalHeaders.quantizedUtils
-    var quantized = Qwen4ExpMetalHeaders.quantized
-    if let kernel = quantized.range(
-        of: "\ntemplate <typename T, int group_size, int bits, int D, bool batched>\n[[kernel]]")
-        ?? quantized.range(of: "\n[[kernel]]")
-    {
-        quantized = String(quantized[..<kernel.lowerBound])
-    }
-    return gemm + "\n" + quantizedUtils + "\n" + quantized + qwen4QmmValueWrapper
+func qwen4AffineQMMHeader() -> String? {
+    ThreadgroupScratch.metalSource + Qwen4ExpMetalHeaders.gemm + "\n"
+        + Qwen4ExpMetalHeaders.quantizedUtils + "\n" + Qwen4ExpMetalHeaders.quantizedHelpers
+        + qwen4QmmValueWrapper
 }

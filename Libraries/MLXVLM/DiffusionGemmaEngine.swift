@@ -78,7 +78,7 @@ private final class DiffusionGemmaEngineOwner: @unchecked Sendable {
     init(_ model: DiffusionGemma) { self.model = model }
 }
 
-private struct DiffusionGemmaEnginePolicy: Sendable {
+struct DiffusionGemmaEnginePolicy: Sendable {
     let configuration: DiffusionGemmaTextConfiguration
     let generation: DiffusionGemmaGenerationConfiguration
     let eos: [Int]
@@ -229,7 +229,7 @@ private struct DiffusionGemmaEnginePolicy: Sendable {
             // this is not a second device KV charge. Text admission is unchanged.
             parts.append(try sum([try product(mediaGeometry.boundaries.count, 32), 1024]))
         }
-        if prefixRestoreBudget > 0, request.prefixCacheEnabled, request.cacheSalt != nil,
+        if prefixRestoreBudget > 0, request.allowsSharedPrefixCache, request.cacheSalt != nil,
             request.multimodal == nil || request.hybridPrefixIdentity != nil
         {
             // Cover both a pinned restore source and every staged compact

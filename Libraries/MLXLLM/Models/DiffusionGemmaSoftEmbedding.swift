@@ -75,35 +75,35 @@ enum DiffusionGemmaSoftEmbedding {
 
     private static let kernel: MLXFast.MLXFastKernel? = {
         guard (try? Qwen4ExpMetalHeaders.validateResources()) != nil else { return nil }
-        var quantized = Qwen4ExpMetalHeaders.quantized
-        guard
-            let start = quantized.range(
-                of:
-                    "\ntemplate <typename T, int group_size, int bits, int D, bool batched>\n[[kernel]]"
-            )
-                ?? quantized.range(of: "\n[[kernel]]")
-        else { return nil }
-        quantized = String(quantized[..<start.lowerBound])
-        let header =
-            Qwen4ExpMetalHeaders.gemm + "\n"
-            + Qwen4ExpMetalHeaders.quantizedUtils + "\n" + quantized + """
-
-                constant int diffusion_soft_K = 262144;
-                constant int diffusion_soft_N = 2816;
-                constant int diffusion_soft_M = 256;
-                """
         return MLXFast.metalKernel(
             name: "diffusion_soft_embedding_bm64",
             inputNames: ["w", "scales", "biases", "x"], outputNames: ["y"],
-            source: """
-                threadgroup T Xs[64 * (32 + 16 / sizeof(T))];
-                threadgroup T Ws[32 * (32 + 16 / sizeof(T))];
-                qmm_n_impl<T, 64, 8, 64, 32, 32>(
-                    w, scales, biases, x, y, Xs, Ws,
-                    diffusion_soft_K, diffusion_soft_N, diffusion_soft_M,
-                    threadgroup_position_in_grid, thread_index_in_threadgroup,
-                    simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-                """,
-            header: header, ensureRowContiguous: true)
+            source: source, header: header, ensureRowContiguous: true)
     }()
+
+    /// The clear helper, the embedded Qwen4 preambles and the tile's shape.
+    static let header =
+        ThreadgroupScratch.metalSource + Qwen4ExpMetalHeaders.gemm + "\n"
+        + Qwen4ExpMetalHeaders.quantizedUtils + "\n" + Qwen4ExpMetalHeaders.quantizedHelpers
+            + """
+
+            constant int diffusion_soft_K = 262144;
+            constant int diffusion_soft_N = 2816;
+            constant int diffusion_soft_M = 256;
+            """
+
+    /// One 64-row tile of `qmm_n_impl` with its threadgroup arrays cleared after use.
+    static let source = """
+        alignas(16) threadgroup T Xs[64 * (32 + 16 / sizeof(T))];
+        alignas(16) threadgroup T Ws[32 * (32 + 16 / sizeof(T))];
+        qmm_n_impl<T, 64, 8, 64, 32, 32>(
+            w, scales, biases, x, y, Xs, Ws,
+            diffusion_soft_K, diffusion_soft_N, diffusion_soft_M,
+            threadgroup_position_in_grid, thread_index_in_threadgroup,
+            simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+        threadgroup_clear(
+            thread_index_in_threadgroup,
+            threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z,
+            Xs, Ws);
+        """
 }

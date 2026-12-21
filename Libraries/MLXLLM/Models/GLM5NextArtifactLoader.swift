@@ -1,9 +1,18 @@
 // Copyright © 2026 Eigen Labs.
 
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
+#if canImport(Darwin)
 import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 import MLX
+import MLXLMCommon
 
 public enum GLM5NextArtifactError: Error, Equatable {
     case invalid(String)
@@ -152,6 +161,9 @@ public final class GLM5NextArtifactLoader {
     private let directoryFD: Int32
     private let directoryStamp: Stamp
     private let stamps: [String: Stamp]
+    /// Chunk digests from verification (`.beforeLoad`, or `prepare`'s pass);
+    /// every later read of a verified file is checked against them.
+    private(set) var verifiedChunks: [String: WeightFileChunkDigests]
     private let regions: [String: Region]
     private var consumed: Set<String> = []
     private weak var loadedTextModel: GLM5NextTextModel?
@@ -192,10 +204,17 @@ public final class GLM5NextArtifactLoader {
             device = value.st_dev
             inode = value.st_ino
             bytes = value.st_size
+            #if os(Linux)
+            modifiedSeconds = value.st_mtim.tv_sec
+            modifiedNanos = value.st_mtim.tv_nsec
+            changedSeconds = value.st_ctim.tv_sec
+            changedNanos = value.st_ctim.tv_nsec
+            #else
             modifiedSeconds = value.st_mtimespec.tv_sec
             modifiedNanos = value.st_mtimespec.tv_nsec
             changedSeconds = value.st_ctimespec.tv_sec
             changedNanos = value.st_ctimespec.tv_nsec
+            #endif
         }
     }
 
@@ -209,7 +228,7 @@ public final class GLM5NextArtifactLoader {
         try self.init(
             directory: directory, expectedIdentity: expectedIdentity, storage: storage,
             limits: limits, constructionRoots: constructionRoots, executionPolicy: executionPolicy,
-            verification: verification, descriptorControl: { Darwin.fcntl($0, $1, $2) })
+            verification: verification, descriptorControl: { fcntl($0, $1, $2) })
     }
 
     // Only descriptor syscalls are injectable; integrity, reads and custody stay real.
@@ -269,6 +288,7 @@ public final class GLM5NextArtifactLoader {
         // stays at `verificationHostBytes`. The first failure stops the others.
         let names = expectedIdentity.files.keys.sorted()
         let failures = GLM5NextVerificationFailures()
+        let measuredChunks = GLM5NextVerifiedChunks()
         try Task.checkCancellation()
         // `.withPreparedPayload` hashes in `prepare`, in the read that loads.
         let workers = verification == .beforeLoad ? Self.verificationWorkers : 0
@@ -280,17 +300,19 @@ public final class GLM5NextArtifactLoader {
             while let index = failures.next(limit: names.count) {
                 let name = names[index]
                 do {
-                    try Self.verify(
+                    let chunks = try Self.verify(
                         directory: fd, name: name, file: expectedIdentity.files[name]!,
                         before: fileStamps[name], chunk: chunk,
                         descriptorControl: descriptorControl,
                         stopped: { failures.stopped || (worker == 0 && Task.isCancelled) })
+                    measuredChunks.store(chunks, for: name)
                 } catch {
                     failures.record(index: index, error)
                 }
             }
         }
         if let error = failures.first { throw error }
+        let verifiedChunks = measuredChunks.all
         try Task.checkCancellation()
         func metadata(_ name: String, limit: Int) throws -> Data {
             guard let size = expectedIdentity.files[name]?.bytes, size <= limit else {
@@ -304,6 +326,11 @@ public final class GLM5NextArtifactLoader {
             let data = try Self.read(fileFD, count: size)
             guard try Self.stamp(fileFD, name: name) == fileStamps[name] else {
                 throw GLM5NextArtifactError.changed(name)
+            }
+            // The bytes parsed are the bytes the manifest names, read after verification.
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard digest == expectedIdentity.files[name]!.sha256 else {
+                throw GLM5NextArtifactError.invalid("SHA-256 \(name)")
             }
             try GLM5NextStrictJSON.validate(data)
             return data
@@ -349,7 +376,20 @@ public final class GLM5NextArtifactLoader {
             guard try Self.stamp(fileFD, name: shard) == fileStamps[shard] else {
                 throw GLM5NextArtifactError.changed(shard)
             }
-            let prefix = try Self.read(fileFD, count: 8)
+            // After `.beforeLoad` verification the header is read from checked chunks;
+            // `.withPreparedPayload` compares it with the hashed read in `prepare`.
+            let checked = try verifiedChunks[shard].map {
+                try ChunkVerifiedWeightFile(
+                    duplicating: fileFD, path: directory.appendingPathComponent(shard).path,
+                    chunks: $0)
+            }
+            func read(_ count: Int, at offset: Int) throws -> Data {
+                guard let checked else { return try Self.read(fileFD, count: count) }
+                var data = Data(count: count)
+                try data.withUnsafeMutableBytes { try checked.read(into: $0, at: offset) }
+                return data
+            }
+            let prefix = try read(8, at: 0)
             let headerLength = prefix.enumerated().reduce(UInt64(0)) {
                 $0 | UInt64($1.element) << ($1.offset * 8)
             }
@@ -360,7 +400,7 @@ public final class GLM5NextArtifactLoader {
             else {
                 throw GLM5NextArtifactError.invalid("header length \(shard)")
             }
-            let data = try Self.read(fileFD, count: Int(headerLength))
+            let data = try read(Int(headerLength), at: 8)
             if verification == .withPreparedPayload { prefixes[shard] = prefix + data }
             metadataBytes = try Self.sum(metadataBytes, data.count)
             guard metadataBytes <= limits.maximumMetadataBytes else {
@@ -440,6 +480,7 @@ public final class GLM5NextArtifactLoader {
         self.directoryFD = fd
         self.directoryStamp = rootStamp
         self.stamps = fileStamps
+        self.verifiedChunks = verifiedChunks
         self.configuration = config
         self.inventory = inventory
         self.regions = regions
@@ -506,7 +547,7 @@ public final class GLM5NextArtifactLoader {
         // Aligned windows keep F_NOCACHE effective; see GLM5NextAlignedPayloadReader.
         let data = try GLM5NextAlignedPayloadReader.read(
             descriptor: fd, fileSize: Int(expected.bytes), offset: region.offset,
-            count: region.bytes,
+            count: region.bytes, chunks: verifiedChunks[region.shard],
             checkUnchanged: {
                 guard try Self.stamp(fd, name: region.shard) == expected else {
                     throw GLM5NextArtifactError.changed(region.shard)
@@ -696,34 +737,36 @@ public final class GLM5NextArtifactLoader {
         directory: Int32, name: String, file: GLM5NextArtifactIdentity.File, before: Stamp?,
         chunk: UnsafeMutableRawPointer, descriptorControl: (Int32, Int32, Int32) -> Int32,
         stopped: () -> Bool
-    ) throws {
+    ) throws -> WeightFileChunkDigests {
         let fileFD = try openFile(directory, name, descriptorControl: descriptorControl)
         defer { close(fileFD) }
         guard let before, try stamp(fileFD, name: name) == before else {
             throw GLM5NextArtifactError.changed(name)
         }
-        var hash = SHA256()
+        var hash = WeightFileChunkDigests.Builder()
         var remaining = file.bytes
         while remaining > 0 {
             if stopped() { throw CancellationError() }
             let count = min(remaining, hashChunkBytes)
             var offset = 0
             while offset < count {
-                let n = Darwin.read(fileFD, chunk.advanced(by: offset), count - offset)
+                let n = systemRead(fileFD, chunk.advanced(by: offset), count - offset)
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw GLM5NextArtifactError.invalid("truncated read") }
                 offset += n
             }
-            hash.update(bufferPointer: UnsafeRawBufferPointer(start: chunk, count: count))
+            hash.update(UnsafeRawBufferPointer(start: chunk, count: count))
             remaining -= count
         }
-        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        let (chunks, sha256) = hash.finalize()
+        let digest = sha256.map { String(format: "%02x", $0) }.joined()
         guard digest == file.sha256 else {
             throw GLM5NextArtifactError.invalid("SHA-256 \(name)")
         }
         guard try stamp(fileFD, name: name) == before else {
             throw GLM5NextArtifactError.changed(name)
         }
+        return chunks
     }
     /// Host scratch a payload read holds besides its returned `Data`; resource
     /// quotes must include it alongside the read and its owned MLX copy.
@@ -750,6 +793,7 @@ public final class GLM5NextArtifactLoader {
     ) throws -> Int32 {
         let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw GLM5NextArtifactError.changed(name) }
+        #if canImport(Darwin)
         if name.hasSuffix(".safetensors") {
             // Request descriptor-local bypass before verification or range reads.
             // These OS hints do not guarantee that no bytes enter the file cache.
@@ -762,6 +806,7 @@ public final class GLM5NextArtifactLoader {
                 throw GLM5NextArtifactError.invalid("read-ahead \(name)")
             }
         }
+        #endif
         return fd
     }
     private static func stamp(_ fd: Int32, name: String, directory: Bool = false) throws -> Stamp {
@@ -779,7 +824,7 @@ public final class GLM5NextArtifactLoader {
         try data.withUnsafeMutableBytes { buffer in
             var offset = 0
             while offset < count {
-                let n = Darwin.read(fd, buffer.baseAddress!.advanced(by: offset), count - offset)
+                let n = systemRead(fd, buffer.baseAddress!.advanced(by: offset), count - offset)
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw GLM5NextArtifactError.invalid("truncated read") }
                 offset += n
@@ -1003,6 +1048,16 @@ private struct GLM5NextStrictJSON {
     }
 }
 
+/// Chunk digests the verification workers measured, by file name.
+private final class GLM5NextVerifiedChunks: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [String: WeightFileChunkDigests] = [:]
+    var all: [String: WeightFileChunkDigests] { lock.withLock { chunks } }
+    func store(_ value: WeightFileChunkDigests, for name: String) {
+        lock.withLock { chunks[name] = value }
+    }
+}
+
 /// Shared work index and first failure (by file order) for concurrent verification.
 private final class GLM5NextVerificationFailures: @unchecked Sendable {
     private let lock = NSLock()
@@ -1088,7 +1143,7 @@ extension GLM5NextArtifactLoader {
             }
         }
         for key in segments.keys { segments[key]!.sort { $0.start < $1.start } }
-        try preparedPass(segments, keepFileCache: keepFileCache)
+        let chunks = try preparedPass(segments, keepFileCache: keepFileCache)
         try verifyUnchanged()
         func parts(_ units: [PreparedUnit]) throws -> GLM5NextPreparedParts {
             try MLX.withError { error in
@@ -1108,6 +1163,7 @@ extension GLM5NextArtifactLoader {
         }
         preparedText = (PreparedPlan(plan), try parts(text))
         preparedMTP = includeMTP ? try parts(mtp) : nil
+        verifiedChunks = chunks
         unverified = false
     }
 
@@ -1176,7 +1232,7 @@ extension GLM5NextArtifactLoader {
 
     private func preparedPass(
         _ segments: [String: [GLM5NextPreparedSegment]], keepFileCache: Bool
-    ) throws {
+    ) throws -> [String: WeightFileChunkDigests] {
         // Largest files first, so the last ones to finish are the small ones.
         let names = identity.files.keys.sorted {
             (identity.files[$0]!.bytes, $1) > (identity.files[$1]!.bytes, $0)
@@ -1184,6 +1240,7 @@ extension GLM5NextArtifactLoader {
         let workers = max(
             1, min(names.count, Self.verificationHostBytes / Self.preparedWindowBytes))
         let failures = GLM5NextVerificationFailures()
+        let measuredChunks = GLM5NextVerifiedChunks()
         let (directory, files, fileStamps, prefixes, control) = (
             directoryFD, identity.files, self.stamps, parsedPrefixes, descriptorControl
         )
@@ -1196,12 +1253,13 @@ extension GLM5NextArtifactLoader {
             while let index = failures.next(limit: names.count) {
                 let name = names[index]
                 do {
-                    try Self.verifyAndCopy(
+                    let chunks = try Self.verifyAndCopy(
                         directory: directory, name: name, file: files[name]!,
                         before: fileStamps[name], window: window, parsed: prefixes[name],
                         segments: segments[name] ?? [], keepFileCache: keepFileCache,
                         descriptorControl: control,
                         stopped: { failures.stopped || (worker == 0 && Task.isCancelled) })
+                    measuredChunks.store(chunks, for: name)
                 } catch {
                     failures.record(index: index, error)
                 }
@@ -1209,30 +1267,33 @@ extension GLM5NextArtifactLoader {
         }
         if let error = failures.first { throw error }
         try Task.checkCancellation()
+        return measuredChunks.all
     }
 
     /// `verify`, reading at explicit window offsets, plus: the bytes the
     /// initializer parsed must be the file's own, and each window's selected
-    /// bytes are copied to their buffers.
+    /// bytes are copied to their buffers. Returns the file's chunk digests.
     private static func verifyAndCopy(
         directory: Int32, name: String, file: GLM5NextArtifactIdentity.File, before: Stamp?,
         window: UnsafeMutableRawPointer, parsed: Data?, segments: [GLM5NextPreparedSegment],
         keepFileCache: Bool, descriptorControl: (Int32, Int32, Int32) -> Int32,
         stopped: () -> Bool
-    ) throws {
+    ) throws -> WeightFileChunkDigests {
         let fileFD = try openFile(directory, name, descriptorControl: descriptorControl)
         defer { close(fileFD) }
+        #if canImport(Darwin)
         if keepFileCache && name.hasSuffix(".safetensors") {
             guard descriptorControl(fileFD, F_NOCACHE, 0) == 0,
                 descriptorControl(fileFD, F_RDAHEAD, 1) == 0
             else { throw GLM5NextArtifactError.invalid("file cache \(name)") }
         }
+        #endif
         guard let before, try stamp(fileFD, name: name) == before, let parsed,
             parsed.count <= file.bytes
         else {
             throw GLM5NextArtifactError.changed(name)
         }
-        var hash = SHA256()
+        var hash = WeightFileChunkDigests.Builder()
         var position = 0
         var next = 0
         while position < file.bytes {
@@ -1240,13 +1301,13 @@ extension GLM5NextArtifactLoader {
             let count = min(preparedWindowBytes, file.bytes - position)
             var filled = 0
             while filled < count {
-                let n = Darwin.pread(
+                let n = systemPread(
                     fileFD, window.advanced(by: filled), count - filled, off_t(position + filled))
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw GLM5NextArtifactError.invalid("truncated read") }
                 filled += n
             }
-            hash.update(bufferPointer: UnsafeRawBufferPointer(start: window, count: count))
+            hash.update(UnsafeRawBufferPointer(start: window, count: count))
             let upper = position + count
             if position < parsed.count {
                 let length = min(upper, parsed.count) - position
@@ -1263,13 +1324,15 @@ extension GLM5NextArtifactLoader {
             }
             position = upper
         }
-        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        let (chunks, sha256) = hash.finalize()
+        let digest = sha256.map { String(format: "%02x", $0) }.joined()
         guard digest == file.sha256 else {
             throw GLM5NextArtifactError.invalid("SHA-256 \(name)")
         }
         guard try stamp(fileFD, name: name) == before else {
             throw GLM5NextArtifactError.changed(name)
         }
+        return chunks
     }
 
     /// The prepared parts of exactly this plan, once; nil for an owner that
@@ -1310,4 +1373,20 @@ extension GLM5NextArtifactLoader {
         }
         return value
     }
+}
+
+private func systemRead(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int) -> Int {
+    #if canImport(Darwin)
+    Darwin.read(fd, bytes, count)
+    #else
+    Glibc.read(fd, bytes, count)
+    #endif
+}
+
+private func systemPread(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t) -> Int {
+    #if canImport(Darwin)
+    Darwin.pread(fd, bytes, count, offset)
+    #else
+    Glibc.pread(fd, bytes, count, offset)
+    #endif
 }

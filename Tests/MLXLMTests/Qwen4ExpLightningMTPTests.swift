@@ -153,10 +153,12 @@ struct Qwen4ExpLightningMTPTests {
                 == .automatic)
     }
 
-    @Test("Qwen4 chain supports five; production defaults to four, three for qwen4_moe")
+    @Test("Qwen4 chain supports seven (six without opt-in); defaults four, three for qwen4_moe")
     func fiveDraftChainPolicy() throws {
         let key = "DARKBLOOM_QWEN_MTP_MAX_DRAFT"
-        #expect(Qwen4ExpInlineMTPAssistant.maximumChainedDraftTokens == 5)
+        // RC3 raised the chain from five to seven; overrides stop at the parity cap (six).
+        #expect(Qwen4ExpInlineMTPAssistant.maximumChainedDraftTokens == 7)
+        #expect(Qwen4ExpInlineMTPAssistant.parityMaximumDraftTokens == 6)
         #expect(Qwen4ExpInlineMTPAssistant.defaultMaximumDraftTokens == 4)
         #expect(
             Qwen4ExpInlineMTPAssistant.maximumChainedDraftTokens
@@ -205,7 +207,13 @@ struct Qwen4ExpLightningMTPTests {
         #expect(
             Qwen4ExpInlineMTPAssistant.validatedMaxDraftOverride(
                 environment: [key: "4"]) == 4)
-        for raw in ["", "0", "6", "five"] {
+        #expect(
+            Qwen4ExpInlineMTPAssistant.validatedMaxDraftOverride(
+                environment: [key: "6"]) == 6)
+        #expect(
+            Qwen4ExpInlineMTPAssistant.validatedMaxDraftOverride(
+                environment: [key: "7", Qwen4ExpInlineMTPAssistant.allowDepth7Key: "1"]) == 7)
+        for raw in ["", "0", "7", "8", "five"] {
             #expect(
                 Qwen4ExpInlineMTPAssistant.validatedMaxDraftOverride(
                     environment: [key: raw]) == nil)
@@ -216,7 +224,9 @@ struct Qwen4ExpLightningMTPTests {
             configuration: args, blockSize: 3,
             target: Qwen4ExpTextModel(args), verificationMode: .rectangular,
             skipColdPromptReplay: false)
-        #expect(assistant.requestStateTokenAllocationPadding == 5)
+        #expect(
+            assistant.requestStateTokenAllocationPadding
+                == Qwen4ExpInlineMTPAssistant.maximumChainedDraftTokens)
     }
 
     @Test("Qwen4 assistant executes five drafts and rolls speculative cache back")

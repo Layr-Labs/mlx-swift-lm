@@ -14,8 +14,8 @@ extension KernelTests {
     /// 1. Exact BF16 tie-break, near-tie, and B=1...8 argmax parity for `Inkling2CertifiedHead`
     ///    vs full BF16 `lmHead` (`softcap(rowProduct)`), covering `naxOverride = false` (always)
     ///    and `naxOverride = true` (when NAX is available), unaligned `N % 32 != 0`, default-OFF
-    ///    NAX residency (`nax4dPack == nil`), strict `[B, 1, K]` decode-step guard, and
-    ///    `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` bypass.
+    ///    NAX residency (`nax4dPack == nil`), the decode-step and verify-window offer guard,
+    ///    and `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` bypass.
     /// 2. Default-OFF (`0 B`) + opt-in `>= 96 GiB` RAM gate, GPU `0-ULP` parity at production
     ///    width `H = 2304` (exercising `Inkling2StageFusion.rmsNormCast` fused kernel via
     ///    `target.dsparkNormedEmbedding`), and `100%` eviction on `invalidateDecodeProjections()`,
@@ -314,9 +314,11 @@ extension KernelTests {
         }
 
         /// Proves `DARKBLOOM_INKLING2_CERTIFIED_HEAD=0` bypasses the certified head completely
-        /// (0 B sidecar built, full finite logits returned) AND that `certifiedLogits(_:)`
-        /// enforces the strict `[B, 1, K]` decode-step shape guard (rejecting `[1, 2, K]`
-        /// under a `rows == 2` offer).
+        /// (0 B sidecar built, full finite logits returned) AND the shape guard of
+        /// `certifiedLogits(_:)`: a `[B, 1, K]` decode step always takes the offer; a
+        /// `[B, L > 1, K]` MTP verify window takes it only while certified verify is on
+        /// (`DARKBLOOM_INKLING2_CERTIFIED_VERIFY`, default on) and every row is greedy, and then
+        /// returns the full product's tokens in row-major order.
         @Test func certifiedHeadKillSwitchAndDecodeShapeGuard() throws {
             let model = try Self.makeSyntheticInkling2Model(vocabSize: 256, hiddenSize: 256)
             let hidden = MLXRandom.normal([1, 1, 256], key: MLXRandom.key(11)).asType(.bfloat16)
@@ -341,24 +343,54 @@ extension KernelTests {
                 #expect(vals.allSatisfy { $0.isFinite })
             }
 
-            // Strict [B, 1, K] decode-step guard: [1, 2, K] must NOT fulfill a rows==2 decode offer.
-            let nonDecodeHidden = MLXRandom.normal([1, 2, 256], key: MLXRandom.key(12)).asType(
+            // A [1, 2, K] window under a rows == 2 offer, and a [2, 1, K] decode step.
+            let windowHidden = MLXRandom.normal([1, 2, 256], key: MLXRandom.key(12)).asType(
                 .bfloat16)
             let decodeHidden = MLXRandom.normal([2, 1, 256], key: MLXRandom.key(13)).asType(
                 .bfloat16)
-            eval(nonDecodeHidden, decodeHidden)
+            eval(windowHidden, decodeHidden)
 
             Inkling2Model.$certifiedHeadOverride.withValue(true) {
-                let rejectedReq = CBv2CertifiedTokenRequest(
-                    vocabularySize: 256, greedy: [true, true], temperature: nil, noise: nil)
-                let fullOut = CBv2CertifiedTokenRequest.$current.withValue(rejectedReq) {
-                    Inkling2RowExact.$active.withValue(true) {
-                        model.logits(nonDecodeHidden)
+                let offer = { (request: CBv2CertifiedTokenRequest, verify: Bool) -> MLXArray in
+                    Inkling2Model.$certifiedVerifyOverride.withValue(verify) {
+                        CBv2CertifiedTokenRequest.$current.withValue(request) {
+                            Inkling2RowExact.$active.withValue(true) {
+                                model.logits(windowHidden)
+                            }
+                        }
                     }
                 }
+
+                // Certified verify off: only decode steps take the offer.
+                let rejectedReq = CBv2CertifiedTokenRequest(
+                    vocabularySize: 256, greedy: [true, true], temperature: nil, noise: nil)
+                let fullOut = offer(rejectedReq, false)
                 eval(fullOut)
-                #expect(!rejectedReq.isFulfilled, "[1, 2, K] must not fulfill decode-step offer")
+                #expect(!rejectedReq.isFulfilled, "[1, 2, K] must not fulfill with verify off")
                 #expect(fullOut.shape == [1, 2, 256])
+
+                // Certified verify on: an all-greedy window takes the offer, with the tokens of
+                // the full product it replaces.
+                let fullTokens = argMax(fullOut, axis: -1).asType(.int32).reshaped([2])
+                let windowReq = CBv2CertifiedTokenRequest(
+                    vocabularySize: 256, greedy: [true, true], temperature: nil, noise: nil)
+                let windowOut = offer(windowReq, true)
+                eval(windowOut, fullTokens)
+                #expect(windowReq.isFulfilled, "greedy [1, 2, K] verify window must fulfill")
+                #expect(windowOut.shape == [1, 2, 1])
+                #expect(
+                    windowReq.tokens.map { $0.asArray(Int32.self) }
+                        == fullTokens.asArray(Int32.self))
+
+                // A window with a temperature row keeps the full product even with verify on.
+                let mixedReq = CBv2CertifiedTokenRequest(
+                    vocabularySize: 256, greedy: [true, false],
+                    temperature: MLXArray([Float(1), Float(0.7)]).reshaped([2, 1]),
+                    noise: MLXArray.ones([2, 256], dtype: .float32))
+                let mixedOut = offer(mixedReq, true)
+                eval(mixedOut)
+                #expect(!mixedReq.isFulfilled, "[1, 2, K] with a temperature row must not fulfill")
+                #expect(mixedOut.shape == [1, 2, 256])
 
                 let acceptedReq = CBv2CertifiedTokenRequest(
                     vocabularySize: 256, greedy: [true, true], temperature: nil, noise: nil)

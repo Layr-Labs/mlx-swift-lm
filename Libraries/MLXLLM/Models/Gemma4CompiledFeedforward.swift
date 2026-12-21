@@ -70,10 +70,24 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
     /// environment's) in the calling task.
     @TaskLocal static var sortedOverrideForTesting: Bool?
 
+    private static let maxCompiledRows: Int = resolveMaxCompiledRows(
+        ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_COMPILED_FEEDFORWARD_MAX_ROWS"])
+
+    static func resolveMaxCompiledRows(_ raw: String?) -> Int {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+            let parsed = Int(raw)
+        else { return 32 }
+        return max(16, min(64, parsed))
+    }
+
+    /// Tests only: replaces `maxCompiledRows` (nil: the environment's) in the calling task.
+    @TaskLocal static var maxRowsOverrideForTesting: Int?
+
     /// Whether `[rows, width]` decode or verification input may take the trace.
-    /// Up to 7 rows below 64 assignments keep the unsorted expert path. Up to 16
-    /// tokens at 64 or more assignments sort them inside the trace exactly as
-    /// the eager graph does (16 covers c = 8 verification and c = 16 decode).
+    /// Width is 1...3: up to 7 rows below 64 assignments keep the unsorted
+    /// expert path. Width 1 or 2 at 64 or more assignments sort inside the
+    /// trace exactly as the eager graph does while within the configured row limit (with
+    /// top-8, 8 to 16 decode rows or 4 to 8 two-token verification rows).
     /// A scoped batch-decode or prompt projection keeps those sorted sizes eager.
     /// Width 3 (two-draft MTP verification) takes the trace only below 64
     /// assignments, outside those scopes.
@@ -86,7 +100,7 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
         }
         if rows <= 7 && assignments < 64 { return true }
         return (sortedOverrideForTesting ?? sortedEnabled)
-            && assignments >= 64 && rows * width <= 16
+            && assignments >= 64 && rows * width <= (maxRowsOverrideForTesting ?? maxCompiledRows)
             && !Gemma4BatchDecodeProjection.active && !Gemma4PrefillProjection.active
     }
 

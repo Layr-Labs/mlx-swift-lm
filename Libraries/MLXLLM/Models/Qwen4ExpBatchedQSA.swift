@@ -1,7 +1,9 @@
 import Foundation
 import MLX
 import MLXLMCommon
+#if canImport(os)
 import os
+#endif
 
 extension Qwen4ExpTextModel: CBv2Qwen4BatchCapabilityConfiguring {
     public var cbv2Qwen4BatchedAttentionEnabled: Bool {
@@ -208,6 +210,27 @@ public enum Qwen4ExpMultirow {
     static func isMultirowWindow(_ x: MLXArray) -> Bool {
         x.ndim >= 2 && (2 ... maximumRows).contains(x.dim(0))
             && (1 ... maximumWindow).contains(x.dim(1))
+    }
+
+    /// `DARKBLOOM_QWEN4_MULTIROW_MOE_PER_ROW=1` (off by default): an exact
+    /// multirow verify window's sparse MoE block runs once per row through the
+    /// compiled single-window path (width 2 ... 6) instead of one flattened
+    /// folded multirow launch. Each row then takes its width's load-selected
+    /// front and tail kernels and compiled trace, with the same per-row bits.
+    /// Unset, `0`, or any other value keeps the flattened multirow launch
+    /// unchanged (exact rollback). Read once per process.
+    public static let moePerRowKey = "DARKBLOOM_QWEN4_MULTIROW_MOE_PER_ROW"
+    public static let moePerRowMaxWindow = 6
+    static let moePerRowEnvironment = Qwen4ExpEnvironment.snapshot
+    public static let moePerRowEnabled: Bool = moePerRowWanted(environment: moePerRowEnvironment)
+    static func moePerRowWanted(environment: [String: String]) -> Bool {
+        let raw = environment[moePerRowKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }
+    static func moePerRowEligible(rows: Int, width: Int, tailRows: Int = 0) -> Bool {
+        tailRows == 0 && (2 ... maximumRows).contains(rows)
+            && (2 ... moePerRowMaxWindow).contains(width)
     }
 }
 
@@ -420,7 +443,11 @@ public enum Qwen4ExpMixedDenseRowsInvocation {
 /// assignments. No tokens, request identifiers, arrays, or timers retained.
 public enum Qwen4ExpBatchedQSAInvocation {
     private static let lock = NSLock()
+    #if canImport(os)
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4BatchedQSA")
+    #else
+    private static let logger = LinuxLogger(subsystem: "darkbloom", category: "Qwen4BatchedQSA")
+    #endif
     private static let diagnose =
         Qwen4ExpEnvironment.snapshot[
             "DARKBLOOM_QWEN4_BATCHED_QSA_DIAGNOSTICS"] == "1"

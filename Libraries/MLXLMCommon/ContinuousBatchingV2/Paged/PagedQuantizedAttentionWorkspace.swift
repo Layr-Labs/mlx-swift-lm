@@ -32,6 +32,14 @@ final class PagedQuantizedScratchLease {
 /// describes one physical row and is broadcast over the bounded query block.
 final class PagedQuantizedAttentionWorkspace {
     static let queryBlockSize = 8
+
+    // The workspace reserves one sequence at a time. Reject a batched
+    // shape before pricing its storage as though it had only one row.
+    static func validateQueryShape(_ shape: [Int]) throws {
+        guard shape.count == 4, shape[0] == 1, shape.allSatisfy({ $0 > 0 }) else {
+            throw CBv2KVError.backendIneligible(reason: "invalid packed workspace query shape")
+        }
+    }
     let partials: MLXArray
     let meta: MLXArray
     let output: MLXArray
@@ -44,6 +52,7 @@ final class PagedQuantizedAttentionWorkspace {
         attendLength: Int, additionalNativeBytes: Int = 0,
         metadataRecordCounts: [Int]? = nil
     ) throws {
+        try Self.validateQueryShape(queryShape)
         let heads = queryShape[1]
         let count = queryShape[2]
         let width = queryShape[3]
@@ -92,6 +101,7 @@ final class PagedQuantizedAttentionWorkspace {
             }
         }
         guard queries > 0, heads > 0, width > 0, partitions > 0,
+            nativeElementBytes > 0, additionalNativeBytes >= 0, segmentCount > 0,
             let policy = Memory.allocationFootprintPolicy()
         else {
             throw CBv2KVError.backendIneligible(

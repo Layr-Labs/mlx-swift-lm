@@ -11,8 +11,10 @@ import MLXFast
 public enum MiMoV26NAXAttention {
     // Default policy permits the existing native-rounded route; actual
     // geometry/device/dtype gates below remain authoritative. Explicit 0 rolls back.
-    static let requested = MiMoV26PrefillPolicy.isEnabled(
-        ProcessInfo.processInfo.environment[MiMoV26PrefillPolicy.attentionEnvironmentKey])
+    static let requested =
+        MiMoV26PrefillPolicy.isEnabled(
+            ProcessInfo.processInfo.environment[MiMoV26PrefillPolicy.attentionEnvironmentKey])
+        && NAXKernelEnablement.provenForHost(.mimoV26NAXAttention)
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var encodings = 0

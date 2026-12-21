@@ -532,6 +532,16 @@ public final class Gemma4MaskedEmbedder: Module, @unchecked Sendable {
     public func callAsFunction(
         hiddenStates: MLXArray, lmHeadWeight: MLXArray
     ) -> MLXArray {
+        maskedLogits(hiddenStates, rows: lmHeadWeight.dim(0)) { lmHeadWeight[$0] }
+    }
+
+    public func callAsFunction(hiddenStates: MLXArray, tiedEmbedding: Embedding) -> MLXArray {
+        maskedLogits(hiddenStates, rows: tiedEmbedding.weight.dim(0)) { tiedEmbedding($0) }
+    }
+
+    private func maskedLogits(
+        _ hiddenStates: MLXArray, rows headRows: Int, gather: (MLXArray) -> MLXArray
+    ) -> MLXArray {
         let B = hiddenStates.dim(0)
         let L = hiddenStates.dim(1)
 
@@ -551,12 +561,17 @@ public final class Gemma4MaskedEmbedder: Module, @unchecked Sendable {
 
         // Gather canonical token IDs for each selected cluster.
         // Result shape: [B, L, topK, vocabSizePerCentroid].
-        let selectedCanonical = ordering[topKIndices]
+        // Load checks the ordering; ids outside the head still read row 0, so a
+        // later weight update cannot gather or scatter outside the tables.
+        let rows = Int32(min(vocabSize, headRows))
+        let unchecked = ordering[topKIndices]
+        let selectedCanonical = MLX.where(
+            logicalAnd(unchecked .>= Int32(0), unchecked .< rows), unchecked, Int32(0))
 
         // Gather embedding rows for the selected tokens.
         // [B, L, topK * vocabSizePerCentroid, hidden]
         let flatIdx = selectedCanonical.reshaped([-1])
-        let selectedEmb = lmHeadWeight[flatIdx].reshaped([
+        let selectedEmb = gather(flatIdx).reshaped([
             B, L, topK * vocabSizePerCentroid, hiddenSize,
         ])
 
@@ -583,6 +598,24 @@ public final class Gemma4MaskedEmbedder: Module, @unchecked Sendable {
             B, L, topK * vocabSizePerCentroid,
         ])
         return putAlong(out, scatterIdx, values: selectedLogits, axis: -1)
+    }
+
+    /// Refuses an ordering that is not a permutation of `0..<vocabSize`: its ids
+    /// index the head rows and the logits columns.
+    public func validateTokenOrdering() throws {
+        let ids = tokenOrdering.asArray(Int32.self)
+        var seen = [Bool](repeating: false, count: vocabSize)
+        guard ids.count == vocabSize,
+            ids.allSatisfy({ id in
+                guard id >= 0, Int(id) < vocabSize, !seen[Int(id)] else { return false }
+                seen[Int(id)] = true
+                return true
+            })
+        else {
+            throw Gemma4MTPError.invalidConfiguration(
+                field: "masked_embedding.token_ordering",
+                reason: "is not a permutation of the \(vocabSize) token ids")
+        }
     }
 
     // MARK: - Test support
@@ -1116,6 +1149,12 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
         masks: Gemma4DrafterMasks
     ) -> (lastHidden: MLXArray, logits: MLXArray) {
         let textCfg = config.textConfig
+        if let fused = Gemma4MTPDrafterFused.forward(
+            projected, sharedKV: sharedKV, positionOffset: positionOffset,
+            masks: masks, model: model, textConfig: textCfg)
+        {
+            return (postProjection(fused), applyLMHead(fused))
+        }
         var h = projected
         // Run each drafter layer with the appropriate shared-KV + mask.
         for (i, layer) in model.layers.enumerated() {
@@ -1159,7 +1198,7 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
         if let maskedEmbedder {
             return maskedEmbedder(
                 hiddenStates: hidden,
-                lmHeadWeight: model.embedTokens.weight
+                tiedEmbedding: model.embedTokens
             )
         }
         if let lmHead {
@@ -1250,10 +1289,6 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
     public static func load(from directory: URL) async throws -> Gemma4AssistantDraftModel {
         let configURL = directory.appending(component: "config.json")
         let document = try Gemma4AssistantConfigurationDocument.read(from: configURL)
-        let config = document.config
-
-        // Construct the drafter (random init).
-        let drafter = try Gemma4AssistantDraftModel(config: config)
 
         // Collect all safetensors files in the directory. `resolvingSymlinksInPath`
         // ensures a symlinked directory (e.g. pointing into the HF cache) is
@@ -1270,6 +1305,28 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
                 weights[k] = v
             }
         }
+        return try assemble(document: document, weights: weights)
+    }
+
+    /// Load a drafter from bytes the caller has already read and checked: the
+    /// `config.json` bytes and each `*.safetensors` file's bytes. Nothing is read
+    /// from disk.
+    public static func load(
+        configuration: Data, safetensors: [Data]
+    ) throws -> Gemma4AssistantDraftModel {
+        let document = try Gemma4AssistantConfigurationDocument.decode(configuration)
+        var weights = [String: MLXArray]()
+        for shard in safetensors {
+            let (shardWeights, _) = try loadArraysAndMetadata(data: shard)
+            weights.merge(shardWeights) { $1 }
+        }
+        return try assemble(document: document, weights: weights)
+    }
+
+    private static func assemble(
+        document: Gemma4AssistantConfigurationDocument, weights: [String: MLXArray]
+    ) throws -> Gemma4AssistantDraftModel {
+        let drafter = try Gemma4AssistantDraftModel(config: document.config)
 
         // Run drafter sanitize (throws on unexpected K/V weights).
         let sanitized = try drafter.sanitize(weights: weights)
@@ -1288,6 +1345,7 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
         let params = ModuleParameters.unflattened(sanitized)
         try drafter.update(parameters: params, verify: [.all])
         eval(drafter)
+        try drafter.maskedEmbedder?.validateTokenOrdering()
 
         return drafter
     }
@@ -1618,7 +1676,7 @@ public final class Gemma4MTPBatchState: @unchecked Sendable {
         let tIn = Swift.max(bs, maxPend)
         let freshCounts = pendCounts.map { tIn - $0 }
         let draftSteps = freshCounts.max() ?? 0
-        let tDraft0 = profile ? CFAbsoluteTimeGetCurrent() : 0
+        let tDraft0 = profile ? lmWallTimeNow() : 0
 
         // --- Draft (lockstep) ---
         let physicalLen = targetCache[0].offset
@@ -1670,7 +1728,7 @@ public final class Gemma4MTPBatchState: @unchecked Sendable {
         var tVerify0 = 0.0
         if profile {
             eval(verifyInput)
-            let now = CFAbsoluteTimeGetCurrent()
+            let now = lmWallTimeNow()
             draftMs += (now - tDraft0) * 1000
             tVerify0 = now
         }
@@ -1680,7 +1738,7 @@ public final class Gemma4MTPBatchState: @unchecked Sendable {
         eval(mainTokens, draftConcat)
         var tWalk0 = 0.0
         if profile {
-            let now = CFAbsoluteTimeGetCurrent()
+            let now = lmWallTimeNow()
             verifyMs += (now - tVerify0) * 1000
             tWalk0 = now
         }
@@ -1713,14 +1771,14 @@ public final class Gemma4MTPBatchState: @unchecked Sendable {
         }
 
         if profile {
-            let now = CFAbsoluteTimeGetCurrent()
+            let now = lmWallTimeNow()
             walkMs += (now - tWalk0) * 1000
             rounds += 1
             emitTotal += newTokensPerRow.reduce(0) { $0 + $1.count }
             tInTotal += tIn
             draftStepsTotal += draftSteps
         }
-        let tUpdate0 = profile ? CFAbsoluteTimeGetCurrent() : 0
+        let tUpdate0 = profile ? lmWallTimeNow() : 0
 
         // --- Rewind (uniform, exact) ---
         let confirmedCounts = (0 ..< B).map { pendCounts[$0] + accepted[$0] }
@@ -1744,7 +1802,7 @@ public final class Gemma4MTPBatchState: @unchecked Sendable {
         }
         sharedKV = Gemma4SharedKV.sliceTail(
             from: verifyOut.capturedSharedKV, rejected: maxRejected)
-        if profile { updateMs += (CFAbsoluteTimeGetCurrent() - tUpdate0) * 1000 }
+        if profile { updateMs += (lmWallTimeNow() - tUpdate0) * 1000 }
 
         return newTokensPerRow
     }

@@ -267,7 +267,9 @@ extension CBv2CompleteCheckpointCapture {
             hintTokens: hintTokens, resumedAt: resumedAt)
         events.record(.staged, position: position)
         if !retiring.isEmpty {
-            queue.async { retiring.forEach { $0.finishEvaluationAndClose() } }
+            queue.async {
+                for item in retiring { item.finishEvaluationAndClose() }
+            }
         }
     }
 
@@ -312,19 +314,21 @@ extension EngineLoopV2 {
         guard let capture = completeCheckpointCapture,
             capture.codec.historicalLayout != nil || capture.codec.contiguousLayout != nil
         else { return [] }
-        let stride = capture.historicalCheckpointStrideTokens
+        // A canonical grid makes every grid multiple a cold-run boundary.
+        let grid = scheduler.config.canonicalPrefillGridTokens
+        let stride = grid ?? capture.historicalCheckpointStrideTokens
         capture.inFlightHistoricalBytes = 0
         for (id, range) in step.computedRanges {
             recurrentGeometryObserverForTesting?(
                 id, range, step.recurrentCheckpointChunkSizes[id],
                 step.packedPrefixRows.contains(id), "range", "historical")
             guard capture.codec.historicalPrefillPolicy != .recompute else { continue }
-            guard let rec = scheduler.record(for: id), rec.request.prefixCacheEnabled,
+            guard let rec = scheduler.record(for: id), rec.request.allowsSharedPrefixCache,
                 rec.request.multimodal == nil, rec.request.positionState == nil,
                 rec.preemptionCount == 0,
                 let state = kvStates[id]
             else {
-                if let rec = scheduler.record(for: id), rec.request.prefixCacheEnabled,
+                if let rec = scheduler.record(for: id), rec.request.allowsSharedPrefixCache,
                     range.lowerBound < rec.request.promptTokens.count
                 {
                     capture.events.record(.requestIneligible, position: range.upperBound)
@@ -396,18 +400,31 @@ extension EngineLoopV2 {
             }
             if capture.codec.contiguousLayout != nil || capture.codec.isNativePagedHistorical {
                 guard let cap = step.recurrentCheckpointChunkSizes[id],
-                    cap >= scheduler.config.prefillChunkSize,
+                    cap >= scheduler.config.prefillChunkSize || cap == grid,
                     CBv2AttentionV1.queryBlockSize <= 0 || cap % CBv2AttentionV1.queryBlockSize == 0
                 else { continue }
                 // Preserve the existing uniform complete-chunk rule for the
                 // exact-frontier target/head capture. Upstream recurrent state
-                // can use the newer chunk-agnostic rule independently.
-                let eligible =
-                    geometry.isArmed && !step.packedPrefixRows.contains(id)
-                    && cap > 1 && range.lowerBound == geometry.position
-                    && range.upperBound <= rec.request.promptTokens.count
-                    && range.count == cap && range.lowerBound % cap == 0
-                    && (geometry.chunkSize == nil || geometry.chunkSize == cap)
+                // can use the newer chunk-agnostic rule independently. Under
+                // the canonical partition every range is one canonical cell
+                // (message boundaries cut cells short); captures stay on grid
+                // multiples, whose pages are whole.
+                let promptCount = rec.request.promptTokens.count
+                let eligible: Bool
+                if grid != nil, let partition = rec.canonicalPartition {
+                    eligible =
+                        geometry.isArmed && !step.packedPrefixRows.contains(id)
+                        && cap == partition.grid && range.lowerBound == geometry.position
+                        && range.upperBound
+                            == partition.cellEnd(from: range.lowerBound, limit: promptCount)
+                } else {
+                    eligible =
+                        geometry.isArmed && !step.packedPrefixRows.contains(id)
+                        && cap > 1 && range.lowerBound == geometry.position
+                        && range.upperBound <= promptCount
+                        && range.count == cap && range.lowerBound % cap == 0
+                        && (geometry.chunkSize == nil || geometry.chunkSize == cap)
+                }
                 if eligible {
                     geometry.position = range.upperBound
                     geometry.chunkSize = cap
@@ -610,7 +627,7 @@ extension EngineLoopV2 {
                 if let work {
                     work.requiredCompletionFailed()
                 } else {
-                    candidates.forEach { capture.retainAfterNativeFailure($0) }
+                    for candidate in candidates { capture.retainAfterNativeFailure(candidate) }
                 }
                 return false
             }
@@ -628,7 +645,7 @@ extension EngineLoopV2 {
                     capture.codec.contiguousLayout != nil || capture.codec.isNativePagedHistorical,
                     candidates.count == 1, let candidate = candidates.first
                 else {
-                    candidates.forEach { capture.retainAfterNativeFailure($0) }
+                    for candidate in candidates { capture.retainAfterNativeFailure(candidate) }
                     return nil
                 }
                 if step.discard.contains(id) || scheduler.record(for: id)?.preemptionCount != 0 {

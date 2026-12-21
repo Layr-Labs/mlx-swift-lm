@@ -75,7 +75,8 @@ extension KernelTests {
             throws -> Int
         {
             var mismatches = 0
-            for width in [1, 2, 3, 5, 6, 8, 16] {
+            let widths = [1, 2, 3, 5, 6, 8, 16] + (Qwen4ExpNGramIDKernel.promptEnabled ? [17] : [])
+            for width in widths {
                 let length = tables.contextLen + width
                 let rows = histories(length: length, eos: tables.eosTokenId, rng: &rng)
                 // One row at a time (against the host ids too), then all rows
@@ -128,11 +129,13 @@ extension KernelTests {
         @Test
         func outsideTheWindowContractKeepsTheOps() throws {
             let tables = try Self.tables(pleIndex: 0)
-            let wide = MLXArray((0 ..< (tables.contextLen + 17)).map { Int64($0) })
-                .reshaped([1, tables.contextLen + 17])
+            // The prompt kernel extends the 16-token decode limit to 16K.
+            let width = Qwen4ExpNGramIDKernel.promptEnabled ? 16_385 : 17
+            let wide = MLXArray((0 ..< (tables.contextLen + width)).map { Int64($0) })
+                .reshaped([1, tables.contextLen + width])
             #expect(
                 Qwen4ExpKernelSupport.isNil(
-                    Qwen4ExpNGramIDKernel.apply(history: wide, inputWidth: 17, tables: tables)))
+                    Qwen4ExpNGramIDKernel.apply(history: wide, inputWidth: width, tables: tables)))
             let narrow = MLXArray([Int32(1), 2, 3]).reshaped([1, 3])
             #expect(
                 Qwen4ExpKernelSupport.isNil(

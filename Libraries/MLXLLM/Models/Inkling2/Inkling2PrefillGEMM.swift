@@ -1,6 +1,7 @@
 // Inkling 2 prefill products on the M5 neural accelerators: barrier-free ping-pong NAX GEMM.
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// Shared production kill switches and hardware gates for the Inkling 2 prefill stack.
 enum Inkling2PrefillSwitches {
@@ -1104,320 +1105,333 @@ enum Inkling2PrefillGEMM {
         name: "inkling2_prefill_gate1_down",
         inputNames: ["x", "w"],
         outputNames: ["y"],
-        source: #"""
-            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-            const int M = int(x_shape[0]);
-            const int r0 = int(threadgroup_position_in_grid.y) * 32;
-            const int c0 = int(threadgroup_position_in_grid.x) * 32;
-            const bool valid = (r0 < M && c0 < N);
-            threadgroup float tgbuf[3 * 1024];
-            vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
-            const short2 fc = dg::coord(lane);
-            if (valid) {
-                const device T* ap0 = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
-                const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
-                const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
-                const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
-                const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
-                const device T* bp0 = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
-                const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
-                const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
-                const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
-                const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
-                _Pragma("clang loop unroll(disable)")
-                for (int k0 = int(sg) * 64; k0 < K; k0 += 256) {
-                    const device T* ap = ap0 + k0;
-                    const device T* bp = bp0 + k0;
-                    vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
-                    dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
-                    dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-                    _Pragma("clang loop unroll(full)")
-                    for (int s = 0; s < 64; s += 32) {
-                        dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-                        dg::mma<T>(c00, c01, a0, b0_0, b0_1);
-                        dg::load_frag(a0, ap + 16, ao0, ao1);
-                        dg::mma<T>(c10, c11, a1, b0_0, b0_1);
-                        dg::load_frag(a1, ap + 16, ao2, ao3);
-                        ap += 32; bp += 32;
-                        if (s == 0) {
-                            dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-                            dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-                            dg::load_frag(a0, ap, ao0, ao1);
-                            dg::mma<T>(c10, c11, a1, b1_0, b1_1);
-                            dg::load_frag(a1, ap, ao2, ao3);
-                        } else {
-                            dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-                            dg::mma<T>(c10, c11, a1, b1_0, b1_1);
-                        }
+        source: gate1DownSource,
+        header: ThreadgroupScratch.metalSource + header, ensureRowContiguous: true)
+
+    static let gate1DownSource = #"""
+        const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        const int M = int(x_shape[0]);
+        const int r0 = int(threadgroup_position_in_grid.y) * 32;
+        const int c0 = int(threadgroup_position_in_grid.x) * 32;
+        const bool valid = (r0 < M && c0 < N);
+        alignas(16) threadgroup float tgbuf[3 * 1024];
+        vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+        const short2 fc = dg::coord(lane);
+        if (valid) {
+            const device T* ap0 = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+            const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+            const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+            const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+            const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+            const device T* bp0 = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+            const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+            const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+            const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+            const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+            _Pragma("clang loop unroll(disable)")
+            for (int k0 = int(sg) * 64; k0 < K; k0 += 256) {
+                const device T* ap = ap0 + k0;
+                const device T* bp = bp0 + k0;
+                vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+                dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+                dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+                _Pragma("clang loop unroll(full)")
+                for (int s = 0; s < 64; s += 32) {
+                    dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+                    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+                    dg::load_frag(a0, ap + 16, ao0, ao1);
+                    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+                    dg::load_frag(a1, ap + 16, ao2, ao3);
+                    ap += 32; bp += 32;
+                    if (s == 0) {
+                        dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+                        dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                        dg::load_frag(a0, ap, ao0, ao1);
+                        dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+                        dg::load_frag(a1, ap, ao2, ao3);
+                    } else {
+                        dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                        dg::mma<T>(c10, c11, a1, b1_0, b1_1);
                     }
                 }
             }
-            if (sg > 0u) {
-                threadgroup float* dst = tgbuf + (sg - 1u) * 1024u + lane;
+        }
+        if (sg > 0u) {
+            threadgroup float* dst = tgbuf + (sg - 1u) * 1024u + lane;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 8; i++) {
+                dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
+                dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && valid) {
+            _Pragma("clang loop unroll(full)")
+            for (uint p = 1u; p < 4u; p++) {
+                threadgroup float* src = tgbuf + (p - 1u) * 1024u + lane;
                 _Pragma("clang loop unroll(full)")
                 for (int i = 0; i < 8; i++) {
-                    dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
-                    dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
+                    c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
+                    c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u && valid) {
-                _Pragma("clang loop unroll(full)")
-                for (uint p = 1u; p < 4u; p++) {
-                    threadgroup float* src = tgbuf + (p - 1u) * 1024u + lane;
-                    _Pragma("clang loop unroll(full)")
-                    for (int i = 0; i < 8; i++) {
-                        c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
-                        c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
-                    }
-                }
-                dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
-                dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
-            }
-            """#,
-        header: header, ensureRowContiguous: true)
+            dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
+            dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+        }
+        threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, tgbuf);
+        """#
 
     private static let ppGate3DownSharedKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gate3_down_shared",
         inputNames: ["rh", "m0", "m1", "m2", "w0", "w1", "w2"],
         outputNames: ["y0", "y1", "y2"],
-        source: #"""
-            constexpr int H = K / 2;
-            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-            const int gx = int(threadgroup_position_in_grid.x);
-            const int g = gx % 3, c0 = (gx / 3) * 32;
-            const device T* mg = (g == 0) ? m0 : ((g == 1) ? m1 : m2);
-            const device T* w = (g == 0) ? w0 : ((g == 1) ? w1 : w2);
-            device T* y = (g == 0) ? y0 : ((g == 1) ? y1 : y2);
-            const int M = int(rh_shape[0]);
-            const int r0 = int(threadgroup_position_in_grid.y) * 32;
-            const bool valid = (r0 < M && c0 < N);
-            threadgroup float tgbuf[3 * 1024];
-            vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
-            const short2 fc = dg::coord(lane);
-            if (valid) {
-                const device T* rh0 = ALIGN_M ? (rh + size_t(r0 + int(fc.y)) * H + int(fc.x)) : (rh + size_t(r0) * H + int(fc.x));
-                const device T* mg0 = ALIGN_M ? (mg + size_t(r0 + int(fc.y)) * H + int(fc.x)) : (mg + size_t(r0) * H + int(fc.x));
-                const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * H;
-                const int ao1 = ALIGN_M ? 8 * H : (min(r0 + int(fc.y) + 8, M - 1) - r0) * H;
-                const int ao2 = ALIGN_M ? 16 * H : (min(r0 + int(fc.y) + 16, M - 1) - r0) * H;
-                const int ao3 = ALIGN_M ? 24 * H : (min(r0 + int(fc.y) + 24, M - 1) - r0) * H;
-                const device T* bp0 = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
-                const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
-                const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
-                const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
-                const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
-                _Pragma("clang loop unroll(disable)")
-                for (int k0 = int(sg) * 64; k0 < K; k0 += 256) {
-                    const device T* ap = (k0 < H) ? (rh0 + k0) : (mg0 + (k0 - H));
-                    const device T* bp = bp0 + k0;
-                    vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
-                    dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
-                    dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-                    _Pragma("clang loop unroll(full)")
-                    for (int s = 0; s < 64; s += 32) {
-                        dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-                        dg::mma<T>(c00, c01, a0, b0_0, b0_1);
-                        dg::load_frag(a0, ap + 16, ao0, ao1);
-                        dg::mma<T>(c10, c11, a1, b0_0, b0_1);
-                        dg::load_frag(a1, ap + 16, ao2, ao3);
-                        ap += 32; bp += 32;
-                        if (s == 0) {
-                            dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-                            dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-                            dg::load_frag(a0, ap, ao0, ao1);
-                            dg::mma<T>(c10, c11, a1, b1_0, b1_1);
-                            dg::load_frag(a1, ap, ao2, ao3);
-                        } else {
-                            dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-                            dg::mma<T>(c10, c11, a1, b1_0, b1_1);
-                        }
+        source: gate3DownSharedSource,
+        header: ThreadgroupScratch.metalSource + header, ensureRowContiguous: true)
+
+    static let gate3DownSharedSource = #"""
+        constexpr int H = K / 2;
+        const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        const int gx = int(threadgroup_position_in_grid.x);
+        const int g = gx % 3, c0 = (gx / 3) * 32;
+        const device T* mg = (g == 0) ? m0 : ((g == 1) ? m1 : m2);
+        const device T* w = (g == 0) ? w0 : ((g == 1) ? w1 : w2);
+        device T* y = (g == 0) ? y0 : ((g == 1) ? y1 : y2);
+        const int M = int(rh_shape[0]);
+        const int r0 = int(threadgroup_position_in_grid.y) * 32;
+        const bool valid = (r0 < M && c0 < N);
+        alignas(16) threadgroup float tgbuf[3 * 1024];
+        vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+        const short2 fc = dg::coord(lane);
+        if (valid) {
+            const device T* rh0 = ALIGN_M ? (rh + size_t(r0 + int(fc.y)) * H + int(fc.x)) : (rh + size_t(r0) * H + int(fc.x));
+            const device T* mg0 = ALIGN_M ? (mg + size_t(r0 + int(fc.y)) * H + int(fc.x)) : (mg + size_t(r0) * H + int(fc.x));
+            const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * H;
+            const int ao1 = ALIGN_M ? 8 * H : (min(r0 + int(fc.y) + 8, M - 1) - r0) * H;
+            const int ao2 = ALIGN_M ? 16 * H : (min(r0 + int(fc.y) + 16, M - 1) - r0) * H;
+            const int ao3 = ALIGN_M ? 24 * H : (min(r0 + int(fc.y) + 24, M - 1) - r0) * H;
+            const device T* bp0 = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+            const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+            const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+            const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+            const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+            _Pragma("clang loop unroll(disable)")
+            for (int k0 = int(sg) * 64; k0 < K; k0 += 256) {
+                const device T* ap = (k0 < H) ? (rh0 + k0) : (mg0 + (k0 - H));
+                const device T* bp = bp0 + k0;
+                vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+                dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+                dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+                _Pragma("clang loop unroll(full)")
+                for (int s = 0; s < 64; s += 32) {
+                    dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+                    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+                    dg::load_frag(a0, ap + 16, ao0, ao1);
+                    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+                    dg::load_frag(a1, ap + 16, ao2, ao3);
+                    ap += 32; bp += 32;
+                    if (s == 0) {
+                        dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+                        dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                        dg::load_frag(a0, ap, ao0, ao1);
+                        dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+                        dg::load_frag(a1, ap, ao2, ao3);
+                    } else {
+                        dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                        dg::mma<T>(c10, c11, a1, b1_0, b1_1);
                     }
                 }
             }
-            if (sg > 0u) {
-                threadgroup float* dst = tgbuf + (sg - 1u) * 1024u + lane;
+        }
+        if (sg > 0u) {
+            threadgroup float* dst = tgbuf + (sg - 1u) * 1024u + lane;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 8; i++) {
+                dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
+                dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && valid) {
+            _Pragma("clang loop unroll(full)")
+            for (uint p = 1u; p < 4u; p++) {
+                threadgroup float* src = tgbuf + (p - 1u) * 1024u + lane;
                 _Pragma("clang loop unroll(full)")
                 for (int i = 0; i < 8; i++) {
-                    dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
-                    dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
+                    c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
+                    c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u && valid) {
-                _Pragma("clang loop unroll(full)")
-                for (uint p = 1u; p < 4u; p++) {
-                    threadgroup float* src = tgbuf + (p - 1u) * 1024u + lane;
-                    _Pragma("clang loop unroll(full)")
-                    for (int i = 0; i < 8; i++) {
-                        c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
-                        c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
-                    }
-                }
-                dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
-                dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
-            }
-            """#,
-        header: header, ensureRowContiguous: true)
+            dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
+            dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+        }
+        threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, tgbuf);
+        """#
 
     private static let ppGate3DownKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gate3_down",
         inputNames: ["x0", "x1", "x2", "w0", "w1", "w2"],
         outputNames: ["y0", "y1", "y2"],
-        source: #"""
-            const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-            const int g = int(threadgroup_position_in_grid.z);
-            const device T* x = (g == 0) ? x0 : ((g == 1) ? x1 : x2);
-            const device T* w = (g == 0) ? w0 : ((g == 1) ? w1 : w2);
-            device T* y = (g == 0) ? y0 : ((g == 1) ? y1 : y2);
-            const int M = int(x0_shape[0]);
-            const int r0 = int(threadgroup_position_in_grid.y) * 32;
-            const int c0 = int(threadgroup_position_in_grid.x) * 32;
-            const bool valid = (r0 < M && c0 < N);
-            threadgroup float tgbuf[3 * 1024];
-            vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
-            const short2 fc = dg::coord(lane);
-            if (valid) {
-                const device T* ap0 = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
-                const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
-                const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
-                const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
-                const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
-                const device T* bp0 = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
-                const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
-                const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
-                const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
-                const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
-                _Pragma("clang loop unroll(disable)")
-                for (int k0 = int(sg) * 64; k0 < K; k0 += 256) {
-                    const device T* ap = ap0 + k0;
-                    const device T* bp = bp0 + k0;
-                    vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
-                    dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
-                    dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-                    _Pragma("clang loop unroll(full)")
-                    for (int s = 0; s < 64; s += 32) {
-                        dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-                        dg::mma<T>(c00, c01, a0, b0_0, b0_1);
-                        dg::load_frag(a0, ap + 16, ao0, ao1);
-                        dg::mma<T>(c10, c11, a1, b0_0, b0_1);
-                        dg::load_frag(a1, ap + 16, ao2, ao3);
-                        ap += 32; bp += 32;
-                        if (s == 0) {
-                            dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-                            dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-                            dg::load_frag(a0, ap, ao0, ao1);
-                            dg::mma<T>(c10, c11, a1, b1_0, b1_1);
-                            dg::load_frag(a1, ap, ao2, ao3);
-                        } else {
-                            dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-                            dg::mma<T>(c10, c11, a1, b1_0, b1_1);
-                        }
-                    }
-                }
-            }
-            if (sg > 0u) {
-                threadgroup float* dst = tgbuf + (sg - 1u) * 1024u + lane;
-                _Pragma("clang loop unroll(full)")
-                for (int i = 0; i < 8; i++) {
-                    dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
-                    dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0u && valid) {
-                _Pragma("clang loop unroll(full)")
-                for (uint p = 1u; p < 4u; p++) {
-                    threadgroup float* src = tgbuf + (p - 1u) * 1024u + lane;
-                    _Pragma("clang loop unroll(full)")
-                    for (int i = 0; i < 8; i++) {
-                        c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
-                        c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
-                    }
-                }
-                dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
-                dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
-            }
-            """#,
-        header: header, ensureRowContiguous: true)
+        source: gate3DownSource,
+        header: ThreadgroupScratch.metalSource + header, ensureRowContiguous: true)
 
-    private static let ppSplitKernel = MLXFast.metalKernel(
-        name: "inkling2_prefill_gemm_splitk",
-        inputNames: ["x", "w"], outputNames: ["y"],
-        source: #"""
-            const uint lane = thread_index_in_simdgroup, sgAll = simdgroup_index_in_threadgroup;
-            const int part = int(sgAll) / (WM * WN), sg = int(sgAll) % (WM * WN);
-            const int M = int(x_shape[0]);
-            const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
-            const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
-            if (ty * (WM * 32) >= M || tx * (WN * 32) >= N) return;
-            const int r0 = ty * (WM * 32) + (sg / WN) * 32, c0 = tx * (WN * 32) + (sg % WN) * 32;
-            const bool valid = (r0 < M && c0 < N);
-            threadgroup float tgbuf[(NP - 1) * 4096];
-            vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
-            const short2 fc = dg::coord(lane);
-            if (valid) {
-            const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+    static let gate3DownSource = #"""
+        const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        const int g = int(threadgroup_position_in_grid.z);
+        const device T* x = (g == 0) ? x0 : ((g == 1) ? x1 : x2);
+        const device T* w = (g == 0) ? w0 : ((g == 1) ? w1 : w2);
+        device T* y = (g == 0) ? y0 : ((g == 1) ? y1 : y2);
+        const int M = int(x0_shape[0]);
+        const int r0 = int(threadgroup_position_in_grid.y) * 32;
+        const int c0 = int(threadgroup_position_in_grid.x) * 32;
+        const bool valid = (r0 < M && c0 < N);
+        alignas(16) threadgroup float tgbuf[3 * 1024];
+        vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+        const short2 fc = dg::coord(lane);
+        if (valid) {
+            const device T* ap0 = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
             const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
             const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
             const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
             const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
-            const device T* bp = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+            const device T* bp0 = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
             const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
             const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
             const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
             const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
-            ap += part * PSZ; bp += part * PSZ;
-            const int plen = min(PSZ, K - part * PSZ);
-            vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
-            dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
-            dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
             _Pragma("clang loop unroll(disable)")
-            for (int k0 = 0; k0 < plen - 32; k0 += 32) {
-                dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
-                dg::mma<T>(c00, c01, a0, b0_0, b0_1);
-                dg::load_frag(a0, ap + 16, ao0, ao1);
-                dg::mma<T>(c10, c11, a1, b0_0, b0_1);
-                dg::load_frag(a1, ap + 16, ao2, ao3);
-                ap += 32; bp += 32;
+            for (int k0 = int(sg) * 64; k0 < K; k0 += 256) {
+                const device T* ap = ap0 + k0;
+                const device T* bp = bp0 + k0;
+                vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+                dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
                 dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
-                dg::mma<T>(c00, c01, a0, b1_0, b1_1);
-                dg::load_frag(a0, ap, ao0, ao1);
-                dg::mma<T>(c10, c11, a1, b1_0, b1_1);
-                dg::load_frag(a1, ap, ao2, ao3);
+                _Pragma("clang loop unroll(full)")
+                for (int s = 0; s < 64; s += 32) {
+                    dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+                    dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+                    dg::load_frag(a0, ap + 16, ao0, ao1);
+                    dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+                    dg::load_frag(a1, ap + 16, ao2, ao3);
+                    ap += 32; bp += 32;
+                    if (s == 0) {
+                        dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+                        dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                        dg::load_frag(a0, ap, ao0, ao1);
+                        dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+                        dg::load_frag(a1, ap, ao2, ao3);
+                    } else {
+                        dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+                        dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+                    }
+                }
             }
+        }
+        if (sg > 0u) {
+            threadgroup float* dst = tgbuf + (sg - 1u) * 1024u + lane;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 8; i++) {
+                dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
+                dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && valid) {
+            _Pragma("clang loop unroll(full)")
+            for (uint p = 1u; p < 4u; p++) {
+                threadgroup float* src = tgbuf + (p - 1u) * 1024u + lane;
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 8; i++) {
+                    c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
+                    c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
+                }
+            }
+            dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
+            dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+        }
+        threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, tgbuf);
+        """#
+
+    private static let ppSplitKernel = MLXFast.metalKernel(
+        name: "inkling2_prefill_gemm_splitk",
+        inputNames: ["x", "w"], outputNames: ["y"],
+        source: splitKSource,
+        header: ThreadgroupScratch.metalSource + header, ensureRowContiguous: true)
+
+    static let splitKSource = #"""
+        const uint lane = thread_index_in_simdgroup, sgAll = simdgroup_index_in_threadgroup;
+        const int part = int(sgAll) / (WM * WN), sg = int(sgAll) % (WM * WN);
+        const int M = int(x_shape[0]);
+        const int ty = (SWIZ > 0) ? ((int(threadgroup_position_in_grid.y) << SWIZ) + (int(threadgroup_position_in_grid.x) & ((1 << SWIZ) - 1))) : int(threadgroup_position_in_grid.y);
+        const int tx = (SWIZ > 0) ? (int(threadgroup_position_in_grid.x) >> SWIZ) : int(threadgroup_position_in_grid.x);
+        // The whole threadgroup returns here, before it uses threadgroup memory.
+        if (ty * (WM * 32) >= M || tx * (WN * 32) >= N) return;
+        const int r0 = ty * (WM * 32) + (sg / WN) * 32, c0 = tx * (WN * 32) + (sg % WN) * 32;
+        const bool valid = (r0 < M && c0 < N);
+        alignas(16) threadgroup float tgbuf[(NP - 1) * 4096];
+        vec<float, 8> c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+        const short2 fc = dg::coord(lane);
+        if (valid) {
+        const device T* ap = ALIGN_M ? (x + size_t(r0 + int(fc.y)) * K + int(fc.x)) : (x + size_t(r0) * K + int(fc.x));
+        const int ao0 = ALIGN_M ? 0 : (min(r0 + int(fc.y), M - 1) - r0) * K;
+        const int ao1 = ALIGN_M ? 8 * K : (min(r0 + int(fc.y) + 8, M - 1) - r0) * K;
+        const int ao2 = ALIGN_M ? 16 * K : (min(r0 + int(fc.y) + 16, M - 1) - r0) * K;
+        const int ao3 = ALIGN_M ? 24 * K : (min(r0 + int(fc.y) + 24, M - 1) - r0) * K;
+        const device T* bp = ALIGN_N ? (w + size_t(c0 + int(fc.y)) * K + int(fc.x)) : (w + size_t(c0) * K + int(fc.x));
+        const int bo0 = ALIGN_N ? 0 : (min(c0 + int(fc.y), N - 1) - c0) * K;
+        const int bo1 = ALIGN_N ? 8 * K : (min(c0 + int(fc.y) + 8, N - 1) - c0) * K;
+        const int bo2 = ALIGN_N ? 16 * K : (min(c0 + int(fc.y) + 16, N - 1) - c0) * K;
+        const int bo3 = ALIGN_N ? 24 * K : (min(c0 + int(fc.y) + 24, N - 1) - c0) * K;
+        ap += part * PSZ; bp += part * PSZ;
+        const int plen = min(PSZ, K - part * PSZ);
+        vec<T, 8> a0, a1, b0_0, b0_1, b1_0, b1_1;
+        dg::load_pair(a0, a1, ap, ao0, ao1, ao2, ao3);
+        dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
+        _Pragma("clang loop unroll(disable)")
+        for (int k0 = 0; k0 < plen - 32; k0 += 32) {
             dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
             dg::mma<T>(c00, c01, a0, b0_0, b0_1);
             dg::load_frag(a0, ap + 16, ao0, ao1);
             dg::mma<T>(c10, c11, a1, b0_0, b0_1);
             dg::load_frag(a1, ap + 16, ao2, ao3);
+            ap += 32; bp += 32;
+            dg::load_pair(b0_0, b0_1, bp, bo0, bo1, bo2, bo3);
             dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+            dg::load_frag(a0, ap, ao0, ao1);
             dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+            dg::load_frag(a1, ap, ao2, ao3);
+        }
+        dg::load_pair(b1_0, b1_1, bp + 16, bo0, bo1, bo2, bo3);
+        dg::mma<T>(c00, c01, a0, b0_0, b0_1);
+        dg::load_frag(a0, ap + 16, ao0, ao1);
+        dg::mma<T>(c10, c11, a1, b0_0, b0_1);
+        dg::load_frag(a1, ap + 16, ao2, ao3);
+        dg::mma<T>(c00, c01, a0, b1_0, b1_1);
+        dg::mma<T>(c10, c11, a1, b1_0, b1_1);
+        }
+        if (part > 0) {
+            threadgroup float* dst = tgbuf + (part - 1) * 4096 + sg * 1024 + lane;
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 8; i++) {
+                dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
+                dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
             }
-            if (part > 0) {
-                threadgroup float* dst = tgbuf + (part - 1) * 4096 + sg * 1024 + lane;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (part == 0 && valid) {
+            _Pragma("clang loop unroll(disable)")
+            for (int p = 1; p < NP; p++) {
+                threadgroup float* src = tgbuf + (p - 1) * 4096 + sg * 1024 + lane;
                 _Pragma("clang loop unroll(full)")
                 for (int i = 0; i < 8; i++) {
-                    dst[(0 * 8 + i) * 32] = c00[i]; dst[(1 * 8 + i) * 32] = c01[i];
-                    dst[(2 * 8 + i) * 32] = c10[i]; dst[(3 * 8 + i) * 32] = c11[i];
+                    c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
+                    c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (part == 0 && valid) {
-                _Pragma("clang loop unroll(disable)")
-                for (int p = 1; p < NP; p++) {
-                    threadgroup float* src = tgbuf + (p - 1) * 4096 + sg * 1024 + lane;
-                    _Pragma("clang loop unroll(full)")
-                    for (int i = 0; i < 8; i++) {
-                        c00[i] += src[(0 * 8 + i) * 32]; c01[i] += src[(1 * 8 + i) * 32];
-                        c10[i] += src[(2 * 8 + i) * 32]; c11[i] += src[(3 * 8 + i) * 32];
-                    }
-                }
-                dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
-                dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
-            }
-            """#,
-        header: header, ensureRowContiguous: true)
+            dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0, c0, fc, c00, c01);
+            dg::store_frag16x32<T, N, ALIGN_M, ALIGN_N>(y, M, r0 + 16, c0, fc, c10, c11);
+        }
+        threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, tgbuf);
+        """#
 
     private static let ppSplit2RegKernel = MLXFast.metalKernel(
         name: "inkling2_prefill_gemm_split2_reg",

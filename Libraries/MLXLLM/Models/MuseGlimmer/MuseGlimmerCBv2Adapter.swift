@@ -50,6 +50,9 @@ public final class MuseGlimmerCBv2Adapter: CBv2SteppableModel, CBv2PrefillSteppa
     public var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
         target.decodeCommandBufferLimits
     }
+    public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {
+        target.speculativeCommandBufferLimits
+    }
 
     // MARK: MTP target
 

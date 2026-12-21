@@ -1,4 +1,5 @@
 import Foundation
+import MLXLMCommon
 
 public enum Inkling2DSparkError: Error, Equatable, CustomStringConvertible {
     case missingConfiguration(String)
@@ -133,7 +134,7 @@ public struct Inkling2DSparkConfiguration: Codable, Sendable, Equatable {
     /// Read `mtp_config` and the shared target fields from an Inkling 2
     /// `config.json`.
     public static func read(configURL: URL) throws -> Inkling2DSparkConfiguration {
-        let data = try Data(contentsOf: configURL)
+        let data = try weightFileContents(of: configURL)
         return try parse(rootConfig: data, path: configURL.path)
     }
 

@@ -25,7 +25,7 @@ struct DiffusionGemmaPagedAttentionProbeTests {
     func existingPagedReductionAgainstNativeCanvasSDPA() throws {
         _ = try #require(
             Bundle.module.url(forResource: "diffusiongemma-text-config", withExtension: "json"))
-        let source = try PagedAttentionResources.loadSourceForCurrentProcess()
+        let source = PagedAttentionResources.source
         for dtype in [DType.bfloat16, .float32] {
             for (dimension, kvHeads, prefix) in [(256, 8, 1023), (512, 2, 1024)] {
                 for canvas in [4, 256] {

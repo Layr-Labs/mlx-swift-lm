@@ -1,4 +1,5 @@
 import MLX
+import MLXLMCommon
 
 /// Super's one-token Mamba step with three op chains of `NemotronHMamba2Mixer`
 /// fused, each bit-identical to the chain it replaces:
@@ -186,11 +187,7 @@ enum NemotronSuperMambaStep {
         return (outputs[0], outputs[1])
     }
 
-    private static let gatedNormKernel = MLXFast.metalKernel(
-        name: "nemotron_super_mamba_gated_norm",
-        inputNames: ["y", "gate", "weight", "eps"],
-        outputNames: ["out"],
-        source: """
+    static let gatedNormSource = """
             constexpr int SIMD_SIZE = 32;
             constexpr int N_READS = 4;
             const uint gid = threadgroup_position_in_grid.x;
@@ -199,8 +196,8 @@ enum NemotronSuperMambaStep {
             const uint simd_group_id = simdgroup_index_in_threadgroup;
             const uint axis_size = GS;
 
-            threadgroup float local_inv_mean[1];
-            threadgroup float local_sums[SIMD_SIZE];
+            alignas(16) threadgroup float local_inv_mean[1];
+            alignas(16) threadgroup float local_sums[SIMD_SIZE];
 
             float acc = 0;
             float thread_x[N_READS];
@@ -247,8 +244,15 @@ enum NemotronSuperMambaStep {
                     out[base + i] = weight[column + i] * normed;
                 }
             }
-            """,
-        header: header)
+            threadgroup_clear(lid, threads_per_threadgroup.x, local_inv_mean, local_sums);
+        """
+
+    private static let gatedNormKernel = MLXFast.metalKernel(
+        name: "nemotron_super_mamba_gated_norm",
+        inputNames: ["y", "gate", "weight", "eps"],
+        outputNames: ["out"],
+        source: gatedNormSource,
+        header: ThreadgroupScratch.metalSource + header)
 
     /// `weight * rmsNorm((y * silu(gate)) per group of `groupSize`)` for `y`
     /// and `gate` `[..., groups * groupSize]` and `weight` of one dtype.

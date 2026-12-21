@@ -1,0 +1,9 @@
+Write a careful technical explanation of how an Apple Silicon machine runs a large language model. Explain unified memory, the Metal command queue, matrix multiplication tiling, and the difference between prefill and decode. Then describe why time to first token and decode tokens per second are separate measurements. Keep the answer concrete and about eight hundred words long.
+
+Use the following outline for the explanation.
+
+First, describe how the central processor, graphics processor and neural engine share the same physical memory. Explain why copying weights between memory pools is expensive and why memory bandwidth, not raw arithmetic throughput, often limits token generation for a dense model. Mention cache hierarchy, page size, and why memory access patterns matter for tiled matrix multiplication.
+
+Second, describe how a language model turns a prompt into tokens. Explain tokenization, the embedding table, transformer blocks, attention scores, key and value caches, the feed-forward network and the output normalization and projection. Explain what happens during the prefill phase when the whole prompt is processed together, and what happens during decode when one token is appended at a time and the key value cache is reused.
+
+Third, compare latency and throughput. Explain why prefill is usually compute bound while decode is bandwidth bound, why batching improves aggregate throughput, and why speculative decoding can reduce the number of sequential target model steps. Explain why tokens emitted per second, aggregate output tokens per second, and time to first token must be reported separately for every configuration.

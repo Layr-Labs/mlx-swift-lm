@@ -110,6 +110,40 @@ private func referenceAttention(
 @Suite("CBv2Core: FullSequenceKV")
 struct CBv2CoreFullSequenceKVTests {
 
+    @Test func directWritesChainFlushGrowAndRewind() throws {
+        let row = CBv2FullSequenceKV(promptLength: 0, maxLength: 300, kvHeads: 2, headDim: 4)
+        #expect(row.prepareDirectWrite(count: Int.max, dtype: .float16) == nil)
+        #expect(row.prepareDirectWrite(count: 1, dtype: .float32) == nil)
+        #expect(row.byteCount == 0)
+        let first = try #require(row.prepareDirectWrite(count: 255, dtype: .bfloat16))
+        #expect(first.frontier == 0 && first.capacity == 256 && first.prev == nil)
+        let fence = MLXArray(Int32(7))
+        row.commitDirectWrite(count: 255, fence: fence)
+        #expect(row.cbv2InnerState().last === fence)
+        #expect(row.directOffsetNeedsSync)
+        #expect(row.prepareDirectWrite(count: 1, dtype: .float16) == nil)
+        let next = try #require(row.prepareDirectWrite(count: 1, dtype: .bfloat16))
+        #expect(next.prev === fence && next.keys === first.keys && next.frontier == 255)
+        row.commitDirectWrite(count: 1, fence: fence + 1)
+        let grown = try #require(row.prepareDirectWrite(count: 2, dtype: .bfloat16))
+        #expect(grown.prev == nil && grown.capacity == 300 && grown.frontier == 256)
+        row.commitDirectWrite(count: 2, fence: fence + 2)
+        row.rollback(2)
+        #expect(row.absoluteOffset == 256 && row.directWriteFence == nil)
+        let replacement = MLXArray.ones([1, 2, 1, 4], dtype: .bfloat16)
+        _ = row.update(keys: replacement, values: replacement)
+        #expect(!row.directOffsetNeedsSync)
+        let resumed = try #require(row.prepareDirectWrite(count: 1, dtype: .bfloat16))
+        #expect(resumed.frontier == 257)
+        row.commitDirectWrite(count: 1, fence: fence + 3)
+        let snapshot = row.snapshot()
+        #expect(snapshot.offset == 258 && row.directWriteFence == nil)
+        #expect(snapshot.keys[0, 0, 256, 0].item(Float.self) == 1)
+        let unequal = CBv2FullSequenceKV(
+            promptLength: 0, maxLength: 8, kvHeads: 1, headDim: 4, valueHeadDim: 2)
+        #expect(unequal.prepareDirectWrite(count: 1, dtype: .bfloat16) == nil)
+    }
+
     @Test func appendRollbackSnapshotRoundTrip() {
         let row = CBv2FullSequenceKV(promptLength: 5, maxLength: 64, kvHeads: 2, headDim: 4)
         #expect(row.absoluteOffset == 0)

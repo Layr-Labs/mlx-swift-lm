@@ -7,11 +7,9 @@ import MLXLMCommon
 /// moment it is enqueued on an idle loop, and while truly idle re-polls every
 /// 25 ms (after 100 ms) instead of every 1 ms. An idle provider spent ~3.7 % of a
 /// core on the 1 ms poll (QUAL f17hb-stk); the kick keeps admission immediate.
-/// Scheduling only: tokens are identical. On for A3B (`qwen4_moe*`) since
-/// QUAL's gate (f17iw-iwq: wake-ups ~750 -> ~55 a second, idle CPU 3.6 % ->
-/// 1.7 % of a core, admission after idle 1.30 -> 0.15 ms, TTFT unchanged,
-/// tokens identical); `DARKBLOOM_QWEN4_IDLE_WAKE=0` (also `false/no/off`)
-/// rolls back, an `on` word also extends it to Flash-Next. Read once.
+/// Scheduling only: tokens are identical. On by default for all `qwen4_*`
+/// models (A3B and Flash-Next); `DARKBLOOM_QWEN4_IDLE_WAKE=0` (also
+/// `false/no/off`) rolls back. Read once.
 enum Qwen4ExpIdleWake {
     static let environmentKey = "DARKBLOOM_QWEN4_IDLE_WAKE"
 
@@ -27,7 +25,7 @@ enum Qwen4ExpIdleWake {
             .lowercased()
         if ["0", "false", "no", "off"].contains(raw ?? "") { return false }
         if ["1", "true", "yes", "on"].contains(raw ?? "") { return true }
-        return modelType.hasPrefix("qwen4_moe")
+        return true
     }
 }
 
@@ -35,9 +33,9 @@ enum Qwen4ExpIdleWake {
 /// from 1 s of true idle the recheck runs every 200 ms instead of 25 ms, never
 /// past the residency heartbeat's due time (QUAL f17ib-ibq: idle CPU 16.6 ->
 /// 14.5 ms/s, wake-ups ~56 -> ~18 a second, tokens, heartbeat and admission
-/// unchanged). On for A3B (`qwen4_moe*`), where the idle wake runs;
+/// unchanged). On by default for all `qwen4_*` models (A3B and Flash-Next);
 /// `DARKBLOOM_QWEN4_IDLE_WAKE_LONG_BACKOFF=0` (also `false/no/off`) keeps the
-/// 25 ms stage, an `on` word also extends it to Flash-Next. Read once.
+/// 25 ms stage. Read once.
 enum Qwen4ExpIdleWakeLongBackoff {
     static let environmentKey = "DARKBLOOM_QWEN4_IDLE_WAKE_LONG_BACKOFF"
 
@@ -53,16 +51,15 @@ enum Qwen4ExpIdleWakeLongBackoff {
             .lowercased()
         if ["0", "false", "no", "off"].contains(raw ?? "") { return false }
         if ["1", "true", "yes", "on"].contains(raw ?? "") { return true }
-        return modelType.hasPrefix("qwen4_moe")
+        return true
     }
 }
 
 /// Burst coalescing (`CBv2IdleWakeModel.cbv2IdleWakeCoalesce`): a kick that
 /// wakes an IDLE engine steps 0.4 ms after the latest enqueue (at most 1.5 ms
-/// after the kick), so a concurrent burst is admitted in one prefill wave, as
-/// the old 1 ms recheck did; a lone request is admitted after ~0.4-0.6 ms. On
-/// for A3B (`qwen4_moe*`) where the idle wake runs; `=0` (also `false/no/off`)
-/// keeps the immediate kick, an `on` word also extends it to Flash-Next.
+/// after the kick), so a concurrent burst is admitted in one prefill wave.
+/// Off by default (removes the 400–600 µs lone-request wake delay on A3B);
+/// `DARKBLOOM_QWEN4_IDLE_WAKE_COALESCE=1` (also `true/yes/on`) opts in.
 /// Scheduling only: tokens are identical. Read once.
 enum Qwen4ExpIdleWakeCoalesce {
     static let environmentKey = "DARKBLOOM_QWEN4_IDLE_WAKE_COALESCE"
@@ -79,7 +76,7 @@ enum Qwen4ExpIdleWakeCoalesce {
             .lowercased()
         if ["0", "false", "no", "off"].contains(raw ?? "") { return false }
         if ["1", "true", "yes", "on"].contains(raw ?? "") { return true }
-        return modelType.hasPrefix("qwen4_moe")
+        return false
     }
 }
 

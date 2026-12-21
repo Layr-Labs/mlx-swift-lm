@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// Super's prefill SSD as a chunked scan with Neural Accelerator products.
 ///
@@ -53,9 +54,9 @@ public enum NemotronSuperSSDChunked {
     /// Whether this GPU has Neural Accelerators (the `.native` layout).
     public static let naxAvailable: Bool = {
         #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
-            return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
+        return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
         #else
-            return false
+        return false
         #endif
     }()
 
@@ -120,7 +121,7 @@ public enum NemotronSuperSSDChunked {
             "xbc", "dtp", "a_log", "dt_bias", "d_skip", "limits", "state_in", "token_count",
         ],
         outputNames: ["y", "state_out"],
-        source: source, header: header)
+        source: source, header: ThreadgroupScratch.metalSource + header)
 
     static let header = """
         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -248,13 +249,13 @@ public enum NemotronSuperSSDChunked {
         static_assert(P == 64, "four simdgroups of sixteen head-dim rows");
         static_assert((Q == 32 || Q == 64) && N % 32 == 0, "whole 16 x 32 products");
 
-        threadgroup float wt[Q * WLD];
-        threadgroup float cum_s[Q];
-        threadgroup float ecum_s[Q];
-        threadgroup float dt_s[Q];
-        threadgroup float w_s[Q];
-        threadgroup float elast_s[1];
-        threadgroup float scratch_all[NATIVE ? 1 : 4 * 768];
+        alignas(16) threadgroup float wt[Q * WLD];
+        alignas(16) threadgroup float cum_s[Q];
+        alignas(16) threadgroup float ecum_s[Q];
+        alignas(16) threadgroup float dt_s[Q];
+        alignas(16) threadgroup float w_s[Q];
+        alignas(16) threadgroup float elast_s[1];
+        alignas(16) threadgroup float scratch_all[NATIVE ? 1 : 4 * 768];
 
         const ushort lane = ushort(thread_index_in_simdgroup);
         const ushort sg = ushort(simdgroup_index_in_threadgroup);
@@ -499,5 +500,8 @@ public enum NemotronSuperSSDChunked {
                 }
             }
         }
+        threadgroup_clear(
+            thread_index_in_threadgroup, threads_per_threadgroup.x,
+            wt, cum_s, ecum_s, dt_s, w_s, elast_s, scratch_all);
         """
 }

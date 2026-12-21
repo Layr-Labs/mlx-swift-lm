@@ -306,7 +306,8 @@ public final class LogitsPipelineV2 {
         }
         if anyRepetition {
             windowSizes = MLXArray(windows)
-            let (window, positions) = Self.buildRepetitionWindow(rows: rows, windows: windows)
+            let (window, positions) = Self.buildRepetitionWindow(
+                rows: rows, windows: windows, vocabSize: vocabSize)
             repWindow = window
             ringPos = positions
             let windowTokens = rows.enumerated().map { i, row in
@@ -464,9 +465,10 @@ public final class LogitsPipelineV2 {
             let slot = positions.expandedDimensions(axis: 1)  // [B, 1]
             // Read the token this write evicts BEFORE overwriting it.
             let evicted = takeAlong(window, slot, axis: 1).squeezed(axis: 1)  // [B]
-            let valid = (evicted .>= 0).asType(.float32)  // [B]
-            let evictedIndex = maximum(evicted, MLXArray(Int32(0)))
-            var updated = counts.at[rowIndices, evictedIndex].add(-valid)
+            // An empty or out-of-vocabulary slot decrements nothing, at column 0.
+            let valid = logicalAnd(evicted .>= 0, evicted .< Int32(vocabSize))  // [B]
+            let evictedIndex = MLX.where(valid, evicted, MLXArray(Int32(0)))
+            var updated = counts.at[rowIndices, evictedIndex].add(-valid.asType(.float32))
             updated = updated.at[rowIndices, tokens].add(Float(1))
             repWindowCounts = updated
             repWindow = putAlong(
@@ -489,6 +491,10 @@ public final class LogitsPipelineV2 {
     /// Test-only: the incremental output counts `[B, vocab]`, nil without
     /// presence/frequency rows.
     var outputCountsForTesting: MLXArray? { outputCounts }
+
+    /// Test-only: the repetition-window counts `[B, vocab]`, nil without
+    /// repetition rows.
+    var repetitionWindowCountsForTesting: MLXArray? { repWindowCounts }
 
     var penaltyState: PenaltyState {
         PenaltyState(
@@ -760,9 +766,10 @@ public final class LogitsPipelineV2 {
     /// min(windowSize, |history|) tokens of prompt ∪ output. When the
     /// window is full the oldest token sits at the row's ring position, so
     /// the next write evicts it; when partially filled, writes land on -1
-    /// (empty) slots first.
+    /// (empty) slots first. An id outside `0..<vocabSize` keeps its slot as
+    /// -1, so `commit` never indexes past the row with it.
     private static func buildRepetitionWindow(
-        rows: [CBv2SamplerRow], windows: [Int32]
+        rows: [CBv2SamplerRow], windows: [Int32], vocabSize: Int
     ) -> (window: MLXArray, ringPos: MLXArray) {
         let b = rows.count
         let maxWindow = Int(windows.max() ?? 1)
@@ -773,7 +780,7 @@ public final class LogitsPipelineV2 {
             let history = row.promptTokens + row.outputTokens
             let recent = history.suffix(w)
             for (j, token) in recent.enumerated() {
-                flat[i * maxWindow + j] = token >= 0 ? Int32(token) : -1
+                flat[i * maxWindow + j] = (0 ..< vocabSize).contains(token) ? Int32(token) : -1
             }
             positions[i] = recent.count == w ? 0 : Int32(recent.count)
         }

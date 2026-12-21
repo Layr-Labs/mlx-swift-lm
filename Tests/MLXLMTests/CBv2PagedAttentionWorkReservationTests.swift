@@ -381,6 +381,39 @@ final class CBv2PagedAttentionWorkReservationTests: XCTestCase {
         }
     }
 
+    func testStepOwnedRowsDeclineSiblingVerificationBeforeDrafting() throws {
+        let f = try PagedWorkFixture([workKind(window: 128), workKind()])
+        try f.add()
+        let state = try XCTUnwrap(f.states[.init(1)])
+        defer { f.backend.release(state) }
+        let pool = f.backend.pool
+        XCTAssertTrue(pool.usesStepOwnedAttention)
+        let rows = try state.map { try XCTUnwrap($0 as? PagedSequenceKV) }
+        XCTAssertEqual(rows.count, 2)
+        for row in rows {
+            XCTAssertNil(row.groupKey.quantization)
+            for width in [3, 4] {
+                XCTAssertFalse(row.supportsSiblingVerification(appending: width))
+            }
+            XCTAssertEqual(row.absoluteOffset, 0)
+            XCTAssertTrue(row.table.isEmpty)
+        }
+        try pool.writeValidation.check()
+
+        // The fallback promotion's destination write has no active layer ticket.
+        // Probe the backend directly; never attempt promotion or cursor rollback.
+        let row = try XCTUnwrap(rows.first)
+        pool.writeTokens(
+            group: row.groupKey, slots: [0], keys: MLXArray.zeros([1, 1, 192]),
+            values: MLXArray.zeros([1, 1, 128]))
+        XCTAssertThrowsError(try pool.writeValidation.check()) { error in
+            XCTAssertEqual(
+                (error as? CBv2PagedKVWriteError)?.reason, "unplanned low-level paged write")
+        }
+        XCTAssertEqual(row.absoluteOffset, 0)
+        XCTAssertTrue(row.table.isEmpty)
+    }
+
     func testDirectRowMutationCannotAdvanceCursorWithoutTicket() throws {
         let f = try PagedWorkFixture([workKind()])
         try f.add()

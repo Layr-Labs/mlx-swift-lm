@@ -12,6 +12,7 @@
 import Foundation
 
 extension CBv2ScheduledRequest {
+    private static let reportsPrefillStart = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_PREFILL_START"] != "0"
 
     /// Offset of `nowNanos` from the enqueue instant, never 0 once observed.
     @inline(__always)
@@ -34,6 +35,9 @@ extension CBv2ScheduledRequest {
             timing.admittedNanos = timingOffset(launchNanos)
             if timing.kvAllocatedNanos != 0, timing.kvAllocatedNanos < timing.admittedNanos {
                 timing.kvAllocatedNanos = timing.admittedNanos
+            }
+            if let notify = request.onPrefillStarted, !cancelRequested, Self.reportsPrefillStart {
+                notify(timing)
             }
         }
     }

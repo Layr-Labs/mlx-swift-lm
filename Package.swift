@@ -13,6 +13,7 @@ let package = Package(
         .visionOS(.v1),
     ],
     products: [
+        .library(name: "MLXDecisions", targets: ["MLXDecisions"]),
         .library(
             name: "MLXLLM",
             targets: ["MLXLLM"]),
@@ -37,6 +38,9 @@ let package = Package(
         .executable(
             name: "mlx-server",
             targets: ["mlx-server"]),
+        .executable(
+            name: "nax-proof-probe",
+            targets: ["nax-proof-probe"]),
         .library(
             name: "MLXFoundationModels",
             targets: ["MLXFoundationModels"]),
@@ -72,7 +76,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/Layr-Labs/mlx-swift.git",
-            revision: "c633d221d627898502046714dcca677d9374a1ab"),
+            revision: "4e4d63123dc273b098496608aa5f865b0af62078"),
         // 602.0.0 floor: swift.org publishes signed prebuilt swift-syntax artifacts only for
         // >= 602 tags on current toolchains; a 600.x/601.x resolution falls back to the full
         // source compile of swift-syntax.
@@ -83,6 +87,27 @@ let package = Package(
         .package(url: "https://github.com/huggingface/swift-jinja.git", exact: "2.3.6"),
     ],
     targets: [
+        .target(
+            name: "MLXSpeculative",
+            dependencies: ["MLXLLM", "MLXLMCommon", .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift")],
+            path: "Libraries/MLXSpeculative"
+        ),
+        .target(
+            name: "MLXDecisions",
+            dependencies: [
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ],
+            path: "Libraries/MLXDecisions",
+            exclude: ["NOTICE", "LICENSE-APACHE", "README.md"]
+        ),
+        .testTarget(
+            name: "MLXDecisionsTests",
+            dependencies: ["MLXDecisions", .product(name: "MLX", package: "mlx-swift")],
+            path: "Tests/MLXDecisionsTests"
+        ),
         .target(
             name: "MLXLLM",
             dependencies: [
@@ -111,9 +136,16 @@ let package = Package(
                 "README.md"
             ]
         ),
+        // Linux: exact CommandLine.arguments in every executable and test that
+        // links MLXLMCommon (librocblas calls setenv while it loads). See argv.c.
+        .target(
+            name: "MLXLinuxArgv",
+            path: "Libraries/MLXLinuxArgv"
+        ),
         .target(
             name: "MLXLMCommon",
             dependencies: [
+                .target(name: "MLXLinuxArgv", condition: .when(platforms: [.linux])),
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXFast", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
@@ -128,11 +160,12 @@ let package = Package(
                 "README.md"
             ],
             resources: [
-                // CBv2 paged-attention MSL source, JIT-compiled at runtime
-                // via MLXFast.metalKernel (NOT compiled by SwiftPM).
+                // The paged-attention and native Qwen4 Metal sources. The
+                // runtime compiles the copies embedded in the binary
+                // (EmbeddedMetalSources.swift, scripts/embed-metal-sources.py);
+                // these text copies ship for reference and release checks.
+                // SwiftPM must not compile them.
                 .copy("ContinuousBatchingV2/Paged/pagedattention.metal"),
-                // Exact MLX preambles used by native Qwen4 JIT kernels.
-                // Copy as text; SwiftPM must not compile these header fragments.
                 .copy("Resources/Qwen4Metal"),
             ]
         ),
@@ -167,6 +200,11 @@ let package = Package(
             name: "mlx-server",
             dependencies: ["MLXLMServer"],
             path: "Executables/mlx-server"
+        ),
+        .executableTarget(
+            name: "nax-proof-probe",
+            dependencies: ["MLXLMCommon"],
+            path: "Executables/nax-proof-probe"
         ),
         .target(
             name: "MLXRerankers",
@@ -215,6 +253,7 @@ let package = Package(
         .testTarget(
             name: "MLXLMTests",
             dependencies: [
+                "MLXSpeculative",
                 "MLXHuggingFace",
                 .product(name: "Tokenizers", package: "swift-transformers"),
                 .product(name: "MLX", package: "mlx-swift"),
@@ -241,6 +280,11 @@ let package = Package(
                 .copy("Resources/MiMoOpenRouter"),
                 .copy("Resources/Qwen4ChatEncoder"),
                 .process("Resources/audio_only.mov"),
+                .process("Resources/pplx-decider-reference-vectors.json"),
+                .process("Resources/dflash-gpt-oss-120b-config.json"),
+                .process("Resources/dflash-qwen35-27b-config.json"),
+                .process("Resources/dflash-gemma4-gated-schema-config.json"),
+                .process("Resources/dflash-laguna-xs-2.1-config.json"),
                 .process("Resources/flint-oracle.json"),
                 .process("Resources/Gemma4MTPPrompts.json"),
                 .process("Resources/diffusiongemma-text-config.json"),
@@ -263,6 +307,7 @@ let package = Package(
                 .process("Resources/gemma4-E4B-assistant-config.json"),
                 .process("Resources/mtp-oracle/gemma4-e2b-block3-max64.json"),
                 .process("Resources/block_hash_vectors.json"),
+                .process("Resources/prefix_media_block_key_v2_vectors.json"),
                 .process("Resources/qwen35-video-layout-golden.json"),
                 .process("Resources/inkling2-vision-reference-precision.json"),
                 .process("Resources/inkling2-vision-tiny-oracle.json"),
@@ -324,6 +369,17 @@ let package = Package(
             ],
             path: "Sources/BenchLoad"
         ),
+        // Offline converter and inspector for the packed quantized weight store.
+        .executableTarget(
+            name: "PackWeights",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                "MLXVLM",
+                "BenchmarkHelpers",
+            ],
+            path: "Sources/PackWeights"
+        ),
         // WS-G (engine-v2) benchmark harness: tiny-model v2-style step loop
         // (CI-runnable) + `--model <path>` legacy-engine baseline for real
         // weights. Reports land as markdown next to the other benchmarks/
@@ -340,6 +396,7 @@ let package = Package(
             ],
             path: "benchmarks",
             exclude: [
+                "inkling2-mini",
                 "mtp-2026-05-09-130614.md",
                 "mtp-2026-05-09-142113.md",
                 "mtp-2026-05-09-183133.md",
@@ -347,6 +404,28 @@ let package = Package(
                 "mtp-2026-05-09-203007.md",
             ],
             sources: ["CBv2Benchmark.swift"]
+        ),
+        // Real-weights parity & concurrency driver for Inkling 2 Mini NVFP4 +
+        // DSpark speculative decoding (greedy, sampled, logprobs, prefix-cache,
+        // long-context > 1024/2048/4096, vision-mixed Inkling2VLM, kill-switch,
+        // single-stream, and c=1/2/4/8 sweeps). Standalone executable — nothing
+        // depends on it.
+        .executableTarget(
+            name: "Inkling2ParityBench",
+            dependencies: [
+                "MLXLMCommon",
+                "MLXLLM",
+                "MLXVLM",
+                "MLXHuggingFace",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "Tokenizers", package: "swift-transformers"),
+            ],
+            path: "benchmarks/inkling2-mini",
+            exclude: [
+                "README.md",
+            ],
+            sources: ["Inkling2ParityBench.swift"]
         ),
         // Build-time git-revision stamp for BenchCBv2. The bench report must
         // name the revision the binary was compiled from, not whatever HEAD
@@ -382,9 +461,19 @@ let package = Package(
             plugins: ["BenchRevisionStamp"]
         ),
         .executableTarget(
+            name: "BenchWindowLifetime",
+            dependencies: ["BenchCBv2Core"],
+            path: "Sources/BenchWindowLifetime"
+        ),
+        .executableTarget(
             name: "BenchCBv2",
             dependencies: ["BenchCBv2Core"],
             path: "Sources/BenchCBv2"
+        ),
+        .executableTarget(
+            name: "BenchNativeKVPackets",
+            dependencies: ["BenchCBv2Core"],
+            path: "Sources/BenchNativeKVPackets"
         ),
         // Harness-integrity tests: option parsing, engine resolution, and
         // report/optimization provenance. Model-free, so they run in CI.
@@ -538,4 +627,52 @@ if Context.environment["MLX_SWIFT_BUILD_DOC"] == "1"
     package.dependencies.append(
         .package(url: "https://github.com/apple/swift-docc-plugin", from: "1.3.0")
     )
+}
+
+#if os(Linux)
+    package.dependencies.append(.package(url: "https://github.com/apple/swift-crypto.git", "3.9.0" ..< "5.0.0"))
+    for target in package.targets where ["MLXLLM", "MLXLMCommon", "BenchCBv2Core"].contains(target.name) {
+        target.dependencies.append(.product(name: "Crypto", package: "swift-crypto"))
+    }
+#endif
+
+// MLXShim builds custom kernels for the CUDA and ROCm backends of MLX. It is
+// opt-in: set MLXSHIM_PATH to a local mlx-shim checkout. Without it, MLXLMCommon
+// calls MLXFast.metalKernel directly and the package has no MLXShim
+// dependency. On Linux without MLXShim, the gated-delta kernels are nil and
+// gatedDeltaUpdate uses gatedDeltaOps.
+//
+// Limits:
+// - MLXSHIM_PATH is an absolute path or a path relative to this package's
+//   root. It works only when mlx-swift-lm is the root package or a local
+//   (path) dependency. A package that depends on mlx-swift-lm by URL cannot
+//   use it, because SwiftPM does not allow a local dependency below a URL
+//   dependency.
+// - Also set MLXSHIM_MLX_SWIFT=url. By default mlx-shim takes mlx-swift from
+//   `../mlx-swift`. That path and the URL pin above have the same package
+//   identity, `mlx-swift`. With MLXSHIM_MLX_SWIFT=url, mlx-shim uses the same
+//   URL at the same revision.
+if let mlxShimPath = Context.environment["MLXSHIM_PATH"] {
+    precondition(
+        !mlxShimPath.isEmpty,
+        "MLXSHIM_PATH is set but empty. Unset it, or set it to a local mlx-shim checkout."
+    )
+    // SwiftPM names a path dependency after the last path component.
+    let mlxShimPackage = String(mlxShimPath.split(separator: "/").last ?? "mlx-shim").lowercased()
+    package.dependencies.append(.package(path: mlxShimPath))
+    for target in package.targets where target.name == "MLXLMCommon" {
+        target.dependencies.append(.product(name: "MLXShim", package: mlxShimPackage))
+        target.swiftSettings = (target.swiftSettings ?? []) + [.define("MLX_SHIM")]
+    }
+    // Gated-delta kernel vs op-path parity on the current backend.
+    package.targets.append(
+        .executableTarget(
+            name: "GDNParity",
+            dependencies: [
+                "MLXLMCommon",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXShim", package: mlxShimPackage),
+            ],
+            path: "Sources/GDNParity"
+        ))
 }

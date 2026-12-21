@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "release": ".28",
+  "as_of": "2026-12-16",
+  "base_pins": {
+    "mlx_swift_lm_base": "70a1522f847e706f9e9bb7052df9cfe4f2cb2d48",
+    "mlx_swift_lm_base_branch": "feat/qwen4-ms-cache-hits",
+    "platform_clean_base": "d647daa09c03380d8aa7bf50453309c71f38c411",
+    "provider_base": "5c319f4caa55a3379434b8127447f23496a8d4f5",
+    "note": "Base pins only. A qualification receipt must carry its own full identity: sdk commit, bench build revision, mlx-swift core commit, bench binary SHA-256, metallib digest, model revision, weights SHA-256 and prompt SHA-256."
+  },
+  "bets": {
+    "gemma-cache-hit": {
+      "owner": "BIG-01 (IMP-1325)",
+      "baseline": "Gemma 4 is ~47% of requests; production planned Gemma prefix hit ~5% (SW-03 simulation says routing flags alone cap around 11-13%); hits are 3-9x faster to first content. Recorded lab evidence (not Gemma, not new hardware): chunk-invariant exact prefix reuse on dense Qwen3.5-9B median TTFT ratio 11.07x M5 Max / 7.81x M3 Ultra with 268/268 follow-ups + 17/17 first turns bit-equal, Gemma 4 explicitly unqualified and Qwen4 unproven (V10-PROVE, SW-49 reanalysis).",
+      "target": "Modeled/observed intentional Gemma hit rate >=25% with materially more prompt tokens saved and no false-hit/identity correctness regression; cache-hit path exact (cold vs hit token digest equal, first_divergence null).",
+      "root_cause": "Routing flags alone cannot get past ~11-13% planned hit; needed structural cache work (prompt/media reuse, contract-2 template-gated evidence/allowlist, TTL/holder policy, canonicalization, traffic shaping) and a verified engine/provider hit receipt.",
+      "source_reports": [
+        "plans/028-big-overhaul-bets.md",
+        "reports/SW-49.md",
+        "reports/T3-CHAT-CONTRACT2.md",
+        "reports/O13-QWEN4-CACHE-OPS.md",
+        "reports/V10-PROVE.md"
+      ],
+      "required_evidence": [
+        {
+          "cell": "gemma-cache-hit-engine",
+          "driver": "command (qualify command contract kind=cache-hit)",
+          "gates": "cold/hit token SHA-256 equal and equal across arms; first_divergence null; hit_observed true; hit_tokens>0; hit_ratio >= configured target; cold_over_hit_ttft >= configured target; peak memory recorded",
+          "status": "blocked",
+          "blocker": "No cache-hit JSON emitter on mlx-swift-lm base 70a1522f: BenchCBv2 has campaign and perf modes only, and the engine prefix-cache evidence is XCTest-only. Needs a small fixed-geometry Gemma prefix-cache benchmark hook (or SW-42 provider parity prefix_reuse receipt at exact pins) before a hardware receipt can run.",
+          "required_gates": [
+            "min_speedup",
+            "min_hit_ratio",
+            "min_cache_speedup"
+          ]
+        },
+        {
+          "cell": "gemma-cache-hit-offline-replay",
+          "driver": "external (platform BIG-01 offline replay / SW-49 tenx-bench reanalysis)",
+          "gates": "intentional hit-rate uplift with zero false-hit identity mismatches; selected contract-2/template gate evidence; prompt tokens saved; same identity pins",
+          "status": "blocked",
+          "blocker": "BIG-01 overhaul candidate and its replay receipt are still in flight on platform; SW-49 tenx-bench has only recorded-log reanalysis cells on this base."
+        }
+      ],
+      "canary": "Offline replay and false-hit/identity tests first; provider flag canary on one non-production lab host with prompt-free telemetry (planned hit rate, prompt tokens saved, false-hit count) and immediate rollback switch.",
+      "rollback": "Default-off platform/provider switches restore parent routing/cache policy byte-for-byte; revert candidate commits or unset flags.",
+      "blockers": [
+        "No Gemma cache-hit JSON emitter on mlx-swift-lm base 70a1522f; engine prefix-cache evidence is XCTest-only until a fixed-geometry benchmark hook or SW-42 provider prefix_reuse receipt is available.",
+        "BIG-01 platform overhaul candidate and its offline replay/false-hit evidence are still in flight.",
+        "No dedicated M5/GPU lane with clean host and pinned model/weights/metallib hashes is assigned to this proof lane."
+      ]
+    },
+    "qwen4-throughput": {
+      "owner": "BIG-02 (IMP-1326)",
+      "baseline": "Production Qwen4 ~68 tok/s vs goal >=100 (competitors 118-226); prefill 4.3-6.5k tok/s production vs ~8.3-9.8k lab; shared Macs ~49 tok/s vs solo ~61 tok/s; long-context taper. Base mlx #610 at 70a1522f has known M5 failures fixed only on unmerged SW branches (Qwen4 self-test 12 vs 10, CBv2 idle-wake timing, Gemma4 certified-head equivalence/parity).",
+      "target": "Real M5 Max/Ultra ABBA >=100 tok/s (or measured >=1.0x gate over pinned parent) at 4K-200K solo and shared, exact token parity, feature route asserted, gated/rollbackable configuration.",
+      "root_cause": "Decode selector/top-K, MTP depth/acceptance and verify-width cliffs, chunk geometry, GDN/MoE/NAX kernel paths and shared-Mac contention each leave throughput on the table; no single pinned engine receipt exists that runs ABBA with exact-token and feature-route gates.",
+      "source_reports": [
+        "plans/028-big-overhaul-bets.md",
+        "reports/T3-HW.md",
+        "reports/SW-23.md",
+        "reports/SW-24.md",
+        "reports/SW-42.md",
+        "reports/SW-47.md"
+      ],
+      "required_evidence": [
+        {
+          "cell": "qwen4-campaign-abba",
+          "driver": "benchcbv2-campaign (mlx-swift-lm BenchCBv2 campaign receipt)",
+          "gates": "ABBA blocks>=3 (>=6 recommended for MDE) on exact Apple M5 Max or Apple M5 Ultra hardware; 1024 generated tokens; checked-in 5,000-word 4K prompt and generated 8K/16K/32K/64K word-target prompts (word counts are approximate; plan prompt token bucket enforced and registry requires >=4096 prompt tokens; max 70k tokens) each pinned by SHA-256; identical generated + prompt token digests across arms and repeats; profile/mtp_depth/prefill_chunk/output_parity route matches plan and expect_route_contains proves feature engaged; MTP rounds/proposed/emitted >0 when enabled and disabled when off; decode_tps/prefill_tps/ttft_ms speedup point and CI lower bound >= target; peak memory recorded",
+          "status": "required",
+          "required_gates": [
+            "min_speedup"
+          ],
+          "min_prompt_tokens": 4096
+        },
+        {
+          "cell": "qwen4-provider-pin-abba",
+          "driver": "external SW-42 qualify-pin-abba (d-inference) at exact provider/SDK pins",
+          "gates": "runtime B=1..4 greedy+sampled+staggered token hashes exact and row-consistent; MTP activity asserted; prefill cells at 4K-300K; parity G2 required criteria PASS with numerics control and prefix_reuse adoption exactness",
+          "status": "blocked",
+          "blocker": "SW-42 pin ABBA harness head ed3649ee is awaiting independent review/push; no clean release provider builds + verified model snapshot on an assigned M5 lane."
+        }
+      ],
+      "canary": "Single M5 Max/Ultra lane with exclusive lease and clean host (no provider process, no other build, load/core <=0.5, AC power); one job at a time under lane lock; 3+ ABBA blocks before quoting CI; 6+ blocks for MDE.",
+      "rollback": "All levers are default-off switches; unset/0 restores parent dispatch byte-for-byte. A failed or non-exact receipt blocks enablement; revert candidate commit if needed.",
+      "blockers": [
+        "No dedicated M5 Max/Ultra lane or leased clean host is assigned (shared Mac Studio has owner services running and load per core far above the guard limit).",
+        "No pinned clean release BenchCBv2 binary, metallib digest, model snapshot/weights SHA-256 and prompt receipt at a candidate head yet.",
+        "Base #610 at 70a1522f carries known M5 failures fixed only on unmerged SW branches (Qwen4 self-test 12 vs 10, CBv2 idle-wake timing, Gemma4 certified-head equivalence/parity); qualification must pin the integrated candidate head.",
+        "SW-42 provider pin ABBA harness head ed3649ee is awaiting review/push and needs clean provider builds for both arms."
+      ]
+    },
+    "contention-ttft": {
+      "owner": "BIG-04 (IMP-1328) / BIG-03 (IMP-1327), engine SW-28",
+      "baseline": "Shared Macs lose ~20% decode throughput and long-prefill contention stalls incumbents (~1,000 providers, many co-hosting models). Mission baseline TTFT p50 ~360 ms / p99 target <350 ms; BIG-03 target p95 TTFT/time-to-first-content >=20% better at 16-64K exact parity.",
+      "target": "Incumbent worst token gap, new-arrival TTFT and aggregate output tok/s per Mac improve on 320-token, 2K and 32K arrivals beside 1 and 3 decoding streams, with solo decode regression within gate and exact token digests across arms.",
+      "root_cause": "Layer slicing fairness, concurrency caps, long-prompt-to-idle routing, warm-pool accounting, admission/backpressure and wire/stream setup overhead; no arrival-contention metric receipt exists at pinned engine pins.",
+      "source_reports": [
+        "plans/028-big-overhaul-bets.md",
+        "reports/SW-47.md",
+        "reports/R-P10-TPUB.md",
+        "reports/T3-HW.md",
+        "reports/SW-42.md"
+      ],
+      "required_evidence": [
+        {
+          "cell": "contention-grid",
+          "driver": "command (qualify command contract kind=contention)",
+          "gates": "arrivals exactly {320, 2048, 32768} tokens beside 1 and 3 decoder streams; all rows report new_ttft_ms, overlap_decode_tps, worst_token_gap_ms, e2e_tps, aggregate_output_tps and token_sha256; worst gap <= max; overlap/solo >= min; solo B/A >= min_solo_regression; aggregate speedup and CI pass; token digests equal across arms/samples",
+          "status": "blocked",
+          "blocker": "No arrival-contention JSON emitter/driver on mlx-swift-lm base 70a1522f (Tests/MLXLMTests has unit scheduling fixtures, BenchCBv2 perf mode is burst-only Markdown and not an arrival-contention receipt); BIG-04 candidate and a pinned command driver are needed.",
+          "required_gates": [
+            "min_speedup",
+            "max_worst_token_gap_ms",
+            "min_overlap_ratio",
+            "min_solo_regression"
+          ]
+        },
+        {
+          "cell": "ttft-trace",
+          "driver": "external SW-47 latency-report (platform) over prompt-free request profiles at pinned provider/coordinator identity",
+          "gates": "p50/p95/p99 and bottleneck share for the measured lane or bounded production window; no identifiers; pinned provider/coordinator commits and request window recorded",
+          "status": "blocked",
+          "blocker": "Requires either a bounded read-only production profile export (not assigned to this thread) or prompt-free profiles emitted by the dedicated M5 lane; SW-47 CLI exists at Draft PR #2796 but no live/lane profile receipt yet."
+        }
+      ],
+      "canary": "Offline simulation plus single-lane contention grid; then lab provider canary with prompt-free latency traces and guardrails; no production flag mutation from crew.",
+      "rollback": "Routing/scheduling/admission changes default-off with exact parent behavior when off; unset switches or revert commits.",
+      "blockers": [
+        "No arrival-contention JSON emitter/driver on mlx-swift-lm base 70a1522f for 320/2K/32K arrivals beside 1 and 3 decoding streams.",
+        "BIG-04 contention/co-residency candidate and BIG-03 TTFT/streaming/wire candidate are still in flight.",
+        "SW-47 latency-report has no bounded prompt-free production export or dedicated-lane profile receipt at pinned identity (production read access not assigned).",
+        "No dedicated M5/GPU lane is assigned for contention-grid measurement."
+      ]
+    }
+  },
+  "min_blocks": 3,
+  "required_chip_prefixes": [
+    "Apple M5 Max",
+    "Apple M5 Ultra"
+  ]
+}

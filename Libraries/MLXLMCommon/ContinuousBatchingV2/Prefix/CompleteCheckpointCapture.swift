@@ -250,9 +250,9 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
             let stateDescriptors = descriptors.filter { $0.role != .keys && $0.role != .values }
             for spec in codec.recurrentSpec?.layers ?? [] {
                 guard let state = layers[spec.modelLayerIndex],
-                    let conv = state.conv, let ssm = state.ssm,
+                    let conv = state.conv,
                     conv.shape == spec.convShape, conv.dtype == spec.convDType,
-                    ssm.shape == spec.ssmShape, ssm.dtype == spec.ssmDType
+                    spec.admitsSSM(state.ssm)
                 else { return [] }
             }
             // GLM's immutable assistant checkpoint retains its actual admitted
@@ -280,7 +280,7 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
                 for spec in codec.recurrentSpec?.layers ?? [] {
                     let layer = layers[spec.modelLayerIndex]!
                     let conv = MLX.where(MLXArray(true), layer.conv!, layer.conv!)
-                    try nativeWork?.retain(arrays: [conv, layer.ssm!])
+                    try nativeWork?.retain(arrays: [conv, layer.ssm].compactMap { $0 })
                     copies[spec.modelLayerIndex] = .init(
                         conv: conv, ssm: layer.ssm)
                 }
@@ -722,11 +722,18 @@ extension CBv2CompleteCheckpointCapture {
         guard limit > 0 else { return false }
         let packsTokens = CBv2CompleteCheckpointManifest.packsPrefixTokens(
             backendLayout: codec.backendLayout, position: position)
+        // The export records these too; one it cannot make is never written.
+        let topologies: [CBv2CheckpointTokenByteTopology]?
+        do {
+            topologies = try codec.checkpointTokenByteTopologies(
+                descriptors: descriptors, position: position)
+        } catch { return false }
         let metadataBound =
             useManifestBounds
             ? manifestMetadataUpperBoundBytes(
                 position: position, cacheSalt: prefix.cacheSalt, descriptors: descriptors,
-                mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly)
+                mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly,
+                tokenByteTopologies: topologies)
             : nil
         if !packsTokens, let metadataBound,
             let worstTokenBytes = Self.checkedMultiply(position, 21),
@@ -791,6 +798,7 @@ extension CBv2CompleteCheckpointCapture {
             attentionLayers: codec.glm5NextLayout?.attention.layers ?? codec.contiguousLayout?
                 .layers
                 ?? codec.historicalLayout?.layers,
+            tokenByteTopologies: topologies,
             mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly,
             glm5NextState: codec.glm5NextLayout?.state(position: position),
             checkpointQuantization: codec.checkpointQuantization,
@@ -805,7 +813,8 @@ extension CBv2CompleteCheckpointCapture {
     /// fall back to exact encoding.
     func manifestMetadataUpperBoundBytes(
         position: Int, cacheSalt: String?, descriptors: [CBv2CheckpointTensorDescriptor],
-        mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false
+        mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false,
+        tokenByteTopologies: [CBv2CheckpointTokenByteTopology]? = nil
     ) -> Int? {
         // Outer `{}` (2) + `schemaVersion` (37) + `position` (32) + `chunkSize` (33)
         // + `identity` fixed keys/punctuation (89) + `backendLayout` key/comma (17)
@@ -861,6 +870,14 @@ extension CBv2CompleteCheckpointCapture {
             guard add(21), add(Self.checkedMultiply(attentionLayers.count, 264)) else {
                 return nil
             }
+        }
+        // `,"tokenByteTopologies":` (23) plus the records as encoded, one per KV tensor.
+        if let tokenByteTopologies {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            guard let records = try? encoder.encode(tokenByteTopologies),
+                add(23), add(records.count)
+            else { return nil }
         }
         return total
     }

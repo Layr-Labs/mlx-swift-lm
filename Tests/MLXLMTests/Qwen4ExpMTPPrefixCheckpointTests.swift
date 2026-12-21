@@ -247,6 +247,31 @@ struct Qwen4ExpMTPPrefixCheckpointTests {
         }
     }
 
+    @Test func legacyFullHistoryAndBoundedTailRequireTheirOwnDescriptors() throws {
+        let legacy = try fixture(
+            modelType: "qwen4_moe_text", primeTokenLimit: 8, checkpointGPU: "Apple M4")
+        let bounded = try fixture(modelType: "qwen4_moe_text", primeTokenLimit: 8)
+        #expect(legacy.prefixCheckpointCodecID == legacy.legacyV1PrefixCheckpointCodecID)
+        #expect(bounded.prefixCheckpointCodecID != legacy.prefixCheckpointCodecID)
+        let prefix = Array(0 ..< 24)
+        for (writer, other, pairs) in [(legacy, bounded, 23), (bounded, legacy, 8)] {
+            let state = writer.makeRequestState()
+            defer { writer.releaseRequestState(state) }
+            writer.observeCommittedTarget(observation(range: 0 ..< 24), requestState: state)
+            let snapshot = try #require(
+                writer.capturePrefixCheckpoint(requestState: state, targetInputCount: 24))
+            let arrays = try #require(writer.encodePrefixCheckpoint(snapshot))
+            eval(arrays)
+            #expect(arrays[1].shape == [1, pairs])
+            let decoded = try #require(
+                writer.decodePrefixCheckpoint(tensors: arrays, prefixTokens: prefix))
+            let restored = try #require(writer.restorePrefixCheckpoint(decoded))
+            defer { writer.releaseRequestState(restored) }
+            #expect(restored.committedInputCount == 23)
+            #expect(other.decodePrefixCheckpoint(tensors: arrays, prefixTokens: prefix) == nil)
+        }
+    }
+
     @Test func v2BoundedTailCheckpointCapsSizeAndMatchesColdDraft() throws {
         // Default qwen4_moe codec caps tail descriptors to 512 tokens
         // (8 MiB at A3B's 8192 bf16 width vs 3.13 GiB full history at 200K).

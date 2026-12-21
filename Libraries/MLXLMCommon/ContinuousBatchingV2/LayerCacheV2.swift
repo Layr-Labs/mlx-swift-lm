@@ -310,7 +310,7 @@ extension CBv2LayerCache: KVCache {
                 arrays.append(contentsOf: CBv2Qwen4IndexerFrontier.evaluationState(row))
             }
         }
-        if qwen4IndexCapacityV2, rows.count == 1 {
+        if qwen4IndexCapacityV2, rows.count == 1, !Qwen4ExpQsaBankRoots.skip() {
             let local = [qwen4IndexKeys, qwen4IndexPositionIds, qwen4PooledIndexKeys].compactMap {
                 $0
             }
@@ -319,6 +319,9 @@ extension CBv2LayerCache: KVCache {
             } else {
                 arrays.append(contentsOf: CBv2Qwen4IndexerFrontier.evaluationState(rows[0]))
             }
+        }
+        if let fence = qwen4PooledWriteFence {
+            arrays.append(fence)
         }
         return arrays
     }

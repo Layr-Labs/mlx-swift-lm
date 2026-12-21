@@ -265,7 +265,8 @@ final class CBv2PackedHarness {
         providerClaimsPacking: Bool = true,
         prefillChunkSize: Int,
         maxBatchedTokensPerStep: Int,
-        maxConcurrentRequests: Int = 8
+        maxConcurrentRequests: Int = 8,
+        packedPrefillMixesSamples: Bool? = nil
     ) {
         self.layerKinds = layerKinds
         self.model = CBv2PackedRecordingModel(inner, packed: modelClaimsPacking)
@@ -278,6 +279,8 @@ final class CBv2PackedHarness {
                 maxBatchedTokensPerStep: maxBatchedTokensPerStep,
                 prefillChunkSize: prefillChunkSize,
                 maxWaiting: 64))
+        var loopConfig = CBv2EngineLoopConfig()
+        loopConfig.packedPrefillMixesSamples = packedPrefillMixesSamples
         self.loop = EngineLoopV2(
             model: model,
             layerKinds: layerKinds,
@@ -287,7 +290,7 @@ final class CBv2PackedHarness {
             detokenizerFactory: CBv2NullDetokenizerFactory(),
             scheduler: scheduler,
             capacity: nil,
-            config: CBv2EngineLoopConfig(),
+            config: loopConfig,
             gauges: CBv2EngineGauges(kvBytesCapacity: 1 << 27))
     }
 
@@ -386,7 +389,8 @@ final class CBv2PackedPrefillTests: XCTestCase {
         _ packed: [CBv2SequenceKV?], _ singleton: [CBv2SequenceKV?],
         row: String, file: StaticString = #filePath, line: UInt = #line
     ) {
-        XCTAssertFalse(packed.isEmpty, "\(row): test premise — the model has layers",
+        XCTAssertFalse(
+            packed.isEmpty, "\(row): test premise — the model has layers",
             file: file, line: line)
         XCTAssertEqual(
             packed.count, singleton.count, "\(row): layer count", file: file, line: line)

@@ -17,6 +17,7 @@
 
 import Foundation
 import MLX
+import MLXLMCommon
 
 /// Prefill steps (more than `splitCollapseMaximumRows` rows) of
 /// `collapseNormalized`: one launch per site. A threadgroup owns `TileRows`
@@ -132,11 +133,11 @@ extension GLM5NextHyperConnectionKernel {
     private static let prefillThreads = 1024
 
     private static let prefillHeader =
-        "#include <metal_simdgroup_matrix>\n" + coefficientHeader
+        ThreadgroupScratch.metalSource + "#include <metal_simdgroup_matrix>\n" + coefficientHeader
 
     // The expand arithmetic is `expandKernel`'s, element for element. The
     // device barrier publishes the stored streams to the whole threadgroup.
-    private static let expandStage = """
+    static let expandStage = """
         for (uint m = 0; m < uint(TileRows); ++m) {
             const uint row = first_row + m;
             if (row >= uint(row_count)) { break; }
@@ -180,9 +181,9 @@ extension GLM5NextHyperConnectionKernel {
         // Slice partials staged per round: Buffers x TileRows x Sums floats.
         constexpr uint Buffers = 256 / uint(TileRows);
         constexpr uint PerThread = (uint(Width) + Threads - 1) / Threads;
-        threadgroup float part[Buffers][TileRows][Sums];
-        threadgroup float raw[TileRows][Sums];
-        threadgroup float pre_weights[TileRows][4];
+        alignas(16) threadgroup float part[Buffers][TileRows][Sums];
+        alignas(16) threadgroup float raw[TileRows][Sums];
+        alignas(16) threadgroup float pre_weights[TileRows][4];
         const float epsilon = params[0];
         const float inverse_channels = params[1];
         const float rms_epsilon = params[2];
@@ -345,7 +346,7 @@ extension GLM5NextHyperConnectionKernel {
     // Per row: the weighted collapse rounded to the activation dtype,
     // then RMSNorm (SIMD sums, then the SIMD partials in order).
     private static let collapse = """
-        threadgroup float simd_totals[2][Groups];
+        alignas(16) threadgroup float simd_totals[2][Groups];
         for (uint m = 0; m < uint(TileRows); ++m) {
             const uint row = first_row + m;
             if (row >= uint(row_count)) { break; }
@@ -387,9 +388,10 @@ extension GLM5NextHyperConnectionKernel {
         """
 
     /// `stage` defines `streams`, the [rows, Channels] collapse input.
-    private static func prefillSource(stage: String) -> String {
+    static func prefillSource(stage: String) -> String {
         prologue + stage + fragments + mix + coefficientStage
             + "threadgroup_barrier(mem_flags::mem_threadgroup);\n" + collapse
+            + "threadgroup_clear(tid, Threads, part, raw, pre_weights, simd_totals);\n"
     }
 
     /// The `.expand` site with the expand inside the mix. A chunk's 8
@@ -460,7 +462,7 @@ extension GLM5NextHyperConnectionKernel {
             // Publishes the expanded streams stored in the mix to every thread.
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             const device T* streams = expanded;
-            threadgroup float row_totals[TileRows][Groups];
+            alignas(16) threadgroup float row_totals[TileRows][Groups];
             float collapsed[TileRows][PerThread];
             for (uint m = 0; m < uint(TileRows); ++m) {
                 const uint row = first_row + m;
@@ -506,6 +508,7 @@ extension GLM5NextHyperConnectionKernel {
 
             """
         return prologue + fragments + fusedMix + coefficientStage + batchedCollapse
+            + "threadgroup_clear(tid, Threads, part, raw, pre_weights, row_totals);\n"
     }
 
     private static let prefillKernel = MLXFast.metalKernel(

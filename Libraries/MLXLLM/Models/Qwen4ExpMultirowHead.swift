@@ -84,11 +84,12 @@ enum Qwen4ExpMultirowHead {
     /// multi-token kernel otherwise and every multi-token launch at
     /// `rowsPerSimdgroup`; else the environment's route.
     static func logits(
-        _ lmHead: Linear, _ hidden: MLXArray, multiToken: Bool, tile: Bool = tileEnabledInProcess
+        _ lmHead: Linear, _ hidden: MLXArray, multiToken: Bool, tile: Bool = tileEnabledInProcess,
+        packedHead: Qwen4ExpPackedHead? = nil
     ) -> MLXArray {
         Qwen4ExpAffineQMM.apply(
             lmHead, hidden, multiToken: multiToken ? true : nil,
             multiTokenRows: multiToken ? rowsPerSimdgroup : nil,
-            tile: multiToken && tile ? true : nil)
+            tile: multiToken && tile ? true : nil, packedHead: packedHead)
     }
 }

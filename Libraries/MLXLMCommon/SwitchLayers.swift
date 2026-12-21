@@ -550,6 +550,16 @@ open class SwitchGLU: Module {
     let isSiluActivation: Bool
     let isGeluActivation: Bool
 
+    /// The Qwen4 prefill projections, cached on the block that owns them.
+    let qwen4PrefillCache = SwitchGLUPrefillProjections()
+
+    /// Projections set at init can only be replaced here (MLXNN traps a
+    /// direct reassignment), so this drops the cached prefill projections.
+    open override func updateModule(key: String, _ value: Any) throws {
+        defer { qwen4PrefillCache.clear() }
+        try super.updateModule(key: key, value)
+    }
+
     /// Default SiLU GLU path -- uses the compiled fused (silu * up) kernel.
     public init(
         inputDims: Int,
@@ -1603,9 +1613,21 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
             x, indices, sortedIndices: sortedIndices, nativeQwen4: false, lhsIndices: rows)
     }
 
+    /// `callAsFunction` without the per-expert bias (`linearBias`), for a
+    /// caller that adds `linearBias[indices]` itself with the same values
+    /// (GPT-OSS's fused expert tail).
+    public func projectWithoutBias(
+        _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false
+    ) -> MLXArray {
+        project(x, indices, sortedIndices: sortedIndices, nativeQwen4: false, includeBias: false)
+    }
+
+    /// The per-expert output bias `[experts, outputDims]`, if any.
+    public var linearBias: MLXArray? { bias }
+
     private func project(
         _ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool,
-        nativeQwen4: Bool, lhsIndices: MLXArray? = nil
+        nativeQwen4: Bool, lhsIndices: MLXArray? = nil, includeBias: Bool = true
     ) -> MLXArray {
         // Layr #126: the MLX hint is only safe when `x` already carries one
         // row per gathered index (see doc comment). The Fusion tiled kernel
@@ -1668,7 +1690,7 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
             result = (result.asType(.float32) * scale).asType(result.dtype)
         }
 
-        if let bias = self.bias {
+        if includeBias, let bias = self.bias {
             // During transforms cachedCast returns nil, preserving the old
             // gather-then-promote ordering (including bias gradients).
             let bias = linearBiasCastCache.cachedCast(bias, to: result.dtype) ?? bias
@@ -1679,7 +1701,47 @@ open class QuantizedSwitchLinear: SwitchLinear, Quantized {
     }
 }
 
+/// The validated Qwen4 prefill projections of one `SwitchGLU`. The block owns
+/// this cache, so it can't outlive the block or be found by a later block at
+/// the same address, and `SwitchGLU.updateModule` clears it when a projection
+/// is replaced. Arrays are read from the projections on each use.
+final class SwitchGLUPrefillProjections: @unchecked Sendable {
+    private let lock = NSLock()
+    private var projections: (QuantizedSwitchLinear, QuantizedSwitchLinear)?
+
+    func value(
+        _ resolve: () -> (QuantizedSwitchLinear, QuantizedSwitchLinear)?
+    ) -> (QuantizedSwitchLinear, QuantizedSwitchLinear)? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let projections { return projections }
+        projections = resolve()
+        return projections
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        projections = nil
+    }
+}
+
 extension SwitchGLU {
+    /// The block's expert projections: plain affine `QuantizedSwitchLinear`
+    /// banks without bias or global scales, cached on the block.
+    package var qwen4PrefillProjections: (QuantizedSwitchLinear, QuantizedSwitchLinear)? {
+        qwen4PrefillCache.value {
+            guard let gateUp = gateUpProj as? QuantizedSwitchLinear,
+                let down = downProj as? QuantizedSwitchLinear,
+                type(of: gateUp) == QuantizedSwitchLinear.self,
+                type(of: down) == QuantizedSwitchLinear.self,
+                gateUp.bias == nil, gateUp.globalScales == nil,
+                down.bias == nil, down.globalScales == nil
+            else { return nil }
+            return (gateUp, down)
+        }
+    }
+
     /// Qwen4 decode front/tail: the fused gate/up bank and the down bank, for
     /// unsorted calls whose gate/up takes the stock gather QMV and whose down
     /// projection takes the indexed QMV (the same guards as

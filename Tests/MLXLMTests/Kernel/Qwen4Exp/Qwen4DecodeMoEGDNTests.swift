@@ -447,11 +447,136 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         return block
     }
 
+    /// Replacing the projections on the same `SwitchGLU`, directly or through
+    /// the parent block, serves the new projections.
+    func testQwen4MoEPrefillReadsReplacedProjectionsOnSameOwner() throws {
+        func assertServes(
+            _ owner: SwitchGLU,
+            _ expected: (
+                gateUp: Qwen4ExpSparseMoePrefill.Bank, down: Qwen4ExpSparseMoePrefill.Bank
+            ),
+            not old: (gateUp: Qwen4ExpSparseMoePrefill.Bank, down: Qwen4ExpSparseMoePrefill.Bank),
+            _ label: String
+        ) throws {
+            let actual = try XCTUnwrap(Qwen4ExpSparseMoePrefill.expertBanks(owner), label)
+            XCTAssertFalse(actual.gateUp.weight === old.gateUp.weight, label)
+            XCTAssertFalse(actual.down.weight === old.down.weight, label)
+            for (got, fresh) in [(actual.gateUp, expected.gateUp), (actual.down, expected.down)] {
+                XCTAssertTrue(got.weight === fresh.weight, label)
+                XCTAssertTrue(got.scales === fresh.scales, label)
+                XCTAssertTrue(got.biases === fresh.biases, label)
+            }
+        }
+        let owner = try qwen4A3BMoE(seed: 151).switchMLP
+        let old = try XCTUnwrap(Qwen4ExpSparseMoePrefill.expertBanks(owner))
+        let replacement = try qwen4A3BMoE(seed: 181).switchMLP
+        let expected = try XCTUnwrap(Qwen4ExpSparseMoePrefill.expertBanks(replacement))
+        owner.update(modules: ModuleChildren.unflattened(replacement.leafModules().flattened()))
+        try assertServes(owner, expected, not: old, "owner update")
+
+        let block = try qwen4A3BMoE(seed: 191)
+        let before = try XCTUnwrap(Qwen4ExpSparseMoePrefill.expertBanks(block.switchMLP))
+        let next = try qwen4A3BMoE(seed: 99).switchMLP
+        let nextBanks = try XCTUnwrap(Qwen4ExpSparseMoePrefill.expertBanks(next))
+        block.update(
+            modules: ModuleChildren.unflattened(
+                next.leafModules().flattened().map { ("switch_mlp.\($0.0)", $0.1) }))
+        try assertServes(block.switchMLP, nextBanks, not: before, "parent update")
+    }
+
+    /// Each new block gets its own projections, also when it is allocated
+    /// where an earlier block lived.
+    func testQwen4MoEPrefillIgnoresARecycledOwnerAddress() throws {
+        var owners = Set<ObjectIdentifier>()
+        var reused = 0
+        for seed: UInt64 in [173, 191, 181, 151, 99, 61, 67, 83] {
+            let block = try qwen4A3BMoE(seed: seed)
+            if !owners.insert(ObjectIdentifier(block.switchMLP)).inserted { reused += 1 }
+            let banks = try XCTUnwrap(Qwen4ExpSparseMoePrefill.expertBanks(block.switchMLP))
+            let gateUp = try XCTUnwrap(block.switchMLP.gateUpProj as? QuantizedSwitchLinear)
+            let down = try XCTUnwrap(block.switchMLP.downProjection as? QuantizedSwitchLinear)
+            XCTAssertTrue(banks.gateUp.weight === gateUp.weight, "seed \(seed)")
+            XCTAssertTrue(banks.down.weight === down.weight, "seed \(seed)")
+            XCTAssertTrue(banks.down.scales === down.scales, "seed \(seed)")
+        }
+        print("[qwen4-prefill-banks] owner address reused \(reused) of 7 times")
+    }
+
+    /// Opt-in timing of the prefill bank lookup, the prefill dispatch and
+    /// decode-shaped block calls (`DARKBLOOM_QWEN4_BANK_CACHE_BENCH=1`).
+    func testQwen4MoEPrefillBankCacheBench() throws {
+        guard ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_BANK_CACHE_BENCH"] == "1" else {
+            throw XCTSkip("bank cache bench not opted in")
+        }
+        let block = try qwen4A3BMoE(seed: 151)
+        func median(_ values: [Double]) -> Double { values.sorted()[values.count / 2] }
+        func nanoseconds(_ body: () -> Void) -> Double {
+            let start = DispatchTime.now().uptimeNanoseconds
+            body()
+            return Double(DispatchTime.now().uptimeNanoseconds - start)
+        }
+        func report(_ name: String, _ values: [Double]) {
+            print(
+                "[qwen4-bank-bench] \(name) median=\(String(format: "%.4f", median(values)))"
+                    + " min=\(String(format: "%.4f", values.min() ?? 0)) n=\(values.count)")
+        }
+        XCTAssertNotNil(Qwen4ExpSparseMoePrefill.expertBanks(block.switchMLP))
+        let calls = 100_000
+        report(
+            "lookup_ns",
+            (0 ..< 9).map { _ in
+                nanoseconds {
+                    for _ in 0 ..< calls {
+                        _ = Qwen4ExpSparseMoePrefill.expertBanks(block.switchMLP)
+                    }
+                } / Double(calls)
+            })
+        for tokens in [33, 300, 2048] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(4_500 + tokens))) {
+                (MLXRandom.normal([1, tokens, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            func run() {
+                let y = Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
+                    Qwen4ExpSparseMoePrefill.apply(block, x)
+                }
+                XCTAssertNotNil(y)
+                if let y { eval(y) }
+            }
+            for _ in 0 ..< 3 { run() }
+            report("prefill_ms T=\(tokens)", (0 ..< 15).map { _ in nanoseconds(run) / 1e6 })
+        }
+        for tokens in [1, 4] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(4_600 + tokens))) {
+                (MLXRandom.normal([1, tokens, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            func run() { eval(block(x)) }
+            for _ in 0 ..< 5 { run() }
+            report("decode_block_ms T=\(tokens)", (0 ..< 40).map { _ in nanoseconds(run) / 1e6 })
+        }
+    }
+
+    func testQwen4MoEPrefillReleasesExpertProjections() throws {
+        weak var previous: SwitchLinear?
+        for seed: UInt64 in [173, 191, 151] {
+            try autoreleasepool {
+                let block = try qwen4A3BMoE(seed: seed)
+                let banks = try XCTUnwrap(Qwen4ExpSparseMoePrefill.expertBanks(block.switchMLP))
+                let down = try XCTUnwrap(block.switchMLP.downProjection as? QuantizedSwitchLinear)
+                XCTAssertTrue(banks.down.weight === down.weight)
+                previous = down
+            }
+            XCTAssertNil(previous, "prefill retained seed \(seed) after block unload")
+        }
+    }
+
     /// The Qwen4 MoE prefill dispatch (`Qwen4ExpSparseMoePrefill`) against
     /// the shared block: the same bits for prompt windows of 33, 64, 300 and
     /// 2048 tokens; 32 tokens and below (at most 256 sorted assignments, the
     /// per-assignment QMV) stay on the block (nil).
     func testQwen4MoEPrefillDispatchKeepsTheBlocksBytes() throws {
+        try skipUnlessExactSharedGate()
         XCTAssertEqual(
             Qwen4ExpSparseMoePrefill.qmvSortedAssignmentLimit, Qwen4ExpAffineQMV.maxAssignments)
         let block = try qwen4A3BMoE(seed: 151)
@@ -480,6 +605,130 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                 Qwen4ExpSparseMoePrefill.apply(
                     block, MLXArray.zeros([1, 64, 2048], dtype: .bfloat16))
             })
+    }
+
+    func testQwen4MoEPrefillSIMDRouterRuntimeRows() {
+        for rows in [17, 18, 19, 20, 33, 64, 300, 2048] {
+            let x = MLXRandom.normal([1, rows, 256], key: MLXRandom.key(UInt64(rows)))
+                .asType(.bfloat16)
+            let got = Qwen4ExpPrefillMoE.fusedRouteSG(x)
+            let stock = qwen35A3BStockRoute(
+                softmax(x, axis: -1, precise: true), topK: 8, normalize: true)
+            eval(got.expertIDs, got.routeScores, stock.expertIDs, stock.routeScores)
+            assertBitIdentical(got.expertIDs, stock.expertIDs, "SIMD ids rows=\(rows)")
+            assertBitIdentical(got.routeScores, stock.routeScores, "SIMD scores rows=\(rows)")
+        }
+    }
+
+    // MARK: Row-owned prefill router opt-in
+
+    func testQwen4MoEPrefillRowRouterSwitchAcceptsExactOne() {
+        let flag = Qwen4ExpSparseMoeRowRouter.envFlag
+        XCTAssertEqual(flag, "DARKBLOOM_QWEN4_MOE_PREFILL_ROW_ROUTER")
+        XCTAssertFalse(Qwen4ExpSparseMoeRowRouter.isEnabled(environment: [:]))
+        for on in ["1", " 1 ", "\t1\n"] {
+            XCTAssertTrue(Qwen4ExpSparseMoeRowRouter.isEnabled(environment: [flag: on]), on)
+        }
+        for off in ["", "0", "2", "01", "true", "on", "yes", " 0 ", "1x"] {
+            XCTAssertFalse(Qwen4ExpSparseMoeRowRouter.isEnabled(environment: [flag: off]), off)
+        }
+    }
+
+    func testQwen4MoEPrefillRowRouterAppliesGuard() {
+        for rows in [33, 64, 300, 2_048] {
+            let ok = MLXArray.zeros([1, rows, 256], dtype: .bfloat16)
+            XCTAssertTrue(Qwen4ExpSparseMoeRowRouter.applies(probabilities: ok, rows: rows))
+            XCTAssertFalse(Qwen4ExpSparseMoeRowRouter.applies(probabilities: ok, rows: rows + 1))
+        }
+        XCTAssertFalse(
+            Qwen4ExpSparseMoeRowRouter.applies(
+                probabilities: MLXArray.zeros([1, 64, 256], dtype: .float32), rows: 64))
+        XCTAssertFalse(
+            Qwen4ExpSparseMoeRowRouter.applies(
+                probabilities: MLXArray.zeros([1, 64, 255], dtype: .bfloat16), rows: 64))
+        XCTAssertFalse(
+            Qwen4ExpSparseMoeRowRouter.applies(
+                probabilities: MLXArray.zeros([2, 64, 256], dtype: .bfloat16), rows: 64))
+        XCTAssertFalse(
+            Qwen4ExpSparseMoeRowRouter.applies(
+                probabilities: MLXArray.zeros([64, 256], dtype: .bfloat16), rows: 64))
+        XCTAssertFalse(
+            Qwen4ExpSparseMoeRowRouter.applies(
+                probabilities: MLXArray.zeros([1, 0, 256], dtype: .bfloat16), rows: 0))
+    }
+
+    /// The row-owned prefill router returns the stock route's ids and scores
+    /// bits for windows of 33, 300 and 2,048 rows, random and with exact ties.
+    func testQwen4MoEPrefillRowRouterKeepsTheStockRouteBits() throws {
+        for rows in [33, 300, 2_048] {
+            let random = withRandomState(MLXRandom.RandomState(seed: UInt64(6_100 + rows))) {
+                softmax(
+                    (MLXRandom.normal([1, rows, 256]) * 2).asType(.bfloat16), axis: -1,
+                    precise: true)
+            }
+            eval(random)
+            let ties = tiedProbabilities(shape: [1, rows, 256], seed: UInt64(6_200 + rows))
+            for (label, probabilities) in [("random", random), ("ties", ties)] {
+                XCTAssertTrue(
+                    Qwen4ExpSparseMoeRowRouter.applies(probabilities: probabilities, rows: rows))
+                Qwen4ExpSparseMoeRowRouter.resetInvocationCount()
+                let routed = Qwen4ExpSparseMoeRowRouter.route(
+                    probabilities: probabilities, rows: rows)
+                XCTAssertEqual(Qwen4ExpSparseMoeRowRouter.invocationCount(), 1)
+                let stock = qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
+                eval(routed.expertIDs, routed.routeScores, stock.expertIDs, stock.routeScores)
+                assertBitIdentical(
+                    routed.expertIDs, stock.expertIDs, "ids rows=\(rows) \(label)")
+                assertBitIdentical(
+                    routed.routeScores, stock.routeScores, "scores rows=\(rows) \(label)")
+            }
+        }
+    }
+
+    /// The row-owned router inside `Qwen4ExpSparseMoePrefill`: on and off give
+    /// the block's output bits for windows of 33, 300 and 2,048 tokens; the
+    /// router is not reached with the row-router override off or on a window
+    /// the prefill dispatch leaves to the block.
+    func testQwen4MoEPrefillRowRouterKeepsTheBlocksBytes() throws {
+        let block = try qwen4A3BMoE(seed: 153)
+        for tokens in [33, 300, 2_048] {
+            let x = withRandomState(MLXRandom.RandomState(seed: UInt64(6_300 + tokens))) {
+                (MLXRandom.normal([1, tokens, 2048]) * 0.8).asType(.bfloat16)
+            }
+            eval(x)
+            Qwen4ExpSparseMoeRowRouter.resetInvocationCount()
+            let parent = try XCTUnwrap(
+                Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
+                    Qwen4ExpSparseMoeRowRouter.$enabledOverride.withValue(false) {
+                        Qwen4ExpSparseMoePrefill.apply(block, x)
+                    }
+                }, "T=\(tokens) not covered")
+            XCTAssertEqual(
+                Qwen4ExpSparseMoeRowRouter.invocationCount(), 0,
+                "T=\(tokens): the switch off keeps the stock route")
+            let routed = try XCTUnwrap(
+                Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
+                    Qwen4ExpSparseMoeRowRouter.$enabledOverride.withValue(true) {
+                        Qwen4ExpSparseMoePrefill.apply(block, x)
+                    }
+                }, "T=\(tokens) not covered")
+            XCTAssertEqual(
+                Qwen4ExpSparseMoeRowRouter.invocationCount(), 1,
+                "T=\(tokens): the row-owned route ran once")
+            eval(parent, routed)
+            assertBitIdentical(routed, parent, "T=\(tokens)")
+        }
+        Qwen4ExpSparseMoeRowRouter.resetInvocationCount()
+        XCTAssertNil(
+            Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
+                Qwen4ExpSparseMoeRowRouter.$enabledOverride.withValue(true) {
+                    Qwen4ExpSparseMoePrefill.apply(
+                        block, MLXArray.zeros([1, 32, 2048], dtype: .bfloat16))
+                }
+            })
+        XCTAssertEqual(
+            Qwen4ExpSparseMoeRowRouter.invocationCount(), 0,
+            "windows the prefill dispatch leaves to the block do not route")
     }
 
     // MARK: Tensor-unit expert GEMMs (Qwen4ExpNAXGateUp)
@@ -534,6 +783,14 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             XCTAssertFalse(
                 Qwen4ExpNAXGateUp.wideGateUpEnabled(
                     environment: [Qwen4ExpNAXGateUp.wideGateUpEnvironmentFlag: off]), off)
+        }
+    }
+
+    /// `DARKBLOOM_QWEN4_EXACT_SHARED_GATE=0` is the rollback: the A3B prefill
+    /// keeps the shared block, so the dispatch has no bytes to compare.
+    private func skipUnlessExactSharedGate() throws {
+        if !Qwen4ExpExactSharedGate.enabled() {
+            throw XCTSkip("EXACT_SHARED_GATE=0 keeps the shared block: no MoE prefill dispatch")
         }
     }
 
@@ -752,6 +1009,7 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     /// down projection keeps the selected schedule.
     func testQwen4MoENAXDispatchKeepsTheBlocksBytes() throws {
         try skipUnlessNAXDeviceTests()
+        try skipUnlessExactSharedGate()
         let block = try qwen4A3BMoE(seed: 181)
         let variants: [Qwen4ExpNAXGateUp.Options] = [
             .production,
@@ -788,7 +1046,10 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                                 Qwen4ExpNAXGateUp.$wideGateUpOverride.withValue(wide) {
                                     Qwen4ExpNAXGateUp.$optionsOverride.withValue(options) {
                                         Qwen4ExpNAXGateUp.$checkOverride.withValue(check) {
-                                            Qwen4ExpSparseMoePrefill.apply(block, x)
+                                            // The newer prefill GEMM otherwise takes priority over this NAX probe.
+                                            Qwen4ExpPrefillMoENax.$gemmOverride.withValue(false) {
+                                                Qwen4ExpSparseMoePrefill.apply(block, x)
+                                            }
                                         }
                                     }
                                 }
@@ -1947,6 +2208,61 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         return gdn
     }
 
+    // Exercise a real B1 kernel decline after ordinary verification. Also run
+    // with DARKBLOOM_QWEN4_GDN_STACKED_VERIFY=0 in a fresh process.
+    func testSingletonGDNDeclineKeepsPLEReplay() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        try XCTSkipUnless(ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()))
+        let gdn = try qwen4A3BHeadGDN(seed: 181)
+        let check = Qwen4ExpGDNDeferred.selfCheck(gdn)
+        XCTAssertGreaterThan(check.checked, 0)
+        XCTAssertEqual(check.failed, 0)
+        XCTAssertTrue(Qwen4ExpGDNDeferred.verified)
+        XCTAssertFalse(Qwen4ExpGDNMultirowDeferred.isEnabled)
+        let config = KernelTests.Qwen4ExpPLEMmapTests.configuration()
+        let checkpoint = try KernelTests.Qwen4ExpPLEMmapTests.write(config)
+        try KernelTests.Qwen4ExpPLEMmapTests.bound(checkpoint.directory) {
+            let ple = try KernelTests.Qwen4ExpPLEMmapTests.layer(config)
+            defer { ple.releaseExternalResources() }
+            let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(0)
+            let spec = CBv2RecurrentStateSpec(layers: [
+                CBv2RecurrentLayerStateSpec(
+                    modelLayerIndex: 0, convShape: [1, 3, gdn.convDim], convDType: .bfloat16,
+                    ssmShape: [1, gdn.numVHeads, 128, 128], ssmDType: .float32)
+            ] + config.cbv2RecurrentStateSpec().layers)
+            for width in 2 ... 4 {
+                let hidden = MLXArray.ones([1, width, 512], dtype: .bfloat16)
+                let pleHidden = MLXArray.ones([1, width, config.hcCount * config.hiddenSize], dtype: .bfloat16)
+                let ids = MLXArray.ones([1, width], dtype: .int32)
+                for keep in 1 ... width {
+                    for pleFirst in [true, false] {
+                        let state = try CBv2RecurrentRequestState(spec: spec)
+                        let evaluation = try state.bind()
+                        func runPLE() {
+                            _ = ple.cbv2ForwardCaptured(
+                                pleHidden, inputIds: ids, recurrentState: [evaluation], addResidual: false)
+                        }
+                        if pleFirst { runPLE() }
+                        Qwen4ExpGDNFusedStep.$verifyOverride.withValue(false) {
+                            XCTAssertNil(gdn.qwen4DeferredVerify(
+                                hidden, modelLayerIndex: 0, recurrentState: [evaluation]))
+                            _ = gdn.cbv2ForwardCaptured(
+                                hidden, modelLayerIndex: 0, recurrentState: [evaluation],
+                                preferCapturedStacks: true)
+                        }
+                        if !pleFirst { runPLE() }
+                        XCTAssertNotNil(evaluation.replayStageArrays(modelLayerIndex: 0))
+                        XCTAssertNotNil(evaluation.replayStageArrays(modelLayerIndex: pleIndex))
+                        _ = try evaluation.evaluate()
+                        try evaluation.commit(keepPositions: keep)
+                        XCTAssertNotNil(state.state(modelLayerIndex: 0)?.ssm)
+                        XCTAssertNotNil(state.state(modelLayerIndex: pleIndex)?.conv)
+                    }
+                }
+            }
+        }
+    }
+
     /// The one-launch verify window (conv, q/k norm, gates, stacked
     /// recurrence, gated norm) against the captured path's launches: the
     /// window output and the committed conv and FP32 states after a
@@ -2265,9 +2581,11 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                         eps: attention.indexer.qLayerNorm.eps, positions: positions,
                         invFreq: rotation.invFreq, rotaryDim: rotation.rotaryDim)
                 }, "index query kernel not eligible B=\(rows) T=\(columns)")
-            eval(fused.queries, reference.queries, fused.rawKeys, reference.rawKeys)
+            let fusedQueries = try XCTUnwrap(fused.queries)
+            let referenceQueries = try XCTUnwrap(reference.queries)
+            eval(fusedQueries, referenceQueries, fused.rawKeys, reference.rawKeys)
             let label = "B=\(rows) T=\(columns) offsets=\(offsets)"
-            assertBitIdentical(fused.queries, reference.queries, "queries " + label)
+            assertBitIdentical(fusedQueries, referenceQueries, "queries " + label)
             assertBitIdentical(fused.rawKeys, reference.rawKeys, "raw keys " + label)
         }
     }

@@ -120,11 +120,11 @@ extension EngineLoopV2 {
         // and earlier finished steps' arrays, so this submits a copy without
         // waiting and without splitting any step's graph.
         if !maintenance.isEmpty {
-            let start = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
+            let start = CBv2StepProfiler.enabled ? lmWallTimeNow() : 0
             asyncEval(maintenance)
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(
-                    "v2.mtp.history.maintenance", seconds: CFAbsoluteTimeGetCurrent() - start)
+                    "v2.mtp.history.maintenance", seconds: lmWallTimeNow() - start)
             }
         }
     }

@@ -31,7 +31,7 @@ public struct Llama3ToolCallParser: ToolCallParser, Sendable {
 
         // Try JSON format first
         if let data = jsonStr.data(using: .utf8),
-            let llamaFunc = try? JSONDecoder().decode(LlamaFunction.self, from: data)
+            let llamaFunc = GeneratedJSON.decoded(LlamaFunction.self, from: data)
         {
             let args = llamaFunc.parameters ?? llamaFunc.arguments ?? [:]
 
@@ -62,7 +62,7 @@ public struct Llama3ToolCallParser: ToolCallParser, Sendable {
         }
 
         // Try JSON list format
-        if let list = try? JSONDecoder().decode([LlamaFunction].self, from: data) {
+        if let list = GeneratedJSON.decoded([LlamaFunction].self, from: data) {
             return list.map { llamaFunc in
                 let args = llamaFunc.parameters ?? llamaFunc.arguments ?? [:]
                 let function = ToolCall.Function(
@@ -74,7 +74,7 @@ public struct Llama3ToolCallParser: ToolCallParser, Sendable {
         }
 
         // Try single JSON format
-        if let llamaFunc = try? JSONDecoder().decode(LlamaFunction.self, from: data) {
+        if let llamaFunc = GeneratedJSON.decoded(LlamaFunction.self, from: data) {
             let args = llamaFunc.parameters ?? llamaFunc.arguments ?? [:]
             let function = ToolCall.Function(
                 name: llamaFunc.name,

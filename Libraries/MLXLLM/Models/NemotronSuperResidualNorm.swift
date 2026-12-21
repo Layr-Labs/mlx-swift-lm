@@ -1,4 +1,5 @@
 import MLX
+import MLXLMCommon
 import MLXNN
 
 /// A Super block boundary as one kernel: the residual add `x + y` (or, for a
@@ -6,11 +7,7 @@ import MLXNN
 /// (MLX's single-row kernel, weight applied as it does), bit-identical to the
 /// adds followed by `RMSNorm`; returns both.
 enum NemotronSuperResidualNorm {
-    private static let kernel = MLXFast.metalKernel(
-        name: "nemotron_super_residual_rms_norm",
-        inputNames: ["x", "y", "extra", "w", "eps"],
-        outputNames: ["sum", "normed"],
-        source: """
+    static let source = """
             constexpr int SIMD_SIZE = 32;
             constexpr int N_READS = 4;
             const uint gid = threadgroup_position_in_grid.x;
@@ -19,8 +16,8 @@ enum NemotronSuperResidualNorm {
             const uint simd_group_id = simdgroup_index_in_threadgroup;
             const uint axis_size = D;
 
-            threadgroup float local_inv_mean[1];
-            threadgroup float local_sums[SIMD_SIZE];
+            alignas(16) threadgroup float local_inv_mean[1];
+            alignas(16) threadgroup float local_sums[SIMD_SIZE];
 
             float acc = 0;
             float thread_x[N_READS];
@@ -59,7 +56,15 @@ enum NemotronSuperResidualNorm {
                         w[lid * N_READS + i] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
                 }
             }
-            """)
+            threadgroup_clear(lid, threads_per_threadgroup.x, local_inv_mean, local_sums);
+        """
+
+    private static let kernel = MLXFast.metalKernel(
+        name: "nemotron_super_residual_rms_norm",
+        inputNames: ["x", "y", "extra", "w", "eps"],
+        outputNames: ["sum", "normed"],
+        source: source,
+        header: ThreadgroupScratch.metalSource)
 
     /// Whether `apply` reproduces `x + (y + extra)` then `RMSNorm(weight, eps)`.
     static func supports(_ x: MLXArray, _ y: MLXArray, extra: MLXArray? = nil, weight: MLXArray)

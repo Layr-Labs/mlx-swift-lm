@@ -162,6 +162,34 @@ extension UnitTests {
             return SchedulerV2(config: config)
         }
 
+        @Test func queuedMultiChunkAndFinishingWaitersHonorExistingDebt() throws {
+            let scheduler = interleaveScheduler(lane: true, decodeSteps: 2)
+            let decoder = request(prompt: 1, maxTokens: 200)
+            try scheduler.enqueue(decoder)
+            CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+            // Run a single-chunk prompt beside the decoder so `decodeOnlyStepsOwed == 2`
+            // with zero running partials.
+            try scheduler.enqueue(request(prompt: 4, maxTokens: 200))
+            CBv2SchedSim.confirm(scheduler, plan: scheduler.plan())
+            #expect(scheduler.decodeOnlyStepsOwed == 2)
+
+            let multiChunk = request(prompt: 12, maxTokens: 1)
+            let finishing = request(prompt: 4, maxTokens: 1)
+            try scheduler.enqueue(multiChunk)
+            try scheduler.enqueue(finishing)
+
+            for remaining in [1, 0] {
+                let held = scheduler.plan()
+                #expect(!held.assignments.contains { $0.id == finishing.id || $0.id == multiChunk.id })
+                #expect(scheduler.waiting.map(\.id) == [multiChunk.id, finishing.id])
+                #expect(scheduler.decodeOnlyStepsOwed == remaining)
+                CBv2SchedSim.confirm(scheduler, plan: held)
+            }
+            let next = scheduler.plan()
+            #expect(next.assignments.first { $0.id == multiChunk.id }?.numTokens == 4)
+            #expect(next.assignments.first { $0.id == finishing.id }?.numTokens == 4)
+        }
+
         @Test func finishingWaitersAlwaysRespectDecodeHolds() throws {
             for lane in [true, false] {
                 let scheduler = interleaveScheduler(lane: lane, decodeSteps: 2)

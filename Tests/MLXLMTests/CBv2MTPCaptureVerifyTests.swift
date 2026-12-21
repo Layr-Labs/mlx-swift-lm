@@ -305,6 +305,100 @@ final class CBv2MTPCaptureVerifyTests: XCTestCase {
         try transaction.commit(keepPositions: 4)
     }
 
+    func testDetachedReplayAdoptionRequiresCommittedIdentityAndOneWidth() throws {
+        let state = try CBv2RecurrentRequestState(spec: scalarSpec)
+        let verify = try state.bind()
+        func stage(_ evaluation: CBv2RecurrentStateEvaluation, lazy: Bool) throws {
+            let conv = MLXArray.zeros([1, 2, 3])
+            let ssm = MLXArray.zeros([1, 1, 2, 2])
+            try evaluation.stagePrefixReplay(
+                modelLayerIndex: 0, positions: 4, finalConv: conv, finalSSM: ssm,
+                materializedByteCount: conv.nbytes + ssm.nbytes, evaluationRoots: [conv],
+                strictReplayRetainedByteCount: conv.nbytes, strictReplayRetainedRoots: [conv],
+                fullAcceptanceRetainedByteCount: conv.nbytes, fullAcceptanceRetainedRoots: [conv],
+                deferFinalSSM: lazy
+            ) { keep in
+                CBv2RecurrentLayerState(
+                    conv: conv, ssm: ssm,
+                    pendingReplay: .init(base: ssm, tape: conv, tapeGB: conv, keep: keep))
+            }
+        }
+        try stage(verify, lazy: false)
+        XCTAssertEqual(try verify.evaluate().count, 3)
+        XCTAssertNil(state.makeDetachedFullAcceptPrefixEvaluation(layerIndices: [0, 0]))
+        let detached = try XCTUnwrap(state.makeDetachedFullAcceptPrefixEvaluation(layerIndices: [0]))
+        try stage(detached, lazy: true)
+        XCTAssertThrowsError(try detached.evaluate())
+        XCTAssertEqual(detached.detachedStagedEvaluationRoots(for: [0])?.count, 2)
+        XCTAssertEqual(detached.replayStageArrays(modelLayerIndex: 0)?.count, 3)
+        try verify.commit(keepPositions: 4)
+        let successor = try state.bind()
+        XCTAssertFalse(successor.adoptPrefixReplayStages(from: detached, layerIndices: [0, 0]))
+        XCTAssertFalse(successor.isCaptured)
+        XCTAssertTrue(successor.adoptPrefixReplayStages(from: detached, layerIndices: [0]))
+        XCTAssertFalse(successor.adoptPrefixReplayStages(from: detached, layerIndices: [0]))
+        XCTAssertEqual(try successor.evaluate().count, 2)
+        try successor.commit(keepPositions: 1)
+        XCTAssertEqual(state.state(modelLayerIndex: 0)?.pendingReplay?.keep, 1)
+        XCTAssertNil(state.confirmedStateSnapshot()?[0]?.pendingReplay)
+        let next = try state.bind()
+        XCTAssertFalse(next.adoptPrefixReplayStages(from: detached, layerIndices: [0]))
+        try stage(next, lazy: false)
+        try next.evaluate()
+        try next.rollback()
+        XCTAssertEqual(state.state(modelLayerIndex: 0)?.pendingReplay?.keep, 1)
+        state.releaseHeldArrays()
+        XCTAssertFalse(state.holdsReleasedArrays)
+        try state.release()
+        XCTAssertEqual(state.materializedByteCount, 0)
+    }
+
+    func testSliceTransactionsPreserveUnstagedLayersAndMixedSuspensionRoots() throws {
+        let spec = CBv2RecurrentStateSpec(layers: [
+            scalarSpec.layers[0],
+            CBv2RecurrentLayerStateSpec(
+                modelLayerIndex: 1, convShape: [1, 2, 3], convDType: .float32,
+                ssmShape: [1, 1, 2, 2], ssmDType: .float32),
+        ])
+        let state = try CBv2RecurrentRequestState(spec: spec)
+        let conv = MLXArray.zeros([1, 2, 3])
+        let ssm = MLXArray.zeros([1, 1, 2, 2])
+        let captured = try state.bind()
+        for index in [0, 1] {
+            let stacks = capturedStacks(positions: 2, base: Float(index))
+            try captured.stageCaptured(
+                modelLayerIndex: index, conv: stacks.conv, ssm: stacks.ssm, positions: 2)
+        }
+        try captured.evaluate()
+        try captured.commit(keepPositions: 1)
+        XCTAssertEqual(state.materializedByteCount, 2 * state.byteCount)
+        for index in [0, 1] {
+            let chunk = try state.bind()
+            try chunk.stage(modelLayerIndex: index, conv: conv, ssm: ssm)
+            try chunk.stageUnchangedLayersForLayerSlice()
+            XCTAssertEqual(try chunk.evaluate().count, 2)
+            try chunk.commit()
+            XCTAssertEqual(state.materializedByteCount, (2 - index) * state.byteCount)
+            XCTAssertEqual(state.retainedTransitionArrays.isEmpty, index == 1)
+            XCTAssertTrue(state.state(modelLayerIndex: 0)?.conv === conv)
+        }
+        let slice = CBv2PrefillLayerSlice(width: 2048)
+        let first = try state.bind()
+        first.resume(slice)
+        try first.stage(modelLayerIndex: 0, conv: conv, ssm: ssm)
+        XCTAssertThrowsError(try first.stageUnchangedLayersForLayerSlice())
+        let roots = first.suspend(slice)
+        XCTAssertEqual(roots.count, 2)
+        XCTAssertTrue(roots.first === conv)
+        let second = try state.bind()
+        second.resume(slice)
+        try second.stage(modelLayerIndex: 1, conv: conv, ssm: ssm)
+        XCTAssertEqual(try second.evaluate().count, 4)
+        try second.rollback()
+        XCTAssertTrue(state.state(modelLayerIndex: 1)?.ssm === ssm)
+        try state.release()
+    }
+
     // MARK: - 2. GDN captured-window equivalence
 
     private func smallGDNConfiguration() throws -> Qwen35TextConfiguration {

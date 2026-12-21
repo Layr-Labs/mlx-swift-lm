@@ -70,6 +70,19 @@ enum Qwen4ExpKernelSupport {
         return hash
     }
 
+    /// `source` without its threadgroup scratch clear: without the final
+    /// `clear`, the `alignas(16)` of its arrays and the whole-threadgroup return
+    /// comments. Nil when `source` does not end with `clear`.
+    static func withoutScratchClear(_ source: String, clear: String) -> String? {
+        guard source.hasSuffix(clear) else { return nil }
+        let marker = "// The whole threadgroup returns here, before it uses threadgroup memory."
+        return String(source.dropLast(clear.count))
+            .replacingOccurrences(of: "alignas(16) threadgroup", with: "threadgroup")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { $0.trimmingCharacters(in: .whitespaces) != marker }
+            .joined(separator: "\n")
+    }
+
     /// The packed weight as float32 values, with float32 scales and biases.
     static func dequantizedFloat32(
         _ weight: MLXArray, scales: MLXArray, biases: MLXArray, bits: Int, groupSize: Int

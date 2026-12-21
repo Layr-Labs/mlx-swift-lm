@@ -31,6 +31,7 @@ enum MiMoV26NAXGatherQMM {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_MIMO_V26_NAX_GATHER"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return ["1", "true", "yes", "on"].contains(value ?? "")
+            && NAXKernelEnablement.provenForHost(.mimoV26NAXGather)
     }()
 
     struct Plan: Equatable {
@@ -75,10 +76,10 @@ enum MiMoV26NAXGatherQMM {
 
     static let naxAvailable: Bool = {
         #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
-            // Uses the pinned core's real OS, architecture and NO_NAX-build gate.
-            return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
+        // Uses the pinned core's real OS, architecture and NO_NAX-build gate.
+        return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
         #else
-            return false
+        return false
         #endif
     }()
 

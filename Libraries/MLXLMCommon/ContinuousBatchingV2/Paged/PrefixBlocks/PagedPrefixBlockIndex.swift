@@ -95,13 +95,21 @@ final class PagedPrefixBlockIndex: PagedKVPageReuseObserver, @unchecked Sendable
         pool.installPageReuseObserver(self)
     }
 
-    func prepareProbe(tokens: [Int], cacheSalt: String?) -> CBv2PagedPrefixProbe? {
+    func prepareProbe(
+        tokens: [Int], cacheSalt: String?, mediaKey: CBv2PrefixMediaKey? = nil
+    ) -> CBv2PagedPrefixProbe? {
         let requestHasher = hasher(cacheSalt: cacheSalt)
-        let hashes = requestHasher.chainHashes(tokens: tokens)
+        let hashes =
+            if let mediaKey {
+                requestHasher.mediaChainHashes(tokens: tokens, mediaKey: mediaKey)
+            } else {
+                requestHasher.chainHashes(tokens: tokens)
+            }
         return CBv2PagedPrefixProbe(
             hasher: requestHasher,
             chainHashes: hashes,
-            maxLookupBlocks: requestHasher.maxLookupBlocks(tokenCount: tokens.count))
+            maxLookupBlocks: requestHasher.maxLookupBlocks(tokenCount: tokens.count),
+            mediaKey: mediaKey)
     }
 
     /// Left-to-right stop-at-first-miss traversal. Unlike the snapshot cache,

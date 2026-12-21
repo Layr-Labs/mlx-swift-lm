@@ -3,6 +3,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import MLXLMCommon
 import Testing
 
 @testable import MLXLLM
@@ -78,6 +79,35 @@ extension UnitTests {
                     #expect(Int(rhs.offset) == Int(lhs.offset) + lhs.count)
                 }
             }
+        }
+
+        @Test func chunkCheckedReadsReturnVerifiedBytesAndFailOnAChangedChunk() throws {
+            let chunk = 4 * Self.a
+            let size = 3 * Reader.maximumScratchRequestBytes + chunk + 77
+            let file = try PatternFile(size: size)
+            let chunks = try WeightFileChunkDigests.measure(fileAt: file.url, chunkSize: chunk)
+                .chunks
+            let ranges = [(0, size), (5, chunk), (size - 100, 100), (chunk - 1, 2 * chunk)]
+            for (offset, count) in ranges {
+                let data = try Reader.read(
+                    descriptor: file.fd, fileSize: size, offset: offset, count: count,
+                    chunks: chunks, checkUnchanged: {})
+                #expect(data == file.bytes.subdata(in: offset ..< offset + count))
+            }
+            let changed = 2 * chunk + 9
+            let handle = try FileHandle(forUpdating: file.url)
+            try handle.seek(toOffset: UInt64(changed))
+            try handle.write(contentsOf: [file.bytes[changed] ^ 1])
+            try handle.close()
+            #expect(throws: GLM5NextArtifactError.invalid("verified chunk 2")) {
+                _ = try Reader.read(
+                    descriptor: file.fd, fileSize: size, offset: changed, count: 1,
+                    chunks: chunks, checkUnchanged: {})
+            }
+            let untouched = try Reader.read(
+                descriptor: file.fd, fileSize: size, offset: 0, count: 2 * chunk,
+                chunks: chunks, checkUnchanged: {})
+            #expect(untouched == file.bytes.subdata(in: 0 ..< 2 * chunk))
         }
 
         @Test func interruptedReadRetriesTheSameAlignedRequest() throws {

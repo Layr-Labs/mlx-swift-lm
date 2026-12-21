@@ -17,12 +17,19 @@ public struct CBv2HybridPrefixCacheConfig: Sendable, Equatable {
     /// to the pool, and adoption writes the prefix into fresh pages. Off keeps
     /// the contiguous-only rule.
     public var permitsPagedStorage: Bool
+    /// Default-on: skip a new KV copy when a resident entry already covers the
+    /// donor's token prefix and every staged checkpoint position
+    /// (takes `CBv2HybridPrefixPublicationDedup.current`); setting
+    /// `DARKBLOOM_CBV2_HYBRID_PREFIX_DEDUP=0` (or `false`/`no`/`off`) or
+    /// passing `false` keeps every publication and byte unchanged.
+    public var deduplicateCoveredPublications: Bool
 
     public init(
         maximumBytes: Int, maximumEntries: Int = 32,
         maximumCheckpointsPerRequest: Int = 2,
         modelID: String, promptContractID: String, buildID: String,
-        permitsPagedStorage: Bool = false
+        permitsPagedStorage: Bool = false,
+        deduplicateCoveredPublications: Bool = CBv2HybridPrefixPublicationDedup.current
     ) {
         self.maximumBytes = maximumBytes
         self.maximumEntries = maximumEntries
@@ -31,6 +38,7 @@ public struct CBv2HybridPrefixCacheConfig: Sendable, Equatable {
         self.promptContractID = promptContractID
         self.buildID = buildID
         self.permitsPagedStorage = permitsPagedStorage
+        self.deduplicateCoveredPublications = deduplicateCoveredPublications
     }
 
     var isValid: Bool {
@@ -54,6 +62,9 @@ public struct CBv2HybridPrefixCacheStats: Sendable, Equatable {
     /// Cumulative compact-copy attempts and reserved destination bytes.
     public var kvCompactions: Int = 0
     public var kvCompactionBytes: Int = 0
+    /// Opt-in covered publications that kept an existing resident backing.
+    public var deduplicatedPublications: Int = 0
+    public var deduplicatedBackingBytes: Int = 0
 
     public var retainedBytes: Int { residentBytes + stagedBytes + publishingBytes }
 }
@@ -68,6 +79,9 @@ struct CBv2RecurrentCheckpoint {
     var qwen4: [Int: CBv2Qwen4IndexerSnapshot] = [:]
     var mediaIdentity: CBv2HybridPrefixIdentity? = nil
     var mediaTargetOnly = false
+    /// First media token of the donor when captured under the opt-in
+    /// pre-image sharing flag; checkpoints at or before it are media-free.
+    var mediaFirstTokenOffset: Int? = nil
     var quantizedRecent: [Int: CBv2QuantizedCheckpointRecent] = [:]
 
     var evaluationRoots: [MLXArray] {
@@ -75,6 +89,26 @@ struct CBv2RecurrentCheckpoint {
             + (assistant?.evaluationTargets ?? [])
             + qwen4.values.flatMap { $0.arrays }
             + quantizedRecent.values.flatMap(\.evaluationRoots)
+    }
+}
+
+/// Tenant scope and limit for opt-in pre-image prefix sharing.
+struct CBv2HybridSharedMediaPrefix: Sendable, Equatable {
+    let cacheSalt: String?
+    let through: Int
+    /// Bound media identity of the request publishing or looking up the shared
+    /// prefix, when known. It validates the request's tenant binding and lets a
+    /// foreign-media pre-media checkpoint inherited from an evicted donor be
+    /// restamped into the adopter's scope on publication.
+    let mediaIdentity: CBv2HybridPrefixIdentity?
+
+    init(
+        cacheSalt: String?, through: Int,
+        mediaIdentity: CBv2HybridPrefixIdentity? = nil
+    ) {
+        self.cacheSalt = cacheSalt
+        self.through = through
+        self.mediaIdentity = mediaIdentity
     }
 }
 
@@ -172,22 +206,38 @@ struct CBv2RecurrentCheckpointGeometry {
     /// ranges.
     ///
     /// A `chunkGrid` (a model whose prefill output depends on the chunk
-    /// partition, `alignsRecurrentCheckpointsToPrefillChunks`) replaces the
+    /// partition, `alignsRecurrentCheckpointsToPrefillChunks` or
+    /// `requiresFixedPrefillChunkGrid`, fed by `EngineV2`) replaces the
     /// stride rule: every range must be one whole grid chunk starting on the
     /// grid (the prompt's last range may be shorter, never longer), and only
     /// grid multiples are boundaries. A cold run under the same fixed chunking
     /// has the same partition below and above such a boundary, so a restore
     /// continues it exactly; any other range, a solo stripe included, disarms
     /// the request.
+    ///
+    /// A canonical `partition` (the canonical grid with message boundaries,
+    /// Exact Turn Continuation) takes precedence over both: every range must
+    /// be exactly one canonical cell (the prompt's last range may stop short
+    /// at the prompt end), and only canonical positions, grid multiples and
+    /// message boundaries, are boundaries.
     mutating func record(
         range: Range<Int>, cap: Int, promptLength: Int, packed: Bool,
-        stride: Int = Self.recurrentCheckpointStrideTokens, chunkGrid: Int? = nil
+        stride: Int = Self.recurrentCheckpointStrideTokens, chunkGrid: Int? = nil,
+        partition: CBv2CanonicalPartition? = nil
     ) -> Bool {
         guard isArmed else { return false }
         guard !packed else { return disarm(.packed) }
         guard cap > 0, stride > 0, !range.isEmpty, range.lowerBound == position,
             range.upperBound <= promptLength
         else { return disarm(.geometry) }
+        if let partition {
+            guard range.lowerBound == 0 || partition.isCanonical(range.lowerBound),
+                range.upperBound == partition.cellEnd(from: range.lowerBound, limit: promptLength)
+            else { return disarm(.geometry) }
+            position = range.upperBound
+            chunkSize = cap
+            return partition.isCanonical(position)
+        }
         if let chunkGrid {
             guard chunkGrid > 0, range.lowerBound.isMultiple(of: chunkGrid),
                 range.count == chunkGrid
@@ -215,6 +265,22 @@ struct CBv2RecurrentCheckpointGeometry {
         if chunkSize > 1, position % chunkSize == 0 { return true }
         let block = CBv2AttentionV1.queryBlockSize
         return stride > 0 && position % stride == 0 && (block <= 0 || position % block == 0)
+    }
+
+    /// Opt-in prompt-end sub-block capture is sound only for a model whose
+    /// prefill output is partition-independent (`chunkGrid == nil`). A grid
+    /// model's shorter final partial range is deliberately accepted by
+    /// `record` but is not a restore boundary: restoring a state computed
+    /// under that partial chunk would continue from a different partition.
+    static func shouldCapturePromptEndSubBlock(
+        geometry: CBv2RecurrentCheckpointGeometry, range: Range<Int>, cap: Int,
+        promptLength: Int, chunkGrid: Int?, enabled: Bool, boundaryCaptured: Bool
+    ) -> Bool {
+        guard enabled, !boundaryCaptured, chunkGrid == nil, geometry.isArmed,
+            !range.isEmpty, range.upperBound == promptLength,
+            !isRecurrentBoundary(range.upperBound, chunkSize: cap)
+        else { return false }
+        return true
     }
 
     private mutating func disarm(_ reason: DisarmReason) -> Bool {

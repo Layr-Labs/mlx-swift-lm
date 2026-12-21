@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -317,6 +318,56 @@ class RestSplitTests(unittest.TestCase):
                                     capture_output=True, text=True, env={**os.environ, "GITHUB_STEP_SUMMARY": ""})
             self.assertEqual(verify.returncode, 1)
             self.assertIn("M.NewMid/a() did not execute. The map puts it in shard2-run2.", verify.stdout)
+
+
+class StreamTests(unittest.TestCase):
+    def test_a_silent_process_is_stopped_at_the_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "log.txt"
+            start = time.monotonic()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = test_shards.stream(
+                    [sys.executable, "-c", "import time; time.sleep(60)"],
+                    dict(os.environ), log, 0.5)
+            elapsed = time.monotonic() - start
+            self.assertEqual(code, 124, out.getvalue())
+            self.assertLess(elapsed, 10)
+            self.assertIn("::error::The run took more than", out.getvalue())
+
+    def test_a_process_stops_with_its_children(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "log.txt"
+            pid_file = root / "child.pid"
+            script = ("import subprocess, sys, time\n"
+                      "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                      "open(sys.argv[1], 'w').write(str(child.pid))\n"
+                      "time.sleep(60)\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = test_shards.stream([sys.executable, "-c", script, str(pid_file)],
+                                          dict(os.environ), log, 1.0)
+            self.assertEqual(code, 124)
+            child = int(pid_file.read_text())
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("the child of the stopped test process is still running")
+
+    def test_output_and_exit_code_pass_through(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "log.txt"
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                code = test_shards.stream(
+                    [sys.executable, "-c", "print('hello'); raise SystemExit(3)"],
+                    dict(os.environ), log, 10)
+            self.assertEqual(code, 3)
+            self.assertIn("hello", out.getvalue())
+            self.assertIn("hello", log.read_text())
 
 
 class RunTests(unittest.TestCase):

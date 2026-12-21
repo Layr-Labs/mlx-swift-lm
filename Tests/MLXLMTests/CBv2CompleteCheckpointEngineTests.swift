@@ -624,6 +624,67 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         }
     }
 
+    /// A local caller's request has no cache scope. Beside a decoding request
+    /// its ranges end on its deepest aligned boundary as a scoped donor's do,
+    /// the store keeps that boundary under the cache-level salt, and a fresh
+    /// engine restores it for an unscoped follow-up, which then decodes the
+    /// donor's own tokens.
+    func testUnscopedDonorBesideADecodingRequestCapturesItsLatestBoundary() async throws {
+        let prompt = (0 ..< 6 * chunk + 1).map { ($0 * 3) % 7 }
+        let boundaryAlignment = try XCTUnwrap(CBv2SchedulerConfig.demandedBoundaryAlignment)
+        let latest = (prompt.count - 1) / boundaryAlignment * boundaryAlignment
+        func unscopedPositions(_ store: CompleteCheckpointFixtureStore) -> [Int] {
+            store.saved.filter { $0.manifest.cacheSalt == nil }.map(\.manifest.position)
+        }
+        let store = CompleteCheckpointFixtureStore()
+        let (engine, backend) = engine(
+            store, maxConcurrentRequests: 2, captureBoundaryMinimumTokens: boundaryAlignment)
+        let neighbourStream = try engine.submit(
+            CBv2Request(
+                id: .init(71), promptTokens: [3], maxTokens: 6 * chunk, cacheSalt: "other",
+                prefixCacheEnabled: false))
+        let decoding = CheckpointPublicationGate()
+        let neighbour = Task { () -> Int in
+            var tokens = 0
+            for await event in neighbourStream {
+                if case .delta(_, let emitted, _) = event {
+                    if tokens == 0 { decoding.entered.signal() }
+                    tokens += emitted.count
+                }
+                if case .finished = event { break }
+            }
+            return tokens
+        }
+        let started = await Task.detached { decoding.waitUntilEntered() }.value
+        XCTAssertTrue(started, "the neighbour decodes before the donor arrives")
+        let donor = await cbv2SchedCollect(
+            try engine.submit(
+                CBv2Request(
+                    id: .init(72), promptTokens: prompt, maxTokens: 3,
+                    prefixCacheReceiptID: .init(1072))))
+        XCTAssertEqual(donor.finishReason, .length)
+        engine.cancel(.init(71))
+        _ = await neighbour.value
+        XCTAssertEqual(unscopedPositions(store), [latest])
+        XCTAssertEqual(backend.bytesReserved, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+        await engine.shutdown()
+
+        let reopened = CompleteCheckpointFixtureStore(
+            archives: store.saved.filter { $0.manifest.position == latest })
+        let (second, secondBackend) = self.engine(reopened)
+        let warmRequest = CBv2Request(
+            id: .init(73), promptTokens: prompt, maxTokens: 3, prefixCacheReceiptID: .init(1073))
+        XCTAssertTrue(try reopened.stage(engine: second, request: warmRequest))
+        let warm = await cbv2SchedCollect(try second.submit(warmRequest))
+        XCTAssertEqual(warm.tokens, donor.tokens)
+        XCTAssertEqual(warm.usage?.prefixCachePrefillTokensSaved, latest)
+        XCTAssertEqual(secondBackend.bytesReserved, 0)
+        reopened.finishPublicationCallbacks(engine: second)
+        await second.shutdown()
+    }
+
     /// The donor's first range is the solo `2c` stripe; company with three
     /// full chunks of its own arrives while that boundary is being captured,
     /// so a later donor chunk runs in a packed cohort beside a company chunk
@@ -813,7 +874,10 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         XCTAssertEqual(result.finishReason, .length)
         XCTAssertEqual(positions(store), [chunk])
         XCTAssertEqual(backend.bytesReserved, 0, "terminal fences GPU/request retirement")
-        let metadataBytes = try CBv2CheckpointManifestMemory.reservationBytes(position: chunk)
+        let metadataBytes = try CBv2CheckpointManifestMemory.reservationBytes(
+            position: chunk,
+            includeTokenByteTopologies: engine.completeCheckpointCodec?.emitsTokenByteTopologies
+                == true)
         XCTAssertEqual(
             engine.admissionForTesting.bytesReserved, metadataBytes,
             "a live export manifest must retain its host-memory permit after close")
@@ -1345,6 +1409,8 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
                 tensors: descriptors, backendLayout: codec.backendLayout,
                 attentionLayers: codec.glm5NextLayout?.attention.layers
                     ?? codec.contiguousLayout?.layers ?? codec.historicalLayout?.layers,
+                tokenByteTopologies: try codec.checkpointTokenByteTopologies(
+                    descriptors: descriptors, position: position),
                 mediaIdentity: mediaIdentity, mediaTargetOnly: mediaTargetOnly,
                 glm5NextState: codec.glm5NextLayout?.state(position: position),
                 checkpointQuantization: codec.checkpointQuantization,
@@ -1436,5 +1502,315 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
                 position: 512, chunkSize: 256,
                 prefix: .init(tokens: Array(repeating: 1, count: 256), cacheSalt: "t"),
                 descriptors: smallDescriptors))
+    }
+
+    /// Prefill-completion checkpoint publication: a multi-token decoding
+    /// request publishes its staged complete checkpoint as soon as prefill
+    /// completes (Token 1 confirmed) while still decoding, and `finishRequest`
+    /// does not double-publish when decode finishes.
+    func testPrefillCompletionPublishesCompleteCheckpointDuringDecodeWithoutDoublePublish()
+        async throws
+    {
+        let store = CompleteCheckpointFixtureStore()
+        let (engine, backend) = engine(store)
+        let receipts = CompleteCheckpointReceiptLog()
+        engine.setCompletePrefixPublicationHandler { receipts.append($0, $1) }
+        // Prompt has `chunk + 1` tokens (2 prefill steps with chunk size `chunk`),
+        // then suspend step execution at step 3 so the request remains live and
+        // mid-decode after Token 1 is confirmed.
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.suspendStepExecutionAtCountForTesting = 3
+        }
+        let request = CBv2Request(
+            id: .init(90), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 8,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(1090))
+        let stream = try engine.submit(request)
+        let publishedDuringDecode = await cbv2SchedWait(timeoutSeconds: 5) {
+            store.saved.count == 1 && receipts.count == 1
+        }
+        XCTAssertTrue(
+            publishedDuringDecode,
+            "complete checkpoint should publish on prefill completion while still decoding")
+        XCTAssertEqual(positions(store), [chunk])
+        XCTAssertEqual(receipts.positions, [[chunk]])
+        XCTAssertEqual(engine.loopForTesting.earlyPrefillPublicationCountForTesting, 1)
+
+        // Resume decode until completion and verify zero double-publish on retire.
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.suspendStepExecutionAtCountForTesting = nil
+        }
+        let result = await cbv2SchedCollect(stream, timeoutSeconds: 8)
+        XCTAssertEqual(result.finishReason, .length)
+        XCTAssertEqual(result.tokens.count, 8)
+        XCTAssertEqual(store.saved.count, 1, "finishRequest/retire must not double-publish")
+        XCTAssertEqual(receipts.count, 1, "publication receipt must fire once")
+        XCTAssertEqual(backend.bytesReserved, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+        await engine.shutdown()
+    }
+
+    /// If a short decoding request finishes while its prefill-completion
+    /// checkpoint publication is still blocked inside the store, donor KV and
+    /// admission reservations remain held until publication completes, then
+    /// release cleanly without double-publishing.
+    func testPrefillCompletionEarlyPublicationDefersKVReleaseWhenRequestFinishesMidWrite()
+        async throws
+    {
+        let gate = CheckpointPublicationGate()
+        let store = CompleteCheckpointFixtureStore(gate: gate)
+        let (engine, backend) = engine(store)
+        defer { gate.resume.signal() }
+        let receipts = CompleteCheckpointReceiptLog()
+        engine.setCompletePrefixPublicationHandler { receipts.append($0, $1) }
+        var request = CBv2Request(
+            id: .init(91), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 3,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(1091))
+        request.terminalPrecedesCheckpointPublication = true
+        let submitted = try engine.submitWithRetirement(request)
+        let retired = observeRetirement(submitted.retirement)
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        XCTAssertTrue(entered, "early publication blocked inside store")
+        let result = await cbv2SchedCollect(submitted.events, timeoutSeconds: 5)
+        XCTAssertEqual(result.finishReason, .length)
+        XCTAssertEqual(result.tokens.count, 3)
+        XCTAssertGreaterThan(backend.bytesReserved, 0, "KV stays live while early write runs")
+        XCTAssertGreaterThan(
+            engine.admissionForTesting.bytesReserved, 0,
+            "admission reservation stays held while early write runs")
+        let retiredEarly = await signalled(retired, within: 0.25)
+        XCTAssertFalse(retiredEarly, "retirement waits for in-flight early publication")
+        // Duplicate finish/cancel while early publication holds deferred
+        // retirement must preserve the generation fence (ID cannot be reused yet).
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.finishRequest(request.id, reason: .cancelled)
+        }
+        XCTAssertThrowsError(
+            try engine.submit(
+                .init(
+                    id: request.id, promptTokens: request.promptTokens, maxTokens: 1,
+                    prefixCacheReceiptID: .init(2091))),
+            "duplicate finish must not drop stream generation fence while early write runs")
+        gate.resume.signal()
+        let retiredAfter = await signalled(retired, within: 10)
+        XCTAssertTrue(retiredAfter)
+        XCTAssertEqual(store.saved.count, 1, "zero double-publish on retire")
+        XCTAssertEqual(receipts.positions, [[chunk]])
+        XCTAssertEqual(backend.bytesReserved, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+        await engine.shutdown()
+    }
+
+    /// When the engine is already draining (e.g., Autopilot unload), completing
+    /// prefill skips early checkpoint publication so no extra publication work
+    /// or GPU eval runs during drain.
+    func testPrefillCompletionSkipsEarlyPublicationWhileDraining() async throws {
+        let store = CompleteCheckpointFixtureStore()
+        let (engine, backend) = engine(store)
+        // Prompt has `2 * chunk + 1` tokens (3 prefill steps with chunk size
+        // `chunk`). Suspend at step 2 so chunk 1 is finalized and staged while
+        // the capture is still open, before step 3 confirms Token 1.
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.suspendStepExecutionAtCountForTesting = 2
+        }
+        let request = CBv2Request(
+            id: .init(92), promptTokens: Array(repeating: 1, count: 2 * chunk + 1), maxTokens: 4,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(1092))
+        let stream = try engine.submit(request)
+        let stagedFirstChunk = await cbv2SchedWait(timeoutSeconds: 5) {
+            engine.loopForTesting.onEngineQueueSync {
+                engine.loopForTesting.stepCount >= 2
+                    && engine.completeCheckpointCapture?.hasCheckpoints(requestID: request.id)
+                        == true
+            }
+        }
+        XCTAssertTrue(stagedFirstChunk, "chunk 1 checkpoint should be staged before drain begins")
+
+        let shutdownTask = Task { await engine.shutdown() }
+        let enteredDrain = await cbv2SchedWait(timeoutSeconds: 5) {
+            engine.loopForTesting.onEngineQueueSync { engine.loopForTesting.isDrainingForTesting }
+        }
+        XCTAssertTrue(enteredDrain)
+
+        // Release step execution so the running request finishes prefill and
+        // decodes to completion while draining.
+        engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.suspendStepExecutionAtCountForTesting = nil
+        }
+        let result = await cbv2SchedCollect(stream, timeoutSeconds: 8)
+        await shutdownTask.value
+        XCTAssertEqual(result.finishReason, .length)
+        XCTAssertEqual(result.tokens.count, 4)
+        XCTAssertEqual(
+            engine.loopForTesting.earlyPrefillPublicationCountForTesting, 0,
+            "prefill completion must skip early publication while draining")
+        XCTAssertTrue(store.saved.isEmpty)
+        XCTAssertEqual(backend.bytesReserved, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+    }
+
+    /// Regression test for `[CARBON-P1-1]`: if a decode step hits a paged write
+    /// failure (`handlePagedWriteFailure`) while an early prefill-completion
+    /// checkpoint export is actively reading donor KV pages, donor physical KV
+    /// pages and admission reservations must stay retained until the export
+    /// completes, then release cleanly with zero double-release or leak.
+    func testPrefillCompletionEarlyPublicationRetainsPagedKVOnDecodeWriteFailure() async throws {
+        let gate = CheckpointPublicationGate()
+        let store = CompleteCheckpointFixtureStore(gate: gate)
+        defer { gate.resume.signal() }
+
+        let kinds = [
+            CBv2LayerKind(
+                attention: .full, headDim: 64, kvHeads: 1, queryHeads: 1, modelLayerIndex: 1)
+        ]
+        let backend = try PagedKVBackend(
+            layerKinds: kinds,
+            config: .init(
+                capacityBytes: 64 << 20, maxPrefillChunk: chunk, nominalMaxSequenceLength: 512,
+                segmentSizeBytes: 64 << 10, layerDTypes: [.bfloat16]))
+        // Call 1: prefill chunk 1 (`chunk` tokens, stages checkpoint at `chunk`).
+        // Call 2: prefill chunk 2 (1 token, `inFlight` when Call 3 chains).
+        // Call 3: chained decode step 1 — allows `finalize(step 2)` to confirm
+        // Token 1 and launch early publication (blocking inside `store`).
+        // Call 4: decode step 2 — injects a paged KV dtype mismatch to trigger
+        // `handlePagedWriteFailure` while early publication is blocked inside `store`.
+        let model = PagedEarlyPublishFaultModel(failOnCall: 4)
+        let scheduler = CBv2SchedulerConfig(
+            maxConcurrentRequests: 1, maxBatchedTokensPerStep: chunk,
+            prefillChunkSize: chunk, maxWaiting: 4, enablePrefixCache: true)
+        let engine = EngineV2(
+            model: model, layerKinds: kinds, backend: backend,
+            cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),
+            sampler: CBv2GreedySampler(), schedulerConfig: scheduler,
+            admissionConfig: .init(watermarkFraction: 0), completePrefixCache: store)
+        let receipts = CompleteCheckpointReceiptLog()
+        engine.setCompletePrefixPublicationHandler { receipts.append($0, $1) }
+
+        var request = CBv2Request(
+            id: .init(93), promptTokens: Array(repeating: 1, count: chunk + 1), maxTokens: 8,
+            cacheSalt: "tenant", prefixCacheReceiptID: .init(1093))
+        request.terminalPrecedesCheckpointPublication = true
+        let submitted = try engine.submitWithRetirement(request)
+        let retired = observeRetirement(submitted.retirement)
+
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        XCTAssertTrue(entered, "early publication blocked inside store")
+
+        let result = await cbv2SchedCollect(submitted.events, timeoutSeconds: 8)
+        guard case .error(let message) = result.finishReason else {
+            XCTFail(
+                "expected paged write failure error, got \(String(describing: result.finishReason))"
+            )
+            gate.resume.signal()
+            await engine.shutdown()
+            return
+        }
+        XCTAssertTrue(
+            message.contains("paged KV dtype mismatch"),
+            "unexpected error reason: \(message)")
+
+        // While the async checkpoint export is still blocked inside `store`,
+        // donor paged KV pages and admission reservations MUST remain retained.
+        let snapshot = engine.loopForTesting.onEngineQueueSync {
+            (
+                bytesReserved: backend.bytesReserved,
+                bytesInUse: backend.bytesInUse,
+                admissionReserved: engine.admissionForTesting.bytesReserved,
+                writeFaulted: backend.pool.writeValidation.isFaulted
+            )
+        }
+        XCTAssertGreaterThan(
+            snapshot.bytesReserved, 0,
+            "donor paged KV reservation must stay held until early export finishes")
+        XCTAssertGreaterThan(
+            snapshot.bytesInUse, 0,
+            "donor physical KV pages must stay allocated while export reads them")
+        XCTAssertGreaterThan(
+            snapshot.admissionReserved, 0,
+            "admission reservation must stay held while early export runs")
+        XCTAssertFalse(snapshot.writeFaulted)
+        let retiredEarly = await signalled(retired, within: 0.25)
+        XCTAssertFalse(retiredEarly, "retirement waits for in-flight early publication")
+
+        // Release the export gate: reading the retained pages succeeds and
+        // releases donor KV, admission reservation, and stream ownership cleanly.
+        gate.resume.signal()
+        let retiredAfter = await signalled(retired, within: 10)
+        XCTAssertTrue(retiredAfter)
+        XCTAssertEqual(store.saved.count, 1)
+        XCTAssertTrue(store.donationErrors.isEmpty, "export errors: \(store.donationErrors)")
+        XCTAssertEqual(
+            store.saved.first?.manifest.backendLayout,
+            CBv2CompleteCheckpointManifest.pagedLayout)
+        XCTAssertEqual(receipts.positions, [[chunk]])
+        let afterRelease = engine.loopForTesting.onEngineQueueSync {
+            (bytesReserved: backend.bytesReserved, bytesInUse: backend.bytesInUse)
+        }
+        XCTAssertEqual(afterRelease.bytesReserved, 0)
+        XCTAssertEqual(afterRelease.bytesInUse, 0)
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+        await engine.shutdown()
+    }
+}
+
+private final class PagedEarlyPublishFaultModel:
+    CBv2RecurrentSteppableModel, CBv2CompleteCheckpointKVTypeProviding, @unchecked Sendable
+{
+    var cbv2Capabilities: CBv2ModelCapabilities {
+        var result = CBv2ModelCapabilities.initialRecurrentTarget
+        result.supportsPagedKV = true
+        result.supportsRecurrentCheckpointReuse = true
+        return result
+    }
+    let cbv2CompleteCheckpointKVDTypes: [DType]? = [.bfloat16]
+    private let spec = CBv2RecurrentStateSpec(layers: [
+        .init(
+            modelLayerIndex: 0, convShape: [1, 1, 1], convDType: .float32,
+            ssmShape: [1, 1, 1, 1], ssmDType: .float32)
+    ])
+    var recurrentStateSpec: CBv2RecurrentStateSpec? { spec }
+    private let lock = NSLock()
+    private var calls = 0
+    private let failOnCall: Int
+
+    init(failOnCall: Int) { self.failOnCall = failOnCall }
+
+    func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
+        preconditionFailure("explicit recurrent state is required")
+    }
+
+    func forward(
+        tokens: MLXArray, caches: [CBv2AttendingLayerCache],
+        recurrentState: [CBv2RecurrentStateEvaluation]
+    ) -> MLXArray {
+        let fail = lock.withLock {
+            calls += 1
+            return calls == failOnCall
+        }
+        let rows = tokens.dim(0)
+        let length = tokens.dim(1)
+        let q = MLXArray.ones([rows, 1, length, 64], dtype: .float32)
+        let k = MLXArray.ones([rows, 1, length, 64], dtype: .bfloat16)
+        let v = fail ? k.asType(.float32) : k
+        for cache in caches {
+            _ = cache.updateAndAttend(queries: q, keys: k, values: v, scale: 0.125, sinks: nil)
+        }
+        var logitsRows: [MLXArray] = []
+        for (row, evaluation) in recurrentState.enumerated() {
+            let previous =
+                evaluation.inputState(modelLayerIndex: 0)?.ssm
+                ?? MLXArray.zeros([1, 1, 1, 1])
+            let value = previous.reshaped([]) + sum(tokens[row].asType(.float32))
+            try! evaluation.stage(
+                modelLayerIndex: 0, conv: value.reshaped([1, 1, 1]),
+                ssm: value.reshaped([1, 1, 1, 1]))
+            let target = value.asType(.int32) % 16
+            let logits = MLX.where(MLXArray(Int32(0) ..< Int32(16)) .== target, 10, -10)
+            logitsRows.append(broadcast(logits.reshaped([1, 1, 16]), to: [1, length, 16]))
+        }
+        return concatenated(logitsRows, axis: 0)
     }
 }
