@@ -201,7 +201,8 @@ extension Inkling2Model {
     static let mtpCommandBufferOperations = resolvedMTPOperations()
 
     static func resolvedMTPOperations(environment: [String: String] = Inkling2Env.current) -> Int? {
-        commandBufferOperations(Inkling2Env.raw(mtpCommandBufferOperationsKey, environment: environment))
+        commandBufferOperations(
+            Inkling2Env.raw(mtpCommandBufferOperationsKey, environment: environment))
     }
 }
 

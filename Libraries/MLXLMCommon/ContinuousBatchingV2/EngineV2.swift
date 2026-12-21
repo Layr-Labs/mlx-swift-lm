@@ -11,15 +11,15 @@ import Foundation
 import MLX
 
 #if canImport(CryptoKit)
-    import CryptoKit
+import CryptoKit
 #else
-    import Crypto
+import Crypto
 #endif
 #if canImport(os)
-    import os
-    private let log = Logger(subsystem: "darkbloom", category: "CBv2Engine")
+import os
+private let log = Logger(subsystem: "darkbloom", category: "CBv2Engine")
 #else
-    private let log = LinuxLogger(subsystem: "darkbloom", category: "CBv2Engine")
+private let log = LinuxLogger(subsystem: "darkbloom", category: "CBv2Engine")
 #endif
 
 /// Breaks the stream-initializer cycle while preserving the exact stream
@@ -1320,7 +1320,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 || modelCapabilities.dualTierCheckpoints
                 ? self.hybridPrefixCache : nil,
             completeCheckpointCapture: self.completeCheckpointCapture,
-            recurrentCheckpointChunkGrid: checkpointGrid ?? schedulerConfig.canonicalPrefillGridTokens
+            recurrentCheckpointChunkGrid: checkpointGrid ?? schedulerConfig
+                .canonicalPrefillGridTokens
                 ?? ((modelCapabilities.alignsRecurrentCheckpointsToPrefillChunks
                     || modelCapabilities.requiresFixedPrefillChunkGrid)
                     ? schedulerConfig.prefillChunkSize : nil),
