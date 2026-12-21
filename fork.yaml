@@ -1510,7 +1510,8 @@ def:
         test targets. Its native pin includes the current-pass barrier before fast Metal fence
         waits; this ordering correction does not qualify an installed distributed model. The pin
         also carries the fork's threadgroup scratch clears, the default library from caller-owned
-        bytes and the weight file sources.
+        bytes and the weight file sources, including a safetensors load that reads only the source
+        its caller chose (`loadArraysAndMetadata(source:url:)`).
         `patches/` carries the loader patches applied to that dependency; `.gitignore`
         keeps reference implementations out of the tree and `.gitattributes` protects the immutable
         benchmark prompt whose byte content is committed alongside its token IDs and receipts.
