@@ -190,9 +190,11 @@ final class HistoricalWindowCheckpointEngineTests: XCTestCase {
         XCTAssertEqual(result.finishReason, .length)
         XCTAssertEqual(store.saved.map(\.manifest.position), [chunk])
         XCTAssertEqual(backend.bytesReserved, 0, "the request's KV retired before its terminal")
+        let manifest = try XCTUnwrap(store.saved.first?.manifest)
         XCTAssertEqual(
             engine.admissionForTesting.bytesReserved,
-            try CBv2CheckpointManifestMemory.reservationBytes(position: chunk),
+            try CBv2CheckpointManifestMemory.reservationBytes(
+                position: chunk, includeTokenByteTopologies: manifest.tokenByteTopologies != nil),
             "only the store-held manifest's permit is still charged")
         gate.resume.signal()
         assertPagedReleased(engine, backend, store: store)

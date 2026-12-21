@@ -304,7 +304,10 @@ struct HistoricalWindowCheckpointTests {
             let corrupt = try JSONDecoder().decode(
                 CBv2CompleteCheckpointManifest.self,
                 from: JSONSerialization.data(withJSONObject: object))
-            #expect(throws: CBv2CompleteCheckpointError.incompatibleCheckpoint) {
+            // Structural validation precedes compatibility with the requested prefix.
+            let error: CBv2CompleteCheckpointError =
+                mutation == "tokens" ? .incompatibleCheckpoint : .invalidManifest
+            #expect(throws: error) {
                 try fixture.codec.plan(manifest: corrupt, request: fixture.request)
             }
         }

@@ -55,7 +55,8 @@ extension KernelTests {
                 config: .init(
                     bytesCapacity: 1 << 20, kvDType: .bfloat16, elasticWindowStorage: true))
             let fixed = CBv2ContiguousKVBackend(
-                config: .init(bytesCapacity: 1 << 20, kvDType: .bfloat16))
+                config: .init(
+                    bytesCapacity: 1 << 20, kvDType: .bfloat16, elasticWindowStorage: false))
             let hintedState = try elastic.makeSequenceState(
                 layerKinds: [kind], promptLength: 512, maxLength: 544)
             let fixedState = try fixed.makeSequenceState(
