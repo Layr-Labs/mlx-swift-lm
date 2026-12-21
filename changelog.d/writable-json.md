@@ -7,5 +7,4 @@
   the arguments they parsed before writing them (`WritableJSON`); a call whose
   arguments cannot be written is no call, as one that does not parse.
 - `ToolCall.execute(with:)` throws `EncodingError.invalidValue` for arguments
-  holding a non-finite number, and `CompletionReserve` skips an enum value it
-  cannot write.
+  holding a non-finite number.

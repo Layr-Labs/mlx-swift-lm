@@ -671,11 +671,16 @@ def:
         (`GeneratedJSON`, `JSONValue.maximumDecodingDepth`): deeper call text is not read as a call,
         Gemma 4's strict reader opens at most 63 levels inside a call's arguments, and the bare-key
         rewrite (`BareKeyJSONParser`) reads at most 64.
+        Arguments read from generated text with Foundation are checked before they are written back
+        out (`WritableJSON`): its parser reads a negative number past the double range as -infinity,
+        which its writer raises on, so such a call is no call and `ToolCall.execute` throws.
       globs:
         - "Tests/MLXLMTests/DSMLToolTests.swift"
         - "Tests/MLXLMTests/LFM2ToolCallParserTests.swift"
         - "changelog.d/generated-json-depth.md"
         - "Tests/MLXLMTests/Unit/Tool/GeneratedJSONDepthTests.swift"
+        - "Tests/MLXLMTests/Unit/Tool/WritableJSONTests.swift"
+        - "changelog.d/writable-json.md"
         - "changelog.d/glm5-tool-grammar-only.md"
         - "changelog.d/tool-pattern-work.md"
         - "Tests/MLXLMTests/Unit/Tool/ToolPatternWorkTests.swift"
