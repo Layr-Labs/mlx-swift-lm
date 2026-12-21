@@ -47,7 +47,10 @@ struct Qwen4ExpMTPPrefoldTests {
         let assistant = try Qwen4ExpInlineMTPAssistant(
             configuration: c, blockSize: 3, target: target,
             verificationMode: .rectangularExact, primeChunkTokens: 0,
-            skipColdPromptReplay: false, primeTokenLimit: limit)
+            skipColdPromptReplay: false, primeTokenLimit: limit,
+            // Bounded cold trios require the qualified tail codec and backlog trimming.
+            checkpointGPU: limit == nil ? Qwen4ExpInexactOptIn.gpuName : "Apple M5 Ultra",
+            checkpointEnvironment: limit == nil ? Qwen4ExpEnvironment.snapshot : [:])
         eval(target.parameters(), assistant.parameters())
         return assistant
     }

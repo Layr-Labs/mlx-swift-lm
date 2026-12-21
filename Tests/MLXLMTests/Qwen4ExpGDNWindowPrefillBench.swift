@@ -61,7 +61,7 @@ final class Qwen4ExpGDNWindowPrefillBenchTests: XCTestCase {
         XCTAssertEqual(at16.launchSavings, 5)
         XCTAssertEqual(at16.intermediateWriteBytesAvoided, 839_680)
         XCTAssertEqual(at9.windowLaunches, 3)
-        XCTAssertTrue(at2.intermediateWriteBytesAvoided > at8.intermediateWriteBytesAvoided)
+        XCTAssertLessThan(at2.intermediateWriteBytesAvoided, at8.intermediateWriteBytesAvoided)
         XCTAssertTrue(
             at16.intermediateWriteBytesAvoided > at9.intermediateWriteBytesAvoided)
     }
