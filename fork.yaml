@@ -224,7 +224,9 @@ def:
             (steps with prompt work too with `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL=1`).
             Admission refuses a prompt id that is negative, does not fit `Int32`, or reaches the
             smallest token table the model indexes directly (`CBv2TokenIDOutOfRange`,
-            `CBv2TokenTables`), before anything narrows or indexes with it.
+            `CBv2TokenTables`), before anything narrows or indexes with it. An assistant that indexes
+            token tables of its own states them (`CBv2MTPAssistantTokenTableProviding`); a drafter
+            whose stated tables do not fit the target's output runs as plain decode.
             Opt-in `packedPrefillMixesSamples` (`DARKBLOOM_CBV2_PACKED_PREFILL_MIXED_SAMPLE`,
             default off) packs equal-length prompt chunks into one rectangular forward even when
             only some rows sample this step; the sampling rows are sliced out and the rest keep
@@ -1075,7 +1077,9 @@ def:
             any (`Inkling2ImageLimitError`).
             The DSpark drafter (`mtp.safetensors`) drives MTP with row-exact rectangular verification and its
             own durable prefix-checkpoint layout. Its private paged pool is granted the segmented pool's own
-            charge for its one row (`PagedKVPool.segmentedRowReservationBytes`). Rows that cannot speculate
+            charge for its one row (`PagedKVPool.segmentedRowReservationBytes`). It loads only when
+            `markov_w1` has a row for every id the target samples and its vocabulary fits inside the
+            target's output. Rows that cannot speculate
             record the drafter's prompt history (`checkpointsNonSpeculatingRows`), so they save the same
             checkpoints as a drafting row. The vision tower, processor and VLM wrapper are in the
             vision-language section.

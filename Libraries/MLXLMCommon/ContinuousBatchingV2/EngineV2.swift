@@ -446,8 +446,9 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         // activate it; custom samplers fail safe to ordinary target decode.
         let samplerSupportsMTP =
             !selective && (sampler is CBv2DefaultSampler || sampler is CBv2GreedySampler)
+        let assistantTablesFit = Self.assistantTokenTablesFit(drafter: mtpDrafter, model: model)
         let mtpDriver: CBv2MTPRoundDriver?
-        if samplerSupportsMTP && modelCapabilities.supportsMTP {
+        if samplerSupportsMTP && modelCapabilities.supportsMTP && assistantTablesFit {
             mtpDriver = CBv2MTPRoundDriver.build(
                 model: model, drafter: mtpDrafter, config: mtpConfig,
                 supportsRectangularCacheBank:
@@ -989,6 +990,8 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 "sampler \(type(of: sampler)) is not proven argmax-equivalent"
         } else if mtpDrafter?.requiresExactAcceptance == true, mtpConfig.acceptance != .exact {
             mtpInactiveReason = "drafter requires exact acceptance"
+        } else if !assistantTablesFit {
+            mtpInactiveReason = "drafter token tables do not fit the target's output"
         } else {
             mtpInactiveReason =
                 "model/drafter pair cannot prove matching MTP target identity or capture layers"
@@ -1363,6 +1366,20 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// structurally; they own this obligation themselves (see the
     /// `requiresMaterializedSnapshots` contract doc). Internal so tests
     /// can assert the rule without tripping the precondition.
+    /// False when the drafter states token tables of its own
+    /// (`CBv2MTPAssistantTokenTableProviding`) that do not fit the output of a
+    /// model that states its tables (`CBv2TokenTables.assistantFits`).
+    static func assistantTokenTablesFit(
+        drafter: (any CBv2MTPDrafter)?, model: CBv2SteppableModel
+    ) -> Bool {
+        guard
+            let stated = (drafter as? any CBv2MTPAssistantTokenTableProviding)?
+                .cbv2AssistantTokenTables,
+            let target = (model as? any CBv2TokenTableProviding)?.cbv2TokenTables
+        else { return true }
+        return stated.assistantFits(targetLogitsWidth: target.logitsWidth)
+    }
+
     static func prefixCachePairingViolation(
         backend: CBv2KVBackend, prefixCache: CBv2PrefixCache?
     ) -> String? {
