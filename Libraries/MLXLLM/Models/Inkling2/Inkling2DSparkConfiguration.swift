@@ -112,6 +112,10 @@ public struct Inkling2DSparkConfiguration: Codable, Sendable, Equatable {
         func require(_ ok: Bool, _ field: String, _ reason: String) throws {
             if !ok { throw Inkling2DSparkError.unsupported(field: field, reason: reason) }
         }
+        try require(
+            hiddenSize > 0 && numHiddenLayers > 0 && numAttentionHeads > 0 && numKeyValueHeads > 0
+                && headDim > 0 && intermediateSize > 0,
+            "geometry", "sizes and counts must be positive")
         try require(markovHeadType == "rnn_hidden", "markov_head_type", "only rnn_hidden")
         try require(!qBias && !oBias, "q_bias/o_bias", "attention biases are not supported")
         try require(blockSize >= 2, "block_size", "needs an anchor and at least one mask")
@@ -163,11 +167,18 @@ public struct Inkling2DSparkConfiguration: Codable, Sendable, Equatable {
         }
 
         let textLayers = try int(text, "num_hidden_layers")
+        guard (1 ... 4096).contains(textLayers) else {
+            throw Inkling2DSparkError.unsupported(
+                field: "num_hidden_layers", reason: "out of range")
+        }
         var visits = textLayers
         if let loop = text["loop_config"] as? [String: Any] {
             let start = try int(loop, "core_start")
             let end = try int(loop, "core_end")
             let passes = try int(loop, "num_passes")
+            guard 0 <= start, start < end, end <= textLayers, (1 ... 64).contains(passes) else {
+                throw Inkling2DSparkError.unsupported(field: "loop_config", reason: "out of range")
+            }
             visits += (end - start) * (passes - 1)
         }
         let padded = try int(text, "vocab_size")

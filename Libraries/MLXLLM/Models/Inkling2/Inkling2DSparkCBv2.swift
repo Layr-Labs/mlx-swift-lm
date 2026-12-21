@@ -201,7 +201,8 @@ extension Inkling2Model {
     static let mtpCommandBufferOperations = resolvedMTPOperations()
 
     static func resolvedMTPOperations(environment: [String: String] = Inkling2Env.current) -> Int? {
-        commandBufferOperations(Inkling2Env.raw(mtpCommandBufferOperationsKey, environment: environment))
+        commandBufferOperations(
+            Inkling2Env.raw(mtpCommandBufferOperationsKey, environment: environment))
     }
 }
 
@@ -226,7 +227,9 @@ extension Inkling2DSparkDrafter {
 
     /// The checkpoint's drafter (`mtp.safetensors` beside `config.json`)
     /// bound to its loaded target. Verification is the target's row-exact
-    /// window (decode steps and windows of at most 16 positions).
+    /// window (decode steps and windows of at most 16 positions). It loads only
+    /// when `markov_w1` has a row for every id the target samples and its
+    /// vocabulary fits inside the target's output.
     public static func load(directory: URL, target: Inkling2Model) throws
         -> Inkling2DSparkDrafter
     {
@@ -235,6 +238,13 @@ extension Inkling2DSparkDrafter {
             model.configuration.hiddenSize == target.configuration.text.hiddenSize
         else {
             throw Inkling2DSparkError.target("drafter and target layer visits or width differ")
+        }
+        // The first Markov step looks up a target sample; later steps look up drafts.
+        guard
+            model.assistantTokenTables.assistantFits(
+                targetLogitsWidth: target.dsparkUnembedWeight.dim(0))
+        else {
+            throw Inkling2DSparkError.target("drafter and target token ranges differ")
         }
         let drafter = Inkling2DSparkDrafter(
             model: model, target: target,
@@ -251,6 +261,20 @@ extension Inkling2DSparkDrafter {
         }
         return drafter
     }
+}
+
+extension Inkling2DSparkModel {
+    /// The Markov head's token table (`markov_w1`) and the width drafts are
+    /// chosen from (`vocab_size`).
+    public var assistantTokenTables: CBv2TokenTables {
+        CBv2TokenTables(
+            directRowCounts: [markovHead.tokenEmbedding.weight.dim(0)],
+            logitsWidth: configuration.vocabularySize)
+    }
+}
+
+extension Inkling2DSparkDrafter: CBv2MTPAssistantTokenTableProviding {
+    public var cbv2AssistantTokenTables: CBv2TokenTables { model.assistantTokenTables }
 }
 
 extension Inkling2DSparkDrafter {
