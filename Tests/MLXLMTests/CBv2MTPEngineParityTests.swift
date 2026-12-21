@@ -109,7 +109,7 @@ private final class CBv2ParityConstantSampler: CBv2StepSampler {
 }
 
 /// A full default-sampler implementation that deliberately does NOT adopt the
-/// batched grammar protocol, proving the engine keeps the serial walk.
+/// batched grammar protocol. Custom samplers fall back to ordinary decode.
 private final class CBv2NonBatchedGrammarSampler: CBv2StepSampler {
     let inner = CBv2DefaultSampler()
     var supportsTokenConstraints: Bool { inner.supportsTokenConstraints }
@@ -1164,8 +1164,8 @@ struct CBv2MTPEngineParityTests {
             return
         }
         #expect(expectedReason == CBv2TokenConstraintFailure.impossibleState)
-        #expect(expected.tokens.count < path.count)
-        #expect(expected.tokens.last == path[5])
+        // The failed mask's fallback ID must never be published, even if nextState accepts it.
+        #expect(expected.tokens == Array(path.prefix(5)))
         for batched in [false, true] {
             let grammar = CBv2MTPPreviewFallbackAcceptedConstraint(path, failureAt: 5)
             var item = request(id: 7011, prompt: prompt, maxTokens: path.count)
@@ -1183,8 +1183,7 @@ struct CBv2MTPEngineParityTests {
             await engine.shutdown()
             #expect(actual.tokens == expected.tokens)
             #expect(actual.finishReason == expected.finishReason)
-            #expect(actual.tokens.count < path.count)
-            #expect(actual.tokens.last == path[5])
+            #expect(actual.tokens == Array(path.prefix(5)))
             #expect(metrics.rounds > 0)
             #expect(batched ? grammar.previewCalls > 0 : grammar.previewCalls == 0)
         }
@@ -1215,11 +1214,13 @@ struct CBv2MTPEngineParityTests {
             verificationMode: .rectangular, constrainedSpeculation: true,
             batchedGrammarVerification: true)
         let actual = try await run(engine, item)
-        let metrics = try #require(engine.mtpMetricsSnapshot())
+        #expect(engine.mtpMetricsSnapshot() == nil)
+        #expect(
+            engine.mtpInactiveReason
+                == "sampler CBv2NonBatchedGrammarSampler is not proven argmax-equivalent")
         await engine.shutdown()
         #expect(actual.tokens == expected.tokens)
         #expect(actual.finishReason == expected.finishReason)
-        #expect(metrics.rounds > 0)
         #expect(grammar.previewTransitions.isEmpty)
     }
 
@@ -1289,7 +1290,9 @@ struct CBv2MTPEngineParityTests {
     func grammarMTPBatchedMixedBatchMatchesSerialAndOracle() async throws {
         let fixture = try makeFixture(deterministicTarget: true)
         let prompt = [3, 7, 11, 19, 23]
-        let path = [41, 42, 81, 82, 121, 122, 161, 162, 201, 202, 241, 242]
+        // Force a distinct first grammar token, then match the ordinary row's +1 cycle.
+        // A shared drafter missing every ordinary token limits verification to one column.
+        let path = [41] + Array(25 ... 35)
         var constrained = request(id: 991, prompt: prompt, maxTokens: path.count)
         constrained.stopTokens = [0]
         constrained.tokenConstraint = CBv2MTPPreviewPathConstraint(path)
@@ -1310,8 +1313,9 @@ struct CBv2MTPEngineParityTests {
                     vocabSize: vocabSize, target: fixture.target),
                 verificationMode: .rectangular, constrainedSpeculation: true,
                 batchedGrammarVerification: batched)
-            let ordinaryStream = try engine.submit(ordinary)
-            let constrainedStream = try engine.submit(item)
+            let (ordinaryStream, constrainedStream) = try engine.loopForTesting.onEngineQueueSync {
+                (try engine.submit(ordinary), try engine.submit(item))
+            }
             let actualConstrained = await cbv2SchedCollect(constrainedStream)
             let actualOrdinary = await cbv2SchedCollect(ordinaryStream)
             let metrics = try #require(engine.mtpMetricsSnapshot())
