@@ -60,6 +60,7 @@ public protocol CBv2TokenTableProviding {
 
 /// A speculative-decoding assistant that indexes token tables of its own. A
 /// round seeds it with the target's sampled token, and each draft is fed back.
+/// It never indexes them with prompt ids, so only the target's output counts.
 public protocol CBv2MTPAssistantTokenTableProviding: AnyObject {
     /// `directRowCounts`: the tables it indexes with a seed or a draft.
     /// `logitsWidth`: every draft is below it.

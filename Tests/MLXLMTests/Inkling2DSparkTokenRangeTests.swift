@@ -103,6 +103,73 @@ struct Inkling2DSparkTokenRangeTests {
         #expect(!unchecked.cbv2AssistantTokenTables.assistantFits(targetLogitsWidth: 60))
     }
 
+    @Test("an engine given a drafter whose tables do not fit serves the target alone")
+    func engineServesTheTargetAloneForAnUnfitDrafter() async throws {
+        let dtype = DType.bfloat16
+        let target = try Inkling2DSparkTargetEngineTests.target(dtype: dtype)
+        let prompts = [SyntheticModel.tokens(count: 9, vocabularySize: 60, seed: 40)]
+        let baseline = try Inkling2DSparkTargetEngineTests.engine(
+            target, drafter: nil, dtype: dtype, rows: 1)
+        let expected = try await Inkling2DSparkTargetEngineTests.run(
+            baseline, prompts: prompts, tokens: 10)
+        await baseline.shutdown()
+
+        for (rows, vocabulary) in [(32, 32), (32, 30), (96, 90)] {
+            // Built without the loader, so only the engine's check stands.
+            let directory = try Self.drafterDirectory(rows: rows, vocabulary: vocabulary)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let drafter = Inkling2DSparkDrafter(
+                model: try Inkling2DSparkModel.load(directory: directory), target: target,
+                requiredVerificationMode: .rectangularExact, commitsAcceptedPrefixPerRow: true)
+            let engine = try Inkling2DSparkTargetEngineTests.engine(
+                target, drafter: drafter, dtype: dtype, rows: 1)
+            #expect(engine.loopForTesting.mtp == nil, "rows \(rows), vocabulary \(vocabulary)")
+            #expect(
+                engine.mtpInactiveReason == "drafter token tables do not fit the target's output")
+            let actual = try await Inkling2DSparkTargetEngineTests.run(
+                engine, prompts: prompts, tokens: 10)
+            await engine.shutdown()
+            #expect(actual == expected, "rows \(rows), vocabulary \(vocabulary)")
+        }
+    }
+
+    @Test("a configuration with zero heads or an out-of-range loop is refused, not trapped")
+    func degenerateConfigurationIsRefused() throws {
+        func parse(mtp: [String: Any] = [:], text: [String: Any] = [:]) throws {
+            var mtpConfig: [String: Any] = [
+                "hidden_size": 128, "num_hidden_layers": 3, "num_attention_heads": 2,
+                "num_key_value_heads": 1, "head_dim": 64, "intermediate_size": 64,
+                "local_layer_ids": [0, 2], "sliding_window_size": 16, "block_size": 8,
+                "markov_rank": 16, "markov_head_type": "rnn_hidden",
+                "target_layer_ids": Inkling2DSparkTargetEngineTests.visits,
+            ]
+            var textConfig: [String: Any] = [
+                "hidden_size": 128, "num_hidden_layers": 6, "vocab_size": 64,
+                "unpadded_vocab_size": 60,
+                "loop_config": ["core_start": 2, "core_end": 4, "num_passes": 3],
+            ]
+            mtpConfig.merge(mtp) { _, new in new }
+            textConfig.merge(text) { _, new in new }
+            _ = try Inkling2DSparkConfiguration.parse(
+                rootConfig: JSONSerialization.data(withJSONObject: [
+                    "text_config": textConfig, "mtp_config": mtpConfig,
+                ]))
+        }
+        try parse()
+        for (mtp, text) in [
+            (["num_key_value_heads": 0], [:]),
+            (["num_attention_heads": 0], [:]),
+            (["num_hidden_layers": -1], [:]),
+            ([:], ["num_hidden_layers": -6]),
+            ([:], ["loop_config": ["core_start": 2, "core_end": 4, "num_passes": 1 << 62]]),
+            ([:], ["loop_config": ["core_start": 4, "core_end": 2, "num_passes": 3]]),
+        ] as [([String: Any], [String: Any])] {
+            #expect(throws: Inkling2DSparkError.self, "\(mtp) \(text)") {
+                try parse(mtp: mtp, text: text)
+            }
+        }
+    }
+
     @Test("compatible drafters load, draft, and leave every token unchanged")
     func compatibleDraftersKeepTokens() async throws {
         let dtype = DType.bfloat16

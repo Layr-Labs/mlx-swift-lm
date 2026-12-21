@@ -168,7 +168,8 @@ def:
             Admission refuses a prompt id that is negative, does not fit `Int32`, or reaches the
             smallest token table the model indexes directly (`CBv2TokenIDOutOfRange`,
             `CBv2TokenTables`), before anything narrows or indexes with it. An assistant that indexes
-            token tables of its own states them (`CBv2MTPAssistantTokenTableProviding`).
+            token tables of its own states them (`CBv2MTPAssistantTokenTableProviding`); a drafter
+            whose stated tables do not fit the target's output runs as plain decode.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/*.swift"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/SequenceKV/**"
