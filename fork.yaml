@@ -43,6 +43,63 @@ def:
     sides change the same code, the fork keeps its serving behavior and takes upstream's new models,
     parsers, fixes and API additions.
   sub:
+    - title: "Typed decisions with Laya"
+      description: |
+        MLXDecisions runs the Laya encoder and decision heads for System One requests.
+        Tests cover configuration, prompt checkpoints and typed responses.
+      globs:
+        - "Libraries/MLXDecisions/**"
+        - "Tests/MLXDecisionsTests/**"
+        - "Tests/MLXLMTests/PplxDeciderConfigurationTests.swift"
+    - title: "DFlash and Laguna"
+      description: |
+        The DFlash draft model reads target hidden states through the MLXLLM target interface.
+        Tests cover draft configuration, Laguna loading and forward passes.
+      globs:
+        - "Libraries/MLXLLM/DFlashTarget.swift"
+        - "Libraries/MLXSpeculative/DFlash*.swift"
+        - "Tests/MLXLMTests/DFlashConfigurationTests.swift"
+        - "Tests/MLXLMTests/Laguna*Tests.swift"
+    - title: "Model partitioning and weight storage"
+      description: |
+        Llama supports partial layers and tensor parallelism. Pipeline shard ranges,
+        streamed expert weights, ParoQuant checkpoint preparation and packed workspace
+        admission have separate loading and parity checks.
+      globs:
+        - "Libraries/MLXLLM/Models/Llama.swift"
+        - "Libraries/MLXLLM/Models/LlamaTP.swift"
+        - "Libraries/MLXLLM/Models/PipelineShardRange.swift"
+        - "Libraries/MLXLMCommon/ExpertStreaming/**"
+        - "Libraries/MLXLMCommon/ParoQuant/PreparedCheckpoint.swift"
+        - "Tests/MLXLMTests/ExpertStreamingTests.swift"
+        - "Tests/MLXLMTests/LlamaPartialTests.swift"
+        - "Tests/MLXLMTests/LlamaTPTests.swift"
+        - "Tests/MLXLMTests/PipelineShardTests.swift"
+        - "Tests/MLXLMTests/PackedWorkspaceAdmissionTests.swift"
+        - "Tests/MLXLMTests/Integration/PackedWeights/PackedWeightParityTests.swift"
+    - title: "Long-context attention and checkpoint admission"
+      description: |
+        The attention plan connects long-context execution to continuous batching.
+        Integration tests check elastic windows, checkpoint topology and model parity.
+      globs:
+        - "Libraries/MLXLMCommon/ContinuousBatchingV2/LongContext/*.swift"
+        - "Tests/MLXLMTests/Integration/Cache/CBv2ElasticWindow*Tests.swift"
+        - "Tests/MLXLMTests/Integration/Cache/CheckpointTopologyAdmissionTests.swift"
+        - "scripts/long_context_attention_harness.swift"
+    - title: "Metal scratch checks and projection benchmarks"
+      description: |
+        Source checks track threadgroup storage and verify the documented exceptions
+        for Metal scratch clears. Gemma projection probes and replay fixtures compare
+        verification widths and multirow kernel geometry.
+      globs:
+        - "scripts/check-inkling-scratch.py"
+        - "scripts/check_threadgroup.py"
+        - "scripts/test_check_threadgroup.py"
+        - "scripts/threadgroup_allowlist.json"
+        - "scripts/gemma4_mtp_drafter_fused_lab.py"
+        - "scripts/gemma4_multirow_qmv_geometry_probe.py"
+        - "scripts/gemma4_multirow_qmv_lab.py"
+        - "tools/fixtures/mtp-verify-width-replay.json"
     - title: "Native Recursive Flint"
       description: |
         Native Swift hybrid-attention/MoE decoder and strict official mixed INT4/INT8
@@ -615,6 +672,8 @@ def:
         Gemma 4's strict reader opens at most 63 levels inside a call's arguments, and the bare-key
         rewrite (`BareKeyJSONParser`) reads at most 64.
       globs:
+        - "Tests/MLXLMTests/DSMLToolTests.swift"
+        - "Tests/MLXLMTests/LFM2ToolCallParserTests.swift"
         - "changelog.d/generated-json-depth.md"
         - "Tests/MLXLMTests/Unit/Tool/GeneratedJSONDepthTests.swift"
         - "changelog.d/glm5-tool-grammar-only.md"
@@ -1141,13 +1200,13 @@ def:
             - "Libraries/MLXLLM/Models/DeepseekV4*.swift"
             - "Libraries/MLXLLM/Models/Laguna.swift"
             - "Libraries/MLXLLM/Models/LFM2MoE.swift"
+            - "Libraries/MLXLLM/Models/LFM2MoE+CBv2.swift"
             - "Libraries/MLXLLM/LLMModelFactory.swift"
             - "Tests/MLXLMTests/NemotronH*.swift"
             - "changelog.d/nemotron35-*.md"
             - "changelog.d/deepseek-v4-indexer-nax-opt-in.md"
             - "Tests/MLXLMTests/DeepseekV4*.swift"
-            - "Tests/MLXLMTests/LFM2MoESigmoidRoutingTests.swift"
-            - "Tests/MLXLMTests/LFM2MoECausalMaskTests.swift"
+            - "Tests/MLXLMTests/LFM2MoE*.swift"
         - title: "Nemotron 3.5 Super VL (ModelOpt NVFP4/FP8 components)"
           description: |
             Incomplete native components for NVIDIA's original mixed NVFP4/FP8/BF16 Nemotron 3.5
