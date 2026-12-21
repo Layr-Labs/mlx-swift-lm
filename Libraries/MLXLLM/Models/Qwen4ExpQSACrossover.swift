@@ -28,7 +28,9 @@ extension Qwen4ExpGatheredQSA {
         compressRatio: Int, tokenBudget: Int, scale: Float,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
-        incrementalDecode: Bool = false
+        incrementalDecode: Bool = false,
+        decodeSelector: Bool = false,
+        selectorV2: Bool = false
     ) -> MLXArray {
         let length = queries.dim(2)
         precondition(cache.qwen4SerializesRectangularAttention)
@@ -63,7 +65,8 @@ extension Qwen4ExpGatheredQSA {
                         pooledIndexKeys: pooled,
                         queryHeads: queryHeads, kvHeads: kvHeads, headDim: headDim,
                         indexerHeadDim: indexerHeadDim, compressRatio: compressRatio,
-                        tokenBudget: tokenBudget))
+                        tokenBudget: tokenBudget, decodeSelector: decodeSelector,
+                        selectorV2: selectorV2))
             } else {
                 outputs.append(
                     cache.updateAndAttend(

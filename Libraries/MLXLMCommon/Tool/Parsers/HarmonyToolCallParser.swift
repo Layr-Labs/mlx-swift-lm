@@ -24,14 +24,18 @@ public struct HarmonyToolCallParser: ToolCallParser, Sendable {
 
         if let startRange = firstRange(ofAny: acceptedStartTags, in: text) {
             text = String(text[startRange.upperBound...])
-        } else if let functionsRange = text.range(of: "to=functions.") ?? text.range(of: "functions.") {
+        } else if let functionsRange = text.range(of: "to=functions.")
+            ?? text.range(of: "functions.")
+        {
             text = String(text[functionsRange.upperBound...])
         }
 
-        guard let nameEnd = firstRange(
-            ofAny: ["<|channel|>commentary", "<|constrain|>", "<|message|>", " "],
-            in: text
-        ) else {
+        guard
+            let nameEnd = firstRange(
+                ofAny: ["<|channel|>commentary", "<|constrain|>", "<|message|>", " "],
+                in: text
+            )
+        else {
             return nil
         }
 
@@ -51,8 +55,8 @@ public struct HarmonyToolCallParser: ToolCallParser, Sendable {
         }
 
         let json = argumentsText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = json.data(using: .utf8),
-            let arguments = try? JSONDecoder().decode([String: JSONValue].self, from: data)
+        guard
+            let arguments = GeneratedJSON.decoded([String: JSONValue].self, from: Data(json.utf8))
         else {
             return nil
         }

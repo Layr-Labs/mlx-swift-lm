@@ -15,6 +15,10 @@ public struct ModelCheckpoint {
     /// The first nonempty file metadata, for compatibility with existing sanitizers.
     public let metadata: [String: String]
     private var weightMetadata: [String: [String: String]]
+    /// Retained base `MLXArray` buffers for memory-mapped weight ranges so
+    /// every view tensor has `data.use_count() >= 2` while the checkpoint is
+    /// live and MLX never donates file-mapped pages in place.
+    var mappedRangeHolders: [MLXArray] = []
 
     public init(
         weights: [String: MLXArray], metadata: [String: String] = [:],

@@ -22,16 +22,15 @@ enum Qwen4ExpMTPPriming {
 
     enum ReplayPolicy { case full, coldOnly, unprimed }
 
-    /// A3B on M5 and Flash-Next use carry-only drafts for cold and restored prompts alike.
+    /// The policy when neither switch is set. Qwen4 MoE targets, including
+    /// A3B on M5, replay the whole trusted prompt into the head before its
+    /// first draft, as the reference runtime primes its head during prefill.
+    /// Flash-Next keeps its carry-only head.
+    /// `DARKBLOOM_QWEN4_MTP_SKIP_PROMPT_REPLAY=1` selects carry-only for any target.
     static func defaultReplayPolicy(
         _ target: Qwen4ExpTextConfiguration, gpu: String = Qwen4ExpInexactOptIn.gpuName
     ) -> ReplayPolicy {
-        if target.isQwen4A3B, Qwen4ExpInexactOptIn.qualified(modelType: target.modelType, gpu: gpu)
-        {
-            return .unprimed
-        }
-        return Qwen4ExpInlineMTPAssistant.isMoETarget(modelType: target.modelType)
-            ? .full : .unprimed
+        Qwen4ExpInlineMTPAssistant.isMoETarget(modelType: target.modelType) ? .full : .unprimed
     }
 
     /// Prefix checkpoints contain unprimed target history. The default must

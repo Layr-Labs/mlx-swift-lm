@@ -29,6 +29,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
 
     private var pipeline: LogitsPipelineV2?
     private let sampler: SamplerV2
+    private let engineSeed: UInt64
     private let constraintSampler = CBv2TokenConstraintSampler()
     private let budgetSampler = CBv2ReasoningBudgetSampler()
     private var configuredIDs: [CBv2RequestID] = []
@@ -86,7 +87,9 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
     ///   per-request seed (fixed at init so nil-seed rows stay
     ///   batch-invariant within a process; random by default).
     public init(fallbackSeed: UInt64? = nil) {
-        self.sampler = SamplerV2(fallbackSeed: fallbackSeed)
+        let seed = fallbackSeed ?? UInt64.random(in: .min ... .max)
+        self.engineSeed = seed
+        self.sampler = SamplerV2(fallbackSeed: seed)
     }
 
     /// `CBv2ModelCapabilities.parallelArgMaxSampling`: the step draw's and
@@ -193,16 +196,18 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
     /// guards `certifiedSample`, so an offer can never reach a row that transforms its logits.
     func planCertifiedTokens(
         vocab: Int, requestIDs: [CBv2RequestID], pendingSampledTokens: MLXArray?,
+        decodePhase: Bool = true,
         rowContext: () -> [CBv2SamplerRow]
     ) -> CBv2CertifiedTokenRequest? {
         let pipeline = configure(
             vocab: vocab, requestIDs: requestIDs, pendingSampledTokens: pendingSampledTokens,
             rowContext: rowContext)
         certifiedPlan = nil
-        guard pipeline.appliesOnlyTemperature, !masksLogits else { return nil }
+        guard decodePhase, pipeline.appliesOnlyTemperature, !masksLogits else { return nil }
         let request = CBv2CertifiedTokenRequest(
             vocabularySize: vocab, greedy: sampler.greedyRows,
-            temperature: pipeline.temperatureColumn, noise: sampler.pendingNoise(vocab: vocab))
+            temperature: pipeline.temperatureColumn, noise: sampler.pendingNoise(vocab: vocab),
+            decodePhase: decodePhase)
         certifiedPlan = request
         return request
     }
@@ -229,7 +234,8 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
     /// commit, and the lazy logprob gather.
     private func draw(
         logits: MLXArray, params: [CBv2SamplingParams], requestIDs: [CBv2RequestID],
-        pipeline: LogitsPipelineV2, speculative: Bool
+        pipeline: LogitsPipelineV2, speculative: Bool,
+        previewConstraint: CBv2ConstrainedColumnPreview? = nil
     ) -> MLXArray {
         if let observe = penaltyCountObserverForTesting,
             let counts = pipeline.outputCountsForTesting
@@ -244,16 +250,26 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         // for malformed-but-decodable penalties that can resurrect
         // -infinity, without rebuilding the dense mask twice. Raw logprobs
         // still come from the original unmasked distribution by contract.
+        let hardMask: ((MLXArray) -> MLXArray)?
+        if let previewConstraint {
+            hardMask = { [budgetSampler] transformed in
+                budgetSampler.mask(
+                    previewConstraint.apply(to: transformed), requestIDs: requestIDs)
+            }
+        } else if masksLogits {
+            hardMask = { [constraintSampler, budgetSampler] transformed in
+                budgetSampler.mask(
+                    constraintSampler.mask(
+                        transformed, requestIDs: requestIDs, speculative: speculative),
+                    requestIDs: requestIDs)
+            }
+        } else {
+            hardMask = nil
+        }
         let output = pipeline.process(
             logits,
             rawLogprobsFrom: logits,
-            hardMask: masksLogits
-                ? { [constraintSampler, budgetSampler] transformed in
-                    budgetSampler.mask(
-                        constraintSampler.mask(
-                            transformed, requestIDs: requestIDs, speculative: speculative),
-                        requestIDs: requestIDs)
-                } : nil)
+            hardMask: hardMask)
         if let candidates = output.topKFirst {
             return committed(
                 sampler.sample(from: output.sampling, topKFirst: candidates), output: output,
@@ -910,6 +926,72 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
     ) {
         constraintSampler.confirm(tokens: tokens, requestIDs: requestIDs)
         budgetSampler.confirm(tokens: tokens, requestIDs: requestIDs)
+    }
+
+    /// Batched grammar-aware MTP verification: build every column's constraint
+    /// mask from the draft prefix, draw every column as the serial sampler
+    /// would, and let the caller read the lazy `[rows, limit]` tokens back in
+    /// one host sync. Constraint transitions run only in
+    /// `confirmBatchedConstrainedColumns`.
+    func mtpBatchedConstrainedColumns(
+        logits: MLXArray, rows: [CBv2SamplerRow], sourceRows: [Int], drafts: [Int], depth: Int,
+        limit: Int, stepIndex: Int
+    ) -> CBv2BatchedConstrainedVerification? {
+        guard limit > 1, depth >= limit - 1, !rows.isEmpty, logits.ndim == 3,
+            drafts.count.isMultiple(of: rows.count), drafts.count / rows.count == depth,
+            Set(sourceRows).count == rows.count, Set(rows.map(\.id)).count == rows.count,
+            logits.dim(1) >= limit,
+            sourceRows.count == rows.count,
+            sourceRows.allSatisfy({ $0 >= 0 && $0 < logits.dim(0) })
+        else { return nil }
+        guard
+            rows.allSatisfy({
+                $0.reasoningBudget == nil
+                    && $0.tokenConstraint?.allowsSpeculativeGrammarPreview == true
+            })
+        else { return nil }
+        let requestIDs = rows.map(\.id)
+        let params = rows.map(\.params)
+        let vocab = logits.dim(-1)
+        constraintSampler.configure(rows)
+        guard
+            let previews = constraintSampler.previewGrammarColumns(
+                descriptions: rows, drafts: drafts, depth: depth, columns: limit, vocab: vocab)
+        else { return nil }
+        // Future columns may be rejected independently. Keep their penalty
+        // commits, RNG indices and logprob captures off the live sampler.
+        let preview = CBv2DefaultSampler(fallbackSeed: engineSeed)
+        if parallelArgMax { preview.enableParallelArgMax() }
+        preview.penaltyCountObserverForTesting = penaltyCountObserverForTesting
+        // Avoid reconfiguring the constraint on the preview sampler: its
+        // history replay can intern states, even for discarded columns.
+        let pipeline = LogitsPipelineV2(vocabSize: vocab)
+        pipeline.topKFirstDraw = topKFirstDraw && vocab == topKFirstDrawVocabulary
+        pipeline.setRows(rows)
+        preview.sampler.setRows(rows)
+        var columns: [MLXArray] = []
+        columns.reserveCapacity(limit)
+        for column in 0 ..< limit {
+            sampleObserverForTesting?(requestIDs, stepIndex)
+            let positionLogits = concatenated(
+                sourceRows.map { batch in
+                    logits[batch ..< batch + 1, column, 0...]
+                }, axis: 0)
+            let tokens = preview.draw(
+                logits: positionLogits, params: params, requestIDs: requestIDs,
+                pipeline: pipeline, speculative: false, previewConstraint: previews[column])
+            columns.append(tokens)
+        }
+        return CBv2BatchedConstrainedVerification(
+            tokens: stacked(columns, axis: 1), maskFailures: previews.map(\.failures))
+    }
+
+    func confirmBatchedConstrainedColumns(
+        _ tokens: [Int], requestIDs: [CBv2RequestID], maskFailures: [String?]
+    ) {
+        mtpRoundDidCommit(requestIDs: requestIDs)
+        constraintSampler.confirmPreviewed(
+            tokens: tokens, requestIDs: requestIDs, maskFailures: maskFailures)
     }
 
     public func reasoningBudgetFailure(for id: CBv2RequestID) -> String? {

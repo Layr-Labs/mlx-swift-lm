@@ -83,10 +83,11 @@ struct Gemma4ExpertOptimizationEligibilityTests {
         let pick = "DARKBLOOM_GEMMA4_PARALLEL_ARGMAX"
         let rect = "DARKBLOOM_GEMMA4_RECT_ATTENTION"
         for (env, expected) in [
-            ([:], [false, false, false]), ([master: "0"], [false, false, false]),
-            ([master: "invalid"], [false, false, false]), ([master: "1"], [true, true, true]),
-            ([wake: "1"], [true, false, false]), ([pick: "1"], [false, true, false]),
-            ([rect: "1"], [false, false, true]),
+            ([:], [true, false, false]), ([master: "0"], [false, false, false]),
+            ([master: "invalid"], [true, false, false]), ([master: "1"], [true, true, true]),
+            ([wake: "0"], [false, false, false]),
+            ([wake: "1"], [true, false, false]), ([pick: "1"], [true, true, false]),
+            ([rect: "1"], [true, false, true]),
             ([master: "0", wake: "1", pick: "1", rect: "1"], [false, false, false]),
             ([master: "1", wake: "0", pick: "0", rect: "0"], [true, true, true]),
         ] {

@@ -15,7 +15,10 @@ struct Qwen4CPUPrerampTests {
         func mode(_ raw: String?, _ type: String = "qwen4_moe_text") -> Qwen4ExpCPUPreramp.Mode {
             Qwen4ExpCPUPreramp.mode(modelType: type, environment: raw.map { [key: $0] } ?? [:])
         }
-        #expect(mode(nil) == .off)
+        // RC3 (3e8a9678) made `first` the qwen4_moe default; other Qwen4 targets stay off.
+        #expect(mode(nil) == .first)
+        #expect(mode(nil, "qwen4_exp_text") == .off)
+        #expect(mode("first", "qwen4_exp_text") == .first)
         #expect(mode("0") == .off)
         #expect(mode("off") == .off)
         #expect(mode("first") == .first)
@@ -25,7 +28,9 @@ struct Qwen4CPUPrerampTests {
         #expect(mode("linger:20") == .linger(milliseconds: 100))
         #expect(mode("linger:90000") == .linger(milliseconds: 5000))
         #expect(mode("first", "qwen3_moe") == .off)
-        #expect(Qwen4ExpCPUPreramp.make(modelType: "qwen4_moe_text") == nil)
+        let processMode = Qwen4ExpCPUPreramp.mode(modelType: "qwen4_moe_text")
+        #expect((Qwen4ExpCPUPreramp.make(modelType: "qwen4_moe_text") == nil) == (processMode == .off))
+        #expect(Qwen4ExpCPUPreramp.mode(modelType: "qwen4_exp_text", environment: [:]) == .off)
     }
 
     private func sleep(_ milliseconds: UInt32) { usleep(milliseconds * 1000) }

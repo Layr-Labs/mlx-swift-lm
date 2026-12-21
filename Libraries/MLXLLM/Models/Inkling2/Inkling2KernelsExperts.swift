@@ -51,8 +51,10 @@ extension Inkling2Kernels {
     /// Unlimited live-row sentinel (`1 << 20`, never truncating any valid `ROWS` in `1...1024`).
     /// Always passing one scalar keeps a single Metal PSO across all grouped expert kernels.
     static func liveRowsScalar(allowSkip: Bool = true) -> MLXArray {
-        _ = allowSkip
-        return unlimitedLiveRows
+        guard allowSkip, Inkling2RowSkip.enabled, Inkling2Diagnostics.section == nil,
+            let limit = CBv2MTPVerificationRowLimit.current?.array
+        else { return unlimitedLiveRows }
+        return limit
     }
 
     private static func expertRoutingInputs(_ inputs: [MLXArray]) -> [MLXArray] {
@@ -200,7 +202,7 @@ extension Inkling2Kernels {
             expert = ink2_work[0];
             if (expert < 0) {
                 // No work item: the whole threadgroup zeroes its arrays and returns.
-                threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
+                threadgroup_clear_exit(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
                 return;
             }
             pairs = ink2_work[2];
@@ -246,7 +248,7 @@ extension Inkling2Kernels {
             expert = ink2_work[0];
             if (expert < 0) {
                 // No work item: the whole threadgroup zeroes its arrays and returns.
-                threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
+                threadgroup_clear_exit(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
                 return;
             }
             const int first = ink2_work[1] * 64;
@@ -277,10 +279,10 @@ extension Inkling2Kernels {
         threadgroup const ushort* ink2_list = ink2_pairs;
         """
 
-    /// The end of every kernel built on `expertPreamble`.
+    /// The end of every kernel built on `expertPreamble`: one barrier, nothing follows.
     private static let expertPreambleClear = """
 
-        threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
+        threadgroup_clear_exit(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);
         """
 
     /// The work item of a planned launch (above `planThreshold` pairs): one
@@ -425,6 +427,8 @@ extension Inkling2Kernels {
     static func expertSource(up: Bool, planned: Bool) -> String {
         let listType = planned ? "const device int*" : "threadgroup const ushort*"
         let epilogue = expertTileEpilogue(up: up)
+        // One exit clear for the tile arrays and, when gathered here, the preamble's.
+        let preambleArrays = planned ? "" : ", ink2_counts, ink2_work, ink2_scan, ink2_pairs"
         return (planned ? plannedPreamble : expertPreamble) + """
 
             const int ks = int(sg) % SK;
@@ -448,8 +452,9 @@ extension Inkling2Kernels {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const int cols = rb * 8;
             \(epilogue)
-            threadgroup_clear(thread_index_in_threadgroup, threads_per_threadgroup.x, buf, ink2_lut);
-            """ + (planned ? "" : expertPreambleClear)
+            threadgroup_clear_exit(
+                thread_index_in_threadgroup, threads_per_threadgroup.x, buf, ink2_lut\(preambleArrays));
+            """
     }
 
     private static let expertHeader = header
@@ -464,7 +469,7 @@ extension Inkling2Kernels {
         inputNames: ["idx"],
         outputNames: ["items", "order"],
         source: planSource,
-        header: ThreadgroupScratch.metalSource)
+        header: Inkling2Scratch.metalSource)
 
     static var planSource: String {
         return """
@@ -550,7 +555,7 @@ extension Inkling2Kernels {
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             threadgroup_zero_span(&ink2_items, 1u, uint(tid), threads_per_threadgroup.x);
-            threadgroup_clear(
+            threadgroup_zero_exit(
                 uint(tid), threads_per_threadgroup.x, ink2_slice, ink2_total, ink2_start, ink2_item);
             """
     }
@@ -4052,7 +4057,7 @@ extension Inkling2Kernels {
             }
         };
         ink2_post_mlp();
-        threadgroup_clear(gtid, threads_per_threadgroup.x, ysh, rk_order, wl_ord);
+        threadgroup_clear_exit(gtid, threads_per_threadgroup.x, ysh, rk_order, wl_ord);
         """
 
     private static let directDownEnabled = Inkling2Env.bool(
@@ -4512,7 +4517,9 @@ extension Inkling2Kernels {
                 \(expertTileEpilogue(up: up))
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_clear(tid, nt, buf);
+            // Every pass ends with a barrier after its last buf use, and a pass that
+            // breaks does so before it uses buf.
+            threadgroup_zero_exit(tid, nt, buf);
         } else {
         \(gemv)
         }
@@ -5220,7 +5227,8 @@ extension Inkling2Kernels {
                 let mxPlane = isMx && moeBit4 ? Inkling2MXPlane.decode(down.weight) : nil
                 let layoutFlags = flags + (mxPlane != nil ? 3_000_000 : 0)
                 let weight = mxPlane ?? wtEntry?.packed ?? down.weight
-                let skipZ = false
+                let skipZ =
+                    skipDeadZero && Self.expertSkipDeadZeroEnabled && Inkling2RowSkip.enabled
                 let downKey = LaunchKey(
                     kernel: (isMx ? 81 : 79) + layoutFlags,
                     dtype: x.dtype, weightType: down.weight.dtype,
@@ -5569,7 +5577,7 @@ extension Inkling2Kernels {
                     }
                 }
             }
-            threadgroup_clear(uint(t), threads_per_threadgroup.x, lg);
+            threadgroup_clear_exit(uint(t), threads_per_threadgroup.x, lg);
             """
     }
 
@@ -5794,7 +5802,6 @@ extension Inkling2Kernels {
                     ink2_score, uint(sizeof(ink2_score) / sizeof(ink2_score[0])), tid, uint(NT));
                 threadgroup_zero_span(ink2_pick, uint(sizeof(ink2_pick) / sizeof(ink2_pick[0])), tid, uint(NT));
                 threadgroup_zero_span(ink2_top, uint(sizeof(ink2_top) / sizeof(ink2_top[0])), tid, uint(NT));
-                threadgroup_barrier(mem_flags::mem_threadgroup);
                 """
     }
 
@@ -5812,7 +5819,8 @@ extension Inkling2Kernels {
         mutableInputs: ["counters"])
 
     /// `routerFusedMultiRowThreadgroupBytes` models the arrays of `routerFusedMultiSource`
-    /// byte for byte, so they stay unaligned and are zeroed element by element.
+    /// byte for byte, so they stay unaligned and are zeroed element by element, after one
+    /// barrier. Every use is followed by `return` or the end of the kernel.
     private static let routerFusedMultiZeroing = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup_zero_span(ink2_w, uint(sizeof(ink2_w) / sizeof(ink2_w[0])), tid, uint(NT));
@@ -5830,7 +5838,6 @@ extension Inkling2Kernels {
         threadgroup_zero_span(ink2_sgp, uint(sizeof(ink2_sgp) / sizeof(ink2_sgp[0])), tid, uint(NT));
         threadgroup_zero_span(ink2_sgi, uint(sizeof(ink2_sgi) / sizeof(ink2_sgi[0])), tid, uint(NT));
         threadgroup_zero_span(ink2_pick, uint(sizeof(ink2_pick) / sizeof(ink2_pick[0])), tid, uint(NT));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         """
 
     static var routerFusedMultiSource: String {

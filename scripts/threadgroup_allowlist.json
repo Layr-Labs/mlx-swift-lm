@@ -1,0 +1,237 @@
+{
+  "Libraries/MLXLLM/Models/GLM5NextHyperConnectionNormFusion.swift": {
+    "threadgroup float partial[Groups * Sums]; | partial": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 4}},
+    "threadgroup float totals[Sums]; | totals": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 4}}
+  },
+  "Libraries/MLXLLM/Models/GLM5NextHyperConnectionPrefill.swift": {
+    "threadgroup float part[Buffers][TileRows][Sums]; | part": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 2}},
+    "threadgroup float pre_weights[TileRows][4]; | pre_weights": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 2}},
+    "threadgroup float raw[TileRows][Sums]; | raw": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 2}},
+    "threadgroup float row_totals[TileRows][Groups]; | row_totals": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 2}},
+    "threadgroup float simd_totals[2][Groups]; | simd_totals": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 2}}
+  },
+  "Libraries/MLXLLM/Models/GLM5NextMoEPrefillKernel.swift": {
+    "threadgroup T Ws[(DB ? 2 : 1) * omlx_gqmm::kBN * BKP + PAD / sizeof(T)]; | Ws": {"count": 2, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Ws[2 * omlx_gqmm::kBN * BKP]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T gate_ws[omlx_gqmm::kBN * BKP]; | gate_ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T up_ws[omlx_gqmm::kBN * BKP]; | up_ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLLM/Models/GLM5NextPrefillGEMMKernel.swift": {
+    "threadgroup T Ws[(DB ? 2 : 1) * BN * BKP]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLLM/Models/Gemma4FusedNorms.swift": {
+    "threadgroup T normed[D]; | normed": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 3}},
+    "threadgroup float local_inv_mean[1]; | local_inv_mean": {"count": 2, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 3}},
+    "threadgroup float local_sums[SIMD_SIZE]; | local_sums": {"count": 2, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 3}}
+  },
+  "Libraries/MLXLLM/Models/MiMo/MiMoV26DecodeKernels.swift": {
+    "threadgroup float local_inv_mean[1]; | local_inv_mean": {"count": 2, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 1}},
+    "threadgroup float local_sums[32]; | local_sums": {"count": 2, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpBatchedHeadpack.swift": {
+    "clear barrier: As Bs red": {"count": 1, "reason": "The pair loop ends with a threadgroup barrier after the last reads of As, Bs and red; with no pair they were last written before the staging barrier. The wipe follows the loop.", "requires": {"                threadgroup_barrier(mem_flags::mem_threadgroup);\n            }\n        \\(KernelScratch.clear(\"As[pairs * 8 * LDA] Bs red\", barrier: false))": 1}},
+    "extent: As[pairs * 8 * LDA]": {"count": 1, "reason": "The staging loop writes As[rowall * LDA + d] for rowall < pairs * 8 and d < D, so every write lies below pairs * 8 * LDA; As is sized for MAX_PAIRS.", "requires": {"As[rowall * LDA + d] = qrow < M": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpBlockBitmap.swift": {
+    "threadgroup atomic_uint hist[BINS]; | hist": {"count": 1, "reason": "The bitmap pass replaces the parent selector's histogram and removes sel_idx and out_count from the inherited prefix; its appended body ends with one wipe of the remaining arrays.", "requires": {"KernelScratch.clear(\"hist partial_a partial_b state\", width: 4)": 1}},
+    "threadgroup atomic_uint hist[\\(merged ? mergeWords * 1024 : 2048)]; | hist": {"count": 1, "reason": "The bitmap pass replaces the parent selector's histogram and removes sel_idx and out_count from the inherited prefix; its appended body ends with one wipe of the remaining arrays.", "requires": {"KernelScratch.clear(\"hist partial_a partial_b state\", width: 4)": 1}},
+    "threadgroup atomic_uint out_count; | out_count": {"count": 1, "reason": "The bitmap pass replaces the parent selector's histogram and removes sel_idx and out_count from the inherited prefix; its appended body ends with one wipe of the remaining arrays.", "requires": {"KernelScratch.clear(\"hist partial_a partial_b state\", width: 4)": 1}},
+    "threadgroup uint sel_idx[TOPK]; | sel_idx": {"count": 1, "reason": "The bitmap pass replaces the parent selector's histogram and removes sel_idx and out_count from the inherited prefix; its appended body ends with one wipe of the remaining arrays.", "requires": {"KernelScratch.clear(\"hist partial_a partial_b state\", width: 4)": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpDecodeSelector.swift": {
+    "clear barrier: As Bs red": {"count": 2, "reason": "Packed and head-packed score kernels: the pair loop ends with a threadgroup barrier after every read of red, and the MMA reads of As and Bs come before the barrier inside the same pair. With no pair, As and Bs were last written before the staging barrier. The wipe follows the loop.", "requires": {"                threadgroup_barrier(mem_flags::mem_threadgroup);\n            }\n        \\(KernelScratch.clear(\"As[pairs * 8 * LDA] Bs red\", barrier: false))": 2}},
+    "extent: As[pairs * 8 * LDA]": {"count": 2, "reason": "The staging loop writes As[rowall * LDA + d] for rowall < pairs * 8 and d < D, so every write lies below pairs * 8 * LDA; As is sized for MAX_PAIRS.", "requires": {"for (int i = int(tid); i < pairs * 8 * D; i += THREADS) {": 2, "As[rowall * LDA + d] = qrow < M": 2}},
+    "threadgroup atomic_uint out_count; | out_count": {"count": 3, "reason": "One lane resets the atomic after a barrier, before the final array clear.", "requires": {"atomic_store_explicit(&out_count, 0, memory_order_relaxed)": 6}},
+    "zero_arrays barrier: hist partial_a partial_b state": {"count": 1, "reason": "Two-stage stage 1: the chunk loop (uniform break) ends before a threadgroup barrier that follows the last scan through partial_a, partial_b and state; lane 0 then only resets out_count.", "requires": {"threadgroup_zero_arrays(tid, THREADS, hist, partial_a, partial_b, state);": 1}},
+    "zero_arrays barrier: hist sel_idx partial_a partial_b state": {"count": 2, "reason": "Wide ascending and two-stage stage 2 top-k: after the sort, every thread writes its row_out from sel_idx and then runs a threadgroup barrier; nothing after it touches the arrays (lane 0 only resets out_count).", "requires": {"row_out[tid] = int(sel_idx[tid]);\n": 2, "threadgroup_zero_arrays(tid, THREADS, hist, sel_idx, partial_a, partial_b, state);": 2}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift": {
+    "threadgroup float cand_p4[K + 1]; | cand_p4": {"count": 3, "reason": "The conditional declarations (extra TG and confidence storage) and the staged loop are separate fragments; the same switches select the storage and its wipe.", "requires": {" tg_rs\"": 3, " tg_peak tg_lse tg_p4 tg_win_enc\"": 3, " cand_p4 uniq_p4\"": 3, "KernelScratch.clear(\"tg_x tg_peak tg_best\"": 1, "KernelScratch.clear(\"tg_x\")": 1}},
+    "threadgroup float tg_lse; | tg_lse": {"count": 3, "reason": "The conditional declarations (extra TG and confidence storage) and the staged loop are separate fragments; the same switches select the storage and its wipe.", "requires": {" tg_rs\"": 3, " tg_peak tg_lse tg_p4 tg_win_enc\"": 3, " cand_p4 uniq_p4\"": 3, "KernelScratch.clear(\"tg_x tg_peak tg_best\"": 1, "KernelScratch.clear(\"tg_x\")": 1}},
+    "threadgroup float tg_p4; | tg_p4": {"count": 3, "reason": "The conditional declarations (extra TG and confidence storage) and the staged loop are separate fragments; the same switches select the storage and its wipe.", "requires": {" tg_rs\"": 3, " tg_peak tg_lse tg_p4 tg_win_enc\"": 3, " cand_p4 uniq_p4\"": 3, "KernelScratch.clear(\"tg_x tg_peak tg_best\"": 1, "KernelScratch.clear(\"tg_x\")": 1}},
+    "threadgroup float tg_peak; | tg_peak": {"count": 3, "reason": "The conditional declarations (extra TG and confidence storage) and the staged loop are separate fragments; the same switches select the storage and its wipe.", "requires": {" tg_rs\"": 3, " tg_peak tg_lse tg_p4 tg_win_enc\"": 3, " cand_p4 uniq_p4\"": 3, "KernelScratch.clear(\"tg_x tg_peak tg_best\"": 1, "KernelScratch.clear(\"tg_x\")": 1}},
+    "threadgroup float tg_rs[8]; | tg_rs": {"count": 3, "reason": "The conditional declarations (extra TG and confidence storage) and the staged loop are separate fragments; the same switches select the storage and its wipe.", "requires": {" tg_rs\"": 3, " tg_peak tg_lse tg_p4 tg_win_enc\"": 3, " cand_p4 uniq_p4\"": 3, "KernelScratch.clear(\"tg_x tg_peak tg_best\"": 1, "KernelScratch.clear(\"tg_x\")": 1}},
+    "threadgroup float tg_x[4][17][32]; | tg_x": {"count": 1, "reason": "The conditional declarations (extra TG and confidence storage) and the staged loop are separate fragments; the same switches select the storage and its wipe.", "requires": {" tg_rs\"": 3, " tg_peak tg_lse tg_p4 tg_win_enc\"": 3, " cand_p4 uniq_p4\"": 3, "KernelScratch.clear(\"tg_x tg_peak tg_best\"": 1, "KernelScratch.clear(\"tg_x\")": 1}},
+    "threadgroup float uniq_p4[K + 1]; | uniq_p4": {"count": 3, "reason": "The conditional declarations (extra TG and confidence storage) and the staged loop are separate fragments; the same switches select the storage and its wipe.", "requires": {" tg_rs\"": 3, " tg_peak tg_lse tg_p4 tg_win_enc\"": 3, " cand_p4 uniq_p4\"": 3, "KernelScratch.clear(\"tg_x tg_peak tg_best\"": 1, "KernelScratch.clear(\"tg_x\")": 1}},
+    "threadgroup uint tg_win_enc; | tg_win_enc": {"count": 3, "reason": "The conditional declarations (extra TG and confidence storage) and the staged loop are separate fragments; the same switches select the storage and its wipe.", "requires": {" tg_rs\"": 3, " tg_peak tg_lse tg_p4 tg_win_enc\"": 3, " cand_p4 uniq_p4\"": 3, "KernelScratch.clear(\"tg_x tg_peak tg_best\"": 1, "KernelScratch.clear(\"tg_x\")": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift": {
+    "threadgroup T split_up[4]; | split_up": {"count": 1, "reason": "The compact route chooses one counter layout; the router body wipes the chosen one. Only the gate/up tile uses split_up and wipes it before the alternate branches.", "requires": {"\"sg_cnt\" : \"sg_totals\"": 1, "KernelScratch.clear(\"split_up\")": 1}},
+    "threadgroup uint sg_cnt[8][8]; | sg_cnt": {"count": 1, "reason": "The compact route chooses one counter layout; the router body wipes the chosen one. Only the gate/up tile uses split_up and wipes it before the alternate branches.", "requires": {"\"sg_cnt\" : \"sg_totals\"": 1, "KernelScratch.clear(\"split_up\")": 1}},
+    "threadgroup uint sg_totals[8]; | sg_totals": {"count": 1, "reason": "The compact route chooses one counter layout; the router body wipes the chosen one. Only the gate/up tile uses split_up and wipes it before the alternate branches.", "requires": {"\"sg_cnt\" : \"sg_totals\"": 1, "KernelScratch.clear(\"split_up\")": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpExpertTail.swift": {
+    "clear barrier: u_exp u_mask u_cnt": {"count": 1, "reason": "Appended directly after the dedup body's own wipe of slot_val and shared_val, whose leading barrier follows the last reads of u_exp and u_mask (item loop) and u_cnt (preamble).", "requires": {"store: \"y[t * N + n + r]\") + KernelScratch.clear(\"u_exp u_mask u_cnt\", barrier: false)": 1, "KernelScratch.clear(\"slot_val shared_val\")": 1}},
+    "threadgroup T all_products[\\(tokens) * 8 * R]; | all_products": {"count": 1, "reason": "The packed variant swaps products for all_products in the storage and the wipe; only the single-group preamble declares u_exp, u_mask and u_cnt, and its source appends their wipe.", "requires": {"KernelScratch.clear(\"products\")": 5, "KernelScratch.clear(\"all_products\")": 1, "KernelScratch.clear(\"u_exp u_mask u_cnt\", barrier: false)": 1}},
+    "threadgroup T products[8 * R]; | products": {"count": 1, "reason": "The packed variant swaps products for all_products in the storage and the wipe; only the single-group preamble declares u_exp, u_mask and u_cnt, and its source appends their wipe.", "requires": {"KernelScratch.clear(\"products\")": 5, "KernelScratch.clear(\"all_products\")": 1, "KernelScratch.clear(\"u_exp u_mask u_cnt\", barrier: false)": 1}},
+    "threadgroup uint u_cnt[1]; | u_cnt": {"count": 1, "reason": "The packed variant swaps products for all_products in the storage and the wipe; only the single-group preamble declares u_exp, u_mask and u_cnt, and its source appends their wipe.", "requires": {"KernelScratch.clear(\"products\")": 5, "KernelScratch.clear(\"all_products\")": 1, "KernelScratch.clear(\"u_exp u_mask u_cnt\", barrier: false)": 1}},
+    "threadgroup uint u_exp[32]; | u_exp": {"count": 1, "reason": "The packed variant swaps products for all_products in the storage and the wipe; only the single-group preamble declares u_exp, u_mask and u_cnt, and its source appends their wipe.", "requires": {"KernelScratch.clear(\"products\")": 5, "KernelScratch.clear(\"all_products\")": 1, "KernelScratch.clear(\"u_exp u_mask u_cnt\", barrier: false)": 1}},
+    "threadgroup uint u_mask[32]; | u_mask": {"count": 1, "reason": "The packed variant swaps products for all_products in the storage and the wipe; only the single-group preamble declares u_exp, u_mask and u_cnt, and its source appends their wipe.", "requires": {"KernelScratch.clear(\"products\")": 5, "KernelScratch.clear(\"all_products\")": 1, "KernelScratch.clear(\"u_exp u_mask u_cnt\", barrier: false)": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpHCFold.swift": {
+    "threadgroup float staged_q[STAGED * 32]; | staged_q": {"count": 1, "reason": "The optimized fold substitutes the extent, keeps the vector alignment on staged_q and inherits the stock epilogue and its wipe.", "requires": {"sub(alignment + \"threadgroup float staged_q": 1}},
+    "threadgroup float staged_q[US * 32]; | staged_q": {"count": 1, "reason": "The optimized fold substitutes the extent, keeps the vector alignment on staged_q and inherits the stock epilogue and its wipe.", "requires": {"sub(alignment + \"threadgroup float staged_q": 1}},
+    "clear barrier: hc_part": {"count": 1, "reason": "HC fold: lane 0 of each SIMD group writes hc_part before the first threadgroup_barrier; every read (value = hc_part[s * NSIMD + lane]) comes directly after it, before the second threadgroup_barrier that every thread reaches in both branches (tile-uniform). That second barrier follows every use, so the exit wipe needs no barrier of its own.", "requires": {"hc_part[s * NSIMD + int(lane)]": 2, "threadgroup_barrier(mem_flags::mem_threadgroup);": 4}},
+    "owned: lead_q": {"count": 2, "reason": "HC fold: SIMD group 0 writes lead_q[row * 32 + lane] for row < RPT (IRPT) before the second threadgroup_barrier. After it, thread (SIMD group row, lane) is the only reader of that element and zeroes it after reading. Rows past RPT (IRPT) are never written.", "requires": {"lead_q[row * 32 + int(lane)] = result[row];": 2, "float acc = lead_q[row * 32 + int(lane)];": 2}},
+    "owned: staged_q": {"count": 2, "reason": "HC fold: SIMD groups past 0 write staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + lane] (NE in the inject branch) for row < RPT and their blocks b >= NQ before the second threadgroup_barrier. After it, thread (SIMD group row, lane) reads exactly that column for every b in [NQ, NB) and zeroes each element after reading it, so every written element is zeroed; entries past the written rows are never touched.", "requires": {"staged_q[(row * (NB - NQ) + (b - NQ)) * 32 + int(lane)] = qv;": 1, "staged_q[(row * (NB - NE) + (b - NE)) * 32 + int(lane)] = q;": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpHCPairFuse.swift": {
+    "threadgroup T tg_m[4][8]; | tg_m": {"count": 1, "reason": "Only the sums variant emits tg_m and its wipe.", "requires": {"sums ? KernelScratch.clear(\"tg_m\")": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpLongTopK.swift": {
+    "threadgroup uint exchange[512]; | exchange": {"count": 1, "reason": "The generated sort appends one wipe after its last exchange, including the inherited selection storage, with 4-byte stores that suit either parent.", "requires": {"KernelScratch.clear(\"exchange hist sel_idx partial_a partial_b state out_count\", width: 4)": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpPackedScales.swift": {
+    "threadgroup uint tl[32]; | tl": {"count": 1, "reason": "The flag and pack kernels share tlPre and each ends with its own wipe.", "requires": {"KernelScratch.clear(\"tl\")": 2}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift": {
+    "threadgroup float tg_cc[8]; | tg_cc": {"count": 1, "reason": "Seed sizing substitutes only the extent; the optional factor and status arrays share the generation condition of their wipes.", "requires": {"KernelScratch.clear(\"sg_best\")": 1, "KernelScratch.clear(\"tg_bad\")": 1, "\" tg_fac\"": 1}},
+    "threadgroup float tg_m[8]; | tg_m": {"count": 1, "reason": "Seed sizing substitutes only the extent; the optional factor and status arrays share the generation condition of their wipes.", "requires": {"KernelScratch.clear(\"sg_best\")": 1, "KernelScratch.clear(\"tg_bad\")": 1, "\" tg_fac\"": 1}},
+    "threadgroup float tg_sc[1]; | tg_sc": {"count": 1, "reason": "Seed sizing substitutes only the extent; the optional factor and status arrays share the generation condition of their wipes.", "requires": {"KernelScratch.clear(\"sg_best\")": 1, "KernelScratch.clear(\"tg_bad\")": 1, "\" tg_fac\"": 1}},
+    "threadgroup float tg_wc[8]; | tg_wc": {"count": 1, "reason": "Seed sizing substitutes only the extent; the optional factor and status arrays share the generation condition of their wipes.", "requires": {"KernelScratch.clear(\"sg_best\")": 1, "KernelScratch.clear(\"tg_bad\")": 1, "\" tg_fac\"": 1}},
+    "threadgroup half2 tg_fac[4][128]; | tg_fac": {"count": 1, "reason": "Seed sizing substitutes only the extent; the optional factor and status arrays share the generation condition of their wipes.", "requires": {"KernelScratch.clear(\"sg_best\")": 1, "KernelScratch.clear(\"tg_bad\")": 1, "\" tg_fac\"": 1}},
+    "threadgroup uint sg_best[32]; | sg_best": {"count": 1, "reason": "Seed sizing substitutes only the extent; the optional factor and status arrays share the generation condition of their wipes.", "requires": {"KernelScratch.clear(\"sg_best\")": 1, "KernelScratch.clear(\"tg_bad\")": 1, "\" tg_fac\"": 1}},
+    "threadgroup uint sg_best[8]; | sg_best": {"count": 1, "reason": "Seed sizing substitutes only the extent; the optional factor and status arrays share the generation condition of their wipes.", "requires": {"KernelScratch.clear(\"sg_best\")": 1, "KernelScratch.clear(\"tg_bad\")": 1, "\" tg_fac\"": 1}},
+    "threadgroup uint tg_bad[8]; | tg_bad": {"count": 1, "reason": "Seed sizing substitutes only the extent; the optional factor and status arrays share the generation condition of their wipes.", "requires": {"KernelScratch.clear(\"sg_best\")": 1, "KernelScratch.clear(\"tg_bad\")": 1, "\" tg_fac\"": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpPrefillDense.swift": {
+    "threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))]; | Ws": {"count": 3, "reason": "Each dense source joins its declaration and epilogue around bandIndexSource.", "requires": {"KernelScratch.clear(\"Ws\")": 4}},
+    "threadgroup T Ws[2 * 64 * 64]; | Ws": {"count": 1, "reason": "Each dense source joins its declaration and epilogue around bandIndexSource.", "requires": {"KernelScratch.clear(\"Ws\")": 4}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpQSAIndexer.swift": {
+    "threadgroup atomic_uint cand_count; | cand_count": {"count": 2, "reason": "One lane resets the atomic after a barrier, before the final array clear.", "requires": {"atomic_store_explicit(&cand_count, 0, memory_order_relaxed)": 4}},
+    "threadgroup atomic_uint out_count; | out_count": {"count": 2, "reason": "One lane resets the atomic after a barrier, before the final array clear.", "requires": {"atomic_store_explicit(&out_count, 0, memory_order_relaxed)": 6}},
+    "zero_arrays barrier: As Bs": {"count": 1, "reason": "Wide indexer score: both loops run (H and D are constants), and every d0 step ends with a threadgroup barrier after its MMA reads of As and Bs; the epilogue stores registers only.", "requires": {"threadgroup_zero_arrays(tid, 128, As, Bs);": 1}},
+    "zero_arrays barrier: hist sel_idx cand_idx cand_low state partial_a partial_b": {"count": 2, "reason": "Indexer top-k: every thread copies its sel_idx entries to row_out, then a threadgroup barrier; nothing after it touches the arrays (lane 0 only resets out_count and cand_count).", "requires": {"threadgroup_zero_arrays(tid, THREADS, hist, sel_idx, cand_idx, cand_low, state, partial_a, partial_b);": 2}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpQSASparseSplit.swift": {
+    "clear barrier: Ks Ss selected_pos": {"count": 1, "reason": "qsa_w4_safe's ktile loop ends with a threadgroup barrier after every access to Ks, Ss and selected_pos; after the loop it only scales and stores Otile registers. A threadgroup that returns early never touches them. The wipe after the call needs no barrier of its own.", "requires": {"    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n  Otile.template row_bin_op<QsaDivOp>(sum_score);": 1, "\\(KernelScratch.clear(\"Ks Ss selected_pos\", barrier: false))": 1}},
+    "threadgroup T Ks[1]; | Ks": {"count": 1, "reason": "The two possible Ks sizes share one W4 call and its wipe.", "requires": {"KernelScratch.clear(\"Ks Ss selected_pos\", barrier: false)": 1}},
+    "threadgroup T Ks[64 * 72]; | Ks": {"count": 1, "reason": "The two possible Ks sizes share one W4 call and its wipe.", "requires": {"KernelScratch.clear(\"Ks Ss selected_pos\", barrier: false)": 1}},
+    "threadgroup T Ks[KMODE == 1 ? 1 : 2 * (BK / 2) * LDKS]; | Ks": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 1}},
+    "threadgroup float Ss[GQA * LDS]; | Ss": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 1}},
+    "threadgroup int selected_pos[BK]; | selected_pos": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpQSASparseSplitVStage.swift": {
+    "clear barrier: Ss selected_pos Ks Vs": {"count": 1, "reason": "Both tile loops end with a threadgroup barrier after the value MMA, the last access to all four arrays; the epilogue before the wipe reads only Otile and sum_score.", "requires": {"Otile.template row_bin_op<QsaDivOp>(sum_score);": 1, "\\(KernelScratch.clear(\"Ss selected_pos Ks Vs\", barrier: false))": 1}},
+    "threadgroup T Ks[KMODE == 1 ? 8 : 2 * (BK / 2) * LDKS]; | Ks": {"count": 1, "reason": "The prelude and epilogue literals surround both tile-loop variants.", "requires": {"KernelScratch.clear(\"Ss selected_pos Ks Vs\", barrier: false)": 1}},
+    "threadgroup T Vs[2 * BK * LDVS]; | Vs": {"count": 1, "reason": "The prelude and epilogue literals surround both tile-loop variants.", "requires": {"KernelScratch.clear(\"Ss selected_pos Ks Vs\", barrier: false)": 1}},
+    "threadgroup float Ss[GQA * LDS]; | Ss": {"count": 1, "reason": "The prelude and epilogue literals surround both tile-loop variants.", "requires": {"KernelScratch.clear(\"Ss selected_pos Ks Vs\", barrier: false)": 1}},
+    "threadgroup int selected_pos[BK]; | selected_pos": {"count": 1, "reason": "The prelude and epilogue literals surround both tile-loop variants.", "requires": {"KernelScratch.clear(\"Ss selected_pos Ks Vs\", barrier: false)": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpQSASteel.swift": {
+    "threadgroup T KVs[(BK * LDV > DC * LDK) ? BK * LDV : DC * LDK]; | KVs": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 1}},
+    "threadgroup T Qs[H_PAD * LDQ]; | Qs": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 1}},
+    "threadgroup int selected_pos[BK]; | selected_pos": {"count": 1, "reason": "The shared source builder supplies the final clear in a separate fragment.", "requires": {"threadgroup_clear(": 1}}
+  },
+  "Libraries/MLXLLM/Models/Qwen4ExpSelectorStream.swift": {
+    "threadgroup T As[MAX_PAIRS * 8 * LDA]; | As": {"count": 1, "reason": "Both streaming bodies interpolate the same As staging fragment and supply separate epilogues.", "requires": {"KernelScratch.clear(\"As Bs red\")": 2}}
+  },
+  "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2GroupedProjection.swift": {
+    "threadgroup float partials[7 * TILE_ELEMS * 32]; | partials": {"count": 1, "reason": "The projection builder appends the clear after its generated reduction.", "requires": {"threadgroup_clear(sg * 32 + sl, 256, partials);": 1, "threadgroup_clear(sg * 32 + sl, 256, tgp_memory);": 1}},
+    "threadgroup float tgp_memory[V * 32]; | tgp_memory": {"count": 1, "reason": "The projection builder appends the clear after its generated reduction.", "requires": {"threadgroup_clear(sg * 32 + sl, 256, partials);": 1, "threadgroup_clear(sg * 32 + sl, 256, tgp_memory);": 1}}
+  },
+  "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedAttentionKernel.swift": {
+    "threadgroup float q_smem[GQA * D]; | q_smem": {"count": 2, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."},
+    "threadgroup float q_smem[HPT * D]; | q_smem": {"count": 2, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."},
+    "threadgroup float red_smem[NSG * HPT * (D + 2)]; | red_smem": {"count": 2, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."},
+    "threadgroup float red_smem[NSG * HRED * (D + 2)]; | red_smem": {"count": 2, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."}
+  },
+  "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift": {
+    "clear barrier: qrow krow": {"count": 1, "reason": "Emitted right after the wipe of outputs, max_scores and sum_exp_scores in the prework kernel; qrow and krow are last read in the key loop, before that wipe's leading barrier.", "requires": {"\\(KernelScratch.clear(\"outputs max_scores sum_exp_scores\"))\n            #ifdef CBV2_QK_PREWORK\n            \\(KernelScratch.clear(\"qrow krow\", barrier: false))": 1}},
+    "threadgroup float max_scores[BN]; | max_scores": {"count": 1, "reason": "The tail kernel substitutes the declarations and replaces the reduction suffix; the lanes kernel supplies a new suffix. Each suffix ends with its wipe.", "requires": {"KernelScratch.clear(\"xch xms\")": 1, "KernelScratch.clear(\"outputs max_scores sum_exp_scores\")": 4}},
+    "threadgroup float outputs[4][BN * BD]; | outputs": {"count": 1, "reason": "The tail kernel substitutes the declarations and replaces the reduction suffix; the lanes kernel supplies a new suffix. Each suffix ends with its wipe.", "requires": {"KernelScratch.clear(\"xch xms\")": 1, "KernelScratch.clear(\"outputs max_scores sum_exp_scores\")": 4}},
+    "threadgroup float sum_exp_scores[BN]; | sum_exp_scores": {"count": 1, "reason": "The tail kernel substitutes the declarations and replaces the reduction suffix; the lanes kernel supplies a new suffix. Each suffix ends with its wipe.", "requires": {"KernelScratch.clear(\"xch xms\")": 1, "KernelScratch.clear(\"outputs max_scores sum_exp_scores\")": 4}},
+    "threadgroup float xch[CAP * BN * BD]; | xch": {"count": 1, "reason": "The tail kernel substitutes the declarations and replaces the reduction suffix; the lanes kernel supplies a new suffix. Each suffix ends with its wipe.", "requires": {"KernelScratch.clear(\"xch xms\")": 1, "KernelScratch.clear(\"outputs max_scores sum_exp_scores\")": 4}},
+    "threadgroup float xms[2 * HPT * BN]; | xms": {"count": 1, "reason": "The tail kernel substitutes the declarations and replaces the reduction suffix; the lanes kernel supplies a new suffix. Each suffix ends with its wipe.", "requires": {"KernelScratch.clear(\"xch xms\")": 1, "KernelScratch.clear(\"outputs max_scores sum_exp_scores\")": 4}}
+  },
+  "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedQuantizedAttention.swift": {
+    "threadgroup float native_q_smem[HPT * D]; | native_q_smem": {"count": 1, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."},
+    "threadgroup float q_smem[HPT * D]; | q_smem": {"count": 1, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."},
+    "threadgroup float red_smem[NSG * HPT * (D + 2)]; | red_smem": {"count": 1, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."}
+  },
+  "Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedSegmentAttention.swift": {
+    "threadgroup float q_smem[GQA * D]; | q_smem": {"count": 1, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."},
+    "threadgroup float q_smem[HPT * D]; | q_smem": {"count": 1, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."},
+    "threadgroup float red_smem[NSG * HPT * (D + 2)]; | red_smem": {"count": 1, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."},
+    "threadgroup float red_smem[NSG * HRED * (D + 2)]; | red_smem": {"count": 1, "reason": "Paged attention passes storage by pointer; the partition functions zero the spans in pagedattention.metal."}
+  },
+  "Libraries/MLXLMCommon/EmbeddedMetalSources.swift": {
+    "threadgroup T Ws[BK * BN_padded]; | Ws": {"count": 2, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Ws[BN * BK_padded]; | Ws": {"count": 4, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Ws[transpose ? BN * BK_padded : BK * BN_padded]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Xs[BM * BK_padded]; | Xs": {"count": 7, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup uint inclusive_tile_offsets[expert_count]; | inclusive_tile_offsets": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup uint segment_starts[expert_count + 1]; | segment_starts": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup uint violation_votes[simdgroup_count]; | violation_votes": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLMCommon/Gemma4RowMappedNAXKernel.swift": {
+    "threadgroup T Ws[(WN == 1 ? 2 : 1) * BN * BK_padded]; | Ws": {"count": 2, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Ws[2 * BN * BK_PADDED]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Ws[2 * BN * BK_padded]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Ws[BK * BN_padded]; | Ws": {"count": 2, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Ws[BN * BK_padded]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Ws[transpose ? BN * BK_padded : BK * BN_padded]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLMCommon/Models/MiMo/MiMoV26NAXGateUpMetalSources.swift": {
+    "threadgroup bfloat gate_ws[omlx_gqmm::kBN * BKP]; | gate_ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup bfloat up_ws[omlx_gqmm::kBN * BKP]; | up_ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLMCommon/Models/MiMo/MiMoV26NAXMetalSources.swift": {
+    "threadgroup bfloat Ws[(SCHED == 1 ? 2 : 1) * omlx_gqmm::kBN * BKP]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLMCommon/Quantization/ModelOptNAXDenseLinear.swift": {
+    "threadgroup T Ws[(DB ? 2 : 1) * omlx_gqmm::kBN * BKP + PAD / sizeof(T)]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLMCommon/Quantization/ModelOptNVFP4NAXExperts.swift": {
+    "threadgroup T Ws[(DB ? 2 : 1) * omlx_gqmm::kBN * BKP + PAD / sizeof(T)]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLMCommon/Qwen4ExpAffineQMV.swift": {
+    "owned: routed_tg": {"count": 2, "reason": "MoE tail parallel: SIMD groups below TOPK write routed_tg[k * 4 + row] (lane 0) and SIMD group TOPK writes shared_tg[row] before the single threadgroup_barrier every thread reaches. After it only SIMD group 0 reads them. With LANE_COMBINE, lane row < 4 reads exactly column row and zeroes routed_tg[k * 4 + row] for every k; otherwise lane 0 reads every element and zeroes all TOPK * 4. Together the writes cover every element.", "requires": {"routed_tg[k * 4 + row] = routed_v;": 1, "if (LANE_COMBINE) {": 1, "} else if (sg == 0 && lane == 0) {": 1}},
+    "owned: shared_tg": {"count": 2, "reason": "MoE tail parallel: SIMD group TOPK lane 0 writes shared_tg[0...3] before the single threadgroup_barrier. After it only SIMD group 0 reads shared_tg: lane row < 4 reads shared_tg[row] with LANE_COMBINE and zeroes it; otherwise lane 0 reads and zeroes all four.", "requires": {"shared_tg[row] = shared_v;": 1, "if (LANE_COMBINE) {": 1, "} else if (sg == 0 && lane == 0) {": 1}},
+    "owned: split_up": {"count": 2, "reason": "MoE front with SPLIT: SIMD group 1 lane 0 writes split_up[0...3], then both SIMD groups reach the in-branch threadgroup_barrier (uniform: they share out_row). After it only SIMD group 0 reads split_up, each lane reading rows 0...3. After that read loop SIMD group 0 runs simdgroup_barrier and lanes 0...3 each zero one element, covering all four. Tiles that skip the SPLIT branch (logits tile, PAIRED routed rows, rows past N, SPLIT off) never write split_up.", "requires": {"split_up[row] = u;": 2, "u = split_up[row];": 2, "simdgroup_barrier(mem_flags::mem_threadgroup);": 2}}
+  },
+  "Libraries/MLXLMCommon/Qwen4ExpNAXGateUpMetalSources.swift": {
+    "threadgroup T Ws[(DB ? 2 : 1) * qwen4_gqmm::kBN * BKP]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLMCommon/RMSNormMeanForm.swift": {
+    "threadgroup float local_inv_mean[1]; | local_inv_mean": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup float local_sums[SIMD_SIZE]; | local_sums": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLMCommon/Resources/Qwen4Metal/quantized.metal": {
+    "threadgroup T Ws[BK * BN_padded]; | Ws": {"count": 2, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Ws[BN * BK_padded]; | Ws": {"count": 4, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Ws[transpose ? BN * BK_padded : BK * BN_padded]; | Ws": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup T Xs[BM * BK_padded]; | Xs": {"count": 7, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup uint inclusive_tile_offsets[expert_count]; | inclusive_tile_offsets": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup uint segment_starts[expert_count + 1]; | segment_starts": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup uint violation_votes[simdgroup_count]; | violation_votes": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Libraries/MLXLMCommon/SoftmaxForm.swift": {
+    "threadgroup float local_max[32]; | local_max": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."},
+    "threadgroup float local_normalizer[32]; | local_normalizer": {"count": 1, "reason": "Existing base SDK source outside this check's added kernel set; tracked separately by the base kernel suite."}
+  },
+  "Tests/MLXLMTests/Kernel/Layers/GLM5NextHyperConnectionFusedExpandTests.swift": {
+    "threadgroup float part[Buffers][TileRows][Sums]; | part": {"count": 1, "reason": "Unmodified reference kernel in the layer comparison test; excluded from production."},
+    "threadgroup float pre_weights[TileRows][4]; | pre_weights": {"count": 1, "reason": "Unmodified reference kernel in the layer comparison test; excluded from production."},
+    "threadgroup float raw[TileRows][Sums]; | raw": {"count": 1, "reason": "Unmodified reference kernel in the layer comparison test; excluded from production."},
+    "threadgroup float simd_totals[2][Groups]; | simd_totals": {"count": 1, "reason": "Unmodified reference kernel in the layer comparison test; excluded from production."}
+  },
+  "Tests/MLXLMTests/Kernel/Layers/GLM5NextHyperConnectionSiteRevisionTests.swift": {
+    "threadgroup float gathered[Sums][Groups]; | gathered": {"count": 1, "reason": "Unmodified reference kernel in the layer comparison test; excluded from production."},
+    "threadgroup float partial[Groups]; | partial": {"count": 1, "reason": "Unmodified reference kernel in the layer comparison test; excluded from production."},
+    "threadgroup float staged[4][PerThread][32]; | staged": {"count": 1, "reason": "Unmodified reference kernel in the layer comparison test; excluded from production."},
+    "threadgroup float totals[Sums]; | totals": {"count": 1, "reason": "Unmodified reference kernel in the layer comparison test; excluded from production."},
+    "threadgroup uint arrival[1]; | arrival": {"count": 1, "reason": "Unmodified reference kernel in the layer comparison test; excluded from production."}
+  },
+  "Tests/MLXLMTests/PagedScratchClearTests.swift": {
+    "threadgroup float a[37]; | a": {"count": 1, "reason": "The helper test reads back cleared bytes."},
+    "threadgroup float e[11]; | e": {"count": 1, "reason": "The helper test reads back cleared bytes."},
+    "threadgroup float4 d[9]; | d": {"count": 1, "reason": "The helper test reads back cleared bytes."},
+    "threadgroup half b[5]; | b": {"count": 1, "reason": "The helper test reads back cleared bytes."},
+    "threadgroup uchar c[3]; | c": {"count": 1, "reason": "The helper test reads back cleared bytes."}
+  },
+  "Tests/MLXLMTests/Kernel/Qwen4Exp/Qwen4ExpOwnedScratchTests.swift": {
+    "owned: shared_v": {"count": 1, "reason": "GPU probe: SIMD group 1 lanes 0...3 write shared_v before the one threadgroup_barrier; afterwards only SIMD group 0 reads it, and its lanes 0...3 zero one element each after simdgroup_barrier.", "requires": {"shared_v[lane] = x[lane] * 2.0f;": 1, "simdgroup_barrier(mem_flags::mem_threadgroup);": 1}}
+  }
+}

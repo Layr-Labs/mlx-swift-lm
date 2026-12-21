@@ -1,7 +1,15 @@
 // Copyright © 2026 Eigen Labs.
 
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
+#if canImport(Darwin)
 import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 import MLX
 import MLXLMCommon
@@ -196,10 +204,17 @@ public final class GLM5NextArtifactLoader {
             device = value.st_dev
             inode = value.st_ino
             bytes = value.st_size
+            #if os(Linux)
+            modifiedSeconds = value.st_mtim.tv_sec
+            modifiedNanos = value.st_mtim.tv_nsec
+            changedSeconds = value.st_ctim.tv_sec
+            changedNanos = value.st_ctim.tv_nsec
+            #else
             modifiedSeconds = value.st_mtimespec.tv_sec
             modifiedNanos = value.st_mtimespec.tv_nsec
             changedSeconds = value.st_ctimespec.tv_sec
             changedNanos = value.st_ctimespec.tv_nsec
+            #endif
         }
     }
 
@@ -213,7 +228,7 @@ public final class GLM5NextArtifactLoader {
         try self.init(
             directory: directory, expectedIdentity: expectedIdentity, storage: storage,
             limits: limits, constructionRoots: constructionRoots, executionPolicy: executionPolicy,
-            verification: verification, descriptorControl: { Darwin.fcntl($0, $1, $2) })
+            verification: verification, descriptorControl: { fcntl($0, $1, $2) })
     }
 
     // Only descriptor syscalls are injectable; integrity, reads and custody stay real.
@@ -735,7 +750,7 @@ public final class GLM5NextArtifactLoader {
             let count = min(remaining, hashChunkBytes)
             var offset = 0
             while offset < count {
-                let n = Darwin.read(fileFD, chunk.advanced(by: offset), count - offset)
+                let n = systemRead(fileFD, chunk.advanced(by: offset), count - offset)
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw GLM5NextArtifactError.invalid("truncated read") }
                 offset += n
@@ -778,6 +793,7 @@ public final class GLM5NextArtifactLoader {
     ) throws -> Int32 {
         let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw GLM5NextArtifactError.changed(name) }
+        #if canImport(Darwin)
         if name.hasSuffix(".safetensors") {
             // Request descriptor-local bypass before verification or range reads.
             // These OS hints do not guarantee that no bytes enter the file cache.
@@ -790,6 +806,7 @@ public final class GLM5NextArtifactLoader {
                 throw GLM5NextArtifactError.invalid("read-ahead \(name)")
             }
         }
+        #endif
         return fd
     }
     private static func stamp(_ fd: Int32, name: String, directory: Bool = false) throws -> Stamp {
@@ -807,7 +824,7 @@ public final class GLM5NextArtifactLoader {
         try data.withUnsafeMutableBytes { buffer in
             var offset = 0
             while offset < count {
-                let n = Darwin.read(fd, buffer.baseAddress!.advanced(by: offset), count - offset)
+                let n = systemRead(fd, buffer.baseAddress!.advanced(by: offset), count - offset)
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw GLM5NextArtifactError.invalid("truncated read") }
                 offset += n
@@ -1264,11 +1281,13 @@ extension GLM5NextArtifactLoader {
     ) throws -> WeightFileChunkDigests {
         let fileFD = try openFile(directory, name, descriptorControl: descriptorControl)
         defer { close(fileFD) }
+        #if canImport(Darwin)
         if keepFileCache && name.hasSuffix(".safetensors") {
             guard descriptorControl(fileFD, F_NOCACHE, 0) == 0,
                 descriptorControl(fileFD, F_RDAHEAD, 1) == 0
             else { throw GLM5NextArtifactError.invalid("file cache \(name)") }
         }
+        #endif
         guard let before, try stamp(fileFD, name: name) == before, let parsed,
             parsed.count <= file.bytes
         else {
@@ -1282,7 +1301,7 @@ extension GLM5NextArtifactLoader {
             let count = min(preparedWindowBytes, file.bytes - position)
             var filled = 0
             while filled < count {
-                let n = Darwin.pread(
+                let n = systemPread(
                     fileFD, window.advanced(by: filled), count - filled, off_t(position + filled))
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { throw GLM5NextArtifactError.invalid("truncated read") }
@@ -1354,4 +1373,20 @@ extension GLM5NextArtifactLoader {
         }
         return value
     }
+}
+
+private func systemRead(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int) -> Int {
+    #if canImport(Darwin)
+    Darwin.read(fd, bytes, count)
+    #else
+    Glibc.read(fd, bytes, count)
+    #endif
+}
+
+private func systemPread(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t) -> Int {
+    #if canImport(Darwin)
+    Darwin.pread(fd, bytes, count, offset)
+    #else
+    Glibc.pread(fd, bytes, count, offset)
+    #endif
 }

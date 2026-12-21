@@ -151,11 +151,24 @@ struct NemotronSuperPagedPrefixReuseTests {
         }
         #expect(restored.finish == .cancelled)
         #expect(restored.usage?.prefixCachePrefillTokensSaved == 2 * Self.chunk)
+        let earlyPublish = engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.prefillCompletionCheckpointPublishEnabled
+        }
         let refunded = await Fixture.eventually {
-            bank.stats.retainedBytes == donorBytes && backend.bytesReserved == 0
+            let stats = bank.stats
+            if earlyPublish {
+                return stats.stagedBytes == 0 && stats.publishingBytes == 0
+                    && stats.entries >= 1 && stats.entries <= 2
+                    && backend.bytesReserved == 0
+            }
+            return stats.retainedBytes == donorBytes && backend.bytesReserved == 0
         }
         #expect(refunded)
-        #expect(bank.stats.entries == 1)
+        if earlyPublish {
+            #expect(bank.stats.entries >= 1 && bank.stats.entries <= 2)
+        } else {
+            #expect(bank.stats.entries == 1)
+        }
         #expect(bank.resizeReservation(to: 0) == 0)
         #expect(bank.stats.retainedBytes == 0)
         await Self.retire(engine, backend)

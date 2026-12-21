@@ -6,7 +6,8 @@ import Testing
 
 extension UnitTests {
     /// Every Qwen4Exp and DiffusionGemma kernel source with threadgroup arrays
-    /// zeroes them with one `threadgroup_clear` after their last use. Only a
+    /// zeroes them with one `threadgroup_clear` after their last use (the MoE front,
+    /// parallel tail and HC fold use owned wipes instead: `Qwen4ExpOwnedScratchTests`). Only a
     /// marked return of the whole threadgroup may come first, before any use. An
     /// array a source never touches stays out of the clear, so it is not allocated.
     @Suite("Qwen4Exp threadgroup scratch clearing")
@@ -38,12 +39,15 @@ extension UnitTests {
             ("indexer score", qwen4IndexerScoreSource),
             ("indexer staged score", qwen4IndexerScoreStagedSource),
             ("indexer top-k", qwen4IndexerTopKSource),
-            ("indexer compact top-k", qwen4IndexerTopKCompactSource),
+            ("indexer compact top-k", Qwen4ExpIndexerTopKSources.compactV2),
             ("legacy indexer top-k", qwen4LegacyTopKSource),
             ("legacy indexer compact top-k", qwen4LegacyTopKCompactSource),
             ("narrow score", qwen4NarrowScoreSource),
             ("ascending top-k", qwen4AscendingTopKSource),
-            ("decode wide score", qwen4DecodeWideScoreSource),
+            ("decode wide score", decodeWideScoreSource(bn: 32)),
+            ("decode wide score 16", decodeWideScoreSource(bn: 16)),
+            ("decode wide score 8", decodeWideScoreSource(bn: 8)),
+            ("narrow low TG", qwen4NarrowScoreLowTGSource),
             ("wide ascending top-k", qwen4WideAscendingTopKSource),
             ("two-stage top-k stage 1", qwen4TwoStageTopKStage1Source),
             ("two-stage top-k stage 2", qwen4TwoStageTopKStage2Source),
@@ -70,31 +74,14 @@ extension UnitTests {
             ("HC norm", qwen4HCNormSource),
             ("HC split", qwen4HCNormHybridSource(rows: 256)),
             ("HC wide", qwen4HCNormHybridWideSource(rows: 256)),
-            ("HC fold", qwen4HCNormHybridFoldSource(rows: 256)),
             (
                 "HC wide token-minor",
                 qwen4HCNormHybridWideOrderedSource(rows: 256, tokenMinor: true)
-            ),
-            (
-                "HC fold token-minor act",
-                qwen4HCNormHybridWideActSource(rows: 256, tokenMinor: true, fold: true) ?? ""
             ),
             ("HC wide act", qwen4HCNormHybridWideActSource(rows: 256, tokenMinor: false) ?? ""),
             ("affine QMM", qwen4AffineQMMSource),
             ("K-split QMV", qwen4AffineQMVSplitSource),
             ("K-split QMV token-minor", qwen4AffineQMVSplitTokenMinorSource),
-            (
-                "MoE front",
-                qwen4MoEFrontSourceTemplate.replacingOccurrences(
-                    of: "/*EXPERT*/", with: "const uint expert = idx[slot];")
-            ),
-            (
-                "MoE front routed",
-                qwen4MoEFrontSourceTemplate.replacingOccurrences(
-                    of: "/*EXPERT*/", with: qwen4FrontRouteSource)
-            ),
-            ("MoE front expert order", qwen4MoEFrontExpertOrderSource),
-            ("MoE tail parallel", qwen4MoETailParallelSource),
             ("gather builder", qwen4GatherBuilderSource(experts: 512)),
             ("gather builder 256", qwen4GatherBuilderSource(experts: 256)),
             ("gather tile", qwen4GatherTileSource),
@@ -109,7 +96,8 @@ extension UnitTests {
         func kernelClearsEveryArrayAfterItsLastUse(kernel: String, body: String) throws {
             let declared = body.matches(of: /threadgroup [\w<>, ]+ (\w+)\[/).map { String($0.1) }
             #expect(!declared.isEmpty, "\(kernel)")
-            let calls = body.matches(of: /threadgroup_clear\(([^;]*)\);/)
+            // threadgroup_zero_arrays is the same wipe after a barrier the kernel runs.
+            let calls = body.matches(of: /threadgroup_(?:clear|zero_arrays)\(([^;]*)\);/)
             try #require(calls.count == 1, "\(kernel)")
             let clear = calls[0].range
             // The arguments after the thread index and thread count.

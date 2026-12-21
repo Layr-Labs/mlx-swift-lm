@@ -8,7 +8,7 @@ func gptossLastQueryPrefillEligible(
     sequenceLength: Int, isFinalFullLayer: Bool, cache: KVCache?
 ) -> Bool {
     guard sequenceLength > 1, isFinalFullLayer,
-          let cache = cache as? any CBv2LastQueryPrefillLayerCache else { return false }
+          let cache = cache as? any CBv2LastQueryPrefillLayerCache, cache.supportsLastQueryPrefill else { return false }
     return cache.kind.attention == .full && cache.kind.sharesKVWithLayer == nil
 }
 

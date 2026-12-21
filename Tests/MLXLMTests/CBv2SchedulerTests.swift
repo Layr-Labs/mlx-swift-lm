@@ -538,6 +538,46 @@ final class CBv2SchedulerTests: XCTestCase {
         XCTAssertEqual(idle.plan().assignments.map(\.id), [lone.id])
     }
 
+    /// Regression test for `[CARBON-P2-1]`: `requeueOnCapacity(_:)` must consult
+    /// `onPreemptWillRelease` (matching `preempt`) so admission capacity is not
+    /// refunded prematurely when an in-flight early checkpoint publication pins
+    /// the victim's KV pages.
+    func testRequeueOnCapacityHonorsOnPreemptWillReleaseHook() throws {
+        let capacity = CBv2SchedMockCapacity()
+        let scheduler = makeScheduler(maxConcurrent: 2, budget: 64, chunk: 16, capacity: capacity)
+        let pinned = CBv2SchedFixtures.request(prompt: [1, 2], maxTokens: 4)
+        let unpinned = CBv2SchedFixtures.request(prompt: [3, 4], maxTokens: 4)
+        try scheduler.enqueue(pinned)
+        try scheduler.enqueue(unpinned)
+        XCTAssertEqual(CBv2SchedSim.confirm(scheduler, plan: scheduler.plan()).count, 2)
+        XCTAssertNotNil(capacity.reserved[pinned.id])
+        XCTAssertNotNil(capacity.reserved[unpinned.id])
+
+        var intercepted: [CBv2RequestID] = []
+        scheduler.onPreemptWillRelease = { id in
+            intercepted.append(id)
+            return id == pinned.id
+        }
+
+        // Hook returns `true` (caller detached reservation onto early publish):
+        // scheduler must keep capacity intact instead of calling `releaseAll`.
+        XCTAssertTrue(scheduler.requeueOnCapacity(pinned.id))
+        XCTAssertEqual(intercepted, [pinned.id])
+        XCTAssertNotNil(
+            capacity.reserved[pinned.id],
+            "requeueOnCapacity must not release capacity when onPreemptWillRelease returns true")
+        XCTAssertEqual(scheduler.record(for: pinned.id)?.status, .preempted)
+        XCTAssertEqual(scheduler.record(for: pinned.id)?.numComputedTokens, 0)
+        XCTAssertEqual(scheduler.waiting.map(\.id), [pinned.id])
+
+        // Hook returns `false`: scheduler releases capacity immediately.
+        XCTAssertTrue(scheduler.requeueOnCapacity(unpinned.id))
+        XCTAssertEqual(intercepted, [pinned.id, unpinned.id])
+        XCTAssertNil(
+            capacity.reserved[unpinned.id],
+            "requeueOnCapacity must release capacity when onPreemptWillRelease returns false")
+    }
+
     // MARK: Poisson simulation
 
     func testPoissonSimulationHoldsInvariantsAndCompletesEverything() throws {

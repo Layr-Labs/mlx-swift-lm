@@ -27,6 +27,10 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
     }
 
     /// The wrapped model's decode command-buffer limits, if it declares any.
+    public var usesInklingCommandBufferOverrides: Bool {
+        (model as? CBv2DecodeCommandBufferLimitsProviding)?.usesInklingCommandBufferOverrides ?? false
+    }
+
     public var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
         (model as? CBv2DecodeCommandBufferLimitsProviding)?.decodeCommandBufferLimits
     }
@@ -40,10 +44,19 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
             .singleTokenSpeculativeCommandBufferLimits
     }
 
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        (model as? CBv2DecodeCommandBufferLimitsProviding)?.prefillCommandBufferLimits
+    }
+
     public func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
         precondition(
             !(model is any CBv2RecurrentLanguageModelForwardable),
             "CBv2 recurrent model requires explicit request-owned recurrent state")
+        if let framed = model as? any CBv2BatchDecodeFrameModel {
+            return framed.cbv2BatchDecodeFrame(tokens: tokens) {
+                model(tokens, cache: asKVCaches(caches))
+            }
+        }
         return model(tokens, cache: asKVCaches(caches))
     }
 
@@ -64,6 +77,10 @@ extension CBv2SteppableLanguageModelAdapter: CBv2CertifiedTokenModel {
         (model as? any CBv2CertifiedTokenModel)?.cbv2SupportsCertifiedTokens ?? false
     }
 
+    public var cbv2SupportsPrefillCertifiedTokens: Bool {
+        (model as? any CBv2CertifiedTokenModel)?.cbv2SupportsPrefillCertifiedTokens ?? false
+    }
+
     public var cbv2CertifiedVocabularySize: Int {
         (model as? any CBv2CertifiedTokenModel)?.cbv2CertifiedVocabularySize ?? 0
     }
@@ -75,6 +92,18 @@ extension CBv2SteppableLanguageModelAdapter: CBv2CertifiedTokenModel {
 
 extension CBv2SteppableLanguageModelAdapter: CBv2TokenTableProviding {
     public var cbv2TokenTables: CBv2TokenTables? { CBv2TokenTables.of(model) }
+}
+
+extension CBv2SteppableLanguageModelAdapter: CBv2MTPDynamicTreeVerifying {
+    public func supportsDynamicTreeVerify(rows: Int) -> Bool {
+        (model as? any CBv2MTPDynamicTreeVerifying)?.supportsDynamicTreeVerify(rows: rows) ?? false
+    }
+}
+
+extension CBv2SteppableLanguageModelAdapter: CBv2PrefillRowInvarianceProviding {
+    public var prefillRowInvarianceFamily: CBv2PrefillRowInvariance.Family? {
+        (model as? CBv2PrefillRowInvarianceProviding)?.prefillRowInvarianceFamily
+    }
 }
 
 extension CBv2SteppableLanguageModelAdapter: CBv2PositionAxisProviding {
@@ -532,12 +561,40 @@ extension CBv2SteppableLanguageModelAdapter: CBv2PromptLayerSubmissionModel {
 
 extension CBv2SteppableLanguageModelAdapter: CBv2IdleWakeModel {
     public var cbv2WakesIdleEngine: Bool {
-        (model as? any CBv2IdleWakeModel)?.cbv2WakesIdleEngine ?? false
+        (model as? any CBv2IdleWakeModel)?.cbv2WakesIdleEngine ?? true
     }
     public var cbv2IdleWakeLongBackoff: Bool {
-        (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeLongBackoff ?? false
+        (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeLongBackoff ?? true
     }
     public var cbv2IdleWakeCoalesce: Bool {
         (model as? any CBv2IdleWakeModel)?.cbv2IdleWakeCoalesce ?? false
+    }
+}
+
+extension CBv2SteppableLanguageModelAdapter: CBv2LayerSlicedPrefillSteppableModel {
+    public var cbv2PrefillLayerCount: Int {
+        (model as? any CBv2RecurrentLayerSlicedPrefillForwardable)?
+            .cbv2PrefillSliceLayerCount ?? 0
+    }
+
+    public func forwardPrefillSlice(
+        tokens: MLXArray,
+        caches: [CBv2AttendingLayerCache],
+        recurrentState: [CBv2RecurrentStateEvaluation],
+        positionIds: MLXArray?,
+        state: CBv2PrefillSliceState,
+        layersPerSlice: Int,
+        forMTPHistory: Bool,
+        requirement: CBv2PrefillRequirement
+    ) -> (output: MLXArray, lastHidden: MLXArray?, finished: Bool) {
+        guard let sliced = model as? any CBv2RecurrentLayerSlicedPrefillForwardable,
+            sliced.cbv2PrefillSliceLayerCount > 0
+        else {
+            preconditionFailure("CBv2 layer-sliced prefill reached an unsupported model")
+        }
+        return sliced.cbv2RecurrentPrefillSlice(
+            tokens, cache: asKVCaches(caches), recurrentState: recurrentState,
+            positionIds: positionIds, state: state, layersPerSlice: layersPerSlice,
+            forMTPHistory: forMTPHistory, requirement: requirement)
     }
 }

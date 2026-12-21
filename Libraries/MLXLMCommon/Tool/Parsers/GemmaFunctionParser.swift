@@ -5,9 +5,107 @@ import Foundation
 /// Parser for Gemma format: call:name{key:value,k:<escape>str<escape>}
 /// Reference: https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/tool_parsers/function_gemma.py
 public struct GemmaFunctionParser: ToolCallParser, Sendable {
-    /// Opt-in numeric typing; absent or `0` preserves marker strings.
-    static let schemaCoercionEnabled =
+    /// Schema conversion (`DARKBLOOM_GEMMA_SCHEMA_COERCION=1`; the provider sets it
+    /// by default): a value whose property declares a known type is read as
+    /// that type, so a string parameter keeps `"false"` / `"420"` as text and a
+    /// boolean, integer or number parameter gets its literal; a property of no
+    /// known type, or conversion off, keeps every value's raw form. It gates
+    /// the marker-quoted numbers (`numericReading`), the quoted literals
+    /// (`quotedLiterals`) and the compatibility reader's unquoted scalars
+    /// (`compatSchemaReading`), each of which keeps its own rollback switch.
+    static let schemaCoercionInProcess =
         ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA_SCHEMA_COERCION"] == "1"
+    /// Tests only (nil: the process's setting).
+    @TaskLocal package static var schemaCoercionOverride: Bool?
+    static var schemaCoercionEnabled: Bool { schemaCoercionOverride ?? schemaCoercionInProcess }
+
+    /// On with schema conversion (`schemaCoercionEnabled`;
+    /// `DARKBLOOM_GEMMA_COMPAT_SCHEMA_READING=0` rolls back): the compatibility
+    /// reader (a call the strict parser refuses, such as one with a string
+    /// whose markers the model left out) reads each unquoted scalar as the
+    /// strict parser does, by its property's schema (`bareLiteral`) from the
+    /// scalar's JSON reading (`bareScalarReading`): a typed field gets its
+    /// value (`count:5` is 5, `flag:true` is true) and a string field keeps its
+    /// exact text (`version:1.10` stays "1.10").
+    /// Disabled: the reader keeps each unquoted scalar's text,
+    /// typed fields included, as before (`deserializeJSON` refuses a top-level
+    /// scalar).
+    static let compatSchemaReadingInProcess =
+        ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA_COMPAT_SCHEMA_READING"] != "0"
+    /// Tests only (nil: the process's setting).
+    @TaskLocal package static var compatSchemaReadingOverride: Bool?
+    package static var compatSchemaReading: Bool {
+        compatSchemaReadingOverride ?? (compatSchemaReadingInProcess && schemaCoercionEnabled)
+    }
+
+    /// On with schema conversion (`schemaCoercionEnabled`;
+    /// `DARKBLOOM_GEMMA_QUOTED_LITERALS=0` rolls back): a marker-quoted `true`,
+    /// `false` or `null` becomes that literal where its property's declared
+    /// `type` (one type, or a list of types without `string`) includes
+    /// `boolean` (for `true` / `false`) or `null` (for `null`); a schema whose
+    /// types include `string`, an `anyOf` / `oneOf` / `allOf` / `not` / `if`
+    /// / `$ref`, or no `type` keeps the text. Disabled: quoted
+    /// text stays a string, as before. Numbers keep
+    /// `DARKBLOOM_GEMMA_SCHEMA_COERCION`.
+    static let quotedLiteralsInProcess =
+        ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA_QUOTED_LITERALS"] != "0"
+    /// Tests only (nil: the process's setting).
+    @TaskLocal package static var quotedLiteralsOverride: Bool?
+    package static var quotedLiterals: Bool {
+        quotedLiteralsOverride ?? (quotedLiteralsInProcess && schemaCoercionEnabled)
+    }
+
+    /// An unquoted scalar's JSON reading (`true`, `false`, `null` or a number),
+    /// as the strict parser reads a bare literal; nil for any other text, which
+    /// keeps the compatibility reader's own value.
+    static func bareScalarReading(_ text: String) -> JSONValue? {
+        guard let value = try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)) else {
+            return nil
+        }
+        switch value {
+        case .bool, .int, .double, .null: return value
+        default: return nil
+        }
+    }
+
+    /// A marker-quoted value read by its schema: a number
+    /// (`numericReading`), else `true` / `false` / `null`
+    /// (`quotedLiteralReading`), else nil (the text stays a string).
+    static func quotedReading(_ text: String, schema: [String: any Sendable]?) -> JSONValue? {
+        numericReading(text, schema: schema) ?? quotedLiteralReading(text, schema: schema)
+    }
+
+    /// `true`, `false` or `null`, written in quotes, as the literal its
+    /// property's schema demands: only with `quotedLiterals` on, only for the
+    /// exact spelling, and only where the declared `type` (one type, or a list
+    /// without `string`) includes the literal's type, with no combinator, so a
+    /// string field never changes. A list without `string` is unambiguous for
+    /// these three spellings: `["boolean", "integer"]` reads `"true"` only as
+    /// `true`.
+    static func quotedLiteralReading(_ text: String, schema: [String: any Sendable]?) -> JSONValue?
+    {
+        guard quotedLiterals, let schema else { return nil }
+        guard
+            ["anyOf", "oneOf", "allOf", "not", "if", "$ref", "$dynamicRef"].allSatisfy({
+                schema[$0] == nil
+            })
+        else { return nil }
+        let types: [String]
+        if let type = schema["type"] as? String {
+            types = [type]
+        } else if let list = schema["type"] as? [String] {
+            types = list
+        } else {
+            return nil
+        }
+        guard !types.contains("string") else { return nil }
+        switch text {
+        case "true" where types.contains("boolean"): return .bool(true)
+        case "false" where types.contains("boolean"): return .bool(false)
+        case "null" where types.contains("null"): return .null
+        default: return nil
+        }
+    }
 
     static func numericReading(_ text: String, schema: [String: any Sendable]?) -> JSONValue? {
         guard schemaCoercionEnabled else { return nil }
@@ -288,10 +386,30 @@ public struct GemmaFunctionParser: ToolCallParser, Sendable {
             guard !refusesUndeclared || schema.names.contains(key) else { return nil }
             let value = JSONValue.from(parseValue(rawValue))
             let parameter = Self.quotedMemberSchema(key, in: parameters)
-            if case .string(let text) = value,
-                quoteMarkers.contains(where: { rawValue.hasPrefix($0) && rawValue.hasSuffix($0) })
+            let quoted = quoteMarkers.contains(where: {
+                rawValue.hasPrefix($0) && rawValue.hasSuffix($0)
+            })
+            if case .string(let text) = value, quoted {
+                arguments[key] = Self.quotedReading(text, schema: parameter) ?? value
+            } else if Self.compatSchemaReading, !quoted, let parameter,
+                Self.supportsQuotedChildren(parameter), parameter["type"] != nil,
+                let scalar = Self.bareScalarReading(rawValue)
             {
-                arguments[key] = Self.numericReading(text, schema: parameter) ?? value
+                // An unquoted scalar, read as the strict parser reads one: by
+                // its property's schema, keeping its exact text for a string.
+                let types = (parameter["type"] as? [String])
+                    ?? (parameter["type"] as? String).map { [$0] } ?? []
+                let allowed: Bool
+                switch scalar {
+                case .null: allowed = types.contains("null")
+                case .bool: allowed = types.contains("boolean")
+                case .int: allowed = types.contains("integer") || types.contains("number")
+                case .double(let number):
+                    allowed = types.contains("number")
+                        || (types.contains("integer") && number.rounded() == number)
+                default: allowed = false
+                }
+                arguments[key] = allowed ? scalar : value
             } else {
                 arguments[key] = value
             }
@@ -677,7 +795,7 @@ struct GemmaArgumentValueParser {
         {
             switch self {
             case .string(let text):
-                return GemmaFunctionParser.numericReading(text, schema: quotedSchema)
+                return GemmaFunctionParser.quotedReading(text, schema: quotedSchema)
                     ?? .string(text)
             case .bare(let text, let reading):
                 return ToolArgumentNormalization.bareLiteral(text, reading: reading, schema: schema)
@@ -717,6 +835,9 @@ struct GemmaArgumentValueParser {
     private let text: String
     private let rejectDuplicates: Bool
     private var index: String.Index
+    /// Arrays and objects open around the value being read, at most
+    /// `ToolArgumentNormalization.maximumValueDepth`, as in JSON text.
+    private var depth = 0
     /// `ToolParserFixes`: the text is read by Unicode scalar. A `Character`
     /// joins a Prepend scalar (U+0600…) with the `<` of a closing `<|"|>`,
     /// and a combining mark, ZWJ or VS16 with the `>` of an opening one, so
@@ -775,6 +896,8 @@ struct GemmaArgumentValueParser {
             return .string(value)
         }
         if consume("{") {
+            guard openContainer() else { return nil }
+            defer { depth -= 1 }
             let schema = Self.containerSchema("object", in: schema)
             var object: [String: Literal] = [:]
             skipWhitespace()
@@ -790,6 +913,8 @@ struct GemmaArgumentValueParser {
             }
         }
         if consume("[") {
+            guard openContainer() else { return nil }
+            defer { depth -= 1 }
             let schema = Self.containerSchema("array", in: schema)
             var array: [Literal] = []
             skipWhitespace()
@@ -809,6 +934,12 @@ struct GemmaArgumentValueParser {
             return .string(string)
         }
         return parseNumber()
+    }
+
+    private mutating func openContainer() -> Bool {
+        guard depth < ToolArgumentNormalization.maximumValueDepth else { return false }
+        depth += 1
+        return true
     }
 
     // Bare keys can contain commas. Carry their declarations through a nullable

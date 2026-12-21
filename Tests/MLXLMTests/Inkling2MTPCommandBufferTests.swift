@@ -17,14 +17,27 @@ final class Inkling2MTPCommandBufferTests: XCTestCase {
         XCTAssertEqual(Inkling2Model.commandBufferOperations("lots"), 400)
     }
 
-    func testRoundsAndDecodeShareTheDefault() throws {
-        // Unset in CI: both take 400 operations and no input bound.
-        guard
-            ProcessInfo.processInfo.environment[Inkling2Model.mtpCommandBufferOperationsKey] == nil,
-            ProcessInfo.processInfo.environment["DARKBLOOM_INKLING2_DECODE_CB_OPS"] == nil
-        else { throw XCTSkip("an operator value is set") }
-        XCTAssertEqual(Inkling2Model.mtpCommandBufferOperations, 400)
-        XCTAssertEqual(
-            Inkling2Model.mtpCommandBufferOperations, Inkling2Model.decodeCommandBufferOperations)
+    func testIndependentRollback() {
+        let decode = "DARKBLOOM_INKLING2_DECODE_CB_OPS"
+        let mtp = "DARKBLOOM_INKLING2_MTP_CB_OPS"
+        XCTAssertEqual(Inkling2Model.decodeCommandBufferOperationsKey, decode)
+        let cases: [([String: String], Int?, Int?)] = [
+            ([:], 400, 400), ([decode: " 0\n"], nil, 400), ([mtp: "0"], 400, nil),
+            ([decode: "-1", mtp: "0"], nil, nil), ([decode: " 100 ", mtp: "800"], 100, 800),
+            ([decode: "off", mtp: ""], 400, 400), ([decode: "99999999999999999999999"], 400, 400),
+        ]
+        for (values, plain, speculative) in cases {
+            var env = values
+            env[Inkling2Model.prefillCommandBufferOperationsKey] = "123"
+            env[Inkling2DSparkDrafter.mtpMaxDraftTokensKey] = "3"
+            XCTAssertEqual(Inkling2Model.resolvedDecodeOperations(environment: env), plain)
+            XCTAssertEqual(Inkling2Model.resolvedMTPOperations(environment: env), speculative)
+            XCTAssertEqual(Inkling2DSparkDrafter.resolvedMTPMaxDraftTokens(environment: env), 3)
+        }
+    }
+
+    func testProcessSettings() {
+        XCTAssertEqual(Inkling2Model.decodeCommandBufferOperations, Inkling2Model.resolvedDecodeOperations())
+        XCTAssertEqual(Inkling2Model.mtpCommandBufferOperations, Inkling2Model.resolvedMTPOperations())
     }
 }

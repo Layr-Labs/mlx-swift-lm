@@ -43,6 +43,63 @@ def:
     sides change the same code, the fork keeps its serving behavior and takes upstream's new models,
     parsers, fixes and API additions.
   sub:
+    - title: "Typed decisions with Laya"
+      description: |
+        MLXDecisions runs the Laya encoder and decision heads for System One requests.
+        Tests cover configuration, prompt checkpoints and typed responses.
+      globs:
+        - "Libraries/MLXDecisions/**"
+        - "Tests/MLXDecisionsTests/**"
+        - "Tests/MLXLMTests/PplxDeciderConfigurationTests.swift"
+    - title: "DFlash and Laguna"
+      description: |
+        The DFlash draft model reads target hidden states through the MLXLLM target interface.
+        Tests cover draft configuration, Laguna loading and forward passes.
+      globs:
+        - "Libraries/MLXLLM/DFlashTarget.swift"
+        - "Libraries/MLXSpeculative/DFlash*.swift"
+        - "Tests/MLXLMTests/DFlashConfigurationTests.swift"
+        - "Tests/MLXLMTests/Laguna*Tests.swift"
+    - title: "Model partitioning and weight storage"
+      description: |
+        Llama supports partial layers and tensor parallelism. Pipeline shard ranges,
+        streamed expert weights, ParoQuant checkpoint preparation and packed workspace
+        admission have separate loading and parity checks.
+      globs:
+        - "Libraries/MLXLLM/Models/Llama.swift"
+        - "Libraries/MLXLLM/Models/LlamaTP.swift"
+        - "Libraries/MLXLLM/Models/PipelineShardRange.swift"
+        - "Libraries/MLXLMCommon/ExpertStreaming/**"
+        - "Libraries/MLXLMCommon/ParoQuant/PreparedCheckpoint.swift"
+        - "Tests/MLXLMTests/ExpertStreamingTests.swift"
+        - "Tests/MLXLMTests/LlamaPartialTests.swift"
+        - "Tests/MLXLMTests/LlamaTPTests.swift"
+        - "Tests/MLXLMTests/PipelineShardTests.swift"
+        - "Tests/MLXLMTests/PackedWorkspaceAdmissionTests.swift"
+        - "Tests/MLXLMTests/Integration/PackedWeights/PackedWeightParityTests.swift"
+    - title: "Long-context attention and checkpoint admission"
+      description: |
+        The attention plan connects long-context execution to continuous batching.
+        Integration tests check elastic windows, checkpoint topology and model parity.
+      globs:
+        - "Libraries/MLXLMCommon/ContinuousBatchingV2/LongContext/*.swift"
+        - "Tests/MLXLMTests/Integration/Cache/CBv2ElasticWindow*Tests.swift"
+        - "Tests/MLXLMTests/Integration/Cache/CheckpointTopologyAdmissionTests.swift"
+        - "scripts/long_context_attention_harness.swift"
+    - title: "Metal scratch checks and projection benchmarks"
+      description: |
+        Source checks track threadgroup storage and verify the documented exceptions
+        for Metal scratch clears. Gemma projection probes and replay fixtures compare
+        verification widths and multirow kernel geometry.
+      globs:
+        - "scripts/check-inkling-scratch.py"
+        - "scripts/check_threadgroup.py"
+        - "scripts/test_check_threadgroup.py"
+        - "scripts/threadgroup_allowlist.json"
+        - "scripts/gemma4_mtp_drafter_fused_lab.py"
+        - "scripts/gemma4_multirow_qmv_geometry_probe.py"
+        - "scripts/gemma4_multirow_qmv_lab.py"
+        - "tools/fixtures/mtp-verify-width-replay.json"
     - title: "Native Recursive Flint"
       description: |
         Native Swift hybrid-attention/MoE decoder and strict official mixed INT4/INT8
@@ -168,6 +225,13 @@ def:
             Admission refuses a prompt id that is negative, does not fit `Int32`, or reaches the
             smallest token table the model indexes directly (`CBv2TokenIDOutOfRange`,
             `CBv2TokenTables`), before anything narrows or indexes with it.
+            Opt-in `packedPrefillMixesSamples` (`DARKBLOOM_CBV2_PACKED_PREFILL_MIXED_SAMPLE`,
+            default off) packs equal-length prompt chunks into one rectangular forward even when
+            only some rows sample this step; the sampling rows are sliced out and the rest keep
+            their trunk and KV writes. Off restores the parent `(length, samples)` grouping.
+            An opt-in per-engine phase profiler and bounded low-cardinality counters
+            (`EngineProfilerV2`, `DARKBLOOM_CBV2_ENGINE_PROFILE`) produce a versioned receipt
+            (`docs/engine-v2/engine-profiler.md`, `engine-profile-receipt.schema.json`).
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/*.swift"
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/SequenceKV/**"
@@ -176,7 +240,10 @@ def:
             - "docs/benchmarks/gemma4-greedy-metadata-2026-10-26/receipt.json"
             - "changelog.d/cbv2-sampler-noise-floor.md"
             - "changelog.d/cbv2-layer-submission.md"
+            - "changelog.d/qwen4-detok-batch.md"
             - "changelog.d/cbv2-token-id-bounds.md"
+            - "changelog.d/cbv2-packed-prefill-mixed-sample.md"
+            - "changelog.d/cbv2-engine-profiler.md"
         - title: "Paged KV backend"
           description: |
             PagedAttention for Apple silicon: a slab pool of 16-token pages (`PagedKVPool`, grants,
@@ -270,6 +337,31 @@ def:
             - "Tests/MLXLMTests/CompleteCheckpointLongPrefixTests.swift"
             - "docs/prefix-checkpoint-retention.md"
             - "Libraries/MLXLMCommon/README.md"
+        - title: "Hybrid radix synthesis"
+          description: |
+            Default-off metadata synthesis for hybrid prefix reuse
+            (`HybridRadix/`). One compressed exact-token radix index per
+            `(modelID, promptContractID, buildID, layoutDigest, cacheSalt)`
+            scope unifies explicit `residentHybrid` recurrent checkpoints,
+            prefix-closed `residentPaged` block chains and `durableCheckpoint`
+            endpoints. Lookup returns a deterministic deepest-prefix plan with
+            resident-first tie order, a bounded fallback chain and the
+            leave-one-token ceiling; hits pin the primary backing until
+            `endAdoption`. Publication validates tier geometry, reports and
+            skips endpoints already covered in the same tier and constraints,
+            refuses conflicting live storage identities, and admits only when
+            an atomic leaf-first LRU plan fits the tier byte budget (paged
+            chains evict leaves only). `DARKBLOOM_CBV2_HYBRID_RADIX_SYNTHESIS`
+            plus config opt-in gate construction; no engine call site exists
+            yet and with the switch off parent paths are unchanged. The
+            offline CPU harness and XCTest suite cover contracts, eviction,
+            dedup, exact UTF-8 scope/salt isolation and randomized oracle parity; hardware evidence is UNRUN.
+          globs:
+            - "Libraries/MLXLMCommon/ContinuousBatchingV2/HybridRadix/**"
+            - "Tests/MLXLMTests/CBv2HybridRadixSynthesisTests.swift"
+            - "scripts/hybrid-radix-synthesis-harness.swift"
+            - "docs/hybrid-radix-synthesis.md"
+            - "changelog.d/hybrid-radix-synthesis.md"
         - title: "MTP speculative decoding (engine side)"
           description: |
             Frozen-KV multi-token prediction inside the v2 loop: round driver, depth controller,
@@ -340,6 +432,14 @@ def:
             several drafting rows takes the depth with the most committed tokens per round cost over the
             whole rectangle, and each target-only step relaxes a row's acceptance estimate toward the
             prior (`DARKBLOOM_CBV2_MTP_BATCH_DEPTH=0` restores the minimum of the rows' own depths).
+            `DARKBLOOM_CBV2_MTP_WIDTH_LEARNING=1` (off by default) keys adaptive/marginal
+            depth-controller costs, acceptance, committed baselines and marginal raw cost estimates
+            by exact planned decode rows (including non-drafting neighbor rows) instead of the
+            power-of-two bucket, so widths sharing a bucket keep separate curves; fixed-depth plans
+            bypass learned state and emitted tokens are unchanged. `DARKBLOOM_CBV2_MTP_EARLY_DRAFTS=1`
+            (off by default) submits every chained draft step of a stateless drafter that declares
+            `supportsEarlyDraftSubmission` as soon as it is built, not only step zero; draft graphs
+            and emitted tokens are unchanged, only submission timing differs.
           globs:
             - "Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/**"
             - "Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift"
@@ -347,6 +447,7 @@ def:
             - "changelog.d/cbv2-mtp-draft-prompt-limit.md"
             - "changelog.d/cbv2-mtp-coupled-block-drafting.md"
             - "changelog.d/cbv2-mtp-repetition-penalty-rows.md"
+            - "changelog.d/cbv2-mtp-width-learning-and-early-drafts.md"
             - "changelog.d/cbv2-mtp-draft-prompt-limit-cohort.md"
             - "changelog.d/cbv2-mtp-logprob-rows.md"
             - "changelog.d/mtp-logit-bias-rows.md"
@@ -401,6 +502,26 @@ def:
       globs:
         - "Libraries/MLXLMCommon/CompilableKVCache.swift"
         - "Tests/MLXLMTests/CompilableKVCacheCopyTests.swift"
+    - title: "Linux build (CUDA and ROCm)"
+      description: |
+        Portability support for text inference, CBv2 and `BenchCBv2` on Linux with the CUDA and ROCm
+        backends of MLX. Apple-only imports (`os`, `CryptoKit`, `CoreImage`, `AVFoundation`,
+        `CoreGraphics`) are behind `canImport`. `LinuxCompat.swift` has the Linux stand-ins: a logger
+        and signposter that drop their output, `lmWallTimeNow()` for `CFAbsoluteTimeGetCurrent()`, and
+        the JSON boolean checks without CoreFoundation. `swift-crypto` replaces CryptoKit on Linux only.
+        On Linux, `MLXFast.metalKernel` traps, so the gated-delta kernels are nil and
+        `gatedDeltaUpdate` uses `gatedDeltaOps`. With `MLXSHIM_PATH` set, `MLXLMCommon` builds the
+        gated-delta kernels through MLXShim, which has a CUDA body for the unmasked step, and the
+        `GDNParity` executable compares that kernel with `gatedDeltaOps`. Without `MLXSHIM_PATH` the
+        package has no MLXShim dependency, and macOS uses `MLXFast.metalKernel` as before. A build with
+        `MLXSHIM_PATH` also needs `MLXSHIM_MLX_SWIFT=url`, because mlx-shim's default `../mlx-swift`
+        path and this package's URL pin have the same package identity. On Linux, the C target
+        `MLXLinuxArgv` gives glibc's original argv to the Swift runtime from an ELF constructor, so
+        `CommandLine.arguments` is exact when a library (librocblas) moves `environ` while it loads.
+      globs:
+        - "Libraries/MLXLMCommon/LinuxCompat.swift"
+        - "Libraries/MLXLLM/Lora+Data.swift"
+        - "Libraries/MLXLinuxArgv/**"
     - title: "Core library changes (MLXLMCommon)"
       description: |
         Changes to upstream's shared library that the engine and models need: compilable KV caches
@@ -461,6 +582,9 @@ def:
         - "Tests/MLXLMTests/PromptCacheChunkedMambaTests.swift"
         - "Tests/MLXLMTests/PromptCacheValidationTests.swift"
         - "Libraries/MLXLMCommon/Documentation.docc/*"
+        - "Tests/MLXLMTests/MultiModelSpeculativeDraftTests.swift"
+        - "docs/multi-model-speculative-drafts.md"
+        - "changelog.d/multi-model-speculative-draft-creation.md"
     - title: "Muse Glimmer: Onyx frames and ATEM tool calls"
       description: |
         Upstream reads Muse Glimmer output strictly (`OnyxStreamAdapter`, `ATEMToolCallParser`): one invoke
@@ -541,9 +665,20 @@ def:
         its first value, text before a frame left open is kept, markers and stop strings are found by
         Unicode scalar, a call whose end tag the token limit cut is returned) and the rescan after a held
         start-tag prefix turns out to be text. `TokenLoopHandlerTests` compares a JSON call's name and
-        arguments.
+        arguments. The argument reader's schema `pattern` tests are budgeted per value
+        (`ToolPatternWork`); a test past the budget is undecided and the value keeps its text.
+        JSON read from generated text nests at most 64 levels, as a d-inference request body does
+        (`GeneratedJSON`, `JSONValue.maximumDecodingDepth`): deeper call text is not read as a call,
+        Gemma 4's strict reader opens at most 63 levels inside a call's arguments, and the bare-key
+        rewrite (`BareKeyJSONParser`) reads at most 64.
       globs:
+        - "Tests/MLXLMTests/DSMLToolTests.swift"
+        - "Tests/MLXLMTests/LFM2ToolCallParserTests.swift"
+        - "changelog.d/generated-json-depth.md"
+        - "Tests/MLXLMTests/Unit/Tool/GeneratedJSONDepthTests.swift"
         - "changelog.d/glm5-tool-grammar-only.md"
+        - "changelog.d/tool-pattern-work.md"
+        - "Tests/MLXLMTests/Unit/Tool/ToolPatternWorkTests.swift"
         - "changelog.d/held-start-tag-rescan.md"
         - "changelog.d/tool-argument-order.md"
         - "changelog.d/tool-parser-fixes.md"
@@ -967,12 +1102,17 @@ def:
             reserved-token logit masking (248077–248319), video/image caps, bit-exact Metal
             decode/verify/prefill kernels (guarded by `docs/qwen4-kill-switches.md` and
             `Qwen4ExpInexactOptIn`), and multi-row MTP cohorts with context-copy drafts.
+            A3B long-context scaling covers M5 prefill NAX, bounded mirrors and decode-selector
+            capacity reuse (4K–200K+), and the CBv2 cache path resolves RAM L1 checkpoints ahead
+            of SSD L2 with millisecond warm hits and bounded MTP tail checkpoints.
             Each Qwen4Exp kernel with threadgroup arrays, and the DiffusionGemma soft-embedding
             kernel, zeroes them once after their last use with the shared `threadgroup_clear`
             helper. Only a return of the whole threadgroup, before any use, may come first
             (`Qwen4ExpScratchClearTests`).
           globs:
             - "Libraries/MLXLLM/Models/Qwen4Exp*.swift"
+            - "Libraries/MLXLLM/Models/Qwen4PrefillSelectorActivation.swift"
+            - "Libraries/MLXLLM/Models/W7FDiagnostics.swift"
             - "changelog.d/qwen4-threadgroup-scratch-clear.md"
             - "changelog.d/qwen4-ple-residency.md"
             - "changelog.d/qwen4-a3b-fast-paths.md"
@@ -984,6 +1124,7 @@ def:
             - "changelog.d/qwen4-chat-encoder.md"
             - "changelog.d/qwen4-image-visual-tokens.md"
             - "changelog.d/qwen4-video-caps.md"
+            - "changelog.d/qwen4-*.md"
             - "Libraries/MLXLMCommon/Resources/Qwen4Metal/**"
             - "Tests/MLXLMTests/Qwen4*.swift"
             - "Tests/MLXLMTests/KernelKeyScan.swift"
@@ -1059,13 +1200,13 @@ def:
             - "Libraries/MLXLLM/Models/DeepseekV4*.swift"
             - "Libraries/MLXLLM/Models/Laguna.swift"
             - "Libraries/MLXLLM/Models/LFM2MoE.swift"
+            - "Libraries/MLXLLM/Models/LFM2MoE+CBv2.swift"
             - "Libraries/MLXLLM/LLMModelFactory.swift"
             - "Tests/MLXLMTests/NemotronH*.swift"
             - "changelog.d/nemotron35-*.md"
             - "changelog.d/deepseek-v4-indexer-nax-opt-in.md"
             - "Tests/MLXLMTests/DeepseekV4*.swift"
-            - "Tests/MLXLMTests/LFM2MoESigmoidRoutingTests.swift"
-            - "Tests/MLXLMTests/LFM2MoECausalMaskTests.swift"
+            - "Tests/MLXLMTests/LFM2MoE*.swift"
         - title: "Nemotron 3.5 Super VL (ModelOpt NVFP4/FP8 components)"
           description: |
             Incomplete native components for NVIDIA's original mixed NVFP4/FP8/BF16 Nemotron 3.5
@@ -1234,8 +1375,13 @@ def:
         per frame pair, M-RoPE `t = 1` per block) under `UserInput.VideoProcessing.maxFrames`/`maxPixels`;
         `Qwen3VLVideoReferenceLayoutTests` compares it with a golden of Transformers' own processor
         (`scripts/qwen35_video_layout_golden.py`).
+        Media a request breaks is a typed `VLMError`: `mediaPlaceholderMismatch` for placeholders that do not
+        pair with the media (QwenVL, the Qwen timestamped video prompt, Inkling 2), and `videoNotDecodable` /
+        `imageProcessingFailure` for a clip the Qwen video preparation cannot use, on both Qwen processors.
+        `VideoMetadata.isSelfContained` says whether an in-memory video keeps its samples in its own bytes.
       globs:
         - "Libraries/MLXVLM/**"
+        - "changelog.d/media-input-client-errors.md"
         - "changelog.d/qwen3vl-video-reference-layout.md"
         - "scripts/qwen35_video_layout_golden.py"
         - "Tests/MLXLMTests/Idefics3ImageSequenceLengthTests.swift"
@@ -1305,6 +1451,12 @@ def:
         `BenchSegmentedDecode`; the Qwen 3.6 A3B campaign (immutable measured prompts, a context
         matrix, prefill/decode receipts), Qwen3-VL 30B-A3B and Gemma 4 / GPT-OSS composed reports,
         MTP throughput scripts, and the onboarding qualification tests for mutable Metal inputs.
+        Added an offline MTP-depth × KV-quantization × chunk-geometry combination search, token-parity
+        and quality gates, and ABBA benchmark plan generator with tests and a dated planning report;
+        GPU/M5 evidence remains unrun.
+        Added an offline continuous prefill chunk/solo-stripe geometry search harness with
+        BenchCBv2 receipt calibration, a Gaussian-process surrogate, expected-improvement
+        proposals and a closed-loop campaign runner; GPU/M5 evidence remains unrun.
       globs:
         - "Sources/**"
         - "Plugins/**"
@@ -1317,6 +1469,14 @@ def:
         - "scripts/stamp-bench-revision.sh"
         - "scripts/build-qwen36-python-contexts.py"
         - "scripts/patch-qwen36-mtp.py"
+        - "scripts/mtp_kv_chunk_search.py"
+        - "scripts/test_mtp_kv_chunk_search.py"
+        - "docs/benchmarks/mtp-kv-chunk-combination-plan-2026-12-16/**"
+        - "changelog.d/mtp-kv-chunk-combination-search.md"
+        - "scripts/prefill_geometry_search.py"
+        - "scripts/test_prefill_geometry_search.py"
+        - "docs/benchmarks/prefill-chunk-stripe-geometry-search-2026-12-16/**"
+        - "changelog.d/prefill-chunk-stripe-geometry-search.md"
         - "Makefile"
     - title: "Design plans and specs"
       description: Dated plans and design specs for the Qwen 3.6 A3B and Qwen3-VL ports and output parity.
@@ -1473,6 +1633,60 @@ def:
         `Kernel/Embedders/` tests BERT, DistilBERT, Nomic BERT, Qwen 3 and Gemma 3 embedders and the pooling strategies. `Kernel/Adapters/` tests the LoRA and DoRA layers against their formulas, and `LoRAContainer`, `ModelAdapterFactory` and `ModelAdapterTypeRegistry` with a tiny model.
       globs:
         - "Tests/MLXLMTests/Kernel/**"
+    - title: "v0.10.28 SDK-proven consolidation, ZDR/media v2, allocator & proof harnesses"
+      description: |
+        SDK-proven Train-B consolidation stacked on #676: ZDR/media block-key v2 contract and golden
+        vectors (#622), resident hybrid prefix publication dedup (#634), idle allocator cache trim
+        (#639), opt-in allocator pressure governor (#660), paged KV allocator v2 (#665), paged segment
+        binding cache (#633), bounded-quantum paged KV tails (#631), vectorized quantized checkpoint
+        row encode (#644), opt-in memory-mapped safetensors weight loader (#646), Gemma 4 vision position
+        embedding gather (#636), chained decode past deferred waiters (#627), MTP mixed carry rounds
+        (#637), per-chip NAX proof ledger gate and probe (#668), deterministic CBv2 replay harness
+        (#674), CI shard balance/timeout (#632), and offline qualification/proof harnesses (#641,
+        #655, #658, #661, #664).
+      globs:
+        - "Executables/nax-proof-probe/**"
+        - "Tests/MLXLMTests/Integration/Replay/**"
+        - "Tests/MLXLMTests/T4MLX*.swift"
+        - "changelog.d/*.md"
+        - "docs/big-bet-qualification.md"
+        - "docs/checkpoint-row-encode-fast-path.md"
+        - "docs/hybrid-prefix-publication-dedup.md"
+        - "docs/mapped-weight-loading.md"
+        - "docs/nax-chip-enablement.md"
+        - "docs/paged-kv-ssd-checkpoint-qualification.md"
+        - "docs/prefix-media-block-key-v2.md"
+        - "scripts/bench-prefix-media-block-keys.swift"
+        - "scripts/cbv2-allocator-memory-harness.sh"
+        - "scripts/paged-checkpoint-qualification/**"
+        - "scripts/prefix-media-block-key-v2/**"
+        - "scripts/qualification/**"
+        - "scripts/quality-proof/**"
+        - "scripts/qwen4_abba.py"
+        - "scripts/test_qwen4_abba.py"
+    - title: "Family inference tuning switches"
+      description: |
+        Default-off, read-once environment tuning for the Inkling 2, GLM5 Next,
+        Muse Glimmer, MiMo V2.6 and DeepSeek V4 families. Unset variables keep
+        the parent values: GLM5 Next and Muse Glimmer keep 100 operations per
+        decode command buffer (Muse Glimmer has no speculative limits), MiMo
+        V2.6 keeps no command-buffer limits, Inkling 2 keeps its checkpoint
+        draft block, and DeepSeek V4 keeps the per-forward `attn_sink` host read.
+        The switches tune decode and MTP command-buffer operation limits,
+        Inkling 2's loaded draft cap, and a DeepSeek V4 attention-sink flag
+        cache invalidated by parameter updates. Command-buffer partitioning does
+        not change arithmetic; the DeepSeek V4 cache keeps the same branch.
+        `docs/family-inference-tuning.md` documents the switches and rollback;
+        `scripts/family_tuning_bench.py` and
+        `docs/benchmarks/family-inference-tuning-2026-12-16/README.md` hold the
+        ABBA bench harness and UNRUN hardware matrix. `FamilyInferenceTuningTests`
+        are pure-Swift unit tests; `DeepseekV4SinkCacheTests` is a kernel suite.
+      globs:
+        - "Libraries/MLXLLM/Models/FamilyInferenceTuning.swift"
+        - "docs/family-inference-tuning.md"
+        - "docs/benchmarks/family-inference-tuning-2026-12-16/**"
+        - "scripts/family_tuning_bench.py"
+        - "changelog.d/family-inference-tuning.md"
 
 # ignored globally, does not count towards line count
 ignore:

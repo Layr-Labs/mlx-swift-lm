@@ -130,6 +130,9 @@ extension Inkling2Kernels {
 
         func copy(_ w: MLXArray) -> MLXArray {
             guard w.dtype == .float32 else { return w }
+            if let copy = Inkling2WeightCopies.current?.copy(w, requireEvaluated: false) {
+                return copy
+            }
             let id = ObjectIdentifier(w)
             if let hit = lock.withLock({ entries[id] }) { return hit.copy }
             let half = w.asType(.bfloat16)
@@ -4403,7 +4406,8 @@ extension Inkling2Kernels {
         }
         let launch =
             launchCache?.launch(postKey, makeLaunch) ?? Self.launches.launch(postKey, makeLaunch)
-        let sibArr = layerConstants.zeroInt32
+        let sibArr =
+            (l == 3 || l == 4 ? Inkling2SiblingVerify.current : nil) ?? layerConstants.zeroInt32
         return launch([
             expertOutputs, indices, routeWeights, postMLPPrev, convFlat, residual, postAttnState,
             liveRows, sibArr,
@@ -4562,7 +4566,8 @@ extension Inkling2Kernels {
         guard
             let down = precomputed
                 ?? pre.flatMap({ pre in
-                    segmentedProduct(
+                    gateDownFew(pre, weights: gates.map(\.down), outType: referenceRounding ? dtype : .float32)
+                        ?? segmentedProduct(
                         (0 ..< nn).map { plane(pre, $0) },
                         gates.enumerated().map {
                             Segment(input: $0.offset, weight: $0.element.down)
@@ -4648,7 +4653,8 @@ extension Inkling2Kernels {
         guard
             let down = precomputed
                 ?? pre.flatMap({ pre in
-                    segmentedProduct(
+                    gateDownFew(pre, weights: gates.map(\.down), outType: referenceRounding ? dtype : .float32)
+                        ?? segmentedProduct(
                         (0 ..< nn).map { plane(pre, $0) },
                         gates.enumerated().map {
                             Segment(input: $0.offset, weight: $0.element.down)
@@ -4889,7 +4895,8 @@ extension Inkling2Kernels {
         guard
             let down = precomputed
                 ?? pre.flatMap({ pre in
-                    segmentedProduct(
+                    gateDownFew(pre, weights: [gate.down], outType: referenceRounding ? dtype : .float32)
+                        ?? segmentedProduct(
                         [plane(pre, 0)], [Segment(input: 0, weight: gate.down)],
                         outType: referenceRounding ? dtype : .float32)
                 })
@@ -4983,6 +4990,29 @@ extension Inkling2Kernels {
         inline int ink2_load_live_rows(const volatile device int* rows) { return rows[0]; }
         """
 
+    private static let tokensParamsOne = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_TOKENS_PARAMS_ONE", default: false)
+
+    /// Token-count params `[rows, sibling flag, 0...]` for a sibling verify window (3 or 4 rows).
+    private static func tokensParamsSibKernel(rows: Int) -> MLXFast.MLXFastKernel.Launch {
+        MLXFast.metalKernel(
+            name: rows == 3 ? "inkling2_tokens_params_sib" : "inkling2_tokens_params_sib\(rows)",
+            inputNames: ["sib"],
+            outputNames: ["out"],
+            source: """
+                const uint i = thread_position_in_grid.x;
+                // Keep the flag load in the lane that uses it.
+                if (i == 1u) out[i] = static_cast<float>(((const volatile constant int*)sib)[0]);
+                else if (i < 8u) out[i] = i == 0u ? \(rows).0f : 0.0f;
+                """
+        ).prepare(
+            grid: (32, 1, 1), threadGroup: (32, 1, 1),
+            outputShapes: [[8]], outputDTypes: [.float32])
+    }
+
+    private static let tokensParamsSib3Launch = tokensParamsSibKernel(rows: 3)
+    private static let tokensParamsSib4Launch = tokensParamsSibKernel(rows: 4)
+
     struct StepContext {
         /// Intra-step pass routing hint (pass `p - 1` -> pass `p` within the same forward step).
         /// Owned by `StepContext` so it is destroyed when the step returns and never crosses requests.
@@ -5025,7 +5055,26 @@ extension Inkling2Kernels {
             let eng = state as? Inkling2EngineStepState
             self.launchCache = LocalLaunchCache.current
             self.positionsInt32 = pos.dtype == .int32 ? pos : pos.asType(.int32)
-            self.tokensParams = Inkling2Kernels.layerConstants.tokenCount(l)
+            if b == 1, l == 3 || l == 4, let sib = Inkling2SiblingVerify.current {
+                if Inkling2Kernels.tokensParamsOne, sib.ndim == 1, sib.size == 1,
+                    sib.dtype == .int32
+                {
+                    let launch =
+                        l == 3
+                        ? Inkling2Kernels.tokensParamsSib3Launch
+                        : Inkling2Kernels.tokensParamsSib4Launch
+                    self.tokensParams = launch([sib])[0]
+                } else {
+                    self.tokensParams = concatenated(
+                        [
+                            MLXArray([Float(l)]),
+                            sib.asType(.float32).reshaped(1),
+                            MLXArray.zeros([6], dtype: .float32),
+                        ], axis: 0)
+                }
+            } else {
+                self.tokensParams = Inkling2Kernels.layerConstants.tokenCount(l)
+            }
             self.dummyT = Inkling2Kernels.layerConstants.dummy(dtype)
             self.needsRelativeLogits = state.needsRelativeLogits
             self.engine = eng
@@ -6044,6 +6093,7 @@ extension Inkling2Kernels {
             } else {
                 guard
                     let logits = routerOnLoad
+                        ?? routerFew(mlpInput, weight: prep.routerHalfWeight)
                         ?? segmentedProduct(
                             [mlpInput], [Segment(input: 0, weight: prep.routerHalfWeight)],
                             outType: .float32)
@@ -6066,7 +6116,8 @@ extension Inkling2Kernels {
                 indices: indices, routeWeights: routeWeights, postMLPPrev: postMLPPrev,
                 convFlat: prep.postMLPConvFlat, residual: residual, postAttnState: postAttnState,
                 liveRows: liveRowsScalar(allowSkip: true),
-                sibling: layerConstants.zeroInt32,
+                sibling: (l == 3 || l == 4 ? Inkling2SiblingVerify.current : nil)
+                    ?? layerConstants.zeroInt32,
                 rows: l, writeRT: writeRT, referenceRounding: referenceRounding)
             : nil
         if moeSlcActive {

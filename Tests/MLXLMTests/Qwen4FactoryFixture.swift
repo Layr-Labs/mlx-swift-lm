@@ -55,7 +55,10 @@ enum Qwen4FactoryFixture {
         to directory: URL, modelType: String = "qwen4_exp", splitNgramParts: Int = 1,
         quantization: Bool = false
     ) throws {
-        let c = configuration(splitNgramParts: splitNgramParts)
+        var c = configuration(splitNgramParts: splitNgramParts)
+        // The A3B dense prefill capture projects 2048-wide inputs at load time.
+        // Keep the tiny vocabulary and PLE shards for the residency comparison.
+        if modelType == "qwen4_moe" { c.hiddenSize = 2048 }
         var config = Qwen4ExpConfiguration(textConfig: c)
         config.modelType = modelType
         MLXRandom.seed(8319)

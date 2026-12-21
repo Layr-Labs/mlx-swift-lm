@@ -142,7 +142,7 @@ public enum Inkling2Kernels {
     /// Helpers shared by every kernel: eight-element loads widened to FP32,
     /// exact FP8 / FP4 decoders and the threadgroup scratch clears.
     static let header = """
-        \(ThreadgroupScratch.metalSource)
+        \(Inkling2Scratch.metalSource)
         #include <metal_simdgroup_matrix>
 
         // Eight FP32 values.

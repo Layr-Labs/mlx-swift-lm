@@ -27,12 +27,22 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
         case fixed(Int)
         case recompute
 
+        /// Lossless, width-one, target-only text serving on a grid-sensitive
+        /// model requires a proven fixed prefill grid (`widthOneText`).
+        /// Concurrent, MTP, and quantized-KV/checkpoint serving keep
+        /// `.ordinary` historical checkpoints.
         static func select(
             _ config: CBv2SchedulerConfig, needsGrid: Bool, hasMTP: Bool,
-            quantizedCheckpoint: Bool, quantizedPages: Bool
+            quantizedCheckpoint: Bool, quantizedPages: Bool,
+            ordinaryServing: Bool = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA_HISTORICAL_RESTORE"] != "0"
         ) -> Self {
-            guard needsGrid else { return .ordinary }
-            guard !hasMTP, !quantizedCheckpoint, !quantizedPages else { return .recompute }
+            if needsGrid && !ordinaryServing {
+                guard !hasMTP, !quantizedCheckpoint, !quantizedPages else { return .recompute }
+                return widthOneText(config)
+            }
+            guard needsGrid, config.maxConcurrentRequests == 1,
+                !hasMTP, !quantizedCheckpoint, !quantizedPages
+            else { return .ordinary }
             return widthOneText(config)
         }
 
@@ -336,6 +346,8 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
                 try .init(
                     role: .convolution, layer: spec.modelLayerIndex, shape: spec.convShape,
                     dtype: conv))
+            // A convolution-only layer has no SSM tensor to encode.
+            guard spec.hasSSMState else { continue }
             result.append(
                 try .init(
                     role: .recurrent, layer: spec.modelLayerIndex, shape: spec.ssmShape, dtype: ssm)
@@ -387,6 +399,15 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
                     position: manifest.position, qwen4: qwen4Descriptors(in: manifest),
                     mediaTargetOnly: manifest.mediaTargetOnly))
         else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
+        if let topology = manifest.tokenByteTopologies {
+            guard
+                let expected = try checkpointTokenByteTopologies(
+                    descriptors: manifest.tensors, position: manifest.position),
+                topology == expected
+            else {
+                throw CBv2CompleteCheckpointError.incompatibleCheckpoint
+            }
+        }
         return try .init(codec: self, manifest: manifest, maximumSequenceLength: maximumLength)
     }
 
@@ -407,7 +428,8 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
             throw CBv2CompleteCheckpointError.incompatibleCheckpoint
         }
         let metadataPermit = try CBv2CheckpointManifestMemory.Permit(
-            admission: admission, position: checkpoint.position)
+            admission: admission, position: checkpoint.position,
+            includeTokenByteTopologies: emitsTokenByteTopologies)
         return try withExtendedLifetime(metadataPermit) {
             try makeContiguousExport(
                 checkpoint: checkpoint, kv: kv, tokens: tokens,
@@ -432,9 +454,10 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
         }
         for spec in recurrentSpec?.layers ?? [] {
             guard let state = checkpoint.layers[spec.modelLayerIndex],
-                let conv = state.conv, let ssm = state.ssm
+                let conv = state.conv, spec.admitsSSM(state.ssm)
             else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
-            arrays.append(contentsOf: [conv, ssm])
+            arrays.append(conv)
+            if let ssm = state.ssm { arrays.append(ssm) }
         }
         arrays.append(contentsOf: try qwen4Arrays(checkpoint))
         if let assistant, !checkpoint.mediaTargetOnly {
@@ -460,6 +483,8 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
             checkpointNativeDTypes: checkpointNativeDTypes,
             metadata: .init(
                 tokens: Array(tokens.prefix(checkpoint.position)), tensors: descriptors,
+                tokenByteTopologies: try checkpointTokenByteTopologies(
+                    descriptors: descriptors, position: checkpoint.position),
                 permit: metadataPermit))
         manifest.historicalPrefillGrid = historicalPrefillGrid
         _ = try manifest.validateStructure()
@@ -557,10 +582,10 @@ package final class CBv2CompleteCheckpointCodec: @unchecked Sendable {
         var cursor = 0
         var checkpointBytes = 0
         for spec in recurrentSpec?.layers ?? [] {
-            layers[spec.modelLayerIndex] = .init(
-                conv: auxiliary[cursor], ssm: auxiliary[cursor + 1])
-            checkpointBytes += auxiliary[cursor].nbytes + auxiliary[cursor + 1].nbytes
-            cursor += 2
+            let ssm = spec.hasSSMState ? auxiliary[cursor + 1] : nil
+            layers[spec.modelLayerIndex] = .init(conv: auxiliary[cursor], ssm: ssm)
+            checkpointBytes += auxiliary[cursor].nbytes + (ssm?.nbytes ?? 0)
+            cursor += spec.hasSSMState ? 2 : 1
         }
         var qwen4Snapshots: [Int: CBv2Qwen4IndexerSnapshot] = [:]
         for geometry in qwen4Geometries {

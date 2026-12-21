@@ -14,7 +14,11 @@ extension Qwen4ExpGatheredQSA {
         compressRatio: Int, tokenBudget: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
-        incrementalDecode: Bool = false
+        incrementalDecode: Bool = false,
+        pooledInPlace: Bool = false,
+        qsaGQA8Depad: Bool = false,
+        decodeSelector: Bool = false,
+        selectorV2: Bool = false
     ) -> MLXArray {
         let length = queries.dim(2)
         let offset = keys.dim(2) - length
@@ -30,7 +34,7 @@ extension Qwen4ExpGatheredQSA {
             let pooled = Qwen4ExpPooledIndex.reuseOrCompute(
                 cache: cache, compressRatio: compressRatio, logicalTokens: visible,
                 indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
-                incrementalDecode: incrementalDecode)
+                incrementalDecode: incrementalDecode, pooledInPlace: pooledInPlace)
             columns.append(
                 attendDecode(
                     queries: queries[0..., 0..., range, 0...],
@@ -39,7 +43,9 @@ extension Qwen4ExpGatheredQSA {
                     indexQueries: indexQueries[0..., range, 0..., 0...],
                     pooledIndexKeys: pooled, queryHeads: queryHeads, kvHeads: kvHeads,
                     headDim: headDim, indexerHeadDim: indexerHeadDim,
-                    compressRatio: compressRatio, tokenBudget: tokenBudget))
+                    compressRatio: compressRatio, tokenBudget: tokenBudget,
+                    decodeSelector: decodeSelector, selectorV2: selectorV2,
+                    qsaGQA8Depad: qsaGQA8Depad))
         }
         return concatenated(columns, axis: 1)
     }

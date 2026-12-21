@@ -9,6 +9,11 @@ import XCTest
 /// One explicit owned artifact, using the production constructor, checkpoint
 /// loader/quantization policy, PLE lease, and embedded assistant loader.
 final class Qwen4RealStateFixture {
+    enum ArtifactKind {
+        case flashNext
+        case moeA3B
+    }
+
     private let binding = Qwen4ExpPLETestBinding()
     let directory: URL
     let model: Qwen4ExpModel
@@ -17,24 +22,33 @@ final class Qwen4RealStateFixture {
     let dtypes: [DType]
     let chunk: Int
     let maximumLength: Int
+    let artifactKind: ArtifactKind
+    let effectiveModelType: String
     static let maximumOutputBudget = 9
     // Explicit test grant: the full artifact's native GDN/assistant admission
     // requires more than 1 GiB even for a one-token output. Preserve admission
     // accounting and its measured demand; this does not retune production or
     // certify the physical 128-GB hardware tier.
-    let diagnosticKVCapacityBytes = 2 << 30
+    let diagnosticKVCapacityBytes: Int
 
-    init(chunk: Int = 128, maximumLength: Int = 2304) throws {
-        guard (1 ... 2048).contains(chunk), (chunk ... 16384).contains(maximumLength) else {
+    init(
+        chunk: Int = 128, maximumLength: Int = 2304,
+        diagnosticKVCapacityBytes: Int = 2 << 30,
+        artifactKind: ArtifactKind = .flashNext
+    ) throws {
+        guard (1 ... 2048).contains(chunk), (chunk ... 16384).contains(maximumLength),
+            ((64 << 20) ... (16 << 30)).contains(diagnosticKVCapacityBytes)
+        else {
             throw Failure.invalidPrerequisite
         }
         self.chunk = chunk
         self.maximumLength = maximumLength
+        self.diagnosticKVCapacityBytes = diagnosticKVCapacityBytes
+        self.artifactKind = artifactKind
         let env = ProcessInfo.processInfo.environment
         let path = try XCTUnwrap(
             env["DARKBLOOM_QWEN4_REAL_MODEL"], "Explicit owned artifact path required")
-        guard path.hasPrefix("/"), Qwen4ExpPLEResidency.useMmap,
-            Qwen4ExpPLEResidency.retainCount == 0,
+        guard path.hasPrefix("/"), Qwen4ExpPLEResidency.retainCount == 0,
             env["DARKBLOOM_PREFIX_CACHE"] == "0", env["DARKBLOOM_PREFIX_CACHE_MEMORY"] == "0",
             env["DARKBLOOM_QWEN_MTP_MAX_DRAFT"] == "5"
         else { throw Failure.invalidPrerequisite }
@@ -43,21 +57,55 @@ final class Qwen4RealStateFixture {
         let base = try JSONDecoder().decode(BaseConfiguration.self, from: configData)
         let configuration = try JSONDecoder().decode(Qwen4ExpConfiguration.self, from: configData)
         let text = configuration.textConfig
-        guard base.modelType == "qwen4_exp", text.hiddenSize == 2560, text.hiddenLayers == 48,
-            text.mtpNumHiddenLayers == 1, !text.pleLayerIds.isEmpty,
-            text.indexerBudget == 2048, text.indexerCompressRatio == 4
-        else { throw Failure.invalidArtifact }
+        let effectiveModelType: String
+        let residencyLabel: String
+        switch artifactKind {
+        case .flashNext:
+            guard Qwen4ExpPLEResidency.useMmap,
+                base.modelType == "qwen4_exp", text.hiddenSize == 2560, text.hiddenLayers == 48,
+                text.mtpNumHiddenLayers == 1, !text.pleLayerIds.isEmpty,
+                text.indexerBudget == 2048, text.indexerCompressRatio == 4
+            else { throw Failure.invalidArtifact }
+            effectiveModelType = text.modelType
+            residencyLabel = "SSD"
+        case .moeA3B:
+            guard ["qwen4_moe", "qwen4_moe_text"].contains(configuration.modelType),
+                ["qwen4_moe", "qwen4_moe_text"].contains(text.modelType),
+                Qwen4ExpInexactOptIn.qualified(modelType: text.modelType),
+                Qwen4ExpPLEResidency.resolvedMode(forModelType: configuration.modelType) == .memory,
+                Qwen4ExpPLEResidency.resolvedMode(forModelType: text.modelType) == .memory,
+                text.kvHeads == 2, text.headDim == 256,
+                [16, 24].contains(text.attentionHeads),
+                text.indexerCompressRatio == 4, text.indexerNHeads == 4, text.indexerHeadDim == 128,
+                text.linearKeyHeadDim == 128, text.linearValueHeadDim > 0,
+                text.linearValueHeadDim % 16 == 0,
+                text.mtpNumHiddenLayers == 1,
+                text.layerTypes.count == text.hiddenLayers,
+                text.layerTypes.contains("linear_attention"),
+                text.layerTypes.contains("qwen_sparse_attention")
+            else { throw Failure.invalidArtifact }
+            effectiveModelType = text.modelType
+            residencyLabel = "memory"
+        }
+        self.effectiveModelType = effectiveModelType
         let indexData = try Data(
             contentsOf: directory.appendingPathComponent("model.safetensors.index.json"))
         let index = try XCTUnwrap(JSONSerialization.jsonObject(with: indexData) as? [String: Any])
         let weights = try XCTUnwrap(index["weight_map"] as? [String: String])
-        let profile = try Qwen4RealArtifactProfile.requested(environment: env)
-        guard
-            profile.matches(
-                configSHA256: Self.hash(configData), indexSHA256: Self.hash(indexData),
-                tensorCount: weights.count, shardCount: Set(weights.values).count,
-                mtpTensorCount: weights.keys.filter { $0.hasPrefix("mtp.") }.count)
-        else { throw Failure.invalidArtifact }
+        let profileLabel: String
+        switch artifactKind {
+        case .flashNext:
+            let profile = try Qwen4RealArtifactProfile.requested(environment: env)
+            guard
+                profile.matches(
+                    configSHA256: Self.hash(configData), indexSHA256: Self.hash(indexData),
+                    tensorCount: weights.count, shardCount: Set(weights.values).count,
+                    mtpTensorCount: weights.keys.filter { $0.hasPrefix("mtp.") }.count)
+            else { throw Failure.invalidArtifact }
+            profileLabel = profile.rawValue
+        case .moeA3B:
+            profileLabel = "unprofiled-a3b"
+        }
         for shard in Set(weights.values) {
             guard !shard.contains("/"), shard.hasSuffix(".safetensors"),
                 FileManager.default.fileExists(atPath: directory.appendingPathComponent(shard).path)
@@ -93,10 +141,11 @@ final class Qwen4RealStateFixture {
             throw Failure.invalidPrerequisite
         }
         Self.log(
-            "loaded artifact_profile=\(profile.rawValue) config_sha256=\(Self.hash(configData)) index_sha256=\(Self.hash(indexData)) tensors=\(weights.count) shards=\(Set(weights.values).count) PLE=SSD production_default_draft_max=4 explicit_qualification_draft_max=5"
+            "loaded artifact_profile=\(profileLabel) effective_model_type=\(effectiveModelType) config_sha256=\(Self.hash(configData)) index_sha256=\(Self.hash(indexData)) tensors=\(weights.count) shards=\(Set(weights.values).count) PLE=\(residencyLabel) production_default_draft_max=4 explicit_qualification_draft_max=5"
         )
+        let ownedModel = artifactKind == .moeA3B ? "Qwen4-35B-A3B" : "Qwen3.8-Flash-Next"
         Self.log(
-            "owned_model=Qwen3.8-Flash-Next native_qwen4 diagnostic_capacity_bytes=\(diagnosticKVCapacityBytes) host_physical_bytes=\(ProcessInfo.processInfo.physicalMemory); not a production grant or hardware-tier qualification"
+            "owned_model=\(ownedModel) effective_model_type=\(effectiveModelType) native_qwen4 diagnostic_capacity_bytes=\(diagnosticKVCapacityBytes) host_physical_bytes=\(ProcessInfo.processInfo.physicalMemory); not a production grant or hardware-tier qualification"
         )
     }
 

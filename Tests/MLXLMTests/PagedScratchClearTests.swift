@@ -60,10 +60,10 @@ struct PagedScratchClearTests {
     @Test func partitionPassClearsScratchAfterItsLastStore() throws {
         let source = PagedAttentionResources.source
         let start = try #require(source.range(of: "inline void paged_attention_part_cached_impl("))
+        // The next function's template header ends this one (#420 put the
+        // side-by-side pass between the cached and plain forms).
         let end = try #require(
-            source.range(
-                of: "inline void paged_attention_part_impl(",
-                range: start.upperBound ..< source.endIndex))
+            source.range(of: "\ntemplate <", range: start.upperBound ..< source.endIndex))
         let body = String(source[start.lowerBound ..< end.lowerBound])
 
         // The only return exits the whole threadgroup before it stages queries.

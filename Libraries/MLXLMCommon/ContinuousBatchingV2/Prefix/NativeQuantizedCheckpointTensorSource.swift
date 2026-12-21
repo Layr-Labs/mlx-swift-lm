@@ -106,11 +106,16 @@ final class CBv2NativeQuantizedCheckpointTensorSource {
 final class CBv2NativeCheckpointBatchCoding: @unchecked Sendable {
     private let role: CBv2CheckpointPagedRoleLayout
     private let encoders: [CBv2PreparedNativeCheckpointRowEncoder]
+    private let fastEncode: Bool
     /// Fewer rows per worker cost more to dispatch than they save.
     private static let minimumRowsPerWorker = 16
 
-    init(role: CBv2CheckpointPagedRoleLayout, workers: Int) throws {
+    init(
+        role: CBv2CheckpointPagedRoleLayout, workers: Int,
+        fastEncode: Bool = CBv2CheckpointRowEncodeFastPath.current
+    ) throws {
         self.role = role
+        self.fastEncode = fastEncode
         encoders = try (0 ..< max(1, workers)).map { _ in
             try CBv2PreparedNativeCheckpointRowEncoder(role: role)
         }
@@ -149,12 +154,24 @@ final class CBv2NativeCheckpointBatchCoding: @unchecked Sendable {
         let encoder = encoders[worker]
         let start = batch.rows * worker / batch.workers
         let end = batch.rows * (worker + 1) / batch.workers
-        for row in start ..< end {
-            try encoder.encode(
-                UnsafeRawBufferPointer(
-                    start: batch.native + row * role.nativeRowBytes, count: role.nativeRowBytes),
-                into: UnsafeMutableRawBufferPointer(
-                    start: batch.coded + row * role.packedRowBytes, count: role.packedRowBytes))
+        if fastEncode {
+            for row in start ..< end {
+                try encoder.encodeFast(
+                    UnsafeRawBufferPointer(
+                        start: batch.native + row * role.nativeRowBytes,
+                        count: role.nativeRowBytes),
+                    into: UnsafeMutableRawBufferPointer(
+                        start: batch.coded + row * role.packedRowBytes,
+                        count: role.packedRowBytes))
+            }
+        } else {
+            for row in start ..< end {
+                try encoder.encode(
+                    UnsafeRawBufferPointer(
+                        start: batch.native + row * role.nativeRowBytes, count: role.nativeRowBytes),
+                    into: UnsafeMutableRawBufferPointer(
+                        start: batch.coded + row * role.packedRowBytes, count: role.packedRowBytes))
+            }
         }
     }
 

@@ -901,7 +901,7 @@ enum Inkling2MoEPrefill {
     static let planKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan", inputNames: ["idx"],
         outputNames: ["tiles", "order", "inv"],
-        source: planSource, header: ThreadgroupScratch.metalSource)
+        source: planSource, header: Inkling2Scratch.metalSource)
 
     static let planSource = #"""
         alignas(16) threadgroup atomic_int counts[E];
@@ -1076,7 +1076,7 @@ enum Inkling2MoEPrefill {
     private static let planFastKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_plan_fast", inputNames: ["idx"],
         outputNames: ["tiles", "order", "inv"],
-        source: planFastSource, header: ThreadgroupScratch.metalSource)
+        source: planFastSource, header: Inkling2Scratch.metalSource)
 
     static let planFastSource = #"""
         constexpr int NT = NSG * 32;
@@ -1289,7 +1289,7 @@ enum Inkling2MoEPrefill {
             *reinterpret_cast<device int4*>(tiles + row * 4) = int4(-1, 0, 0, 0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup_zero_span(&ntiles, 1u, uint(tid), uint(NT));
-        threadgroup_clear(uint(tid), uint(NT), sg_cnt, sg_base, tot_cnt, exp_base);
+        threadgroup_zero_exit(uint(tid), uint(NT), sg_cnt, sg_base, tot_cnt, exp_base);
         """#
 
     /// Grouped expert product on the neural accelerators, one threadgroup per
@@ -1320,7 +1320,7 @@ enum Inkling2MoEPrefill {
             constexpr bool EXACT_W32_ANY = EXACT_W32 || EXACT_W32_2;
             constexpr bool EXACT1 = (!USE_W32 && UPT == 1 && BN * UPR == NT);
             constexpr bool SWIZ = (PAD == 0 && (BK % 64 == 0));
-            threadgroup T ws[(SB ? 1 : 2) * BN * LDW];
+            alignas(16) threadgroup T ws[(SB ? 1 : 2) * BN * LDW];
             const uint lane = thread_index_in_simdgroup;
             const uint sg = simdgroup_index_in_threadgroup;
             const uint tid = thread_index_in_threadgroup;
@@ -1596,6 +1596,7 @@ enum Inkling2MoEPrefill {
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             }
+            threadgroup_clear_exit(tid, uint(NT), ws);
             if (vf == 0) return;
             const short2 efc = moe::coord(lane);
             const float inv = FMT == 1 ? gs[expert] / 2688.0f : 1.0f;
@@ -1641,7 +1642,7 @@ enum Inkling2MoEPrefill {
                 }
             }
             """#,
-        header: header + "\n" + activationHeader)
+        header: Inkling2Scratch.metalSource + header + "\n" + activationHeader)
 
     /// `deqFastSelfCheck`: thread `g` takes scale byte `g & 255` and rotation `r = g >> 8`.
     /// MXFP8: byte `p` of the unit is `(r + 16 p) & 255` (all 256 codes at all 16 positions).
@@ -1650,7 +1651,7 @@ enum Inkling2MoEPrefill {
     static let deqCheckKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_deq_check", inputNames: ["dummy"], outputNames: ["out"],
         source: deqCheckSource,
-        header: ThreadgroupScratch.metalSource + header)
+        header: Inkling2Scratch.metalSource + header)
 
     static let deqCheckSource = #"""
         const uint gid = thread_position_in_grid.x;
@@ -1696,7 +1697,7 @@ enum Inkling2MoEPrefill {
             for (uint q = 0; q < 4; q++) bad |= any(o[q] != o[4 + q]) ? 16u : 0u;
         }
         out[gid] = bad;
-        threadgroup_clear(lid, threads_per_threadgroup.x, tg);
+        threadgroup_clear_exit(lid, threads_per_threadgroup.x, tg);
         """#
 
     /// Each token's rows times their route weights, summed in FP32 in ascending
@@ -1705,7 +1706,7 @@ enum Inkling2MoEPrefill {
     static let combineKernel = MLXFast.metalKernel(
         name: "inkling2_moe_prefill_combine", inputNames: ["y", "idx", "inv", "wts"],
         outputNames: ["out"],
-        source: combineSource, header: ThreadgroupScratch.metalSource)
+        source: combineSource, header: Inkling2Scratch.metalSource)
 
     static let combineSource = #"""
         #pragma clang fp contract(off)
@@ -1770,7 +1771,7 @@ enum Inkling2MoEPrefill {
                 *(device vec<T, 4>*)(dst + 4) = o1;
             }
         }
-        threadgroup_clear(uint(tid), uint(nt), slots, rwts);
+        threadgroup_clear_exit(uint(tid), uint(nt), slots, rwts);
         """#
 
     /// Fused prefill MoE combine + post-MLP conv + FP32 residual + next conv state (1 barrier/chunk, contiguous y).
@@ -1844,7 +1845,7 @@ enum Inkling2MoEPrefill {
                 + (packedSSM ? ["attNext"] : []),
             outputNames: ["out", "next"],
             source: combinePostMLPSource(packedSSM: packedSSM, prefetch: prefetch),
-            header: ThreadgroupScratch.metalSource)
+            header: Inkling2Scratch.metalSource)
     }
 
     static func combinePostMLPSource(packedSSM: Bool, prefetch: Bool = false) -> String {
@@ -2026,7 +2027,7 @@ enum Inkling2MoEPrefill {
                 \#(store)
             }
             }
-            threadgroup_clear(uint(tid), uint(nt), s_row, s_wt);
+            threadgroup_clear_exit(uint(tid), uint(nt), s_row, s_wt);
             """#
     }
 
@@ -2042,7 +2043,7 @@ enum Inkling2MoEPrefill {
                 + (packedSSM ? ["attNext"] : []),
             outputNames: ["out", "next"],
             source: combinePostMLPU4Source(packedSSM: packedSSM, res16: res16),
-            header: ThreadgroupScratch.metalSource)
+            header: Inkling2Scratch.metalSource)
     }
 
     static func combinePostMLPU4Source(packedSSM: Bool, res16: Bool = false) -> String {
@@ -2246,7 +2247,7 @@ enum Inkling2MoEPrefill {
                 \#(store)
             }
             }
-            threadgroup_clear(uint(tid), uint(nt), s_row, s_wt);
+            threadgroup_clear_exit(uint(tid), uint(nt), s_row, s_wt);
             """#
     }
 
@@ -5081,7 +5082,7 @@ enum Inkling2MoEPrefill {
     private static let regNaxScaleHistKernel = MLXFast.metalKernel(
         name: "inkling2_regnax_scale_hist",
         inputNames: ["sc", "prm"], outputNames: ["hist"],
-        source: scaleHistSource, header: ThreadgroupScratch.metalSource)
+        source: scaleHistSource, header: Inkling2Scratch.metalSource)
 
     static let scaleHistSource = #"""
         alignas(16) threadgroup atomic_uint tgHist[256];
@@ -5106,7 +5107,7 @@ enum Inkling2MoEPrefill {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint c = atomic_load_explicit(&tgHist[tid], memory_order_relaxed);
         if (c != 0u) atomic_fetch_add_explicit((device atomic_uint*)(hist + tid), c, memory_order_relaxed);
-        threadgroup_clear(tid, threads_per_threadgroup.x, tgHist);
+        threadgroup_clear_exit(tid, threads_per_threadgroup.x, tgHist);
         """#
 
     // Converts [64] E4M3 scale bytes -> [64] bfloat via exact rnax::hw_e4m3x4_bf (0-ULP guaranteed)
@@ -5775,12 +5776,12 @@ enum Inkling2MoEPrefill {
                 }
 
                 constexpr uint NT = uint(2 * SGN * 32);
-                threadgroup vec<bfloat, 2> tg_lut[REGISTER_UNPACK ? 1 : 256];
+                alignas(16) threadgroup vec<bfloat, 2> tg_lut[REGISTER_UNPACK ? 1 : 256];
                 if constexpr (!REGISTER_UNPACK) {
                 for (uint i = thread_index_in_threadgroup; i < 256u; i += NT)
                     tg_lut[i] = vec<bfloat, 2>(rnax::E2M1_BF[i & 15u], rnax::E2M1_BF[i >> 4u]);
                 }
-                threadgroup bfloat tg_sc[RANK_CB ? 64 : 1];
+                alignas(16) threadgroup bfloat tg_sc[RANK_CB ? 64 : 1];
                 if constexpr (RANK_CB) {
                     if (thread_index_in_threadgroup < 64u) tg_sc[thread_index_in_threadgroup] = sc_lut[thread_index_in_threadgroup];
                 }
@@ -6451,8 +6452,11 @@ enum Inkling2MoEPrefill {
                     if (item >= (int(tiles_shape[0]) >> 2)) break;
                 }
                 }
+                if constexpr (!REGISTER_UNPACK || RANK_CB) {
+                    threadgroup_clear_exit(thread_index_in_threadgroup, NT, tg_lut, tg_sc);
+                }
                 """#,
-            header: activationHeader + "\n" + regNaxHeader)
+            header: Inkling2Scratch.metalSource + activationHeader + "\n" + regNaxHeader)
     }
 
     // Runtime Register-to-NAX cap64 1-dispatch MXFP8-UE3 + HW FP8 kernel (0 B TG, 0 barriers, zero-IPF)

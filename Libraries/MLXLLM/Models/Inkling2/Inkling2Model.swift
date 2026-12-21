@@ -154,6 +154,21 @@ private final class Inkling2PreparedModelCell: @unchecked Sendable {
     private let lock = NSLock()
     private var current: Snapshot?
     private var first: Inkling2TextModel.FirstVisit?
+    private var copies: Inkling2WeightCopies?
+    private var generation: UInt64 = 0
+
+    func weightCopies(for model: Inkling2TextModel) -> Inkling2WeightCopies {
+        let (hit, version) = lock.withLock { (copies, generation) }
+        if let hit { return hit }
+        let built = Inkling2WeightCopies(layers: model.layers)
+        return lock.withLock {
+            // A reader racing invalidation can finish but cannot repopulate the next generation.
+            guard version == generation else { return built }
+            if let copies { return copies }
+            copies = built
+            return built
+        }
+    }
 
     var firstVisit: Inkling2TextModel.FirstVisit? {
         get { lock.withLock { first } }
@@ -161,13 +176,18 @@ private final class Inkling2PreparedModelCell: @unchecked Sendable {
     }
 
     func invalidate() {
-        let dropped: Snapshot? = lock.withLock {
-            let prev = current
+        let dropped = lock.withLock {
+            let previous = (current, copies)
+            generation &+= 1
             current = nil
+            copies = nil
             first = nil
-            return prev
+            return previous
         }
-        for layer in dropped?.layers ?? [] { layer?.clearExpertIds() }
+        // Generation cleanup can enter other caches. Keep it outside this lock.
+        withExtendedLifetime(dropped.1) {
+            for layer in dropped.0?.layers ?? [] { layer?.clearExpertIds() }
+        }
     }
 
     func clearExpertIds() {
@@ -184,18 +204,23 @@ private final class Inkling2PreparedModelCell: @unchecked Sendable {
     }
 
     func snapshot(for model: Inkling2TextModel, dtype: DType, hidden: Int) -> Snapshot {
+        let owner = weightCopies(for: model)
         let mq = model.messageInput.query
-        if let s = lock.withLock({ current }), s.dtype == dtype, s.hidden == hidden,
+        if let s = lock.withLock({ copies === owner ? current : nil }),
+            s.dtype == dtype, s.hidden == hidden,
             s.messageQuerySrc === mq
         {
             return s
         }
-        let prepared = model.layers.map {
-            Inkling2Kernels.prepareLayer($0, dtype: dtype, hidden: hidden)
+        let prepared = Inkling2WeightCopies.$current.withValue(owner) {
+            model.layers.map {
+                Inkling2Kernels.prepareLayer($0, dtype: dtype, hidden: hidden)
+            }
         }
         let built = Snapshot(
             dtype, hidden, prepared, mq, mq.dtype == .float32 ? mq : mq.asType(.float32))
         let replaced: Snapshot? = lock.withLock {
+            guard copies === owner else { return nil }
             let prev = current
             current = built
             return prev
@@ -245,6 +270,10 @@ public final class Inkling2TextModel: Module {
         Inkling2BytesProjection.invalidate(self)
         Inkling2NVFP4Scales5.invalidate(self)
         Inkling2Kernels.invalidateHalfCopies(for: self)
+    }
+
+    func withWeightCopies<T>(_ body: () -> T) -> T {
+        Inkling2WeightCopies.$current.withValue(_prepared.weightCopies(for: self), operation: body)
     }
 
     func prepareFusedLayers(dtype: DType) { _prepared.prepare(for: self, dtype: dtype) }
@@ -352,6 +381,7 @@ public final class Inkling2TextModel: Module {
         let v = embedding.weight.dim(0)
         let h = configuration.hiddenSize
         guard canPrepareFirstVisit, !Inkling2PrefillStep.active, Inkling2Diagnostics.section == nil,
+            CBv2MTPVerificationRowLimit.current == nil,
             v > 0, h > 0, h % 32 == 0,
             configuration.loop.coreStart > 0,
             embedding.weight.shape == [v, h], embedding.weight.dtype == .bfloat16,
@@ -457,9 +487,11 @@ public final class Inkling2TextModel: Module {
         state: Inkling2StepState
     ) -> MLXArray {
         let (layer, pass) = configuration.visits[visit]
-        return layers[layer](
-            hidden, blocks: blocks, messages: messages,
-            slot: configuration.slot(layer: layer, pass: pass), state: state)
+        return withWeightCopies {
+            layers[layer](
+                hidden, blocks: blocks, messages: messages,
+                slot: configuration.slot(layer: layer, pass: pass), state: state)
+        }
     }
 
     /// Messages of every loop layer, `[B, L, loop layers, 4, hidden]`, from the
@@ -518,11 +550,42 @@ public final class Inkling2TextModel: Module {
         Inkling2PrefillSwitches.withPrefillCommandBufferLimits(body)
     }
 
+    static let boundedPrefillKey = "DARKBLOOM_INKLING2_BOUNDED_PREFILL"
+    static let boundedPrefillEnabled = resolveBoundedPrefill(environment: Inkling2Env.current)
+
+    static func resolveBoundedPrefill(environment: [String: String]) -> Bool {
+        guard Inkling2Env.bool(boundedPrefillKey, default: false, environment: environment) else {
+            return false
+        }
+        return Inkling2Env.firstRaw(
+            [
+                "DARKBLOOM_INKLING2_PREFILL_EARLY_STRIDE", "DARKBLOOM_INKLING2_PREFILL_EARLY_FIRST",
+                Inkling2PrefillSwitches.prefillCommandBufferOperationsKey,
+            ], environment: environment) == nil
+    }
+
+    @TaskLocal static var boundPrefillOverride: Bool? = nil
+
+    static func boundPrefill(batch: Int, length: Int, width: Int, dtype: DType) -> Bool {
+        batch == 1 && length >= 1024 && width == 2304 && dtype == .bfloat16
+    }
+
     /// `visitOutput` receives each visit's output. When `lastRowOnly` is true,
     /// returns only the last position `[B, 1, hidden]` with zero prefix copies.
     public func callAsFunction(
         embeddings inputs: MLXArray, state: Inkling2StepState, capture: Set<Int> = [],
         visitOutput: ((Int, MLXArray) -> Void)? = nil, lastRowOnly: Bool = false
+    ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
+        withWeightCopies {
+            forwardVisits(
+                embeddings: inputs, state: state, capture: capture, visitOutput: visitOutput,
+                lastRowOnly: lastRowOnly)
+        }
+    }
+
+    private func forwardVisits(
+        embeddings inputs: MLXArray, state: Inkling2StepState, capture: Set<Int>,
+        visitOutput: ((Int, MLXArray) -> Void)?, lastRowOnly: Bool
     ) -> (hidden: MLXArray, captured: Inkling2CapturedHidden) {
         let c = configuration
         var captured = Inkling2CapturedHidden()
@@ -544,6 +607,12 @@ public final class Inkling2TextModel: Module {
             && visitOutput == nil && inputs.ndim == 3 && inputs.dim(1) > 1
             && Inkling2Diagnostics.section == nil
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
+        // Smaller lazy graphs, same prompt grid and asynchronous Metal submissions.
+        let bounded = isLongPrefill && Inkling2PrefillStep.active && engine != nil
+            && (Self.boundPrefillOverride ?? (Self.boundedPrefillEnabled && Self.boundPrefill(
+                batch: inputs.dim(0), length: inputs.dim(1), width: inputs.dim(2),
+                dtype: inputs.dtype)))
+        let stride = bounded ? 4 : Self.prefillEarlyStride
 
         func run(
             _ layer: Int, pass: Int, messages: MLXArray?, flatMessages: MLXArray? = nil,
@@ -597,8 +666,7 @@ public final class Inkling2TextModel: Module {
                 Self.withPrefillLimits {
                     if let engine { engine.flushEarly(hidden: next) } else { asyncEval(next) }
                 }
-                nextPrefillFlush =
-                    Self.prefillEarlyStride > 0 ? nextPrefillFlush + Self.prefillEarlyStride : 0
+                nextPrefillFlush = stride > 0 ? nextPrefillFlush + stride : 0
             }
         }
 
@@ -798,6 +866,10 @@ public final class Inkling2Model: Module, LLMModel {
     /// exact BF16 router/gate weight copies, M5 NAX MoE prefill warmup, fused
     /// decode layer views, and GPU-verified 0-ULP lossless codec banks.
     public func prepare() throws {
+        model.withWeightCopies { prepareWeights() }
+    }
+
+    private func prepareWeights() {
         let warmRouter = Inkling2ExactFP32.active && Inkling2PrefillSwitches.exactRouterActive
         let warmGateWeights = Inkling2ExactFP32.exactWeightCacheActive
         for layer in model.layers {

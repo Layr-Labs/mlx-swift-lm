@@ -19,6 +19,41 @@ import Testing
 /// the multirow decode declines before any state change.
 @Suite("Qwen4 dense rows read", .serialized)
 struct Qwen4DenseRowsReadTests {
+    @Test func stridedSegmentWriteEligibility() {
+        let key = PagedKVBackend.stridedSegmentWriteKey
+        let kinds = (0 ..< 10).map { index in
+            var kind = layer
+            kind.modelLayerIndex = 4 * index + 3
+            return kind
+        }
+        func enabled(
+            _ value: String?, model: String? = "qwen4_moe", gpu: String = "Apple M5 Ultra",
+            layers: [CBv2LayerKind]? = nil
+        ) -> Bool {
+            PagedKVBackend.usesStridedSegmentWrites(
+                modelType: model, gpu: gpu, layers: layers ?? kinds,
+                environment: value.map { [key: $0] } ?? [:])
+        }
+        #expect(enabled("1"))
+        #expect(enabled("1", model: "qwen4_moe_text"))
+        #expect(!enabled(nil))
+        for value in ["0", "", " 1", "true", "off"] { #expect(!enabled(value)) }
+        #expect(!enabled("1", model: nil))
+        #expect(!enabled("1", model: "qwen4"))
+        #expect(!enabled("1", gpu: "Apple M5 Max"))
+        #expect(!enabled("1", gpu: ""))
+        #expect(!enabled("1", layers: Array(kinds.dropLast())))
+        var altered = kinds
+        altered[9].modelLayerIndex = 38
+        #expect(!enabled("1", layers: altered))
+        altered = kinds
+        altered[0].queryHeads = 24
+        #expect(!enabled("1", layers: altered))
+        altered = kinds
+        altered[3].valueHeadDim = 128
+        #expect(!enabled("1", layers: altered))
+    }
+
     private let headDim = 256
     private let kvHeads = 2
     private let queryHeads = 16
@@ -110,7 +145,8 @@ struct Qwen4DenseRowsReadTests {
     /// K/V: every segment size class, 2 / 5 / 8 rows, one column per row (A1's
     /// decode case, one binding pass) and three per row at 64 KiB segments (24
     /// segments: two binding passes), each K/V layout.
-    @Test func boundWriteMatchesSegmentWrite() throws {
+    @Test(arguments: [false, true])
+    func boundWriteMatchesSegmentWrite(strided: Bool) throws {
         let prompts = [59, 130, 17, 64, 111, 112, 200, 7]
         for segment in [64 << 10, 256 << 10, 1 << 20, 64 << 20] {
             for (b, l) in [(2, 1), (5, 1), (8, 1)] + (segment == 64 << 10 ? [(8, 3)] : []) {
@@ -138,7 +174,8 @@ struct Qwen4DenseRowsReadTests {
                     PagedSegmentTransfers.write(
                         group: today.group, slots: todaySlots,
                         keys: k.transposed(1, 0, 2, 3).reshaped(kvHeads, b * l, -1),
-                        values: v.transposed(1, 0, 2, 3).reshaped(kvHeads, b * l, -1))
+                        values: v.transposed(1, 0, 2, 3).reshaped(kvHeads, b * l, -1),
+                        strided: strided)
                     PagedBoundRowsTransfer.write(
                         group: bound.group, slots: boundSlots, keys: k, values: v)
                     let a = segmentBytes(today.group)

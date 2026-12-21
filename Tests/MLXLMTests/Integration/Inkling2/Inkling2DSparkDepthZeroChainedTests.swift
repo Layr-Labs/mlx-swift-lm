@@ -211,12 +211,15 @@ struct Inkling2DSparkDepthZeroChainedTests {
             driver.depthZeroChaining = chaining
             if scheduled { driver.planDepthLimitForTesting = schedule }
         }
-        let streams = try prompts(rows).enumerated().map { index, prompt in
-            try engine.submit(
-                .init(
-                    id: .init(UInt64(index + 1)), promptTokens: prompt,
-                    sampling: .init(temperature: 0), maxTokens: tokens,
-                    prefixCacheEnabled: false))
+        // The forced schedule uses the shortest row. Start each comparison with the same cohort.
+        let streams = try engine.loopForTesting.onEngineQueueSync {
+            try prompts(rows).enumerated().map { index, prompt in
+                try engine.submit(
+                    .init(
+                        id: .init(UInt64(index + 1)), promptTokens: prompt,
+                        sampling: .init(temperature: 0), maxTokens: tokens,
+                        prefixCacheEnabled: false))
+            }
         }
         var outputs: [[Int]] = []
         for stream in streams {

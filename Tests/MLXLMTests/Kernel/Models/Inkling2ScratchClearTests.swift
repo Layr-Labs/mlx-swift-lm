@@ -10,17 +10,37 @@ extension KernelTests {
     /// threadgroup exits.
     @Suite(.serialized)
     struct Inkling2ScratchClearTests {
+        @Test func registeredDraftScratch() throws {
+            _ = Inkling2DSparkModel.nonNAXKernelThreadgroupBytes()
+            let sizes = Inkling2CertifiedHead.dsparkNonNAXKernelThreadgroupBytes()
+            #expect(sizes["inkling2_dspark_prep_shortlist_fwht"] == 4 * (4096 + 8 + 8 + 1))
+            for owner in ["dspark", "certified_dspark"] {
+                let names = Inkling2CertifiedHead.nonNAXRegisteredKernelNames(owner: owner)
+                #expect(!names.isEmpty)
+                for name in names {
+                    let source = try #require(Inkling2CertifiedHead.nonNAXKernelSource(named: name))
+                    let body = ThreadgroupClearAssertions.withoutComments(source)
+                    try ThreadgroupClearAssertions.expectZeroExitsFollowBarriers(name, body)
+                    let calls = body.matches(of: ThreadgroupClearAssertions.zeroing)
+                    let arrays = ThreadgroupClearAssertions.declaredArrays(body)
+                    for array in Set(arrays) {
+                        let word = try Regex("\\b\(array)\\b")
+                        let clears = calls.filter { $0.1.contains(word) }
+                        let count = arrays.filter { $0 == array }.count
+                        #expect(clears.count >= count, "\(name): \(array)")
+                        let last = try #require(clears.last)
+                        #expect(!body[last.range.upperBound...].contains(word), "\(name): \(array)")
+                    }
+                }
+            }
+        }
+
         static let sources: [(String, String)] =
             [
                 ("certified exact", Inkling2CertifiedHead.exactSource),
-                ("certified select", Inkling2CertifiedHead.selectBody),
-                ("certified race partial", Inkling2CertifiedHead.racePartialSource),
                 ("certified upper norm", Inkling2CertifiedHead.upperNormBody),
-                ("certified proxy GEMV", Inkling2CertifiedHead.proxyGemvMultiSource),
-                ("certified proxy", Inkling2CertifiedHead.proxySource),
                 ("certified compact", Inkling2CertifiedHead.compactFastU4Source),
                 ("certified exact tau", Inkling2CertifiedHead.exactTauSource),
-                ("certified exact tau fast", Inkling2CertifiedHead.exactTauFastSource),
                 (
                     "certified exact tau and compact",
                     Inkling2CertifiedHead.fusedExactTauCompactSource
@@ -32,7 +52,6 @@ extension KernelTests {
                 ),
                 ("certified NAX build", Inkling2CertifiedHead.naxBuildH256Source),
                 ("certified NAX prep", Inkling2CertifiedHead.prepH256SeedNaxSource),
-                ("certified NAX stage 1", Inkling2CertifiedHead.naxSg4TgLutStage1Source),
                 (
                     "certified NAX exact tau and compact",
                     Inkling2CertifiedHead.fusedExactTauCompactNaxSource
@@ -43,7 +62,6 @@ extension KernelTests {
                 ),
                 ("bytes rows product", Inkling2BytesRows.productSource),
                 ("rows product", Inkling2Kernels.rowsProductSource),
-                ("DSpark certified select", Inkling2DSparkCertifiedUnembed.selectSource),
                 ("exact FP32 product", Inkling2ExactFP32.kernelSource),
                 ("expert sort count", Inkling2ExpertSort.countSource),
                 ("expert sort scatter", Inkling2ExpertSort.scatterSource),
@@ -93,6 +111,31 @@ extension KernelTests {
             try ThreadgroupClearAssertions.expectClearsEveryArray(kernel, body)
         }
 
+        /// Kernels whose arrays have one reader per element after their last
+        /// barrier: each reader zeroes what it read, so no barrier is added.
+        static let ownedSources: [(String, String)] = [
+            ("certified select", Inkling2CertifiedHead.selectBody),
+            ("certified race partial", Inkling2CertifiedHead.racePartialSource),
+            ("certified proxy GEMV", Inkling2CertifiedHead.proxyGemvMultiSource),
+            ("certified proxy", Inkling2CertifiedHead.proxySource),
+            ("certified exact tau fast", Inkling2CertifiedHead.exactTauFastSource),
+            ("certified NAX stage 1", Inkling2CertifiedHead.naxSg4TgLutStage1Source),
+            ("DSpark certified select", Inkling2DSparkCertifiedUnembed.selectSource),
+            ("DSpark row-skip select", Inkling2DSparkCertifiedUnembed.rowSkipSelectSource),
+        ]
+
+        /// Every array is zeroed after its last mention, and the owned zeroing
+        /// comes after the kernel's last barrier, when each element has one reader.
+        @Test(arguments: ownedSources)
+        func ownedZeroingFollowsTheLastBarrier(kernel: String, body: String) throws {
+            try ThreadgroupClearAssertions.expectZeroesEveryArray(kernel, body)
+            let code = ThreadgroupClearAssertions.withoutComments(body)
+            let owned = try #require(code.firstRange(of: "threadgroup_zero_owned"), "\(kernel)")
+            #expect(
+                code[owned.lowerBound...].firstMatch(of: ThreadgroupClearAssertions.barrierOrClear)
+                    == nil, "\(kernel): a barrier after the owned zeroing")
+        }
+
         /// The gathering expert kernels return early when the threadgroup has no
         /// work item, so each such exit clears the preamble's arrays first.
         @Test(arguments: [
@@ -109,7 +152,7 @@ extension KernelTests {
                 let clear = try #require(
                     branch.range(
                         of:
-                            "threadgroup_clear(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);"
+                            "threadgroup_clear_exit(tid, nt, ink2_counts, ink2_work, ink2_scan, ink2_pairs);"
                     ))
                 let leave = try #require(branch.range(of: "return;"))
                 #expect(clear.upperBound <= leave.lowerBound, "\(kernel)")
@@ -119,22 +162,33 @@ extension KernelTests {
             try ThreadgroupClearAssertions.expectClearsEveryArray(kernel, rest)
         }
 
-        /// The certified proxy tile's non-list branch clears its own arrays and
-        /// returns; the list path clears its arrays at the end.
-        @Test func certifiedProxyTileClearsOnEachPath() throws {
-            let body = Inkling2CertifiedHead.proxyTileSource
+        /// The certified proxy tile's non-list branch zeroes its partials after its
+        /// last barrier, with the thread-to-column mapping that read them, and returns.
+        /// The list path zeroes `buf` after the tile loop's closing barrier and each
+        /// `tgTau` entry as its one reader takes it.
+        @Test func certifiedProxyTileZeroesOnEachPath() throws {
+            let body = ThreadgroupClearAssertions.withoutComments(
+                Inkling2CertifiedHead.proxyTileSource)
             let open = try #require(body.range(of: "if constexpr (!LIST) {"))
-            let exit = try #require(
-                body[open.upperBound...].firstMatch(
-                    of:
-                        /threadgroup_clear\(tid, threads_per_threadgroup\.x, tgMax, tgBest\);\s*return;\s*\}/
-                ))
-            var branch = String(body[open.lowerBound ..< exit.range.upperBound])
-            branch = branch.replacingOccurrences(of: "return;", with: "")
-            try ThreadgroupClearAssertions.expectClearsEveryArray("proxy tile, not a list", branch)
+            let exit = try #require(body[open.upperBound...].firstMatch(of: /\}\s*return;\s*\}/))
+            let branch = String(body[open.lowerBound ..< exit.range.upperBound])
+            try ThreadgroupClearAssertions.expectZeroesEveryArray("proxy tile, not a list", branch)
+            let loop = "for (int lc = int(tid); lc < %@; lc += int(threads_per_threadgroup.x)) {"
+            let read = try #require(
+                branch.range(of: loop.replacingOccurrences(of: "%@", with: "mRem")))
+            let zero = try #require(
+                branch.range(of: loop.replacingOccurrences(of: "%@", with: "RB * 8")))
+            #expect(read.upperBound <= zero.lowerBound)
+            #expect(
+                branch[read.lowerBound...].firstMatch(of: ThreadgroupClearAssertions.barrierOrClear)
+                    == nil)
             var rest = body
             rest.removeSubrange(open.lowerBound ..< exit.range.upperBound)
-            try ThreadgroupClearAssertions.expectClearsEveryArray("proxy tile, list", rest)
+            try ThreadgroupClearAssertions.expectZeroesEveryArray("proxy tile, list", rest)
+            #expect(
+                rest.contains(
+                    /threadgroup_barrier\(mem_flags::mem_threadgroup\);\s*\}\s*threadgroup_zero_exit\(tid, threads_per_threadgroup\.x, buf\);/
+                ))
         }
 
         /// The message gate keeps nothing in threadgroup memory.
@@ -230,7 +284,8 @@ extension KernelTests {
         }
 
         /// Threadgroup scalars derived from the request are zeroed after their
-        /// last use, between two barriers (the clear that follows starts with one).
+        /// last use, after a barrier, with the arrays: `threadgroup_clear`, or
+        /// `threadgroup_zero_exit` at a kernel's exit.
         @Test(arguments: [
             ("plan", Inkling2Kernels.planSource, "ink2_items"),
             ("MoE prefill fast plan", Inkling2MoEPrefill.planFastSource, "ntiles"),
@@ -252,9 +307,10 @@ extension KernelTests {
             let before = code[..<zero.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
             #expect(before.hasSuffix(Self.barrier), "\(kernel)")
             let after = code[zero.upperBound...].drop { $0 != ";" }.dropFirst()
+            let next = after.trimmingCharacters(in: .whitespacesAndNewlines)
             #expect(
-                after.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .hasPrefix("threadgroup_clear("), "\(kernel)")
+                next.hasPrefix("threadgroup_clear(") || next.hasPrefix("threadgroup_zero_exit("),
+                "\(kernel)")
         }
 
         /// The paged attention kernels keep exact threadgroup byte models, so
@@ -329,19 +385,26 @@ extension KernelTests {
             }
         }
 
-        /// Stage 2 declares `finTau` in each branch of its tile-count split, so each
-        /// branch is checked on its own, and the arrays they share after both.
+        /// Stage 2 declares `finTau` in each branch of its tile-count split. Each
+        /// branch ends the kernel with one clear of its own arrays and the shared ones.
         @Test func certifiedStage2ClearsInEachBranch() throws {
             let source = Inkling2CertifiedHead.stage2FusedSource
             let one = try Self.block(in: source, after: "if (tiles == 1u) {")
             let many = try Self.block(in: source, after: "else {", from: one.range.upperBound)
             let between = source[one.range.upperBound ..< many.range.lowerBound]
             #expect(between.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            try ThreadgroupClearAssertions.expectClearsEveryArray("stage 2, one tile", one.inside)
-            try ThreadgroupClearAssertions.expectClearsEveryArray("stage 2, tiles", many.inside)
-            var rest = source
-            rest.removeSubrange(one.range.lowerBound ..< many.range.upperBound)
-            try ThreadgroupClearAssertions.expectClearsEveryArray("stage 2", rest)
+            #expect(
+                source[many.range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty)
+            var head = source
+            head.removeSubrange(one.range.lowerBound ..< many.range.upperBound)
+            #expect(
+                Set(ThreadgroupClearAssertions.declaredArrays(head))
+                    == ["buf", "tgTau", "tgRows", "tgHi1"])
+            try ThreadgroupClearAssertions.expectClearsEveryArray(
+                "stage 2, one tile", head + one.inside)
+            try ThreadgroupClearAssertions.expectClearsEveryArray(
+                "stage 2, tiles", head + many.inside)
         }
 
         /// The certified NAX prep decides whether to seed from `xMeta`, which thread 0
@@ -652,9 +715,9 @@ extension KernelTests {
 
         /// The fused routers keep the exact byte models `routerFusedOneRowThreadgroupBytes` and
         /// `routerFusedMultiRowThreadgroupBytes`, so their arrays stay unaligned and are zeroed
-        /// element by element between two barriers. In the multi-row router, a threadgroup
-        /// that is not the last to arrive zeroes them and returns; every other threadgroup
-        /// zeroes them at the end.
+        /// element by element after one barrier, with nothing after. In the multi-row router,
+        /// a threadgroup that is not the last to arrive zeroes them and returns; every other
+        /// threadgroup zeroes them at the end.
         @Test(arguments: fusedRouterSources)
         func fusedRouterZeroesEveryArrayBeforeEachExit(
             kernel: String, body: String, arrays: [String], exits: Int
@@ -663,7 +726,7 @@ extension KernelTests {
             #expect(ThreadgroupClearAssertions.declaredArrays(code) == arrays, "\(kernel)")
             #expect(!code.contains("alignas"), "\(kernel)")
             #expect(!code.contains("threadgroup_clear("), "\(kernel)")
-            let zeroing = try Self.elementZeroing(arrays)
+            let zeroing = try Self.elementZeroing(arrays, closingBarrier: false)
             let blocks = code.matches(of: zeroing)
             try #require(blocks.count == exits + 1, "\(kernel)")
             #expect(code.matches(of: /\breturn\b/).count == exits, "\(kernel)")
@@ -713,7 +776,7 @@ extension KernelTests {
             }
             #expect(
                 code[call.range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                    == "threadgroup_clear(gtid, threads_per_threadgroup.x, ysh, rk_order, wl_ord);",
+                    == "threadgroup_clear_exit(gtid, threads_per_threadgroup.x, ysh, rk_order, wl_ord);",
                 "\(kernel)")
             try ThreadgroupClearAssertions.expectClearsEveryArray(
                 kernel, code.replacing(/\breturn;/, with: ""))
@@ -839,7 +902,7 @@ extension KernelTests {
             let branch = try #require(code.range(of: guardLine), "\(kernel)")
             #expect(code[branch.upperBound...].firstMatch(of: /\breturn\b/) == nil, "\(kernel)")
             let clear = try #require(
-                code.range(of: "threadgroup_clear(", options: .backwards), "\(kernel)")
+                code.ranges(of: /threadgroup_clear(?:_exit)?\(/).last, "\(kernel)")
             #expect(branch.upperBound <= clear.lowerBound, "\(kernel)")
             let tail = code[clear.lowerBound...].trimmingCharacters(in: .whitespacesAndNewlines)
             #expect(tail.hasSuffix(");") && tail.filter { $0 == ";" }.count == 1, "\(kernel)")
@@ -880,18 +943,26 @@ extension KernelTests {
             ] {
                 #expect(header.contains(ThreadgroupScratch.metalSource))
             }
+            for header in [
+                Inkling2Kernels.header, Inkling2Kernels.expertsGemvHeader,
+                Inkling2CertifiedHead.certifiedHeader,
+            ] {
+                #expect(header.contains(Inkling2Scratch.metalSource))
+            }
         }
 
         static let barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);"
 
         /// A barrier, then one `threadgroup_zero_span` naming each of `arrays` in order,
-        /// then a barrier.
-        static func elementZeroing(_ arrays: [String]) throws -> Regex<AnyRegexOutput> {
+        /// then a barrier unless the zeroing ends the kernel's path.
+        static func elementZeroing(_ arrays: [String], closingBarrier: Bool = true) throws
+            -> Regex<AnyRegexOutput>
+        {
             let barrier = #"threadgroup_barrier\(mem_flags::mem_threadgroup\);"#
             return try Regex(
                 barrier
                     + arrays.map { #"\s*threadgroup_zero_span\([^;]*\b"# + $0 + #"\b[^;]*\);"# }
-                    .joined() + #"\s*"# + barrier)
+                    .joined() + (closingBarrier ? #"\s*"# + barrier : ""))
         }
     }
 }

@@ -1,6 +1,10 @@
 // Copyright © 2026 Eigen Labs.
 
+#if canImport(Darwin)
 import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 import MLX
 

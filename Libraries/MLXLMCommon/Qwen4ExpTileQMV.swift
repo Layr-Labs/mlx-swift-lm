@@ -51,6 +51,49 @@ public enum Qwen4ExpTileQMV {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }
 
+    /// `DARKBLOOM_QWEN4_HEAD_TILE_ROWS6`: on (`1`, `true`, `yes`, `on`, trimmed,
+    /// case-insensitive) the 6-row `qwen4_moe` target-head call (3 decode rows x
+    /// verify width 2) uses one window chunk of 6 rows per threadgroup `(2, 6)`
+    /// instead of two chunks of 3 `(4, 3)`, reading the 381.5 MB 6-bit head bank
+    /// once instead of twice. Unset or any other value keeps the parent table.
+    /// Only the `(bits 6, K 2048, N 248320)` head bank at rows == 6 changes; every
+    /// other shape and width returns the parent geometry. Each output keeps the
+    /// one-row arithmetic; `checkedApply` self-checks the kind bit for bit on this
+    /// GPU and keeps the earlier route on a mismatch.
+    public static let headTileRows6Key = "DARKBLOOM_QWEN4_HEAD_TILE_ROWS6"
+
+    static func headTileRows6Enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot)
+        -> Bool
+    {
+        let raw = environment[headTileRows6Key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }
+
+    static let headTileRows6InProcess: Bool = headTileRows6Enabled()
+
+    /// `DARKBLOOM_QWEN4_OUT_TILE_ROWS6`: on (`1`, `true`, `yes`, `on`, trimmed,
+    /// case-insensitive) the 6-row `qwen4_moe` GDN out-projection / QSA
+    /// o-projection call (8-bit 4096 -> 2048, 3 decode rows x verify width 2)
+    /// uses one window chunk of 6 rows per threadgroup `(2, 6)` instead of two
+    /// chunks of 3 `(2, 3)`, reading the 8.9 MB projection bank once instead of
+    /// twice. Unset or any other value keeps the parent table. Only rows == 6
+    /// of the `(bits 8, K 4096, N 2048)` shape changes; every other shape and
+    /// width returns the parent geometry. Each output keeps the one-row
+    /// arithmetic; `checkedApply` self-checks the kind bit for bit on this GPU
+    /// and keeps the earlier route on a mismatch.
+    public static let outTileRows6Key = "DARKBLOOM_QWEN4_OUT_TILE_ROWS6"
+
+    static func outTileRows6Enabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot)
+        -> Bool
+    {
+        let raw = environment[outTileRows6Key]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }
+
+    static let outTileRows6InProcess: Bool = outTileRows6Enabled()
+
     /// Whether a model of `modelType` opts its projections in (`qwen4_moe`).
     public static func applies(modelType: String?, enabled: Bool = enabledInProcess) -> Bool {
         guard enabled, let modelType else { return false }
@@ -63,9 +106,10 @@ public enum Qwen4ExpTileQMV {
     /// (output rows per SIMD group, window rows per threadgroup) of a call of
     /// `rows` vectors, or nil where the tile does not apply (the caller keeps
     /// its route). Whole K blocks of the fast two-pack layout only.
-    public static func geometry(rows: Int, inputDim: Int, outputDim: Int, bits: Int)
-        -> (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)?
-    {
+    public static func geometry(
+        rows: Int, inputDim: Int, outputDim: Int, bits: Int, rows6OneChunk: Bool? = nil,
+        outRows6OneChunk: Bool? = nil
+    ) -> (rowsPerSimdgroup: Int, rowsPerThreadgroup: Int)? {
         guard (2 ... maxRows).contains(rows), bits == 8 || bits == 6 else { return nil }
         guard
             Qwen4ExpAffineQMV.packsPerThread(inputDim: inputDim, outputDim: outputDim, bits: bits)
@@ -77,8 +121,14 @@ public enum Qwen4ExpTileQMV {
         case (8, 2048, 12_352):
             return inProjectionTiles[rows]
         case (8, 4096, 2048):
+            if rows == 6, outRows6OneChunk ?? outTileRows6InProcess {
+                return (2, 6)
+            }
             return outProjectionTiles[rows]
         case (6, 2048, 248_320):
+            if rows == 6, rows6OneChunk ?? headTileRows6InProcess {
+                return (2, 6)
+            }
             return headTiles[rows]
         default:
             return nil

@@ -17,7 +17,7 @@ import Testing
 struct Qwen4MultirowEngineTests {
     private var chunk: Int { max(32, CBv2AttentionV1.queryBlockSize) }
 
-    private func model(budget: Int = 16) -> Qwen4ExpTextModel {
+    private func model(budget: Int = 16, maximumSequence: Int = 512) -> Qwen4ExpTextModel {
         var c = Qwen4ExpTextConfiguration()
         c.modelType = "qwen4_moe_text"
         c.hiddenSize = 64
@@ -30,7 +30,7 @@ struct Qwen4MultirowEngineTests {
         c.linearKeyHeadDim = 64
         c.linearValueHeadDim = 64
         c.vocabularySize = 64
-        c.maxPositionEmbeddings = 512
+        c.maxPositionEmbeddings = maximumSequence
         c.fullAttentionInterval = 2
         c.layerTypes = ["linear_attention", "qwen_sparse_attention"]
         c.hcCount = 2
@@ -103,11 +103,39 @@ struct Qwen4MultirowEngineTests {
         return model
     }
 
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["QSA_MAX_VERIFY_PARITY"] == "1"))
+    func maxSparseVerifyModelGateAndParity() throws {
+        typealias Sparse = Qwen4ExpBatchedSparseQSA
+        let env = ProcessInfo.processInfo.environment
+        try #require(Device.defaultDevice().deviceType == .gpu)
+        try #require(Qwen4ExpInexactOptIn.gpuName == "Apple M5 Max")
+        try #require(GPU.deviceInfo().architecture == "applegpu_g17s")
+        try #require(Sparse.architectureOverride == nil)
+        try #require(env["DARKBLOOM_QWEN4_MTP_DEPTH_POLICY"] == nil)
+        try #require(env["DARKBLOOM_QWEN4_SPARSE_BATCH_OPT"] == nil)
+        let raw = try #require(env[Sparse.verifyKey])
+        try #require(raw == "1" || raw == "0")
+        let target = productionAttentionModel()
+        let attention = try #require(target.model.layers.compactMap(\.selfAttn).first)
+        try #require(attention.batchedSparseRows && attention.batchedSparseSelect)
+        #expect(!attention.wideSparseSelect)
+        #expect(attention.sparseBatchOptimizations.isEmpty)
+        #expect(attention.batchedSparseVerify == (raw == "1"))
+        let checks = attention.preCheckSparseRows()
+        try #require(checks.checked > 0 && checks.failed == 0)
+        for width in 2 ... 6 {
+            #expect(Sparse.batches(width: width, verify: attention.batchedSparseVerify) == (raw == "1"))
+            if raw == "1" {
+                #expect(Sparse.check(gqa: 8, dtype: .bfloat16, partitions: 32, width: width))
+            }
+        }
+    }
+
     private func engine(
         target: Qwen4ExpTextModel, rows: Int, mtp: Bool, adaptive: Bool = false,
         maximumSequence: Int = 512, prefold: Bool? = nil, grammar: Bool = false,
         grammarMTP: Bool? = nil, freeSpans: Bool = false, stepCompact: Bool? = nil,
-        ordinaryHistory: Bool = true
+        batchedGrammarVerification: Bool = false, ordinaryHistory: Bool = true
     ) throws -> EngineV2 {
         let adapter = CBv2SteppableLanguageModelAdapter(target)
         let kinds = target.cbv2LayerKinds
@@ -147,7 +175,9 @@ struct Qwen4MultirowEngineTests {
             mtpConfig: .init(
                 enabled: mtp, maxDraftTokens: 2, fixedDraftTokens: mtp && !adaptive ? 2 : nil,
                 verificationMode: .rectangular, ordinaryDecodeHistory: ordinaryHistory,
-                constrainedSpeculation: grammarMTP ?? grammar, freeSpanSpeculation: freeSpans))
+                constrainedSpeculation: grammarMTP ?? grammar,
+                batchedGrammarVerification: batchedGrammarVerification,
+                freeSpanSpeculation: freeSpans))
     }
 
     /// A free-span constraint whose whole output is one protected span: with
@@ -240,12 +270,19 @@ struct Qwen4MultirowEngineTests {
     }
 
     /// One allowed token per state: the constrained row's only output is `path`.
-    private final class PathGrammar: CBv2TokenConstraint, Sendable {
+    private final class PathGrammar: CBv2TokenConstraint, @unchecked Sendable {
         let mode: CBv2TokenConstraintMode = .required
         let initialState = 0
         let fallbackTokenID = 0
         let path = [31, 32, 41, 42, 51, 52, 21, 22, 11, 12, 61, 62]
         var maxTokens: Int { path.count }
+        private let lock = NSLock()
+        private var previews = 0
+        var previewCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return previews
+        }
 
         func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
             guard path.indices.contains(state), remainingTokens > 0 else { return [] }
@@ -253,6 +290,16 @@ struct Qwen4MultirowEngineTests {
         }
 
         func nextState(state: Int, tokenID: Int) -> Int? {
+            guard path.indices.contains(state), tokenID == path[state] else { return nil }
+            return state + 1
+        }
+
+        var allowsSpeculativeGrammarPreview: Bool { true }
+
+        func previewNextState(state: Int, tokenID: Int) -> Int? {
+            lock.lock()
+            previews += 1
+            lock.unlock()
             guard path.indices.contains(state), tokenID == path[state] else { return nil }
             return state + 1
         }
@@ -324,6 +371,115 @@ struct Qwen4MultirowEngineTests {
         // neighbours instead of holding the cohort plain.
         #expect(calls > 0 && rows > 2 * calls, "cohort drafts \(calls) rows \(rows)")
         await together.shutdown()
+    }
+
+    @Test func testGrammarRowInsideAnMTPCohortWithBatchedGrammarMatchesSerial() async throws {
+        let target = model(budget: 16)
+        let (rowsToServe, constrainedID) = grammarCohortRows()
+        let expected = try await tokensAlone(rowsToServe, target: target)
+        #expect(expected[constrainedID] == PathGrammar().path)
+        let grammar = try #require(rowsToServe.last?.tokenConstraint as? PathGrammar)
+        for batched in [false, true] {
+            let before = grammar.previewCount
+            let together = try engine(
+                target: target, rows: 3, mtp: true, grammar: true,
+                batchedGrammarVerification: batched)
+            together.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
+            together.loopForTesting.mtp?.constrainedRowsDraftOnlyAloneForTesting = false
+            let streams = try rowsToServe.map {
+                (id: $0.id, stream: try together.submit($0))
+            }
+            var actual: [CBv2RequestID: [Int]] = [:]
+            await withTaskGroup(of: (CBv2RequestID, CBv2SchedCollected).self) { group in
+                for item in streams {
+                    group.addTask {
+                        (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 60))
+                    }
+                }
+                for await (id, out) in group { actual[id] = out.tokens }
+            }
+            for request in rowsToServe {
+                #expect(actual[request.id] == expected[request.id], "\(request.id) \(batched)")
+            }
+            let metrics = try #require(together.mtpMetricsSnapshot())
+            #expect(metrics.draftedTokens > 0)
+            if batched {
+                #expect(grammar.previewCount > before)
+            } else {
+                #expect(grammar.previewCount == before)
+            }
+            await together.shutdown()
+        }
+    }
+
+    /// Without grammar-aware MTP the constrained row is ineligible, so no MTP
+    /// round runs while it is in the decode cohort (batched masks on or off).
+    /// Once it has finished, its unconstrained neighbours may speculate.
+    @Test func testBatchedGrammarFlagKeepsGrammarCohortPlainWithoutGrammarOptIn() async throws {
+        let target = model(budget: 16)
+        let (rowsToServe, constrainedID) = grammarCohortRows()
+        let expected = try await tokensAlone(rowsToServe, target: target)
+        #expect(expected[constrainedID] == PathGrammar().path)
+        let grammar = try #require(rowsToServe.last?.tokenConstraint as? PathGrammar)
+        for batched in [false, true] {
+            let before = grammar.previewCount
+            let together = try engine(
+                target: target, rows: 3, mtp: true, grammar: true, grammarMTP: false,
+                batchedGrammarVerification: batched)
+            let mtp = try #require(together.loopForTesting.mtp)
+            mtp.cohortMaximumDraftRowsForTesting = .some(nil)
+            // Called on the engine queue for every plan that would run a round.
+            let rounds = PlannedRounds()
+            let scheduler = together.loopForTesting.scheduler
+            mtp.planDepthLimitForTesting = { _ in
+                rounds.record(
+                    withConstrainedRow: scheduler.running.contains {
+                        !$0.isPaused && !$0.cancelRequested && $0.isDecodeReady
+                            && $0.request.tokenConstraint != nil
+                    })
+                return nil
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+            together.loopForTesting.setIdleKickWindowForTesting(
+                quietNanos: 50_000_000, capNanos: 500_000_000)
+            let streams = try rowsToServe.map {
+                (id: $0.id, stream: try together.submit($0))
+            }
+            var actual: [CBv2RequestID: [Int]] = [:]
+            await withTaskGroup(of: (CBv2RequestID, CBv2SchedCollected).self) { group in
+                for item in streams {
+                    group.addTask {
+                        (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 60))
+                    }
+                }
+                for await (id, out) in group { actual[id] = out.tokens }
+            }
+            for request in rowsToServe {
+                #expect(actual[request.id] == expected[request.id], "\(request.id) \(batched)")
+            }
+            let metrics = try #require(together.mtpMetricsSnapshot())
+            #expect(rounds.withConstrainedRow == 0, "\(batched)")
+            #expect(metrics.serialVerificationRounds == 0)
+            #expect(metrics.controllerFallbacks["grammar_cohort"] == nil)
+            #expect(grammar.previewCount == before)
+            await together.shutdown()
+        }
+    }
+
+    /// Rounds planned by the MTP driver, split by whether a constrained row
+    /// was among the plan's decode rows.
+    private final class PlannedRounds: @unchecked Sendable {
+        private let lock = NSLock()
+        private var counts = (total: 0, withConstrainedRow: 0)
+        var total: Int { lock.withLock { counts.total } }
+        var withConstrainedRow: Int { lock.withLock { counts.withConstrainedRow } }
+
+        func record(withConstrainedRow: Bool) {
+            lock.withLock {
+                counts.total += 1
+                if withConstrainedRow { counts.withConstrainedRow += 1 }
+            }
+        }
     }
 
     /// The `qwen4_moe` default (`constrainedRowsDraftOnlyAlone`): a grammar row
@@ -641,6 +797,30 @@ struct Qwen4MultirowEngineTests {
         #expect(Qwen4ExpInlineMTPAssistant.cohortMaximumRows(environment: [key: "x"]) == 5)
     }
 
+    /// `DARKBLOOM_QWEN4_MTP_FIXED_DEPTH=1...6`: off unless set to an integer
+    /// in range, then only Qwen4 MoE targets report a fixed-depth override.
+    @Test func testFixedDraftDepthSetting() throws {
+        let key = "DARKBLOOM_QWEN4_MTP_FIXED_DEPTH"
+        typealias A = Qwen4ExpInlineMTPAssistant
+        for modelType in ["qwen4_exp", "gemma4", ""] {
+            #expect(
+                A.resolvedFixedDraftDepth(modelType: modelType, environment: [key: "1"]) == nil)
+        }
+        for value in 1 ... min(CBv2MTPConfig.testedMaxDraftTokens, Qwen4ExpInlineMTPAssistant.parityMaximumDraftTokens) {
+            #expect(
+                A.resolvedFixedDraftDepth(modelType: "qwen4_moe", environment: [key: "\(value)"])
+                    == value)
+            #expect(
+                A.resolvedFixedDraftDepth(
+                    modelType: "qwen4_moe_text", environment: [key: " \(value) "]) == value)
+        }
+        for raw in ["0", "7", "8", "-1", "x", ""] {
+            #expect(
+                A.resolvedFixedDraftDepth(modelType: "qwen4_moe", environment: [key: raw]) == nil)
+        }
+        #expect(A.resolvedFixedDraftDepth(modelType: "qwen4_moe", environment: [:]) == nil)
+    }
+
     /// The cohort depth cap (`DARKBLOOM_QWEN4_MTP_COHORT_MAX_DEPTH`): off
     /// unless set to a positive integer, then plans of three or more decode
     /// rows only; the drafter's caps reach the round driver only when set.
@@ -677,6 +857,51 @@ struct Qwen4MultirowEngineTests {
     /// its tokens alone.
     @Test func testCohortDepthCapHoldsRoundsWithRowsAlone() async throws {
         try await check(mtp: true, depthCaps: [1])
+    }
+
+    /// W7H cohort verify-row budget: the shared `cohortMaximumDraftDepth` hook
+    /// with `DARKBLOOM_QWEN4_MTP_COHORT_ROW_BUDGET=8` caps 3–4 row plans at
+    /// depth 1 (fixed depth 2 is held to it) and 5+ rows plain, while every
+    /// row still emits its tokens alone.
+    @Test func testCohortRowBudgetCapsHeldFixedDepthWithRowsAlone() async throws {
+        typealias A = Qwen4ExpInlineMTPAssistant
+        let caps = (1 ... 8).map { rows in
+            A.cohortMaximumDraftDepth(
+                decodeRows: rows, maximumDepthEnvironment: [:],
+                rowBudgetEnvironment: [A.cohortRowBudgetKey: "8"])
+                ?? CBv2MTPConfig.testedMaxDraftTokens
+        }
+        #expect(caps == [CBv2MTPConfig.testedMaxDraftTokens, CBv2MTPConfig.testedMaxDraftTokens, 1, 1, 0, 0, 0, 0])
+        let target = model()
+        let plain = try engine(target: target, rows: 1, mtp: false)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in requests() {
+            let out = await cbv2SchedCollect(try plain.submit(request), timeoutSeconds: 60)
+            expected[request.id] = out.tokens
+        }
+        await plain.shutdown()
+        let together = try engine(target: target, rows: 4, mtp: true)
+        together.loopForTesting.mtp?.maximumDepthByDecodeRowsForTesting = caps
+        let streams = try requests().map { (id: $0.id, stream: try together.submit($0)) }
+        var actual: [CBv2RequestID: [Int]] = [:]
+        await withTaskGroup(of: (CBv2RequestID, CBv2SchedCollected).self) { group in
+            for item in streams {
+                group.addTask { (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 60)) }
+            }
+            for await (id, out) in group {
+                #expect(out.finishReason == .length, "\(id)")
+                actual[id] = out.tokens
+            }
+        }
+        for request in requests() {
+            #expect(actual[request.id] == expected[request.id], "\(request.id)")
+        }
+        let metrics = try #require(together.mtpMetricsSnapshot())
+        #expect(metrics.draftedTokens > 0)
+        #expect((metrics.controllerFallbacks["cohort_depth_cap"] ?? 0) > 0)
+        #expect(metrics.depthSelections.keys.allSatisfy { $0 <= 2 })
+        #expect((metrics.depthSelections[1] ?? 0) > 0)
+        await together.shutdown()
     }
 
     /// A cohort at the cap runs plain (depth zero, no cohort drafts) and
@@ -800,6 +1025,51 @@ struct Qwen4MultirowEngineTests {
         #expect(chained.metrics.rounds > 0 && seeded.metrics.rounds > 0)
         #expect(chained.metrics.seedSteps < seeded.metrics.seedSteps)
         #expect(chained.chained > seeded.chained)
+    }
+
+    /// Force a verified row back through ordinary history before step exit.
+    @Test func testDeferredVerifyToOrdinaryHistoryTrio() async throws {
+        let limit = chunk * 7 + 32
+        let target = model(budget: limit, maximumSequence: limit)
+        let batch = [chunk * 4 + 1, chunk * 5 + 3, chunk * 6 + 7].enumerated().map {
+            index, length in
+            CBv2Request(
+                id: .init(UInt64(970 + index)),
+                promptTokens: (0 ..< length).map { 1 + ($0 * 7 + index) % 61 },
+                sampling: .init(temperature: 0), maxTokens: 24)
+        }
+        let alone = try engine(target: target, rows: 1, mtp: false, maximumSequence: limit)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in batch {
+            let out = await cbv2SchedCollect(try alone.submit(request), timeoutSeconds: 120)
+            #expect(out.finishReason == .length)
+            expected[request.id] = out.tokens
+        }
+        await alone.shutdown()
+
+        let trio = try engine(target: target, rows: 3, mtp: true, maximumSequence: limit)
+        let pending = NSLock()
+        var largestQueue = 0
+        trio.loopForTesting.deferRecurrentCommitsForTesting = true
+        trio.loopForTesting.pendingBeforeHiddenBindForTesting = { count in
+            pending.withLock { largestQueue = max(largestQueue, count) }
+        }
+        let driver = try #require(trio.loopForTesting.mtp)
+        driver.depthZeroChaining = true
+        driver.planDepthLimitForTesting = Self.schedule
+        let streams = try batch.map { (id: $0.id, stream: try trio.submit($0)) }
+        for item in streams {
+            let out = await cbv2SchedCollect(item.stream, timeoutSeconds: 120)
+            #expect(out.finishReason == .length)
+            #expect(out.tokens == expected[item.id])
+        }
+        let metrics = try #require(trio.mtpMetricsSnapshot())
+        #expect(metrics.rounds > 0)
+        #expect(trio.chainedStepCount > 0)
+        await trio.shutdown()
+        let observed = pending.withLock { largestQueue }
+        print("deferred verify commits before hidden bind: \(observed)")
+        #expect(observed > 0)
     }
 
     /// One row crosses the 2,048-token indexer budget while it decodes beside
@@ -998,7 +1268,8 @@ struct Qwen4MultirowEngineTests {
         let off = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(false) {
             productionAttentionModel()
         }
-        let eligible = Qwen4ExpDecodeSelector.usesV2(modelType: "qwen4_moe_text")
+        let eligible = Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra"
+            && Qwen4ExpDecodeSelector.usesV2(modelType: "qwen4_moe_text")
         #expect(wide.model.layers.contains { $0.selfAttn?.wideSparseSelect == true } == eligible)
         #expect(!off.model.layers.contains { $0.selfAttn?.wideSparseSelect == true })
         wide.prepareSparseRowsSelfChecks()
@@ -1024,6 +1295,107 @@ struct Qwen4MultirowEngineTests {
                     together[request.id]?.tokens == expected[request.id],
                     "wide rows \(batch.count) \(request.id)")
             }
+        }
+    }
+
+    /// The batched sparse decode/verify optimizations
+    /// (`DARKBLOOM_QWEN4_SPARSE_BATCH_OPT`, default off): `.all` turns on
+    /// the pipelined batched rows, adaptive wide selection, adaptive value
+    /// partitions, four-slot gather and verify batching for a `qwen4_moe_text`
+    /// model; three sparse decode rows emit exactly the tokens each row emits
+    /// alone with the switch off, and the optimized paths ran.
+    @Test func testSparseBatchOptimizationsKeepRowsAloneTokens() async throws {
+        let off = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(false) {
+            productionAttentionModel()
+        }
+        let on = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(true) {
+            Qwen4ExpSparseBatchOptimizations.$override.withValue(
+                Qwen4ExpSparseBatchOptimizations.Flags.all
+            ) {
+                productionAttentionModel()
+            }
+        }
+        #expect(
+            on.model.layers.contains {
+                ($0.selfAttn?.sparseBatchOptimizations ?? []) == .all
+            })
+        #expect(
+            off.model.layers.allSatisfy {
+                ($0.selfAttn?.sparseBatchOptimizations ?? []) == []
+            })
+        let eligible = Qwen4ExpDecodeSelector.usesV2(modelType: "qwen4_moe_text")
+        if eligible {
+            let ultra = Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra"
+            #expect(on.model.layers.contains { $0.selfAttn?.wideSparseSelect == true } == ultra)
+            #expect(on.model.layers.contains { $0.selfAttn?.batchedSparseVerify == true })
+        }
+        on.prepareSparseRowsSelfChecks()
+        let requests = Self.budgetRequests([(2_100, 24), (2_300, 24), (2_060, 24)])
+        for depth in [0, 2] {
+            var expected: [CBv2RequestID: [Int]] = [:]
+            for request in requests {
+                let alone = try await budgetRun(off, depth: depth, rows: 1, [request])
+                expected[request.id] = alone[request.id]?.tokens
+            }
+            Qwen4ExpSparseBatchOptInvocation.resetForTesting()
+            let together = try await budgetRun(on, depth: depth, rows: requests.count, requests)
+            let counters = Qwen4ExpSparseBatchOptInvocation.snapshot()
+            print("qwen4 sparse batch opt counters depth \(depth): \(counters)")
+            if Qwen4ExpBatchedSparseQSA.architectureVerified {
+                #expect(counters.pipelinedRows > 0)
+                #expect(counters.gatherSlotRows > 0)
+            }
+            for request in requests {
+                #expect(together[request.id]?.finishReason == .length, "\(request.id)")
+                #expect(
+                    together[request.id]?.tokens == expected[request.id],
+                    "optimized depth \(depth) rows \(requests.count) \(request.id)")
+            }
+        }
+    }
+
+    /// `DARKBLOOM_QWEN4_SPARSE_BATCH_OPT=b3parts16` (default off): three
+    /// sparse decode rows request 16 value partitions for the batched step,
+    /// emit exactly the tokens each row emits alone with the batched sparse
+    /// path off, and record the activation on M5 Ultra.
+    @Test func testB3DecodePartitionOptimizationKeepsRowsAloneTokens() async throws {
+        let off = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(false) {
+            productionAttentionModel()
+        }
+        let flags = Qwen4ExpSparseBatchOptimizations.parse("b3parts16")
+        #expect(flags.decodePartitions == 16)
+        let on = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(true) {
+            Qwen4ExpSparseBatchOptimizations.$override.withValue(flags) {
+                productionAttentionModel()
+            }
+        }
+        #expect(
+            on.model.layers.contains {
+                ($0.selfAttn?.sparseBatchOptimizations ?? []) == flags
+            })
+        on.prepareSparseRowsSelfChecks()
+        // The engine prefills one chunk a step, so the first two rows must still be
+        // decoding when the third finishes its prefill: only then does a step batch three.
+        let requests = Self.budgetRequests([(2_100, 96), (2_300, 64), (2_060, 24)])
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in requests {
+            let alone = try await budgetRun(off, depth: 0, rows: 1, [request])
+            expected[request.id] = alone[request.id]?.tokens
+        }
+        Qwen4ExpSparseBatchOptInvocation.resetForTesting()
+        let together = try await budgetRun(on, depth: 0, rows: requests.count, requests)
+        let counters = Qwen4ExpSparseBatchOptInvocation.snapshot()
+        print("qwen4 b3 decode partition counters: \(counters)")
+        if Qwen4ExpBatchedSparseQSA.architectureVerified {
+            #expect(counters.decodePartitionRows > 0)
+        } else {
+            #expect(counters.decodePartitionRows == 0)
+        }
+        for request in requests {
+            #expect(together[request.id]?.finishReason == .length, "\(request.id)")
+            #expect(
+                together[request.id]?.tokens == expected[request.id],
+                "b3parts16 rows \(requests.count) \(request.id)")
         }
     }
 
@@ -1066,7 +1438,10 @@ struct Qwen4MultirowEngineTests {
     /// cohort, plain and MTP (depth 2), emit the same tokens with `first` and
     /// `linger:200` as with it off, and the helper spun.
     @Test func testCPUPrerampKeepsTokens() async throws {
-        let off = productionAttentionModel()
+        // `first` is the qwen4_moe default since RC3; the baseline turns it off.
+        let off = Qwen4ExpCPUPreramp.$modeOverride.withValue(.off) {
+            productionAttentionModel()
+        }
         let first = Qwen4ExpCPUPreramp.$modeOverride.withValue(.first) {
             productionAttentionModel()
         }
@@ -1134,18 +1509,19 @@ struct Qwen4MultirowEngineTests {
     }
 
     /// The idle wake's switch (`Qwen4ExpIdleWake`, `DARKBLOOM_QWEN4_IDLE_WAKE`):
-    /// on for A3B unless an off word; an on word also extends it to Flash-Next;
-    /// other families never opt in.
+    /// on by default for all `qwen4_*` (A3B and Flash-Next) unless an off word;
+    /// other families never match the Qwen4-scoped switch.
     @Test func testIdleWakeIsOnForA3BUnlessSwitchedOff() {
         let key = Qwen4ExpIdleWake.environmentKey
-        for a3b in ["qwen4_moe", "qwen4_moe_text"] {
-            #expect(Qwen4ExpIdleWake.applies(modelType: a3b, environment: [:]), "\(a3b)")
+        for modelType in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp"] {
+            #expect(
+                Qwen4ExpIdleWake.applies(modelType: modelType, environment: [:]), "\(modelType)")
             for off in ["0", "false", "no", " OFF "] {
                 #expect(
-                    !Qwen4ExpIdleWake.applies(modelType: a3b, environment: [key: off]), "\(off)")
+                    !Qwen4ExpIdleWake.applies(modelType: modelType, environment: [key: off]),
+                    "\(modelType) \(off)")
             }
         }
-        #expect(!Qwen4ExpIdleWake.applies(modelType: "qwen4_exp", environment: [:]))
         for on in ["1", "on", "true", "yes"] {
             #expect(
                 Qwen4ExpIdleWake.applies(modelType: "qwen4_exp", environment: [key: on]), "\(on)")
@@ -1158,47 +1534,55 @@ struct Qwen4MultirowEngineTests {
     }
 
     /// Burst coalescing (`Qwen4ExpIdleWakeCoalesce`, `DARKBLOOM_QWEN4_IDLE_WAKE_COALESCE`):
-    /// on for A3B unless an off word; an on word also extends it to Flash-Next;
-    /// other families never.
+    /// off by default for all `qwen4_*` (eliminates lone-request wake delay on
+    /// A3B); an on word opts in; other families never match.
     @Test func testIdleWakeCoalesceIsOnForA3BUnlessSwitchedOff() {
         let key = Qwen4ExpIdleWakeCoalesce.environmentKey
-        for a3b in ["qwen4_moe", "qwen4_moe_text"] {
-            #expect(Qwen4ExpIdleWakeCoalesce.applies(modelType: a3b, environment: [:]), "\(a3b)")
+        for modelType in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp"] {
+            #expect(
+                !Qwen4ExpIdleWakeCoalesce.applies(modelType: modelType, environment: [:]),
+                "\(modelType)")
             for off in ["0", "false", "no", " OFF "] {
                 #expect(
-                    !Qwen4ExpIdleWakeCoalesce.applies(modelType: a3b, environment: [key: off]),
-                    "\(off)")
+                    !Qwen4ExpIdleWakeCoalesce.applies(
+                        modelType: modelType, environment: [key: off]),
+                    "\(modelType) \(off)")
+            }
+            for on in ["1", "on", "true", "yes"] {
+                #expect(
+                    Qwen4ExpIdleWakeCoalesce.applies(modelType: modelType, environment: [key: on]),
+                    "\(modelType) \(on)")
             }
         }
-        #expect(!Qwen4ExpIdleWakeCoalesce.applies(modelType: "qwen4_exp", environment: [:]))
-        #expect(Qwen4ExpIdleWakeCoalesce.applies(modelType: "qwen4_exp", environment: [key: "on"]))
         #expect(
             !Qwen4ExpIdleWakeCoalesce.applies(modelType: "qwen3_5_moe", environment: [key: "1"]))
         if ProcessInfo.processInfo.environment[key] == nil {
             let model = productionAttentionModel()
-            #expect(model.idleWakeCoalesce)
-            #expect(model.cbv2IdleWakeCoalesce)
+            #expect(!model.idleWakeCoalesce)
+            #expect(!model.cbv2IdleWakeCoalesce)
         }
-        let off = Qwen4ExpIdleWakeCoalesce.$enabledOverride.withValue(false) {
+        let on = Qwen4ExpIdleWakeCoalesce.$enabledOverride.withValue(true) {
             productionAttentionModel()
         }
-        #expect(!off.cbv2IdleWakeCoalesce)
+        #expect(on.cbv2IdleWakeCoalesce)
     }
 
     /// The idle wake's second stage (`Qwen4ExpIdleWakeLongBackoff`,
-    /// `DARKBLOOM_QWEN4_IDLE_WAKE_LONG_BACKOFF`): on for A3B unless an off
-    /// word; an on word also extends it to Flash-Next; other families never.
+    /// `DARKBLOOM_QWEN4_IDLE_WAKE_LONG_BACKOFF`): on by default for all
+    /// `qwen4_*` (A3B and Flash-Next) unless an off word; other families never match.
     @Test func testIdleWakeLongBackoffIsOnForA3BUnlessSwitchedOff() {
         let key = Qwen4ExpIdleWakeLongBackoff.environmentKey
-        for a3b in ["qwen4_moe", "qwen4_moe_text"] {
-            #expect(Qwen4ExpIdleWakeLongBackoff.applies(modelType: a3b, environment: [:]), "\(a3b)")
+        for modelType in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp"] {
+            #expect(
+                Qwen4ExpIdleWakeLongBackoff.applies(modelType: modelType, environment: [:]),
+                "\(modelType)")
             for off in ["0", "false", "no", " OFF "] {
                 #expect(
-                    !Qwen4ExpIdleWakeLongBackoff.applies(modelType: a3b, environment: [key: off]),
-                    "\(off)")
+                    !Qwen4ExpIdleWakeLongBackoff.applies(
+                        modelType: modelType, environment: [key: off]),
+                    "\(modelType) \(off)")
             }
         }
-        #expect(!Qwen4ExpIdleWakeLongBackoff.applies(modelType: "qwen4_exp", environment: [:]))
         #expect(
             Qwen4ExpIdleWakeLongBackoff.applies(modelType: "qwen4_exp", environment: [key: "on"]))
         #expect(

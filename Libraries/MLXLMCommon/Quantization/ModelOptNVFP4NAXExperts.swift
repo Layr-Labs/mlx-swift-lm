@@ -36,7 +36,9 @@ public enum ModelOptNVFP4NAXExperts {
     /// routed rows, 512 experts) it matches MLX's sorted NAX gather bit for bit
     /// and takes 2.98 instead of 4.7 ms for fc1 and 2.96 instead of 3.75 ms
     /// for fc2.
-    nonisolated(unsafe) public static var isEnabled = naxAvailable && runtimeCompilerSupported
+    nonisolated(unsafe) public static var isEnabled =
+        naxAvailable && runtimeCompilerSupported
+        && NAXKernelEnablement.provenForHost(.modelOptNVFP4ExpertsNAX)
 
     /// Tile plans pinned by projection input width; a plan that does not admit
     /// the width is ignored. The defaults are the fastest measured on an M5

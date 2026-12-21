@@ -151,6 +151,39 @@ extension UnitTests {
             }
         }
 
+        /// A start-tag prefix still held when generation ends (`<`, `<tool_c`)
+        /// opened no frame: the end releases it as text and counts no parse
+        /// failure, for every frame-engine format, complete and streamed.
+        @Test func aStartTagPrefixHeldAtTheEndIsText() {
+            let formats: [(ToolCallFormat, String)] = [
+                (.qwen35, "<tool_c"), (.nemotron, "<func"), (.mimoV2, "<tool_c"), (.flint, "<tool_c"),
+            ]
+            for (format, prefix) in formats {
+                for tail in ["<", prefix] {
+                    for streamed in [false, true] {
+                        let processor = ToolCallProcessor(
+                            format: format, tools: Self.tools,
+                            streaming: streamed ? ToolCallStreamingOptions(exposesName: { _ in true }) : nil)
+                        var text = ""
+                        if streamed {
+                            for segment in processor.processChunkSegments("a " + tail)
+                                + processor.processEOSSegments()
+                            {
+                                if case .text(let piece) = segment { text += piece }
+                            }
+                        } else {
+                            text = (processor.processChunk("a " + tail) ?? "")
+                                + (processor.processEOS(returnBufferedText: true) ?? "")
+                        }
+                        let label = "\(format) \(tail) streamed \(streamed)"
+                        #expect(text == "a " + tail, "\(label)")
+                        #expect(processor.parseFailureCount == 0, "\(label)")
+                        #expect(processor.toolCalls.isEmpty, "\(label)")
+                    }
+                }
+            }
+        }
+
         /// A held start that turns out to be text is released as text, as in
         /// one chunk; one that is never resolved stays held to the end.
         @Test func textThatOnlyLooksLikeAStartIsUnchanged() {

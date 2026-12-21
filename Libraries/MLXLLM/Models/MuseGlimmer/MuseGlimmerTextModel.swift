@@ -103,6 +103,21 @@ final class MuseGlimmerCenteredRMSNorm: Module, UnaryLayer {
 
 // MARK: - Blocks
 
+extension MuseGlimmerNumerics {
+    @TaskLocal static var groupedOverride: Bool?
+    private static let grouped = ProcessInfo.processInfo.environment["DARKBLOOM_MUSE_GLIMMER_VERIFY_PROJ"] != "0"
+
+    func siblings(_ layers: [any UnaryLayer], _ x: MLXArray) -> [MLXArray] {
+        if isExact(x), Self.groupedOverride ?? Self.grouped,
+            Device.defaultDevice().deviceType == .gpu,
+            let products = CBv2GroupedProjection.products(layers, x)
+        {
+            return products
+        }
+        return layers.map { project($0, x) }
+    }
+}
+
 final class MuseGlimmerTextMLP: Module, UnaryLayer {
     @ModuleInfo(key: "gate_proj") var gateProj: any UnaryLayer
     @ModuleInfo(key: "up_proj") var upProj: any UnaryLayer
@@ -119,8 +134,8 @@ final class MuseGlimmerTextMLP: Module, UnaryLayer {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let n = numerics
-        return n.project(
-            downProj, compiledSiluProduct(n.project(gateProj, x), n.project(upProj, x)))
+        let pair = n.siblings([gateProj, upProj], x)
+        return n.project(downProj, compiledSiluProduct(pair[0], pair[1]))
     }
 }
 
@@ -175,9 +190,10 @@ final class MuseGlimmerTextAttention: Module {
     ) -> MLXArray {
         let (batch, length) = (x.dim(0), x.dim(1))
         let n = numerics
-        var queries = n.project(queryProj, x).reshaped(batch, length, heads, headDimensions)
-        var keys = n.project(keyProj, x).reshaped(batch, length, kvHeads, headDimensions)
-        var values = n.project(valueProj, x).reshaped(batch, length, kvHeads, headDimensions)
+        let products = n.siblings([queryProj, keyProj, valueProj, gateProj], x)
+        var queries = products[0].reshaped(batch, length, heads, headDimensions)
+        var keys = products[1].reshaped(batch, length, kvHeads, headDimensions)
+        var values = products[2].reshaped(batch, length, kvHeads, headDimensions)
 
         // The query scale is applied in FP32 before RoPE. Folding it into the
         // softmax scale is the same expression but rounds differently in BF16.
@@ -210,7 +226,7 @@ final class MuseGlimmerTextAttention: Module {
         }
         output = output.transposed(0, 2, 1, 3).reshaped(batch, length, -1)
         // The gate comes from the layer input, not from the attention output.
-        output = MuseGlimmerFusion.sigmoidGate([output, n.project(gateProj, x)])[0]
+        output = MuseGlimmerFusion.sigmoidGate([output, products[3]])[0]
         return n.project(outputProj, output)
     }
 }

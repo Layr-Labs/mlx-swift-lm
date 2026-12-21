@@ -184,20 +184,27 @@ extension UnitTests {
                 }
                 #expect(streamed == #"{"path":"a.py""#)
             }
-            // A missing marker after typed values: the fallback reading turns
-            // them into strings, which nothing exposed contradicts.
+            // A missing marker after typed values: the compatibility reading
+            // keeps each value's raw text with schema conversion off, and with
+            // it on reads each by its declared type (the boolean and the
+            // integer typed, the string kept), which nothing exposed contradicts.
             let lenient =
                 #"<|tool_call>call:write_file{append:false,meta:{owner:<|"|>me<|"|>},mode:420,path:a.py}<tool_call|>"#
-            for width in Self.widths {
-                let run = Self.run(.gemma, lenient, width: width)
-                #expect(run.failures.isEmpty)
-                Self.expectFaithful(run.calls.first, name: "write_file")
-                #expect(
-                    Self.decoded(run.calls.first?.arguments ?? "")
-                        == [
-                            "append": .string("false"), "meta": .string(#"{owner:<|"|>me<|"|>}"#),
-                            "mode": .string("420"), "path": .string("a.py"),
-                        ])
+            for conversion in [false, true] {
+                for width in Self.widths {
+                    let run = GemmaFunctionParser.$schemaCoercionOverride.withValue(conversion) {
+                        Self.run(.gemma, lenient, width: width)
+                    }
+                    #expect(run.failures.isEmpty)
+                    Self.expectFaithful(run.calls.first, name: "write_file")
+                    #expect(
+                        Self.decoded(run.calls.first?.arguments ?? "")
+                            == [
+                                "append": conversion ? .bool(false) : .string("false"),
+                                "meta": .string(#"{owner:<|"|>me<|"|>}"#),
+                                "mode": conversion ? .int(420) : .string("420"), "path": .string("a.py"),
+                            ], "conversion \(conversion)")
+                }
             }
         }
 

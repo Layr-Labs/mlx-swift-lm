@@ -37,7 +37,8 @@ extension PagedKVPool {
                 let layout = try? PagedKVSegmentLayout(
                     pageBytes: pageBytes, targetBytes: target,
                     maximumBufferBytes: config.maxBufferLength,
-                    maximumAddressPages: Int(Int32.max) / config.pageSize),
+                    maximumAddressPages: Int(Int32.max) / config.pageSize,
+                    tailPolicy: config.segmentTailPolicy),
                 let bytes = layout.allocationBytes(addingUsablePages: usable)
             else { return nil }
             let (sum, overflow) = total.addingReportingOverflow(bytes)
@@ -140,7 +141,8 @@ extension PagedKVPool {
                     pageBytes: pageBytes,
                     targetBytes: config.segmentSizeBytes ?? PagedKVSegmentLayout.defaultTargetBytes,
                     maximumBufferBytes: config.maxBufferLength,
-                    maximumAddressPages: Int(Int32.max) / config.pageSize),
+                    maximumAddressPages: Int(Int32.max) / config.pageSize,
+                    tailPolicy: config.segmentTailPolicy),
                 let physical = layout.allocationBytes(addingUsablePages: count)
             else { return nil }
             let (nominal, multiplyOverflow) = count.multipliedReportingOverflow(by: pageBytes)

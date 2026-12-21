@@ -263,13 +263,14 @@ public struct Inkling2Processor: UserInputProcessor {
                 continue
             }
             guard image < tokenCounts.count else {
-                throw VLMError.processing("More image placeholders in the prompt than images")
+                throw VLMError.mediaPlaceholderMismatch(
+                    "More image placeholders in the prompt than images")
             }
             expanded.append(contentsOf: repeatElement(imageTokenId, count: tokenCounts[image]))
             image += 1
         }
         guard image == tokenCounts.count else {
-            throw VLMError.processing(
+            throw VLMError.mediaPlaceholderMismatch(
                 "Prompt has \(image) image placeholders but \(tokenCounts.count) images")
         }
         return expanded

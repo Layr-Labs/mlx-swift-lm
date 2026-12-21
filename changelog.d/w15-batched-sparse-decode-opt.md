@@ -1,0 +1,3 @@
+### Batched sparse decode optimization switch
+
+Adds the strict default-OFF `DARKBLOOM_QWEN4_SPARSE_BATCH_OPT` switch for Qwen4 A3B batched sparse decode and MTP verify rows on M5 Ultra: `pipe` (pipelined batched QK and tile-pos ordered-PV rows), `wide` (wide selection with an adaptive score grid), `parts` (adaptive value partitions 8/16/32), `gather` (four selected-block rows per gather threadgroup), and `verify` (verify-width batching). Each part is bit-identical to the parent path; pipelined, wide-selection and adaptive-partition parts are self-checked at load per kind and fall back when unchecked or mismatched, while four-slot gather is covered by byte-equality tests. Off runs no new prechecks, warm-ups or kernels.

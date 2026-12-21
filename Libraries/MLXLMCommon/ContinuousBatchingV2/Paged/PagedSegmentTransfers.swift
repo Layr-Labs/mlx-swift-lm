@@ -23,6 +23,26 @@ enum PagedSegmentTransfers {
         if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
         """
 
+    private static let stridedWriteBody = """
+        const int h = int(thread_position_in_grid.y);
+        const int d = int(thread_position_in_grid.x);
+        const int r = int(thread_position_in_grid.z);
+        const int token = records[r * 3];
+        const int page = records[r * 3 + 1];
+        const int slot = records[r * 3 + 2];
+        if (page > 0) {
+            const int64_t k_src = (int64_t)h * keys_strides[0]
+                + (int64_t)token * keys_strides[1] + (int64_t)d * keys_strides[2];
+            const int64_t v_src = (int64_t)h * values_strides[0]
+                + (int64_t)token * values_strides[1] + (int64_t)d * values_strides[2];
+            const size_t target = (((size_t)page * H + h) * S + slot) * D + d;
+            device T* destination = storage;
+            destination[target] = keys[k_src];
+            destination[VBASE + target] = values[v_src];
+        }
+        if (h == 0 && d == 0 && r == 0) fence[0] = previous[0] + 1;
+        """
+
     private static let readBody = """
         const int h = int(thread_position_in_grid.y);
         const int d = int(thread_position_in_grid.x);
@@ -53,10 +73,11 @@ enum PagedSegmentTransfers {
 
     private static func kernel(
         reading: Bool, dtype: DType,
-        quantization: PagedKVQuantizationConfig? = nil
+        quantization: PagedKVQuantizationConfig? = nil, strided: Bool = false
     ) -> MLXFast.MLXFastKernel {
+        let stridedWrite = !reading && quantization == nil && strided
         let key =
-            "cbv2_segment_\(reading ? "read" : "write")_\(dtype)"
+            "cbv2_segment_\(reading ? "read" : (stridedWrite ? "write_strided" : "write"))_\(dtype)"
             + (quantization.map {
                 "_k\($0.keyBits)v\($0.valueBits)g\($0.groupSize)r\($0.rotationBlockSize)"
             } ?? "")
@@ -70,11 +91,11 @@ enum PagedSegmentTransfers {
                     + (quantization == nil ? [] : ["value_base"]),
                 outputNames: ["fence"],
                 source: quantization == nil
-                    ? (reading ? readBody : writeBody)
+                    ? (reading ? readBody : (stridedWrite ? stridedWriteBody : writeBody))
                     : (reading
                         ? PagedQuantizedTransfers.readBody : PagedQuantizedTransfers.writeBody),
                 header: quantization == nil ? "" : PagedQuantizedMetal.header,
-                ensureRowContiguous: quantization == nil,
+                ensureRowContiguous: quantization == nil && !stridedWrite,
                 mutableInputs: [reading ? "output" : "storage"])
             kernels[key] = made
             return made
@@ -148,7 +169,10 @@ enum PagedSegmentTransfers {
         ]
     }
 
-    static func write(group: PagedKVGroup, slots: [Int32], keys: MLXArray, values: MLXArray) {
+    static func write(
+        group: PagedKVGroup, slots: [Int32], keys: MLXArray, values: MLXArray,
+        strided: Bool = false
+    ) {
         guard group.writeValidation.validate(keys: keys, values: values, expected: group.dtype)
         else { return }
         guard
@@ -168,7 +192,9 @@ enum PagedSegmentTransfers {
         for (segment, triples) in buckets(group: group, slots: slots) {
             let offset = group.key.quantization == nil ? [] : [quantizedValueBase(segment)]
             group.writeFence =
-                kernel(reading: false, dtype: group.dtype, quantization: group.key.quantization)(
+                kernel(
+                    reading: false, dtype: group.dtype, quantization: group.key.quantization,
+                    strided: strided)(
                     [k, v, segment.storage, records(triples), group.writeFence] + offset,
                     template: [
                         ("T", group.dtype), ("H", group.key.kvHeads),

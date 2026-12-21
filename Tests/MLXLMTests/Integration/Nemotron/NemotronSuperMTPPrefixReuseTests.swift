@@ -249,9 +249,23 @@ struct NemotronSuperMTPPrefixReuseTests {
         #expect(restored.finish == .cancelled)
         let restoredAt: Int = 2 * Self.chunk
         #expect(restored.saved == restoredAt)
-        let settled = await Prefix.eventually { bank.stats.retainedBytes == donorBytes }
+        let earlyPublish = engine.loopForTesting.onEngineQueueSync {
+            engine.loopForTesting.prefillCompletionCheckpointPublishEnabled
+        }
+        let settled = await Prefix.eventually {
+            let stats = bank.stats
+            if earlyPublish {
+                return stats.stagedBytes == 0 && stats.publishingBytes == 0
+                    && stats.entries >= 1 && stats.entries <= 2
+            }
+            return stats.retainedBytes == donorBytes
+        }
         #expect(settled)
-        #expect(bank.stats.entries == 1)
+        if earlyPublish {
+            #expect(bank.stats.entries >= 1 && bank.stats.entries <= 2)
+        } else {
+            #expect(bank.stats.entries == 1)
+        }
         let reservation = bank.resizeReservation(to: 0)
         #expect(reservation == 0)
         #expect(bank.stats.retainedBytes == 0)

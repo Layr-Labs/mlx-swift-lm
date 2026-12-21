@@ -16,7 +16,7 @@
 //
 // The tile loop and the fragment helpers are transcribed from Apple MLX
 // (`steel/gemm/nax.h`, `quantized_nax.h`; MIT, Copyright © 2023-2025 Apple
-// Inc.) by way of oMLX. Kill: DARKBLOOM_QWEN4_HC_PREFILL_NAX=0.
+// Inc.) by way of oMLX. Opt-in: DARKBLOOM_QWEN4_HC_PREFILL_NAX=1.
 
 import Foundation
 import MLX
@@ -38,9 +38,7 @@ enum Qwen4ExpHCPrefillNax {
     static let minimumRows = 64
 
     static func isEnabled(environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
-        guard let raw = environment[envFlag]?.trimmingCharacters(in: .whitespaces).lowercased()
-        else { return true }
-        return !["0", "false", "off", "no"].contains(raw)
+        environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
     }
 
     /// Neural Accelerators (MLX's NAX probe: OS, architecture and build).
@@ -57,7 +55,8 @@ enum Qwen4ExpHCPrefillNax {
     static func bank(_ up: Linear, tokens: Int, rows: Int, hidden: Int, hcCount: Int)
         -> QuantizedLinear?
     {
-        guard isEnabled(), available, hcCount == 4, tokens >= minimumRows,
+        guard isEnabled(), available, NAXKernelEnablement.provenForHost(.qwen4HCPrefillNAX),
+            hcCount == 4, tokens >= minimumRows,
             rows % 64 == 0, hidden % 16 == 0,
             let bank = up as? QuantizedLinear,
             ObjectIdentifier(type(of: bank)) == ObjectIdentifier(QuantizedLinear.self),
@@ -79,32 +78,295 @@ enum Qwen4ExpHCPrefillNax {
         return bank
     }
 
+    /// Single-launch compiled `silu(x / 4)` for prefill HC down outputs
+    /// (`hcCount == 4`), fusing `Divide` + `Sigmoid` + `Multiply` into one
+    /// Metal elementwise pass (eliminates 80 launches + ~20 MB DRAM per
+    /// 512-token prefill with identical bits). Kill:
+    /// `DARKBLOOM_QWEN4_HC_PREFILL_SCALED_SILU=0`.
+    static let scaledSiluEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_SCALED_SILU"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    private static let scaledSilu4Compiled: @Sendable ([MLXArray]) -> [MLXArray] = compile(
+        shapeless: true
+    ) { args in
+        let scaled = args[0] / Float(4)
+        return [scaled * sigmoid(scaled)]
+    }
+
+    static func scaledSilu(_ x: MLXArray, hcCount: Int) -> MLXArray {
+        if scaledSiluEnabled, hcCount == 4 {
+            return scaledSilu4Compiled([x])[0]
+        }
+        return silu(x / Float(hcCount))
+    }
+
+    private struct LaunchKey: Hashable {
+        let dtype: DType
+        let bits: Int
+        let rows: Int
+        let hidden: Int
+        let inject: Bool
+        let tokens: Int
+        let stagedMode: Int
+        var late = false
+    }
+
+    private static let launchLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private enum StagedMode { case off, race, force16k, force8k }
+
+    private static let stagedRaceMode: StagedMode = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_NAX_RACE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if raw == "force8k" { return .force8k }
+        if raw == "force" || raw == "force16k" { return .force16k }
+        if ["1", "true", "on", "yes", "race", "auto"].contains(raw ?? "") { return .race }
+        return .off
+    }()
+
+    private static let stagedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_PREFILL_STAGED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var stagedSelected = 0
+
+    /// Alternating multi-buffer cold race shared by prefill HC / QSA modules.
+    static func coldRace(
+        pairs: Int = 10, warmup: Int = 2, cutoff: Double = 0.985,
+        run: (Bool) throws -> [MLXArray]
+    ) throws -> (won: Bool, ratio: Double) {
+        for _ in 0 ..< warmup {
+            try checkedEval(try run(false))
+            try checkedEval(try run(true))
+        }
+        var refNs: [UInt64] = []
+        var altNs: [UInt64] = []
+        refNs.reserveCapacity(pairs)
+        altNs.reserveCapacity(pairs)
+        for p in 0 ..< pairs {
+            let order: [Bool] = (p & 1) == 0 ? [false, true] : [true, false]
+            for alt in order {
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                try checkedEval(try run(alt))
+                let dt = DispatchTime.now().uptimeNanoseconds &- t0
+                if alt { altNs.append(dt) } else { refNs.append(dt) }
+            }
+        }
+        refNs.sort()
+        altNs.sort()
+        let refMed = Double(refNs[pairs / 2])
+        let ratio = refMed > 0 ? Double(altNs[pairs / 2]) / refMed : 1.0
+        return (ratio <= cutoff, ratio)
+    }
+
+    static func cloneBank(
+        _ w: MLXArray, _ s: MLXArray, _ b: MLXArray, zeroU: MLXArray, zeroB: MLXArray
+    ) throws -> (MLXArray, MLXArray, MLXArray) {
+        let wc = w + zeroU
+        let sc = s + zeroB
+        let bc = b + zeroB
+        try checkedEval(wc, sc, bc)
+        return (wc, sc, bc)
+    }
+
+    /// LATE: the plain up-tail kernel with its normed-stream loads moved from
+    /// before the up projection to after it. The same loads, products and sums;
+    /// fewer registers live through the projection. M5 Max bench, 512 tokens:
+    /// 58.5 -> 48.3 us. Checked at load against the plain kernel whatever the
+    /// switch says. `DARKBLOOM_QWEN4_HC_UP_TAIL_LATE` -> `lateEnabled`, read per call.
+    nonisolated(unsafe) static var lateEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UP_TAIL_LATE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    nonisolated(unsafe) private static var lateVerified = false
+
+    static func preCheckLate(_ mixer: Qwen4ExpGatedResidual?) {
+        guard lateKernel != nil, Qwen4ExpHCFused.isPrefillEnabled(), let mixer,
+            mixer.useCombine
+        else { return }
+        var lines = [String]()
+        let ok = (try? withError { error -> Bool in
+            for (i, tokens) in [512, 500, 64].enumerated() {
+                guard
+                    let up = bank(
+                        mixer.inputMixWeightUp, tokens: tokens, rows: mixer.hcLowrank,
+                        hidden: mixer.hiddenSize, hcCount: mixer.hcCount)
+                else {
+                    lines.append("\(tokens): no bank")
+                    return false
+                }
+                func sample(_ width: Int, _ seed: UInt64) -> MLXArray {
+                    MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed))
+                        .asType(.bfloat16)
+                }
+                let act = sample(mixer.hcLowrank, UInt64(8500 + 3 * i))
+                let normed = sample(mixer.hcCount * mixer.hiddenSize, UInt64(8501 + 3 * i))
+                let raw = sample(mixer.hcCount, UInt64(8502 + 3 * i))
+                for inject in [true, false] {
+                    func run(_ late: Bool) -> [MLXArray] {
+                        upTailOutputs(
+                            act, up: up, normed: normed, injectRaw: inject ? raw : nil,
+                            hidden: mixer.hiddenSize, stagedMode: 0, late: late)
+                    }
+                    let ref = run(false)
+                    let got = run(true)
+                    try error.check()
+                    guard ref.count == 2, got.count == 2 else { return false }
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    try checkedEval(ref, got)
+                    let outputs = inject ? 2 : 1
+                    for (a, b) in zip(ref.prefix(outputs), got.prefix(outputs)) {
+                        guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16,
+                            arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16))
+                                .item(Bool.self)
+                        else {
+                            lines.append("\(tokens) inject=\(inject): DIFFERENT")
+                            return false
+                        }
+                    }
+                    lines.append("\(tokens) inject=\(inject): same")
+                }
+            }
+            return true
+        }) ?? false
+        launchLock.withLock { lateVerified = ok }
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-hc-up-tail-late] load-time check against the plain kernel: "
+                    + (ok ? "ok" : "failed, off") + "; " + lines.joined(separator: "; ")
+                    + "; switch \(lateEnabled ? "on" : "off")\n").utf8))
+    }
+
+    /// Full 64-row decoder tiles (`r4_xor` BCF, 0 B spill: 16 KiB / 82 GPR & 8 KiB / 76 GPR).
+    /// Bit-checks 0-ULP vs `late`, then cold-races across 16 cloned layers (`> 200 MB >> SLC`).
+    static func preCheckStaged(_ mixer: Qwen4ExpGatedResidual?) {
+        guard stagedEnabled, stagedRaceMode != .off, Qwen4ExpHCFused.isPrefillEnabled(),
+            let mixer, mixer.useCombine, mixer.hcLowrank == 256, mixer.hiddenSize == 2048,
+            let up = bank(
+                mixer.inputMixWeightUp, tokens: 512, rows: mixer.hcLowrank,
+                hidden: mixer.hiddenSize, hcCount: mixer.hcCount),
+            up.bits == 8, up.biases?.shape == up.scales.shape
+        else { return }
+        let useLate = lateEnabled && lateKernel != nil
+        var note = "mismatch"
+        let picked: Int = (try? withError { error -> Int in
+            func makeProbe(_ t: Int, _ sc: Float, _ seed: UInt64) -> (MLXArray, MLXArray, MLXArray) {
+                ((MLXRandom.normal([1, t, mixer.hcLowrank], key: MLXRandom.key(seed)) * sc).asType(.bfloat16),
+                 (MLXRandom.normal([1, t, mixer.hcCount * mixer.hiddenSize], key: MLXRandom.key(seed + 1)) * sc).asType(.bfloat16),
+                 (MLXRandom.normal([1, t, mixer.hcCount], key: MLXRandom.key(seed + 2)) * sc).asType(.bfloat16))
+            }
+            func run(_ p: (MLXArray, MLXArray, MLXArray), _ mode: Int, _ ov: (MLXArray, MLXArray, MLXArray)? = nil) -> [MLXArray] {
+                upTailOutputs(
+                    p.0, up: up, normed: p.1, injectRaw: p.2, hidden: mixer.hiddenSize,
+                    stagedMode: mode, late: mode == 0 && useLate, bankOverride: ov)
+            }
+            var modeOK: [Bool] = [true, true, true]
+            for spec in [(512, Float(1), UInt64(8400)), (512, Float(4), UInt64(8410)), (64, Float(1.5), UInt64(8420))] {
+                let p = makeProbe(spec.0, spec.1, spec.2)
+                let ref = run(p, 0), g16 = run(p, 1), g8 = run(p, 2)
+                try error.check()
+                guard ref.count == 2, g16.count == 2, g8.count == 2 else { return 0 }
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                try checkedEval(ref, g16, g8)
+                for c in 0 ..< 2 {
+                    if !arrayEqual(ref[c].view(dtype: .uint16), g16[c].view(dtype: .uint16)).item(Bool.self) { modeOK[1] = false }
+                    if !arrayEqual(ref[c].view(dtype: .uint16), g8[c].view(dtype: .uint16)).item(Bool.self) { modeOK[2] = false }
+                }
+            }
+            if stagedRaceMode == .force16k { note = modeOK[1] ? "forced bcf16k" : "mismatch"; return modeOK[1] ? 1 : 0 }
+            if stagedRaceMode == .force8k { note = modeOK[2] ? "forced bcf8k" : "mismatch"; return modeOK[2] ? 2 : 0 }
+            guard modeOK[1] || modeOK[2] else { return 0 }
+            let coldCount = 16
+            let zeroU = MLXArray(UInt32(0)), zeroB = MLXArray(Float(0)).asType(.bfloat16)
+            try checkedEval(zeroU, zeroB)
+            var coldBanks: [(MLXArray, MLXArray, MLXArray)] = [], coldProbes: [(MLXArray, MLXArray, MLXArray)] = []
+            for idx in 0 ..< coldCount {
+                coldBanks.append(try cloneBank(up.weight, up.scales, up.biases!, zeroU: zeroU, zeroB: zeroB))
+                let p = makeProbe(512, idx % 2 == 1 ? 3.0 : 1.0, UInt64(8430 + idx * 3))
+                try checkedEval(p.0, p.1, p.2); coldProbes.append(p)
+            }
+            func runCold(_ m: Int) -> [MLXArray] {
+                var outs: [MLXArray] = []
+                for idx in 0 ..< coldCount { outs.append(contentsOf: run(coldProbes[idx], m, coldBanks[idx])) }
+                return outs
+            }
+            var best = 0
+            var parts: [String] = []
+            for (m, lbl) in [(1, "16k"), (2, "8k")] where modeOK[m] {
+                let r = try coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in runCold(alt ? m : best) }
+                parts.append(String(format: "%@=%.4f", lbl, r.ratio))
+                if r.won { best = m }
+            }
+            try error.check()
+            let lbl = best == 1 ? "bcf16k" : (best == 2 ? "bcf8k" : (useLate ? "late" : "plain"))
+            note = "selected \(lbl) (cold16: \(parts.joined(separator: ", ")))"
+            return best
+        }) ?? 0
+        launchLock.withLock { stagedSelected = picked }
+        FileHandle.standardError.write(Data("[qwen4-hc-staged] load-time cold-check: \(note)\n".utf8))
+    }
+
     /// `(mixed, injection)` for `act` = silu(down / hc) `[1, T, rows]`, the
     /// normed streams `[1, T, hc*H]` and the raw inject rows `[1, T, hc]`
     /// (nil: ones, the final mixer's).
     static func upTail(
         _ act: MLXArray, up: QuantizedLinear, normed: MLXArray, injectRaw: MLXArray?, hidden: Int
     ) -> (MLXArray, MLXArray) {
-        let tokens = act.dim(1)
-        let rows = act.dim(2)
-        let outputs = kernel(
-            [
-                act.reshaped([tokens, rows]), up.weight, up.scales, up.biases!,
-                normed.reshaped([tokens, 4 * hidden]),
-                (injectRaw ?? normed).reshaped([tokens, -1]),
-            ],
-            template: [
-                ("T", act.dtype), ("BITS", up.bits), ("R", rows), ("H", hidden),
-                ("INJECT", injectRaw != nil),
-            ],
-            grid: ((hidden / 16) * 128, (tokens + 63) / 64, 1),
-            threadGroup: (128, 1, 1),
-            outputShapes: [[1, tokens, hidden], [1, tokens, 4]],
-            outputDTypes: [act.dtype, act.dtype])
+        let outputs = upTailOutputs(
+            act, up: up, normed: normed, injectRaw: injectRaw, hidden: hidden)
         Qwen4ExpHCPrefillNaxInvocation.record()
         let injection =
-            injectRaw == nil ? MLXArray.ones([1, tokens, 4], dtype: act.dtype) : outputs[1]
+            injectRaw == nil ? MLXArray.ones([1, act.dim(1), 4], dtype: act.dtype) : outputs[1]
         return (outputs[0], injection)
+    }
+
+    private static func upTailOutputs(
+        _ act: MLXArray, up: QuantizedLinear, normed: MLXArray, injectRaw: MLXArray?, hidden: Int,
+        stagedMode probe: Int? = nil, late lateProbe: Bool? = nil,
+        bankOverride: (MLXArray, MLXArray, MLXArray)? = nil
+    ) -> [MLXArray] {
+        let tokens = act.dim(1)
+        let rows = act.dim(2)
+        let hasInject = injectRaw != nil
+        let eligible = stagedEnabled && rows == 256 && hidden == 2048 && up.bits == 8
+            && up.groupSize == 64 && tokens >= 64 && tokens.isMultiple(of: 64)
+            && act.dtype == .bfloat16 && normed.dtype == .bfloat16 && injectRaw?.dtype == .bfloat16
+            && up.biases?.shape == up.scales.shape
+        let launch: MLXFast.MLXFastKernel.Launch = launchLock.withLock {
+            let sm = probe ?? (eligible ? stagedSelected : 0)
+            let late = sm == 0 && lateKernel != nil
+                && (lateProbe ?? (lateEnabled && lateVerified))
+            let key = LaunchKey(
+                dtype: act.dtype, bits: up.bits, rows: rows, hidden: hidden,
+                inject: hasInject, tokens: tokens, stagedMode: sm, late: late)
+            if let cached = launchCache[key] { return cached }
+            let baseTpl: [(String, any KernelTemplateArg)] = [
+                ("T", act.dtype), ("BITS", up.bits), ("R", rows), ("H", hidden), ("INJECT", hasInject),
+            ]
+            let built = (sm != 0 ? stagedKernel : (late ? lateKernel! : kernel)).prepare(
+                template: sm != 0 ? baseTpl + [("DB", sm == 1)] : baseTpl,
+                grid: ((hidden / 16) * 128, (tokens + 63) / 64, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, tokens, hidden], [1, tokens, 4]], outputDTypes: [act.dtype, act.dtype])
+            if launchCache.count < 64 {
+                launchCache[key] = built
+            }
+            return built
+        }
+        let bw = bankOverride?.0 ?? up.weight
+        let bs = bankOverride?.1 ?? up.scales
+        let bb = bankOverride?.2 ?? up.biases!
+        return launch([
+            act.reshaped([tokens, rows]), bw, bs, bb,
+            normed.reshaped([tokens, 4 * hidden]),
+            (injectRaw ?? normed).reshaped([tokens, -1]),
+        ])
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -116,6 +378,138 @@ enum Qwen4ExpHCPrefillNax {
         // keep its trailing newline.
         header: header,
         ensureRowContiguous: true)
+
+    // The plain kernel's text with the normed-stream loads after the up
+    // projection; nil if the text no longer has the expected blocks.
+    private static let lateKernel: MLXFast.MLXFastKernel? = {
+        let loads = "        vec<T, 4> xq[2][2][2];"
+        let gemm = "        hcn_acc C[2][2]"
+        let tail = "        // qwen4_hc_tail per element"
+        guard source.components(separatedBy: loads).count == 2,
+            source.components(separatedBy: gemm).count == 2,
+            source.components(separatedBy: tail).count == 2,
+            let a = source.range(of: loads), let b = source.range(of: gemm),
+            let c = source.range(of: tail), a.lowerBound < b.lowerBound,
+            b.lowerBound < c.lowerBound
+        else { return nil }
+        let late =
+            String(source[..<a.lowerBound]) + String(source[b.lowerBound ..< c.lowerBound])
+            + String(source[a.lowerBound ..< b.lowerBound]) + String(source[c.lowerBound...])
+        return MLXFast.metalKernel(
+            name: "qwen4_hc_up_tail_nax_late",
+            inputNames: ["act", "w", "scales", "biases", "xn", "raw"],
+            outputNames: ["mixed", "inj"],
+            source: late, header: header, ensureRowContiguous: true)
+    }()
+
+    private static let stagedKernel = MLXFast.metalKernel(
+        name: "qwen4_hc_up_tail_nax_staged",
+        inputNames: ["act", "w", "scales", "biases", "xn", "raw"],
+        outputNames: ["mixed", "inj"],
+        source: stagedSource, header: header + stagedHeader, ensureRowContiguous: true)
+
+    // Bank-conflict-free 4-panel `r4_xor` staging helpers (shared by HC / QSAIndexer).
+    static let stagedHeader = #"""
+struct HcnStage8BCF {
+  uint32_t words[8]; float s, b;
+  void fetch(const device uint32_t* src, float scale, float bias) thread {
+    const packed_uint4 v0 = *(const device packed_uint4*)src;
+    const packed_uint4 v1 = *(const device packed_uint4*)(src + 4);
+    words[0]=v0.x; words[1]=v0.y; words[2]=v0.z; words[3]=v0.w;
+    words[4]=v1.x; words[5]=v1.y; words[6]=v1.z; words[7]=v1.w;
+    s = scale; b = bias;
+  }
+  template <typename T>
+  void store(threadgroup T* dst, int off0, int off1) const thread {
+    _Pragma("clang loop unroll(disable)")
+    for (short i = 0; i < 4; i++) {
+      vec<T, 8> v;
+      _Pragma("clang loop unroll(full)")
+      for (short j = 0; j < 8; j++) {
+        uint32_t q = (words[2 * i + (j >> 2)] >> (8 * (j & 3))) & 0xffu;
+        v[j] = static_cast<T>(s * float(q) + b);
+      }
+      *(threadgroup vec<T, 8>*)(dst + (i >> 1) * 1024 + ((i & 1) ? off1 : off0)) = v;
+    }
+  }
+};
+inline int hcn_bcf_lane_off(short2 fc) {
+  return (int(fc.y)>>2)*64 + (((int(fc.x)>>3)^(int(fc.y)>>2))&1)*32 + (int(fc.y)&3)*8 + (int(fc.x)&7);
+}
+template <typename T>
+inline vec<T, 8> hcn_load_b_bcf(const threadgroup T* p) {
+  const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p), u1 = *(const threadgroup vec<T, 4>*)(p + 128);
+  return vec<T, 8>(u0[0], u0[1], u0[2], u0[3], u1[0], u1[1], u1[2], u1[3]);
+}
+
+"""#
+
+    // DB=true: 16,384 B TGP, 82 GPR, 0 B spill; DB=false: 8,192 B TGP, 76 GPR, 0 B spill.
+    private static let stagedSource = #"""
+static_assert(BITS == 8 && R == 256 && sizeof(T) == 2 && INJECT, "W8 decoder tiles");
+constexpr int tile = 64 * 64;
+alignas(16) threadgroup T Ws[(DB ? 2 : 1) * tile];
+const uint t = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+const short2 fc = hcn_frag_coord(ushort(thread_index_in_simdgroup));
+const int lane_off = hcn_bcf_lane_off(fc);
+const int y = int(threadgroup_position_in_grid.y)*64, h = int(threadgroup_position_in_grid.x)*16;
+const int m = y + int(sg)*16;
+const device T* xa = act + size_t(m)*R;
+const int bi = int(t)>>1, bj = int(t)&1, row = (bi>>4)*H + h + (bi&15), g = row*(R/64);
+const device uint32_t* src = w + row*(R/4) + bj*8;
+const int off0 = ((bi>>2)&1)*32, off1 = off0^32;
+threadgroup T* dst = Ws + bj*2048 + (bi>>2)*64 + (bi&3)*8;
+HcnStage8BCF loader;
+loader.fetch(src, float(scales[g]), float(biases[g]));
+if (DB) loader.store(dst, off0, off1);
+hcn_acc C[4] = {hcn_acc(0), hcn_acc(0), hcn_acc(0), hcn_acc(0)};
+_Pragma("clang loop unroll(disable)")
+for (int step = 0; step < R/64; step++) {
+  if (!DB) loader.store(dst, off0, off1);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int next = step + 1;
+  const bool more = next < R/64;
+  if (more) loader.fetch(src + next*16, float(scales[g+next]), float(biases[g+next]));
+  const threadgroup T* wcur = Ws + (DB ? (step&1)*tile : 0) + lane_off;
+  _Pragma("clang loop unroll(disable)")
+  for (short s = 0; s < 4; s++) {
+    const vec<T, 8> av = hcn_load_a<T, true>(xa + step*64 + s*16, R, fc, 16);
+    const threadgroup T* ps = wcur + s*1024;
+    hcn_mma<T>(C[0], C[1], av, hcn_load_b_bcf<T>(ps), hcn_load_b_bcf<T>(ps+256));
+    hcn_mma<T>(C[2], C[3], av, hcn_load_b_bcf<T>(ps+512), hcn_load_b_bcf<T>(ps+768));
+  }
+  if (more) {
+    if (DB) loader.store(dst + (next&1)*tile, off0, off1);
+    else threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+_Pragma("clang loop unroll(disable)")
+for (short r = 0; r < 2; r++) {
+  const int outRow = m + fc.y + r*8;
+  const device T* xr = xn + size_t(outRow)*(4*H) + h + fc.x;
+  vec<T, 4> total;
+  _Pragma("clang loop unroll(full)")
+  for (short s = 0; s < 4; s++) {
+    const vec<T, 4> xq = *(const device vec<T, 4>*)(xr + s*H);
+    _Pragma("clang loop unroll(full)")
+    for (short c = 0; c < 4; c++) {
+      T lifted = (hcn_sigmoid(static_cast<T>(C[s][r*4+c])) * xq[c]) + T(0);
+      total[c] = s == 0 ? lifted : lifted + total[c];
+    }
+  }
+  vec<T, 4> out;
+  _Pragma("clang loop unroll(full)")
+  for (short c = 0; c < 4; c++) out[c] = total[c] * T(0.25f);
+  *(device vec<T, 4>*)(mixed + size_t(outRow)*H + h + fc.x) = out;
+}
+if (threadgroup_position_in_grid.x == 0) {
+  for (int i = int(t); i < 64*4; i += 128) {
+    const size_t idx = size_t(y)*4 + i;
+    inj[idx] = T(2.0f) * hcn_sigmoid(raw[idx] / T(4.0f));
+  }
+}
+\#(KernelScratch.clear("Ws"))
+"""#
 
     static let header = #"""
         \#(ThreadgroupScratch.metalSource)

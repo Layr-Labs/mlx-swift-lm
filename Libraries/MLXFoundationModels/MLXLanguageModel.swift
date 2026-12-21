@@ -1917,10 +1917,8 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
             channel: LanguageModelExecutorGenerationChannel
         ) async {
             let unwrapped = Self.unwrapToolCallMarkers(outputBuffer)
-            let data = Data(unwrapped.utf8)
             guard
-                let obj = try? JSONSerialization.jsonObject(with: data)
-                    as? [String: Any],
+                let obj = GeneratedJSON.object(from: Data(unwrapped.utf8)) as? [String: Any],
                 let name = obj["name"] as? String
             else {
                 GuidedGenerationDiagnosticSink.current?.recordParse(

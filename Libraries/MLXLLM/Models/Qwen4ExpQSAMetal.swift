@@ -259,8 +259,66 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
         parallelValuePartitions: Int? = nil,
         parallelFullKV: Bool? = nil,
         decodeCore: Bool = false,
-        decodeQK: Bool = false
+        decodeQK: Bool = false,
+        qsaGQA8Depad: Bool = false
     ) -> MLXArray? {
+        attendImpl(
+            queries: queries, keys: keys, values: values, selectedBlocks: selectedBlocks,
+            qOffset: qOffset, outputPartitions: outputPartitions,
+            compactLogicalKeyTokens: compactLogicalKeyTokens,
+            preserveKVStrides: preserveKVStrides, parallelScores: parallelScores,
+            parallelValuePartitions: parallelValuePartitions, parallelFullKV: parallelFullKV,
+            decodeCore: decodeCore, decodeQK: decodeQK, qsaGQA8Depad: qsaGQA8Depad,
+            gate: nil)?.output
+    }
+
+    /// `attend` with the QSA output gate fused into the pipelined PV values
+    /// kernel when `DARKBLOOM_QWEN4_QSA_GATE_FUSED` is on and the load-time
+    /// check passed; `gated` reports whether the returned output already has
+    /// `x * sigmoid(gate)` applied (otherwise the caller applies the stock gate).
+    static func attendGated(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        selectedBlocks: MLXArray,
+        qOffset: Int,
+        outputPartitions: Int = 1,
+        compactLogicalKeyTokens: Int? = nil,
+        preserveKVStrides: Bool? = nil,
+        parallelScores: Bool? = nil,
+        parallelValuePartitions: Int? = nil,
+        parallelFullKV: Bool? = nil,
+        decodeCore: Bool = false,
+        decodeQK: Bool = false,
+        qsaGQA8Depad: Bool = false,
+        gate: MLXArray
+    ) -> (output: MLXArray, gated: Bool)? {
+        attendImpl(
+            queries: queries, keys: keys, values: values, selectedBlocks: selectedBlocks,
+            qOffset: qOffset, outputPartitions: outputPartitions,
+            compactLogicalKeyTokens: compactLogicalKeyTokens,
+            preserveKVStrides: preserveKVStrides, parallelScores: parallelScores,
+            parallelValuePartitions: parallelValuePartitions, parallelFullKV: parallelFullKV,
+            decodeCore: decodeCore, decodeQK: decodeQK, qsaGQA8Depad: qsaGQA8Depad, gate: gate)
+    }
+
+    private static func attendImpl(
+        queries: MLXArray,
+        keys: MLXArray,
+        values: MLXArray,
+        selectedBlocks: MLXArray,
+        qOffset: Int,
+        outputPartitions: Int = 1,
+        compactLogicalKeyTokens: Int? = nil,
+        preserveKVStrides: Bool? = nil,
+        parallelScores: Bool? = nil,
+        parallelValuePartitions: Int? = nil,
+        parallelFullKV: Bool? = nil,
+        decodeCore: Bool = false,
+        decodeQK: Bool = false,
+        qsaGQA8Depad: Bool = false,
+        gate: MLXArray?
+    ) -> (output: MLXArray, gated: Bool)? {
         let qL = queries.dim(2)
         let kL = compactLogicalKeyTokens ?? keys.dim(2)
         if compactLogicalKeyTokens != nil {
@@ -327,9 +385,12 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
             ("STRIDED_KV", stridedKV),
         ]
         let gqa = queries.dim(1) / kvHeads
+        let depadActive = Qwen4ExpQSAGQA8Depad.geometryActive(
+            gqa: gqa, kvHeads: kvHeads, headDim: headDim, depad: qsaGQA8Depad)
         let outputShapes = [[1, queries.dim(1), qL, headDim]]
         let outputDTypes = [queries.dtype]
         let output: MLXArray
+        var gateApplied = false
         let parallelLayoutEnabled =
             compactLogicalKeyTokens != nil
             ? (parallelScores ?? Qwen4ExpParallelQSA.enabled())
@@ -338,24 +399,31 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
             (1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens).contains(qL),
             tiles.keyTile == 64, tiles.dimensionTile == 64
         {
-            output = Qwen4ExpParallelQSA.attend(
+            let attended = Qwen4ExpParallelQSA.attend(
                 inputs: inputs, queryTokens: qL, outputPartitions: outputPartitions,
                 valuePartitions: parallelValuePartitions,
                 compactKV: compactLogicalKeyTokens != nil,
                 outputShape: outputShapes[0], dtype: queries.dtype, gqa: gqa,
                 pipelinedValues: decodeCore && compactLogicalKeyTokens != nil,
-                pipelinedScores: decodeQK && compactLogicalKeyTokens != nil)
+                pipelinedScores: decodeQK && compactLogicalKeyTokens != nil,
+                gate: gate, depad: depadActive)
+            output = attended.output
+            gateApplied = attended.gated
         } else if steelEnabled() {
             // GQA 8 prefill tiles stage K key-major (the same bits).
             let keyMajor =
                 gqa == 8 && qL > Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens
                 && outputPartitions == 1 && compactLogicalKeyTokens == nil
                 && Qwen4ExpNativeSparseGQA.keyMajorPrefillEnabled
-            // ... with both simdgroups on the real rows (the same bits).
+            // ... with both simdgroups on the real rows (the same bits), or
+            // with values staged key-major when that opt-in switch is on.
             if keyMajor,
-                let split = Qwen4ExpQSASparseSplit.attend(
+                let split = Qwen4ExpQSASparseSplitVStage.attend(
                     queries: kernelQueries, keys: keys, values: values, blocks: blocks,
                     offset: offset)
+                    ?? Qwen4ExpQSASparseSplit.attend(
+                        queries: kernelQueries, keys: keys, values: values, blocks: blocks,
+                        offset: offset)
             {
                 output = split
             } else {
@@ -391,7 +459,7 @@ public enum Qwen4ExpNativeSparseGQA: Sendable {
         {
             Qwen4ExpVerifyPartitionInvocation.record(outputPartitions)
         }
-        return output.transposed(0, 2, 1, 3)
+        return (output.transposed(0, 2, 1, 3), gateApplied)
     }
 }
 

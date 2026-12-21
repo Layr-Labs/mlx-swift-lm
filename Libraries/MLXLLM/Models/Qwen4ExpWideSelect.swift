@@ -47,17 +47,61 @@ enum Qwen4ExpWideSelect {
 
     /// Whether a model of `modelType` that batches its sparse rows' selection
     /// (`Qwen4ExpBatchedSparseSelect.applies`, checked by the caller) takes
-    /// the wide kernels: an on word only.
+    /// the wide kernels: an explicit non-empty
+    /// `DARKBLOOM_QWEN4_SPARSE_SELECT_WIDE` value decides (an on word only),
+    /// and when it is unset or empty the default-OFF
+    /// `DARKBLOOM_QWEN4_PLAIN_LONGCTX_STACK` selects them for exact
+    /// `qwen4_moe` / `qwen4_moe_text` on Apple M5 Ultra.
     static func applies(
-        modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        modelType: String?, gpu: String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Bool {
         guard let modelType, modelType.hasPrefix("qwen4_"),
             Qwen4ExpDecodeSelector.enabled(environment: environment)
         else { return false }
         if let enabledOverride { return enabledOverride }
-        let raw = environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        return ["1", "true", "yes", "on"].contains(raw ?? "")
+        if let raw = environment[environmentKey],
+            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return Qwen4ExpPlainLongCtxStack.onWord(raw)
+        }
+        return Qwen4ExpPlainLongCtxStack.qualified(
+            modelType: modelType, gpu: gpu, environment: environment)
+    }
+
+    /// Production wiring for the wide arm. `DARKBLOOM_QWEN4_SPARSE_SELECT_WIDE`
+    /// is a W16-02 managed key: its reviewed on token is exact `1` and its
+    /// recognized restoring off words are `0`/`false`/`no`/`off`; the
+    /// LaunchAgent forwards only canonical `1` or `0` and omits every other
+    /// value. A reviewed on token takes the W16-02 gate (exact
+    /// `qwen4_moe`/`qwen4_moe_text` on Apple M5 Ultra); a recognized off word
+    /// disables the wide kernels in foreground and installed service. When the
+    /// key is unset, empty or omitted (unreviewed values are omitted by the
+    /// LaunchAgent), the default-OFF `DARKBLOOM_QWEN4_PLAIN_LONGCTX_STACK`
+    /// decides for the same exact model/chip scope, so foreground and
+    /// installed-service behaviour match. Every other model, chip or
+    /// stack-off value runs the parent path. Tests keep the
+    /// `enabledOverride` hook.
+    static func productionApplies(
+        modelType: String?,
+        gpu: String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        if let enabledOverride { return applies(modelType: modelType, environment: environment) }
+        if let raw = environment[environmentKey],
+            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            if Qwen4ExpProductionArms.isRestoringValue(key: environmentKey, raw: raw) {
+                return false
+            }
+            if Qwen4ExpProductionArms.reviewedOnValue(key: environmentKey, raw: raw) != nil {
+                return Qwen4ExpProductionGates.sparseSelectWideActive(
+                    modelType: modelType, environment: environment, gpu: gpu)
+            }
+        }
+        guard let modelType else { return false }
+        return Qwen4ExpPlainLongCtxStack.qualified(
+            modelType: modelType, gpu: gpu, environment: environment)
     }
 
     /// Blocks per SIMD-group subtile.
@@ -68,6 +112,22 @@ enum Qwen4ExpWideSelect {
     /// Subtiles each SIMD group takes (the grid's width per row follows).
     static let defaultSubtilesPerSimdgroup = 2
     static let topKThreads = 1_024
+    /// Below this many score threadgroups a small batch widens the grid by
+    /// giving each SIMD group one subtile instead of two (same scores).
+    static let adaptiveScoreThreadgroupTarget = 64
+
+    /// Subtiles per SIMD group for a batch of `rows` rows with at most
+    /// `maxBlocks` blocks: one when the default grid would leave the GPU
+    /// under-used and the rows have more subtiles than one SIMD group wave,
+    /// otherwise the default two. The grid changes only which threadgroups
+    /// compute which subtiles; each score keeps the same bits.
+    static func adaptiveSubtilesPerSimdgroup(rows: Int, maxBlocks: Int) -> Int {
+        let subtiles = max(1, (maxBlocks + subtileBlocks - 1) / subtileBlocks)
+        let perGroup = simdgroups * defaultSubtilesPerSimdgroup
+        let groups = max(1, (subtiles + perGroup - 1) / perGroup)
+        return rows * groups < adaptiveScoreThreadgroupTarget && subtiles > simdgroups
+            ? 1 : defaultSubtilesPerSimdgroup
+    }
 
     // MARK: Kernels
 
@@ -258,7 +318,7 @@ enum Qwen4ExpWideSelect {
         inputNames: ["scores", "row_blocks"], outputNames: ["indices"], source: topKSource,
         header: qwen4IndexerScoreHeader + qwen4TopK1024Header, ensureRowContiguous: true)
 
-    private static let topKStage1Kernel = MLXFast.metalKernel(
+    static let topKStage1Kernel = MLXFast.metalKernel(
         name: "darkbloom_qwen4_qsa_topk_ascending_wide_rows_stage1",
         inputNames: ["scores", "row_blocks"], outputNames: ["stage1_keys", "stage1_indices"],
         source: topKStage1Source,
@@ -271,37 +331,89 @@ enum Qwen4ExpWideSelect {
         return max(1, (subtiles + perThreadgroup - 1) / perThreadgroup)
     }
 
+    static func selectedBlocks(
+        scores: MLXArray, rowBlocks: MLXArray, totalRows: Int, maxBlocks: Int
+    ) -> MLXArray {
+        reduceBlocks(
+            scores: scores, counts: rowBlocks, totalRows: totalRows,
+            partitions: Qwen4ExpDecodeSelector.topKPartitions(blocks: maxBlocks), replacement: nil)
+    }
+
     /// Stage B's selection (`Qwen4ExpBatchedSparseSelect.select`) on the
     /// wide kernels: every row's scores `[1, rows * L, maxBlocks]` fp32 (row r,
     /// query col's first `N_r` columns) and its 512 blocks `[1, rows * L, 512]`
     /// int32 ascending, from stage B's operands.
     static func select(
         _ operands: Qwen4ExpBatchedSparseSelect.Operands,
-        subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
+        subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup, keyMajorBank: Int? = nil,
+        longBank: ObjectIdentifier? = nil, bitmap: Bool = false, streamEnabled: Bool? = nil
+    ) -> (scores: MLXArray, selected: MLXArray) {
+        if let bank = keyMajorBank, (0 ..< 10).contains(bank), keyMajorEligible(operands) {
+            let result = selectScored(
+                operands, subtilesPerSimdgroup: subtilesPerSimdgroup, kernel: keyMajorKernel,
+                longBank: longBank, bitmap: bitmap)
+            if traceKeyMajor { keyMajorNotice(bank: bank, op: operands, wide: true) }
+            return result
+        }
+        return selectScored(
+            operands, subtilesPerSimdgroup: subtilesPerSimdgroup,
+            kernel: scoreKernel(bindings: operands.bindings), longBank: longBank, bitmap: bitmap,
+            stream: !bitmap && longBank == nil && keyMajorBank == nil
+                && (streamEnabled ?? (Qwen4ExpSelectorStream.enabledInProcess()
+                    && Qwen4ExpSelectorStream.verifiedBatched(
+                        dtype: operands.dtype, bindings: operands.bindings))))
+    }
+
+    private static func selectScored(
+        _ operands: Qwen4ExpBatchedSparseSelect.Operands, subtilesPerSimdgroup: Int,
+        kernel: MLXFast.MLXFastKernel, longBank: ObjectIdentifier?, bitmap: Bool = false,
+        stream: Bool = false
     ) -> (scores: MLXArray, selected: MLXArray) {
         let totalRows = operands.totalQueries
         let groups = threadgroupsPerRow(
             maxBlocks: operands.maxBlocks, subtilesPerSimdgroup: subtilesPerSimdgroup)
-        let scores = scoreKernel(bindings: operands.bindings)(
+        let scores = stream ? Qwen4ExpSelectorStream.batchedScores(operands) : kernel(
             [operands.queries] + operands.keys + [operands.params],
             template: [("T", operands.dtype)],
             grid: (groups * scoreThreads, operands.rows, 1),
             threadGroup: (scoreThreads, 1, 1),
             outputShapes: [[1, totalRows, operands.maxBlocks]],
             outputDTypes: [.float32])[0]
+        if let longBank, let selected = Qwen4ExpLongTopK.current?.select(
+            scores, operands, bank: longBank, wide: true)
+        {
+            return (scores, selected)
+        }
         let partitions = Qwen4ExpDecodeSelector.topKPartitions(blocks: operands.maxBlocks)
+        let replacement =
+            bitmap
+            ? Qwen4ExpBlockBitmap.kernel(
+                rows: operands.rows, width: operands.queryTokens, blocks: operands.blocks,
+                partitions: partitions) : nil
+        let selected = reduceBlocks(
+            scores: scores, counts: operands.rowBlocks, totalRows: totalRows,
+            partitions: partitions, replacement: replacement)
+        return (scores, selected)
+    }
+
+    /// Both scoring pipelines produce contiguous FP32 scores and the same
+    /// per-query counts. Preserve these inputs and replace only the reducer.
+    static func reduceBlocks(
+        scores: MLXArray, counts: MLXArray, totalRows: Int, partitions: Int,
+        replacement: MLXFast.MLXFastKernel?
+    ) -> MLXArray {
         let selected: MLXArray
         if partitions == 1 {
             selected =
-                topKKernel(
-                    [scores, operands.rowBlocks],
+                (replacement ?? topKKernel)(
+                    [scores, counts],
                     grid: (topKThreads * totalRows, 1, 1),
                     threadGroup: (topKThreads, 1, 1),
                     outputShapes: [[1, totalRows, Qwen4ExpBatchedSparseSelect.topK]],
                     outputDTypes: [.int32])[0]
         } else {
             let stage1 = topKStage1Kernel(
-                [scores, operands.rowBlocks],
+                [scores, counts],
                 grid: (partitions * topKThreads, totalRows, 1),
                 threadGroup: (topKThreads, 1, 1),
                 outputShapes: [
@@ -310,25 +422,26 @@ enum Qwen4ExpWideSelect {
                 ],
                 outputDTypes: [.uint32, .uint32])
             selected =
-                qwen4TwoStageTopKStage2Kernel(
+                (replacement ?? qwen4TwoStageTopKStage2Kernel)(
                     [stage1[0], stage1[1]],
                     grid: (topKThreads * totalRows, 1, 1),
                     threadGroup: (topKThreads, 1, 1),
                     outputShapes: [[1, totalRows, Qwen4ExpBatchedSparseSelect.topK]],
                     outputDTypes: [.int32])[0]
         }
-        return (scores, selected)
+        return selected
     }
 
     /// `select` from the rows' selection inputs (tests and the self-check).
     static func select(
         indexQueries: [MLXArray], pooled: [MLXArray], maskQOffsets: [Int],
-        subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup
+        subtilesPerSimdgroup: Int = defaultSubtilesPerSimdgroup,
+        streamEnabled: Bool? = nil
     ) -> (scores: MLXArray, selected: MLXArray) {
         select(
             Qwen4ExpBatchedSparseSelect.operands(
                 indexQueries: indexQueries, pooled: pooled, maskQOffsets: maskQOffsets),
-            subtilesPerSimdgroup: subtilesPerSimdgroup)
+            subtilesPerSimdgroup: subtilesPerSimdgroup, streamEnabled: streamEnabled)
     }
 
     // MARK: Self-check
@@ -419,7 +532,9 @@ enum Qwen4ExpWideSelect {
     /// Load-time self-check of every binding class at `dtypes` (stage B's
     /// row counts per class, block counts past one SIMD group's loop).
     /// Returns (kinds checked, failed); nothing on another GPU.
-    static func preCheck(dtypes: [DType], verify: Bool = false) -> (checked: Int, failed: Int) {
+    static func preCheck(
+        dtypes: [DType], verify: Bool = false, adaptiveGrid: Bool = false
+    ) -> (checked: Int, failed: Int) {
         guard Qwen4ExpBatchedSparseQSA.architectureVerified,
             Device.defaultDevice().deviceType == .gpu
         else { return (0, 0) }
@@ -434,17 +549,26 @@ enum Qwen4ExpWideSelect {
                     if !known { failed += 1 }
                     continue
                 }
+                let grids =
+                    adaptiveGrid
+                    ? [1, defaultSubtilesPerSimdgroup] : [defaultSubtilesPerSimdgroup]
                 let same =
-                    Qwen4ExpBatchedSparseSelect.checkRows(bindings: bindings).allSatisfy {
-                        rows in
-                        check(
-                            dtype: dtype, blocks: Array(counts.prefix(rows)),
-                            seed: 59 + UInt64(bindings * 10 + rows))
+                    grids.allSatisfy { subtiles in
+                        Qwen4ExpBatchedSparseSelect.checkRows(bindings: bindings).allSatisfy {
+                            rows in
+                            check(
+                                dtype: dtype, blocks: Array(counts.prefix(rows)),
+                                seed: 59 + UInt64(bindings * 10 + rows),
+                                subtilesPerSimdgroup: subtiles)
+                        }
                     }
                     && (!verify
-                        || check(
-                            dtype: dtype, blocks: Array(counts.prefix(bindings)),
-                            seed: 109 + UInt64(bindings * 10), queryTokens: 4))
+                        || grids.allSatisfy { subtiles in
+                            check(
+                                dtype: dtype, blocks: Array(counts.prefix(bindings)),
+                                seed: 109 + UInt64(bindings * 10), queryTokens: 4,
+                                subtilesPerSimdgroup: subtiles)
+                        })
                 lock.withLock { verdicts[kind] = same }
                 if !same { failed += 1 }
             }
@@ -459,4 +583,266 @@ enum Qwen4ExpWideSelectInvocation {
     nonisolated(unsafe) private static var calls = 0
     static func record() { lock.withLock { calls += 1 } }
     static func snapshot() -> Int { lock.withLock { calls } }
+}
+
+/// Compute scores with keys on MMA rows and (position, head) on columns.
+/// This changes the operand order. Only a model that passed the score and
+/// top-k comparisons on the installed GPU may opt in to this variant.
+extension Qwen4ExpWideSelect {
+    static let keyMajorKey = "DARKBLOOM_QWEN4_QSA_B3_K_FIRST"
+
+    static func keyMajorRequested(
+        _ c: Qwen4ExpTextConfiguration, environment: [String: String], gpu: String, arch: String,
+        wide: Bool = true
+    ) -> Bool {
+        // Match the two reviewed W41-11 profiles. Explicit off, malformed tokens,
+        // implicit wide stacks and conflicting modes keep the parent.
+        let permitted = wide ? environment[environmentKey] == "1"
+            : environment[environmentKey] == nil
+        guard permitted, environment["DARKBLOOM_QWEN4_PLAIN_LONGCTX_STACK"] == nil,
+            environment[Qwen4ExpBlockBitmap.key] == nil,
+            c.layerTypes.count == 40, c.layerTypes.enumerated().allSatisfy({
+                $0.element == ($0.offset % 4 == 3 ? "qwen_sparse_attention" : "linear_attention")
+            })
+        else { return false }
+        return environment[keyMajorKey] == "1"
+            && gpu == "Apple M5 Ultra" && arch == "applegpu_g17d"
+            && (c.modelType == "qwen4_moe" || c.modelType == "qwen4_moe_text")
+            && c.hiddenLayers == 40 && c.hiddenSize == 2048 && c.vocabularySize == 248_320
+            && !c.tieWordEmbeddings && c.numExperts == 256 && c.numExpertsPerTok == 8
+            && c.moeIntermediateSize == 512 && c.sharedExpertIntermediateSize == 512
+            && c.attentionHeads == 16 && c.kvHeads == 2 && c.headDim == 256
+            && c.indexerNHeads == 4 && c.indexerKVHeads == 1 && c.indexerHeadDim == 128
+            && c.indexerCompressRatio == 4 && c.indexerBudget == 2048
+    }
+
+    static func keyMajorShape(
+        rows: Int, width: Int, bindings: Int, dtype: DType, blocks: [Int]
+    ) -> Bool {
+        rows == 3 && (width == 1 || width == 2) && bindings == 4 && dtype == .bfloat16
+            && blocks.count == 3 && blocks.allSatisfy { (513 ... 98_304).contains($0) }
+    }
+
+    private static let keyMajorKernel = MLXFast.metalKernel(
+        name: "darkbloom_qwen4_wide_b3_k_first_v1",
+        inputNames: ["queries", "pooled0", "pooled1", "pooled2", "pooled3", "row_params"],
+        outputNames: ["scores"], source: keyMajorSource,
+        header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
+
+    private static let keyMajorSource = """
+            constexpr int BN = 32;
+            constexpr int SGS = 4;
+            constexpr int D = 128;
+            constexpr float kInvSqrtD = 0.08838834764831845f;
+            const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+            const uint batch_row = threadgroup_position_in_grid.y;
+            const uint tg_n = threadgroup_position_in_grid.x;
+            const uint tgs_n = threadgroups_per_grid.x;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint tid = thread_position_in_threadgroup.x;
+            const ushort lane = ushort(thread_index_in_simdgroup);
+            const device T* pooled = pooled0;
+            if (batch_row == 1u) pooled = pooled1;
+            if (batch_row == 2u) pooled = pooled2;
+            if (batch_row == 3u) pooled = pooled3;
+            const int M = int(queries_shape[2]);
+            const int N = int(row_params[1u + 2u * batch_row]);
+            const int mask_off = int(row_params[2u + 2u * batch_row]);
+            const size_t out_stride = size_t(row_params[0]);
+            const int subtiles = (N + BN - 1) / BN;
+            // This condition is uniform across the full 128-thread group.
+            if (int(tg_n) * SGS >= subtiles) return;
+
+            // Stage [d, position * 4 + head] once. Each thread owns one d.
+            // Each position is local to this request. Missing M=1 columns
+            // never issue a second-position load, even at a binding edge.
+            alignas(16) threadgroup T strip[D * 8];
+            const size_t base = size_t(batch_row) * size_t(queries_strides[0])
+                              + size_t(tid) * size_t(queries_strides[3]);
+            STEEL_PRAGMA_UNROLL
+            for (int c = 0; c < 8; ++c) {
+                T v = T(0);
+                if (c / 4 < M) {
+                    v = queries[base + size_t(c % 4) * size_t(queries_strides[1])
+                                     + size_t(c / 4) * size_t(queries_strides[2])];
+                }
+                strip[tid * 8u + uint(c)] = v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            using Frag = QsaBaseMMAFrag<float>;
+            const short2 coord = Frag::get_coord(lane);
+            const int sm = int(coord.y);
+            const int sn = int(coord.x);
+            const int pos = sn / 4;
+            const ushort neighbor = ushort(lane ^ 1u);
+            scores += size_t(batch_row) * size_t(M) * out_stride;
+            for (int st = int(tg_n) * SGS + int(sg); st < subtiles; st += int(tgs_n) * SGS) {
+                const int first = st * BN;
+                QsaMMATile<float, 4, 1> C;
+                C.clear();
+                STEEL_PRAGMA_UNROLL
+                for (int d = 0; d < D; d += 8) {
+                    QsaMMATile<float, 4, 1> Ktile;
+                    STEEL_PRAGMA_UNROLL
+                    for (int j = 0; j < 4; ++j) {
+                        const int key = first + j * 8 + sm;
+                        STEEL_PRAGMA_UNROLL
+                        for (int e = 0; e < 2; ++e) {
+                            // Scalar pairs do not require extra alignment of sliced pools.
+                            Ktile.frag_at(j, 0)[e] = key < N
+                                ? float(pooled[size_t(key) * D + size_t(d + sn + e)]) : 0.0f;
+                        }
+                    }
+                    QsaMMATile<float, 1, 1> Qtile;
+                    STEEL_PRAGMA_UNROLL
+                    for (int e = 0; e < 2; ++e) {
+                        Qtile.frag_at(0, 0)[e] = float(strip[(d + sm) * 8 + sn + e]);
+                    }
+                    qsa_tile_matmad<float, 4, 1, 1>(C, Ktile, Qtile, C);
+                }
+                STEEL_PRAGMA_UNROLL
+                for (int j = 0; j < 4; ++j) {
+                    const int key = first + j * 8 + sm;
+                    const float h0 = metal::max(C.frag_at(j, 0)[0], 0.0f);
+                    const float h1 = metal::max(C.frag_at(j, 0)[1], 0.0f);
+                    // Adjacent lanes share sm and pos. All lanes exchange both
+                    // values before any tail, width or writer predicate.
+                    const float h2 = simd_shuffle(h0, neighbor);
+                    const float h3 = simd_shuffle(h1, neighbor);
+                    if ((sn % 4) == 0 && pos < M && key < N) {
+                        float acc = 0.0f;
+                        acc += h0;
+                        acc += h1;
+                        acc += h2;
+                        acc += h3;
+                        const bool masked = key >= (mask_off + pos + 1) / 4;
+                        scores[size_t(pos) * out_stride + size_t(key)] =
+                            masked ? kSentinel : acc * kInvSqrtD;
+                    }
+                }
+            }
+        \(KernelScratch.clear("strip"))
+        """
+
+    // Narrow and wide have separate selection kernels. This variant replaces
+    // only scoring for plain D=1, keeping the narrow parent's top-k untouched.
+    static func plainKeyMajorScores(
+        _ op: Qwen4ExpBatchedSparseSelect.Operands, bank: Int? = nil
+    ) -> MLXArray {
+        let groups = threadgroupsPerRow(
+            maxBlocks: op.maxBlocks, subtilesPerSimdgroup: defaultSubtilesPerSimdgroup)
+        let result = keyMajorKernel(
+            [op.queries] + op.keys + [op.params], template: [("T", op.dtype)],
+            grid: (groups * scoreThreads, op.rows, 1),
+            threadGroup: (scoreThreads, 1, 1),
+            outputShapes: [[1, op.totalQueries, op.maxBlocks]],
+            outputDTypes: [.float32])[0]
+        if let bank, traceKeyMajor { keyMajorNotice(bank: bank, op: op, wide: false) }
+        return result
+    }
+
+    // This function is called only during model preparation or in the GPU tests.
+    // Both arms consume identical operands and the parent's unchanged top-k.
+    static func keyMajorParity(
+        width: Int, counts: [Int], subtiles: Int = defaultSubtilesPerSimdgroup,
+        tied: Bool = false, wide: Bool = true
+    ) -> Bool {
+        guard wide || (width == 1 && subtiles == defaultSubtilesPerSimdgroup), keyMajorShape(
+            rows: counts.count, width: width, bindings: 4, dtype: .bfloat16, blocks: counts)
+        else { return false }
+        return (try? withError { fault -> Bool in
+            var queries: [MLXArray] = []
+            var pools: [MLXArray] = []
+            var offsets: [Int] = []
+            for (r, count) in counts.enumerated() {
+                let seed = UInt64(0xB300 + width * 17 + r * 3)
+                let shape = [1, width, 4, 128]
+                queries.append(tied && r == 1
+                    ? MLXArray.zeros(shape, dtype: .bfloat16)
+                    : MLXRandom.normal(shape, key: MLXRandom.key(seed)).asType(.bfloat16))
+                let bank = MLXRandom.normal(
+                    [1, count + 13, 128], key: MLXRandom.key(seed + 1)
+                ).asType(.bfloat16)
+                pools.append(bank[0..., 0 ..< count, 0...])
+                offsets.append(count * 4 - width + r - (r == 2 ? 11 : 0))
+            }
+            let op = Qwen4ExpBatchedSparseSelect.operands(
+                indexQueries: queries, pooled: pools, maskQOffsets: offsets)
+            guard keyMajorEligible(op) else { return false }
+            typealias ResultPair = (scores: MLXArray, selected: MLXArray)
+            let ref: ResultPair
+            let trial: ResultPair
+            if wide {
+                ref = select(op, subtilesPerSimdgroup: subtiles)
+                trial = selectScored(op, subtilesPerSimdgroup: subtiles, kernel: keyMajorKernel, longBank: nil)
+            } else {
+                ref = Qwen4ExpBatchedSparseSelect.select(op)
+                let scores = plainKeyMajorScores(op)
+                trial = (scores, Qwen4ExpBatchedSparseSelect.narrowSelection(scores, op))
+            }
+            try fault.check()
+            try checkedEval(ref.selected)
+            try checkedEval(trial.selected)
+            for (r, n) in counts.enumerated() {
+                let positions = (r * width) ..< ((r + 1) * width)
+                let a = ref.scores[0, positions, 0 ..< n]
+                let b = trial.scores[0, positions, 0 ..< n]
+                try checkedEval(a)
+                try checkedEval(b)
+                let x = a.asArray(Float.self).map(\.bitPattern)
+                let y = b.asArray(Float.self).map(\.bitPattern)
+                guard x.count == n * width && x == y
+                else { return false }
+            }
+            try fault.check()
+            let baseline = ref.selected.asArray(Int32.self)
+            let candidate = trial.selected.asArray(Int32.self)
+            try fault.check()
+            return baseline.count == 3 * width * 512 && baseline == candidate
+        }) ?? false
+    }
+
+    static func keyMajorEligible(_ op: Qwen4ExpBatchedSparseSelect.Operands) -> Bool {
+        keyMajorShape(
+            rows: op.rows, width: op.queryTokens, bindings: op.bindings, dtype: op.dtype,
+            blocks: op.blocks)
+    }
+
+    static func prepareKeyMajor(
+        _ configuration: Qwen4ExpTextConfiguration, wide: Bool, parentOK: Bool
+    ) -> Bool {
+        guard parentOK, Device.defaultDevice().deviceType == .gpu,
+            keyMajorRequested(
+                configuration, environment: Qwen4ExpEnvironment.snapshot,
+                gpu: Qwen4ExpInexactOptIn.gpuName, arch: GPU.deviceInfo().architecture, wide: wide),
+            Qwen4ExpBatchedSparseSelect.verified(dtype: .bfloat16, rows: 3),
+            !wide || verified(dtype: .bfloat16, bindings: 4)
+        else { return false }
+        for width in (wide ? [1, 2] : [1]) {
+            for grid in (wide ? [1, 2] : [defaultSubtilesPerSimdgroup]) {
+                for counts in [[513, 576, 547], [8_193, 8_189, 8_151], [75_044, 75_010, 75_006]] {
+                    guard keyMajorParity(
+                        width: width, counts: counts, subtiles: grid,
+                        tied: counts[0] == 513, wide: wide)
+                    else { return false }
+                }
+            }
+        }
+        return true
+    }
+
+    // Direct-process diagnostics only. A scheduled score is not a committed round.
+    private static let traceKeyMajor =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_QSA_B3_K_FIRST_TRACE"] == "1"
+
+    private static func keyMajorNotice(
+        bank: Int, op: Qwen4ExpBatchedSparseSelect.Operands, wide: Bool
+    ) {
+        let stamp = Int64(Date().timeIntervalSince1970 * 1_000_000)
+        let line = "CBV2_QSA_K_FIRST_V2 wide=\(wide ? 1 : 0) planned_rows=3 width=\(op.queryTokens)"
+            + " bank=\(bank) blocks=\(op.blocks[0]),\(op.blocks[1]),\(op.blocks[2])"
+            + " unix_us=\(stamp)\n"
+        try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+    }
 }

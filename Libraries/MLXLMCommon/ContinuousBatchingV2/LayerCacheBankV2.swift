@@ -100,6 +100,8 @@ public final class CBv2LayerCacheBank: CBv2LayerCacheProvider, CBv2CompositionIn
 {
 
     private let caches: [any CBv2AttendingLayerCache]
+    package let serializingCaches: [any CBv2MTPRectangularSerializing]?
+    package let kvCaches: [any KVCache]?
     /// Issued only by a native producer whose model substitutes causal media
     /// embeddings at ordinary cache offsets (GLM). Never a span-mask claim.
     private let permitsCausalMedia: Bool
@@ -111,6 +113,10 @@ public final class CBv2LayerCacheBank: CBv2LayerCacheProvider, CBv2CompositionIn
     /// `PagedKVBackend.makeLayerCaches(attentionSoftcap:)`.
     public init(caches: [any CBv2AttendingLayerCache], permitsCausalMedia: Bool = false) {
         self.caches = caches
+        let ser = caches.compactMap { $0 as? any CBv2MTPRectangularSerializing }
+        self.serializingCaches = ser.count == caches.count ? ser : nil
+        let kvs = caches.compactMap { $0 as? any KVCache }
+        self.kvCaches = kvs.count == caches.count ? kvs : nil
         self.permitsCausalMedia = permitsCausalMedia
         var borrowedSources = Set<Int>()
         for cache in caches {
@@ -241,8 +247,21 @@ public final class CBv2LayerCacheBank: CBv2LayerCacheProvider, CBv2CompositionIn
     }
 
     public func layerCaches(rowStates: [[CBv2SequenceKV?]]) -> [CBv2AttendingLayerCache] {
+        if rowStates.count == 1, let anchor = rowStates[0].first(where: { $0 != nil }) ?? nil {
+            let id = ObjectIdentifier(anchor)
+            if hasBound, boundRowIdentity.count == 1, boundRowIdentity[0] == id { return caches }
+            for (i, c) in caches.enumerated() where c.kind.sharesKVWithLayer == nil {
+                guard let st = rowStates[0][i] else {
+                    preconditionFailure("CBv2LayerCacheBank: missing sequence state for layer \(i)")
+                }
+                c.setRows([st])
+            }
+            boundRowIdentity = [id]
+            hasBound = true
+            return caches
+        }
         let identity = rowStates.map { row -> ObjectIdentifier in
-            guard let anchor = row.compactMap({ $0 }).first else {
+            guard let anchor = row.first(where: { $0 != nil }) ?? nil else {
                 preconditionFailure("CBv2LayerCacheBank: row owns no storage at any layer")
             }
             return ObjectIdentifier(anchor)

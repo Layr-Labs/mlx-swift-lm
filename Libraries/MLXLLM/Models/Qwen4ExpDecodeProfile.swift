@@ -27,9 +27,15 @@
 import Foundation
 import MLX
 import MLXLMCommon
+#if canImport(os)
 import os
+#endif
 
+#if canImport(os)
 private let log = Logger(subsystem: "darkbloom", category: "Qwen4DecodeProfile")
+#else
+private let log = LinuxLogger(subsystem: "darkbloom", category: "Qwen4DecodeProfile")
+#endif
 
 enum Qwen4ExpDecodeProfile {
     /// Fusion stage keys, in log order.

@@ -4,7 +4,11 @@
 // (`EmbeddedMetalSources`). No process reads it from a file, so the kernel a
 // process compiles is covered by the binary's own signature.
 
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 
 enum PagedAttentionResources {

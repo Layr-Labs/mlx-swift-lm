@@ -63,7 +63,7 @@ enum Qwen4ExpQSANax {
         queries: MLXArray, keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray,
         qOffset: Int, scale: Float, compressRatio: Int
     ) -> MLXArray? {
-        guard isEnabled(), available,
+        guard isEnabled(), available, NAXKernelEnablement.provenForHost(.qwen4QSANAX),
             queries.ndim == 4, queries.dim(0) == 1, queries.dim(3) == headDim,
             keys.ndim == 4, keys.dim(0) == 1, keys.dim(3) == headDim, values.shape == keys.shape,
             queries.dtype == .bfloat16, keys.dtype == .bfloat16, values.dtype == .bfloat16,

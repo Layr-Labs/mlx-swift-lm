@@ -30,6 +30,29 @@ import MLXLMCommon
 enum Qwen4ExpDecodeSelector {
     static let environmentKey = "DARKBLOOM_QWEN4_QSA_DECODE_SELECTOR"
     static let versionKey = "DARKBLOOM_QWEN4_QSA_SELECTOR_V2"
+    /// Exact-`1` opt-in (default off): forward the resolved selector flags into
+    /// verify and crossover/canonical-column selection. Off keeps the parent
+    /// call sites' `false, false` exactly.
+    static let forwardingKey = "DARKBLOOM_QWEN4_QSA_SELECTOR_FORWARD"
+
+    static func forwardingEnabled(environment: [String: String]) -> Bool {
+        environment[forwardingKey] == "1"
+    }
+
+    static let forwardingEnabledInProcess = forwardingEnabled(
+        environment: Qwen4ExpEnvironment.snapshot)
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var forwardingOverride: Bool?
+    static var isForwardingEnabled: Bool { forwardingOverride ?? forwardingEnabledInProcess }
+
+    /// The flags the verify / crossover / canonical-column call sites forward:
+    /// the parent arm (`forwarding` off) always takes `(false, false)`.
+    static func forwardedFlags(
+        decodeSelector: Bool, selectorV2: Bool, forwarding: Bool? = nil
+    ) -> (decodeSelector: Bool, selectorV2: Bool) {
+        guard forwarding ?? isForwardingEnabled else { return (false, false) }
+        return (decodeSelector, selectorV2)
+    }
 
     static func usesV2(
         modelType: String, gpu: String = Qwen4ExpInexactOptIn.gpuName,
@@ -50,14 +73,224 @@ enum Qwen4ExpDecodeSelector {
     static let wideScoreSubtileBlocks = 32
     static let wideScoreSimdgroups = 4
     static let wideScoreThreads = 32 * wideScoreSimdgroups
+    /// `DARKBLOOM_QWEN4_QSA_WIDE_BN` (8 or 16; unset/32 = parent kernel):
+    /// keys per decode wide score subtile. Smaller subtiles give more warps
+    /// at long context; the per-key MMA chain, ReLU sum, mask and scale are
+    /// unchanged, so scores keep the same bits.
+    static let wideBlocksEnvFlag = "DARKBLOOM_QWEN4_QSA_WIDE_BN"
+    static func wideBlocks(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot,
+        plainStack: Bool = false,
+        modelType: String? = nil
+    ) -> Int {
+        if let explicit = Qwen4ExpPlainLongCtxStack.explicitWideBlocks(environment: environment) {
+            return explicit
+        }
+        if plainStack, let modelType,
+            let stacked = Qwen4ExpPlainLongCtxStack.stackWideBlocksInProcess(
+                modelType: modelType)
+        {
+            return stacked
+        }
+        return wideScoreSubtileBlocks
+    }
+    /// `DARKBLOOM_QWEN4_QSA_WIDE_GROUPS` (1, 2 or 4; unset/invalid/2 = parent):
+    /// long-context wide score grid occupancy, expressed as how many times
+    /// `wideScoreSimdgroups` the threadgroup grid divides `subtiles` by
+    /// (`groups = ceil(subtiles / (split * SGS))`, never below 128 TGs).
+    /// The parent rule is split 2. Subtiles write disjoint score columns, so
+    /// changing only the grid keeps every score bit.
+    static let wideGroupsEnvFlag = "DARKBLOOM_QWEN4_QSA_WIDE_GROUPS"
+    static let wideScoreDefaultSplit = 2
+    static func wideSplit(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Int {
+        guard
+            let raw = environment[wideGroupsEnvFlag]?.trimmingCharacters(
+                in: .whitespacesAndNewlines),
+            let value = Int(raw), [1, 2, 4].contains(value)
+        else { return wideScoreDefaultSplit }
+        return value
+    }
+    static func wideGroups(subtiles: Int, split: Int) -> Int {
+        let groupsOne = (subtiles + wideScoreSimdgroups - 1) / wideScoreSimdgroups
+        guard groupsOne > 128 else { return groupsOne }
+        let divisor = split * wideScoreSimdgroups
+        return max(128, (subtiles + divisor - 1) / divisor)
+    }
+    static let wideSplitInProcess: Int = wideSplit()
     static let wideTopKThreads = 1_024
     static let twoStageTopKThreshold = 8_192
     static let maxTopKPartitions = 32
     static let topKPartitionBlocks = 2_048
 
-    static func topKPartitions(blocks: Int) -> Int {
+    /// `DARKBLOOM_QWEN4_QSA_PACKED_SCORE=1`: head-packed, threadgroup-staged
+    /// variant of the wide decode/verify indexer score kernel. Packs heads
+    /// into query rows (4 heads per query) and stages the 64-key tile with
+    /// coalesced `uint4` loads; the same MMA chain, head ReLU sum order, mask
+    /// and scale. Default OFF; scoped to `qwen4_moe` on M5 (the v2 selector
+    /// path). Rollback: unset/0 keeps the parent wide kernel unchanged.
+    static let packedScoreEnvFlag = "DARKBLOOM_QWEN4_QSA_PACKED_SCORE"
+    static let packedScoreBlocksPerThreadgroup = 64
+    static let packedScoreThreads = 64
+
+    static func packedScoreEnabled(
+        modelType: String? = nil,
+        gpu: String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        let raw = environment[packedScoreEnvFlag]?.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        ).lowercased()
+        guard ["1", "true", "yes", "on"].contains(raw ?? "") else { return false }
+        guard ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"].contains(gpu)
+        else { return false }
+        if let modelType { return modelType.hasPrefix("qwen4_moe") }
+        return true
+    }
+
+    /// `DARKBLOOM_QWEN4_QSA_HEADPACK_SCORE=32|64` (also `1`/`true`/`yes`/`on`
+    /// for 32; profiling aliases `W7F_SCORE_HEADPACK4=1` -> 32 and
+    /// `W7F_SCORE_HEADPACK4_64=1` -> 64): head-packed score kernel for 1..8
+    /// query rows (decode and MTP verify windows). Each pair of queries packs
+    /// its four query heads into MMA rows 0..3 and 4..7, and `bn` pooled key
+    /// rows are staged into threadgroup memory with coalesced `uint4` loads
+    /// (8.7 KB for BN=32/SGS=4, 17.4 KB for BN=64/SGS=8). One 8x8 MMA chain
+    /// per pair and d-step, the same head-order ReLU sum (0,1,2,3), mask and
+    /// scale as the stock wide kernel preserve every score bit. Default OFF;
+    /// unset/0/false/off returns nil and leaves the stock wide kernel path
+    /// unchanged (an explicit clean-key off also overrides the aliases).
+    /// Variants: 32 (4 SIMD groups / 128 threads) and 64 (8 SIMD groups / 256
+    /// threads); other values count as OFF.
+    static let headpackScoreEnvFlag = "DARKBLOOM_QWEN4_QSA_HEADPACK_SCORE"
+    static let w7fHeadpack4EnvFlag = "W7F_SCORE_HEADPACK4"
+    static let w7fHeadpack64EnvFlag = "W7F_SCORE_HEADPACK4_64"
+
+    static func headpackScoreVariant(
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Int? {
+        func normalized(_ key: String) -> String? {
+            environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        func flagOn(_ key: String) -> Bool {
+            ["1", "true", "yes", "on"].contains(normalized(key) ?? "")
+        }
+        if let raw = normalized(headpackScoreEnvFlag), !raw.isEmpty {
+            if raw == "64" { return 64 }
+            if ["32", "1", "true", "yes", "on"].contains(raw) { return 32 }
+            return nil
+        }
+        if flagOn(w7fHeadpack64EnvFlag) { return 64 }
+        if flagOn(w7fHeadpack4EnvFlag) { return 32 }
+        return nil
+    }
+
+    /// Parsed once from the process environment through the W16-02
+    /// production gate: exact `32`/`64` on Apple M5 Ultra only; legacy words,
+    /// aliases and other chips keep the parent wide kernel.
+    static let headpackVariantInProcess: Int? = Qwen4ExpProductionGates.headpackVariant()
+
+    static func topKPartitions(blocks: Int, maxPartitions: Int? = nil) -> Int {
         guard blocks > twoStageTopKThreshold else { return 1 }
-        return min(maxTopKPartitions, (blocks + topKPartitionBlocks - 1) / topKPartitionBlocks)
+        let cap = max(1, min(maxTopKPartitions, maxPartitions ?? maxTopKPartitions))
+        return min(cap, (blocks + topKPartitionBlocks - 1) / topKPartitionBlocks)
+    }
+
+    static let lowTGEnvironmentKey = "DARKBLOOM_QWEN4_QSA_SELECTOR_LOW_TG"
+    static let lowTGEnabledInProcess: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[lowTGEnvironmentKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    private static let tuneLock = NSLock()
+    /// Selected DK (`32` -> 7.5 KB, `64` -> 13.5 KB) per (dtype, isMultiRow), or nil for baseline (25.1 KB).
+    private struct TuneKey: Hashable {
+        let dtype: DType
+        let multiRow: Bool
+    }
+    nonisolated(unsafe) private static var tunedDK: [TuneKey: Int] = [:]
+
+    /// Load-time uint32 bit-exact verification and timing race for low-TG-memory
+    /// narrow indexer score kernels (`DK = 64` 13.5 KB, `DK = 32` 7.5 KB vs
+    /// baseline 25.1 KB). Kill: `DARKBLOOM_QWEN4_QSA_SELECTOR_LOW_TG=0`.
+    static func preCheck(dtype: DType) {
+        guard lowTGEnabledInProcess, Device.defaultDevice().deviceType == .gpu,
+            Qwen4ExpNativeSparseGQA.matchesDtype(dtype),
+            Qwen4ExpNativeIndexer.scoresEnabled(), !Qwen4ExpSteelIndexer.isEnabled()
+        else { return }
+        let already = tuneLock.withLock { tunedDK[TuneKey(dtype: dtype, multiRow: false)] != nil }
+        guard !already else { return }
+
+        let blocks = 2048
+        let maskOffset = MLXArray([Int32(blocks * 4 - 4)])
+        let tiles = (blocks + scoreBlocksPerThreadgroup - 1) / scoreBlocksPerThreadgroup
+
+        for (multiRow, queryTokens) in [(false, 1), (true, 4)] {
+            let probes = (0 ..< 3).map { p -> (q: MLXArray, k: MLXArray) in
+                let seed = UInt64(0x5345_4C00 + queryTokens * 16 + p)
+                let q = (MLXRandom.normal(
+                    [1, Qwen4ExpNativeIndexer.indexerHeads, queryTokens, Qwen4ExpNativeIndexer.headDim],
+                    key: MLXRandom.key(seed)) * Float(0.3)).asType(dtype)
+                let k = (MLXRandom.normal(
+                    [1, 1, blocks, Qwen4ExpNativeIndexer.headDim],
+                    key: MLXRandom.key(seed + 1)) * Float(0.3)).asType(dtype)
+                return (q, k)
+            }
+            func runScore(_ p: (q: MLXArray, k: MLXArray), dk: Int?) -> MLXArray {
+                if let dk {
+                    return narrowScoreLowTGKernel(
+                        [p.q, p.k, maskOffset],
+                        template: [("T", dtype), ("DK", dk)],
+                        grid: (tiles * scoreThreads, 1, 1),
+                        threadGroup: (scoreThreads, 1, 1),
+                        outputShapes: [[1, queryTokens, blocks]],
+                        outputDTypes: [.float32])[0]
+                }
+                return narrowScoreKernel(
+                    [p.q, p.k, maskOffset],
+                    template: [("T", dtype)],
+                    grid: (tiles * scoreThreads, 1, 1),
+                    threadGroup: (scoreThreads, 1, 1),
+                    outputShapes: [[1, queryTokens, blocks]],
+                    outputDTypes: [.float32])[0]
+            }
+
+            let selectedDK: Int = (try? withError { fault -> Int in
+                var bestDK = 0
+                for dk in [64, 32] {
+                    var ok = true
+                    for p in probes {
+                        let refS = runScore(p, dk: nil)
+                        let candS = runScore(p, dk: dk)
+                        let same = all(refS.view(dtype: .uint32) .== candS.view(dtype: .uint32))
+                        try fault.check()
+                        try checkedEval(same)
+                        if !same.item(Bool.self) {
+                            ok = false
+                            break
+                        }
+                    }
+                    guard ok else { continue }
+                    let incumbent = bestDK == 0 ? nil : Optional(bestDK)
+                    let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                        "qsa narrow selector dk=\(dk) m=\(queryTokens)", outputs: 1
+                    ) { alt, i in
+                        [runScore(probes[i], dk: alt ? dk : incumbent)]
+                    }
+                    try fault.check()
+                    if wins { bestDK = dk }
+                }
+                return bestDK
+            }) ?? 0
+            tuneLock.withLock {
+                tunedDK[TuneKey(dtype: dtype, multiRow: multiRow)] = selectedDK
+            }
+        }
+        let m1 = tuneLock.withLock { tunedDK[TuneKey(dtype: dtype, multiRow: false)] ?? 0 }
+        let m4 = tuneLock.withLock { tunedDK[TuneKey(dtype: dtype, multiRow: true)] ?? 0 }
+        FileHandle.standardError.write(
+            Data("[qwen4-qsa-selector] dtype=\(dtype) selected dk m=1:\(m1) m>1:\(m4)\n".utf8))
     }
 
     /// `environmentKey` as this process started with it.
@@ -80,7 +313,13 @@ enum Qwen4ExpDecodeSelector {
     static func scores(
         queries: MLXArray, pooledKeys: MLXArray, maskQOffset: Int,
         v2: Bool = false,
-        environment: [String: String] = Qwen4ExpEnvironment.snapshot
+        modelType: String? = nil,
+        gpu: String = Qwen4ExpInexactOptIn.gpuName,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot,
+        overlay: MLXArray? = nil, overlayStart: Int = 0, totalBlocks: Int? = nil,
+        headpackVariant resolvedHeadpack: Int? = headpackVariantInProcess,
+        wideSplit resolvedWideSplit: Int = wideSplitInProcess,
+        streamEnabled: Bool? = nil
     ) -> MLXArray? {
         guard Qwen4ExpNativeIndexer.scoresEnabled(environment: environment),
             !Qwen4ExpSteelIndexer.isEnabled(environment: environment)
@@ -92,7 +331,7 @@ enum Qwen4ExpDecodeSelector {
             pooledKeys.dim(2) == Qwen4ExpNativeIndexer.headDim
         else { return nil }
         let queryTokens = queries.dim(1)
-        let blocks = pooledKeys.dim(1)
+        let blocks = totalBlocks ?? pooledKeys.dim(1)
         guard (1 ... maxQueries).contains(queryTokens), blocks > 0 else { return nil }
         let dtype = Qwen4ExpNativeSparseGQA.activationType(queries.dtype)
         guard Qwen4ExpNativeSparseGQA.matchesDtype(dtype),
@@ -101,8 +340,26 @@ enum Qwen4ExpDecodeSelector {
         else { return nil }
         // The JIT path's operands exactly (`Qwen4ExpNativeIndexer.scores`).
         let q = queries.transposed(0, 2, 1, 3).asType(dtype)
-        let k = pooledKeys.reshaped([1, 1, blocks, Qwen4ExpNativeIndexer.headDim]).asType(dtype)
+        let k = pooledKeys.reshaped([1, 1, pooledKeys.dim(1), Qwen4ExpNativeIndexer.headDim])
+            .asType(dtype)
         let offset = MLXArray([Int32(clamping: maskQOffset)])
+        if overlay != nil {
+            var batchedOverlay = false
+            if queryTokens > 1 {
+                let variant = Qwen4ExpBatchedHeadpack.overlayBatchVariant(
+                    modelType: modelType, gpu: gpu, environment: environment)
+                batchedOverlay =
+                    variant != nil && variant == resolvedHeadpack
+                    && (resolvedHeadpack.map {
+                        Qwen4ExpBatchedHeadpack.verified(
+                            dtype: dtype, bindings: 1, variant: $0, overlays: true)
+                    } ?? false)
+            }
+            guard (queryTokens == 1 || batchedOverlay), v2,
+                !packedScoreEnabled(environment: environment),
+                pooledKeys.dim(1) == overlayStart
+            else { return nil }
+        }
         if !v2 {
             let tiles = (blocks + scoreBlocksPerThreadgroup - 1) / scoreBlocksPerThreadgroup
             return narrowScoreKernel(
@@ -110,13 +367,77 @@ enum Qwen4ExpDecodeSelector {
                 grid: (tiles * scoreThreads, 1, 1), threadGroup: (scoreThreads, 1, 1),
                 outputShapes: [[1, queryTokens, blocks]], outputDTypes: [.float32])[0]
         }
-        let subtiles = (blocks + wideScoreSubtileBlocks - 1) / wideScoreSubtileBlocks
-        let groupsOne = (subtiles + wideScoreSimdgroups - 1) / wideScoreSimdgroups
-        let groups =
-            groupsOne <= 128
-            ? groupsOne
-            : max(128, (subtiles + 2 * wideScoreSimdgroups - 1) / (2 * wideScoreSimdgroups))
-        return decodeWideScoreKernel(
+        if packedScoreEnabled(environment: environment) {
+            let tiles =
+                (blocks + packedScoreBlocksPerThreadgroup - 1)
+                / packedScoreBlocksPerThreadgroup
+            return decodePackedScoreKernel(
+                [q, k, offset],
+                template: [("T", dtype)],
+                grid: (tiles * packedScoreThreads, 1, 1),
+                threadGroup: (packedScoreThreads, 1, 1),
+                outputShapes: [[1, queryTokens, blocks]],
+                outputDTypes: [.float32])[0]
+        }
+        let streamOn: Bool
+        if let streamEnabled {
+            streamOn = streamEnabled
+        } else {
+            streamOn = Qwen4ExpSelectorStream.applies(
+                modelType: modelType, gpu: gpu, environment: environment)
+        }
+        if streamOn,
+            Qwen4ExpSelectorStream.readySingle(
+                dtype: dtype, overlay: overlay != nil, forced: streamEnabled == true)
+        {
+            if let overlay {
+                let ov4 = overlay.asType(dtype).reshaped([1, 1, overlay.dim(1), 128])
+                return Qwen4ExpSelectorStream.singleScores(
+                    queries: q, pooled: k, overlay: ov4, overlayStart: overlayStart,
+                    totalBlocks: blocks, maskQOffset: offset, queryTokens: queryTokens,
+                    dtype: dtype)
+            }
+            return Qwen4ExpSelectorStream.singleScores(
+                queries: q, pooled: k, overlay: nil, overlayStart: 0, totalBlocks: blocks,
+                maskQOffset: offset, queryTokens: queryTokens, dtype: dtype)
+        }
+        if let overlay, queryTokens == 1 {
+            let tiles = (blocks + 31) / 32
+            let layout = MLXArray([
+                Int32(clamping: overlayStart), Int32(clamping: overlay.dim(1)),
+                Int32(clamping: blocks),
+            ])
+            let ov4 = overlay.asType(dtype).reshaped([1, 1, overlay.dim(1), 128])
+            return decodeHeadpackOverlayKernel(
+                [q, k, ov4, offset, layout], template: [("T", dtype)],
+                grid: (tiles * 128, 1, 1), threadGroup: (128, 1, 1),
+                outputShapes: [[1, 1, blocks]], outputDTypes: [.float32])[0]
+        }
+        if let overlay, queryTokens > 1 {
+            guard let variant = resolvedHeadpack,
+                let selectedScores = Qwen4ExpBatchedHeadpack.scoresSingle(
+                    queries: q, pooledKeys: pooledKeys, overlay: overlay,
+                    maskQOffset: maskQOffset,
+                    overlayStart: overlayStart, totalBlocks: blocks, variant: variant,
+                    dtype: dtype)
+            else { return nil }
+            return selectedScores
+        }
+        if let variant = resolvedHeadpack, (1 ... 8).contains(queryTokens) {
+            let threads = variant == 64 ? 256 : 128
+            let tiles = (blocks + variant - 1) / variant
+            let kernel = variant == 64 ? decodeHeadpack4WideKernel : decodeHeadpack4Kernel
+            return kernel(
+                [q, k, offset], template: [("T", dtype)],
+                grid: (tiles * threads, 1, 1), threadGroup: (threads, 1, 1),
+                outputShapes: [[1, queryTokens, blocks]], outputDTypes: [.float32])[0]
+        }
+        let bn = wideBlocks(
+            environment: environment, plainStack: v2 && queryTokens == 1, modelType: modelType)
+        let subtiles = (blocks + bn - 1) / bn
+        let split = [1, 2, 4].contains(resolvedWideSplit) ? resolvedWideSplit : wideScoreDefaultSplit
+        let groups = wideGroups(subtiles: subtiles, split: split)
+        return decodeWideScoreKernelFor(bn: bn)(
             [q, k, offset],
             template: [("T", dtype)],
             grid: (groups * wideScoreThreads, 1, 1),
@@ -128,9 +449,13 @@ enum Qwen4ExpDecodeSelector {
     /// `sorted(Qwen4ExpNativeIndexer.topKIndices(scores)!, axis: -1)
     /// .asType(.int32)`: fp32 `[1, M, N >= 512]` to int32 `[1, M, 512]`,
     /// each row ascending. Single-TG 1,024-thread 3-pass 11-bit radix for
-    /// `N <= 8,192`; 2-stage multi-TG parallel Top-K (`P = min(32, ceil(N/2048))`)
-    /// for `N > 8,192`. Nil where today's path would not take the native top-k.
-    static func ascendingTopK(_ scores: MLXArray, v2: Bool = false) -> MLXArray? {
+    /// `N <= 8,192`; 2-stage multi-TG parallel Top-K (`P = min(32, ceil(N/2048))`,
+    /// optionally capped by `maxPartitions` for caller-tuned row counts) for
+    /// `N > 8,192`. Nil where today's path would not take the native top-k.
+    static func ascendingTopK(
+        _ scores: MLXArray, v2: Bool = false, maxPartitions: Int? = nil,
+        modelType: String? = nil
+    ) -> MLXArray? {
         guard Qwen4ExpNativeIndexer.topKEnabled() else { return nil }
         guard scores.ndim == 3, scores.dim(0) == 1, scores.dtype == .float32 else { return nil }
         let rows = scores.dim(1)
@@ -141,7 +466,23 @@ enum Qwen4ExpDecodeSelector {
                 [scores], grid: (topKThreads * rows, 1, 1), threadGroup: (topKThreads, 1, 1),
                 outputShapes: [[1, rows, topK]], outputDTypes: [.int32])[0]
         }
-        let partitions = topKPartitions(blocks: blocks)
+        let partitions: Int
+        if W7FDiagnostics.topkSingle {
+            partitions = 1
+        } else if let override = W7FDiagnostics.topkPartsOverride {
+            let cap = max(1, min(override, blocks / topK))
+            partitions = min(cap, max(1, (blocks + topKPartitionBlocks - 1) / topKPartitionBlocks))
+        } else {
+            let cap: Int?
+            if let maxPartitions {
+                cap = maxPartitions
+            } else if let modelType {
+                cap = Qwen4ExpPlainLongCtxStack.topKPartitionCapInProcess(modelType: modelType)
+            } else {
+                cap = nil
+            }
+            partitions = topKPartitions(blocks: blocks, maxPartitions: cap)
+        }
         if partitions == 1 {
             return wideAscendingTopKKernel(
                 [scores],
@@ -183,10 +524,9 @@ let qwen4NarrowScoreSource = """
         const int M = int(queries_shape[2]);
         const int N = int(pooled_shape[2]);
         const int tiles_n = (N + BN - 1) / BN;
-        // The dispatch has exactly 64 threads (`scoreThreads`).
-        // The whole threadgroup returns here, before it uses threadgroup memory.
-        if (int(tile_n) >= tiles_n) {
-            return;
+        if (int(tile_n) >= tiles_n || int(tid) >= 64) {
+            // The whole threadgroup returns here, before it uses threadgroup memory.
+                return;
         }
 
         const int c_col = int(tile_n) * BN;
@@ -270,7 +610,7 @@ let qwen4NarrowScoreSource = """
                 }
             }
         }
-        threadgroup_clear(tid, 64u, As, Bs);
+        threadgroup_clear(tid, 64, As, Bs);
     """
 
 /// Legacy 256-thread ascending top-k kernel source, kept for the batched
@@ -284,10 +624,9 @@ let qwen4AscendingTopKSource = """
         const uint row = threadgroup_position_in_grid.x;
         const uint rows = uint(scores_shape[1]);
         const uint K = uint(scores_shape[2]);
-        // The dispatch has exactly THREADS threads.
-        // The whole threadgroup returns here, before it uses threadgroup memory.
-        if (row >= rows || K < uint(TOPK)) {
-            return;
+        if (row >= rows || tid >= uint(THREADS) || K < uint(TOPK)) {
+            // The whole threadgroup returns here, before it uses threadgroup memory.
+                return;
         }
 
         alignas(16) threadgroup atomic_uint hist[256];
@@ -430,7 +769,7 @@ let qwen4AscendingTopKSource = """
                 output_pos++;
             }
         }
-        threadgroup_clear(tid, uint(THREADS), hist, state, partial_a, partial_b);
+        threadgroup_clear(tid, THREADS, hist, state, partial_a, partial_b);
     """
 
 private let narrowScoreKernel = MLXFast.metalKernel(
@@ -446,127 +785,562 @@ private let ascendingTopKKernel = MLXFast.metalKernel(
 /// Wide 4-SIMD-group (128-thread, 8.3 KB TG mem) 8x8 MMA scorer for 1...8
 /// query rows: exact same MMA chain, head-order ReLU sum, mask and scale as
 /// `qwen4NarrowScoreSource` and `Qwen4ExpWideSelect.scoreSource`.
-let qwen4DecodeWideScoreSource = """
-        constexpr int BN = 32;
-        constexpr int SGS = 4;
-        constexpr int H = 4;
-        constexpr int D = 128;
-        constexpr int LDA = H * D + 8;
-        constexpr float kInvSqrtD = 0.08838834764831845f;
-        const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+/// Parametric source for the wide decode score kernel: `bn` keys per
+/// simdgroup subtile (8, 16 or 32) and `tiles = bn / 8` 8-column MMA tiles.
+/// The MMA chain over d, head-order ReLU sum, mask and scale are unchanged,
+/// so every score has the same bits for any `bn`.
+func decodeWideScoreSource(bn: Int) -> String {
+    let tiles = bn / 8
+    return """
+            constexpr int BN = \(bn);
+            constexpr int SGS = 4;
+            constexpr int J = \(tiles);
+            constexpr int H = 4;
+            constexpr int D = 128;
+            constexpr int LDA = H * D + 8;
+            constexpr float kInvSqrtD = 0.08838834764831845f;
+            const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
 
-        const uint tid = thread_position_in_threadgroup.x;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        const uint tg_n = threadgroup_position_in_grid.x;
-        const uint tgs_n = threadgroups_per_grid.x;
-        const int M = int(queries_shape[2]);
-        const int N = int(pooled_shape[2]);
-        const int mask_off = int(mask_q_offset[0]);
-        const int subtiles = (N + BN - 1) / BN;
-        // The dispatch has exactly 32 * SGS threads (`wideScoreThreads`).
-        // The whole threadgroup returns here, before it uses threadgroup memory.
-        if (int(tg_n) * SGS >= subtiles) {
-            return;
-        }
-        const ulong q_h = ulong(queries_strides[1]);
-        const ulong q_m = ulong(queries_strides[2]);
-        const ulong q_d = ulong(queries_strides[3]);
-        // Row-contiguous [1, 1, N, 128] (ensureRowContiguous).
-        const ulong k_n = ulong(D);
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint tg_n = threadgroup_position_in_grid.x;
+            const uint tgs_n = threadgroups_per_grid.x;
+            const int M = int(queries_shape[2]);
+            const int N = int(pooled_shape[2]);
+            const int mask_off = int(mask_q_offset[0]);
+            const int subtiles = (N + BN - 1) / BN;
+            if (int(tg_n) * SGS >= subtiles || int(tid) >= 32 * SGS) {
+                // The whole threadgroup returns here, before it uses threadgroup memory.
+                return;
+            }
+            const ulong q_h = ulong(queries_strides[1]);
+            const ulong q_m = ulong(queries_strides[2]);
+            const ulong q_d = ulong(queries_strides[3]);
+            // Row-contiguous [1, 1, N, 128] (ensureRowContiguous).
+            const ulong k_n = ulong(D);
 
-        alignas(16) threadgroup T As[8 * LDA];
-        for (int i = int(tid); i < 8 * H * D; i += 32 * SGS) {
-            const int r = i / (H * D);
-            const int c = i - r * (H * D);
-            const int h = c / D;
-            const int d = c - h * D;
-            As[r * LDA + c] = r < M
-                ? queries[ulong(h) * q_h + ulong(r) * q_m + ulong(d) * q_d]
-                : T(0);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            alignas(16) threadgroup T As[8 * LDA];
+            for (int i = int(tid); i < 8 * H * D; i += 32 * SGS) {
+                const int r = i / (H * D);
+                const int c = i - r * (H * D);
+                const int h = c / D;
+                const int d = c - h * D;
+                As[r * LDA + c] = r < M
+                    ? queries[ulong(h) * q_h + ulong(r) * q_m + ulong(d) * q_d]
+                    : T(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        using Frag = QsaBaseMMAFrag<float>;
-        const short2 coord = Frag::get_coord(ushort(lane));
-        const short sm = coord.y;
-        const short sn = coord.x;
-        const int row = sm;
-        for (int st = int(tg_n) * SGS + int(sg); st < subtiles; st += int(tgs_n) * SGS) {
-            const int c_col = st * BN;
-            QsaMMATile<float, 1, 4> C0;
-            QsaMMATile<float, 1, 4> C1;
-            QsaMMATile<float, 1, 4> C2;
-            QsaMMATile<float, 1, 4> C3;
-            C0.clear();
-            C1.clear();
-            C2.clear();
-            C3.clear();
-            STEEL_PRAGMA_UNROLL
-            for (int d = 0; d < D; d += 8) {
-                QsaMMATile<float, 1, 4> Btile;
+            using Frag = QsaBaseMMAFrag<float>;
+            const short2 coord = Frag::get_coord(ushort(lane));
+            const short sm = coord.y;
+            const short sn = coord.x;
+            const int row = sm;
+            for (int st = int(tg_n) * SGS + int(sg); st < subtiles; st += int(tgs_n) * SGS) {
+                const int c_col = st * BN;
+                QsaMMATile<float, 1, J> C0;
+                QsaMMATile<float, 1, J> C1;
+                QsaMMATile<float, 1, J> C2;
+                QsaMMATile<float, 1, J> C3;
+                C0.clear();
+                C1.clear();
+                C2.clear();
+                C3.clear();
                 STEEL_PRAGMA_UNROLL
-                for (int j = 0; j < 4; ++j) {
+                for (int d = 0; d < D; d += 8) {
+                    QsaMMATile<float, 1, J> Btile;
+                    STEEL_PRAGMA_UNROLL
+                    for (int j = 0; j < J; ++j) {
+                        STEEL_PRAGMA_UNROLL
+                        for (int e = 0; e < 2; ++e) {
+                            const int gn = c_col + j * 8 + int(sn) + e;
+                            Btile.frag_at(0, j)[e] = gn < N
+                                ? static_cast<float>(pooled[ulong(gn) * k_n + ulong(d + int(sm))])
+                                : 0.0f;
+                        }
+                    }
+                    QsaMMATile<float, 1, 1> Atile;
+                    Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 0 * D + d + sn]);
+                    qsa_tile_matmad<float, 1, J, 1>(C0, Atile, Btile, C0);
+                    Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 1 * D + d + sn]);
+                    qsa_tile_matmad<float, 1, J, 1>(C1, Atile, Btile, C1);
+                    Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 2 * D + d + sn]);
+                    qsa_tile_matmad<float, 1, J, 1>(C2, Atile, Btile, C2);
+                    Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 3 * D + d + sn]);
+                    qsa_tile_matmad<float, 1, J, 1>(C3, Atile, Btile, C3);
+                }
+                QsaMMATile<float, 1, J> Acc;
+                Acc.clear();
+                STEEL_PRAGMA_UNROLL
+                for (int t = 0; t < 2 * J; ++t) {
+                    Acc.elems()[t] += metal::max(C0.elems()[t], 0.0f);
+                }
+                STEEL_PRAGMA_UNROLL
+                for (int t = 0; t < 2 * J; ++t) {
+                    Acc.elems()[t] += metal::max(C1.elems()[t], 0.0f);
+                }
+                STEEL_PRAGMA_UNROLL
+                for (int t = 0; t < 2 * J; ++t) {
+                    Acc.elems()[t] += metal::max(C2.elems()[t], 0.0f);
+                }
+                STEEL_PRAGMA_UNROLL
+                for (int t = 0; t < 2 * J; ++t) {
+                    Acc.elems()[t] += metal::max(C3.elems()[t], 0.0f);
+                }
+                STEEL_PRAGMA_UNROLL
+                for (int j = 0; j < J; ++j) {
+                    const thread auto& frag = Acc.frag_at(0, j);
                     STEEL_PRAGMA_UNROLL
                     for (int e = 0; e < 2; ++e) {
-                        const int gn = c_col + j * 8 + int(sn) + e;
-                        Btile.frag_at(0, j)[e] = gn < N
-                            ? static_cast<float>(pooled[ulong(gn) * k_n + ulong(d + int(sm))])
-                            : 0.0f;
-                    }
-                }
-                QsaMMATile<float, 1, 1> Atile;
-                Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 0 * D + d + sn]);
-                qsa_tile_matmad<float, 1, 4, 1>(C0, Atile, Btile, C0);
-                Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 1 * D + d + sn]);
-                qsa_tile_matmad<float, 1, 4, 1>(C1, Atile, Btile, C1);
-                Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 2 * D + d + sn]);
-                qsa_tile_matmad<float, 1, 4, 1>(C2, Atile, Btile, C2);
-                Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 3 * D + d + sn]);
-                qsa_tile_matmad<float, 1, 4, 1>(C3, Atile, Btile, C3);
-            }
-            QsaMMATile<float, 1, 4> Acc;
-            Acc.clear();
-            STEEL_PRAGMA_UNROLL
-            for (int t = 0; t < 8; ++t) {
-                Acc.elems()[t] += metal::max(C0.elems()[t], 0.0f);
-            }
-            STEEL_PRAGMA_UNROLL
-            for (int t = 0; t < 8; ++t) {
-                Acc.elems()[t] += metal::max(C1.elems()[t], 0.0f);
-            }
-            STEEL_PRAGMA_UNROLL
-            for (int t = 0; t < 8; ++t) {
-                Acc.elems()[t] += metal::max(C2.elems()[t], 0.0f);
-            }
-            STEEL_PRAGMA_UNROLL
-            for (int t = 0; t < 8; ++t) {
-                Acc.elems()[t] += metal::max(C3.elems()[t], 0.0f);
-            }
-            STEEL_PRAGMA_UNROLL
-            for (int j = 0; j < 4; ++j) {
-                const thread auto& frag = Acc.frag_at(0, j);
-                STEEL_PRAGMA_UNROLL
-                for (int e = 0; e < 2; ++e) {
-                    const int col = c_col + j * 8 + int(sn) + e;
-                    const bool masked = col >= (mask_off + row + 1) / 4;
-                    if (row < M && col < N) {
-                        scores[size_t(row) * size_t(N) + size_t(col)] =
-                            masked ? kSentinel : frag[e] * kInvSqrtD;
+                        const int col = c_col + j * 8 + int(sn) + e;
+                        const bool masked = col >= (mask_off + row + 1) / 4;
+                        if (row < M && col < N) {
+                            scores[size_t(row) * size_t(N) + size_t(col)] =
+                                masked ? kSentinel : frag[e] * kInvSqrtD;
+                        }
                     }
                 }
             }
-        }
-        threadgroup_clear(tid, uint(32 * SGS), As);
+        threadgroup_clear(tid, 32 * SGS, As);
     """
+}
 
 private let decodeWideScoreKernel = MLXFast.metalKernel(
     name: "darkbloom_qwen4_qsa_indexer_score_decode_wide",
     inputNames: ["queries", "pooled", "mask_q_offset"],
     outputNames: ["scores"],
-    source: qwen4DecodeWideScoreSource,
+    source: decodeWideScoreSource(bn: 32),
     header: qwen4IndexerScoreHeader,
     ensureRowContiguous: true
+)
+
+private let decodeWideScoreBNLock = NSLock()
+nonisolated(unsafe) private var decodeWideScoreBNKernels: [Int: MLXFast.MLXFastKernel] = [:]
+
+/// `decodeWideScoreKernel` with `bn`-key subtiles (`DARKBLOOM_QWEN4_QSA_WIDE_BN`
+/// 8 or 16; default/unset/32 is the parent 32-key kernel). Smaller subtiles
+/// produce more independent warps at long context, hiding the strided pooled
+/// loads' latency with identical per-key arithmetic.
+private func decodeWideScoreKernelFor(bn: Int) -> MLXFast.MLXFastKernel {
+    if bn == 32 { return decodeWideScoreKernel }
+    return decodeWideScoreBNLock.withLock {
+        if let cached = decodeWideScoreBNKernels[bn] { return cached }
+        let kernel = MLXFast.metalKernel(
+            name: "darkbloom_qwen4_qsa_indexer_score_decode_wide_bn\(bn)",
+            inputNames: ["queries", "pooled", "mask_q_offset"],
+            outputNames: ["scores"],
+            source: decodeWideScoreSource(bn: bn),
+            header: qwen4IndexerScoreHeader,
+            ensureRowContiguous: true)
+        decodeWideScoreBNKernels[bn] = kernel
+        return kernel
+    }
+}
+
+/// Head-packed, threadgroup-staged decode/verify score kernel
+/// (`DARKBLOOM_QWEN4_QSA_PACKED_SCORE=1`). One threadgroup covers 64 keys:
+/// keys are staged into threadgroup memory with coalesced `uint4` loads; two
+/// 32-key warp tiles run the parent 8x8 MMA chain with query/head rows packed
+/// four heads per query (rows 0..3 query 2p heads 0..3, rows 4..7 query 2p+1).
+/// The per-head ReLU sum is applied in the parent order (head 0,1,2,3), then
+/// the same mask and scale, so every score has the same bits.
+private let decodePackedScoreKernel = MLXFast.metalKernel(
+    name: "darkbloom_qwen4_qsa_indexer_score_decode_packed",
+    inputNames: ["queries", "pooled", "mask_q_offset"],
+    outputNames: ["scores"],
+    source: """
+            constexpr int BN = 64;
+            constexpr int SGS = 2;
+            constexpr int THREADS = 32 * SGS;
+            constexpr int H = 4;
+            constexpr int D = 128;
+            constexpr int LDA = D + 8;
+            constexpr int LDB = D + 8;
+            constexpr int MAX_PAIRS = 4;
+            constexpr float kInvSqrtD = 0.08838834764831845f;
+            const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint tile_n = threadgroup_position_in_grid.x;
+            const int M = int(queries_shape[2]);
+            const int N = int(pooled_shape[2]);
+            const int mask_off = int(mask_q_offset[0]);
+            const int tiles_n = (N + BN - 1) / BN;
+            if (int(tile_n) >= tiles_n || int(tid) >= THREADS) {
+                // The whole threadgroup returns here, before it uses threadgroup memory.
+                return;
+            }
+
+            const ulong q_h = ulong(queries_strides[1]);
+            const ulong q_m = ulong(queries_strides[2]);
+            const ulong q_d = ulong(queries_strides[3]);
+            const ulong k_n = ulong(pooled_strides[2]);
+            const ulong k_d = ulong(pooled_strides[3]);
+
+            const int c_col = int(tile_n) * BN;
+            const int pairs = (M + 1) / 2;
+
+            // Packed query/head rows: pair p, local rows 0..3 are query 2p's
+            // four heads, local rows 4..7 query 2p+1's four heads.
+            alignas(16) threadgroup T As[MAX_PAIRS * 8 * LDA];
+            for (int i = int(tid); i < pairs * 8 * D; i += THREADS) {
+                const int rowall = i / D;
+                const int d = i - rowall * D;
+                const int p = rowall / 8;
+                const int r = rowall - p * 8;
+                const int qrow = p * 2 + (r >= 4 ? 1 : 0);
+                const int h = r & 3;
+                As[rowall * LDA + d] = qrow < M
+                    ? queries[ulong(h) * q_h + ulong(qrow) * q_m + ulong(d) * q_d]
+                    : T(0);
+            }
+            alignas(16) threadgroup T Bs[BN * LDB];
+            if (c_col + BN <= N && k_d == 1) {
+                for (int i = int(tid); i < BN * (D / 8); i += THREADS) {
+                    const int r = i / (D / 8);
+                    const int d8 = i - r * (D / 8);
+                    *((threadgroup uint4*)(Bs + r * LDB) + d8) =
+                        *((const device uint4*)(pooled + ulong(c_col + r) * k_n) + d8);
+                }
+            } else {
+                for (int i = int(tid); i < BN * D; i += THREADS) {
+                    const int r = i / D;
+                    const int d = i - r * D;
+                    const int gn = c_col + r;
+                    Bs[r * LDB + d] = gn < N
+                        ? pooled[ulong(gn) * k_n + ulong(d) * k_d]
+                        : T(0);
+                }
+            }
+            alignas(16) threadgroup float red[SGS * 8 * 32];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            using Frag = QsaBaseMMAFrag<float>;
+            const short2 coord = Frag::get_coord(ushort(lane));
+            const int sm = int(coord.y);
+            const int sn = int(coord.x);
+            const int sg_n = int(sg) * 32;
+            const int col_base = c_col + sg_n;
+
+            for (int p = 0; p < pairs; ++p) {
+                QsaMMATile<float, 1, 4> C;
+                C.clear();
+                for (int d = 0; d < D; d += 8) {
+                    QsaMMATile<float, 1, 1> Atile;
+                    Atile.template load<T, 1, 1, LDA, 1>(
+                        &As[(p * 8 + sm) * LDA + d + sn]);
+                    QsaMMATile<float, 1, 4> Btile;
+                    Btile.template load<T, 1, 1, 1, LDB>(
+                        &Bs[(sg_n + sn) * LDB + d + sm]);
+                    qsa_tile_matmad<float, 1, 4, 1>(C, Atile, Btile, C);
+                }
+                threadgroup float* scratch = &red[int(sg) * (8 * 32)];
+                STEEL_PRAGMA_UNROLL
+                for (int j = 0; j < 4; ++j) {
+                    const thread auto& frag = C.frag_at(0, j);
+                    STEEL_PRAGMA_UNROLL
+                    for (int e = 0; e < 2; ++e) {
+                        scratch[sm * 32 + j * 8 + sn + e] = frag[e];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const int col = col_base + int(lane);
+                const int q0 = p * 2;
+                const int q1 = p * 2 + 1;
+                if (col < N) {
+                    if (q0 < M) {
+                        float acc = 0.0f;
+                        acc += metal::max(scratch[0 * 32 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[1 * 32 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[2 * 32 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[3 * 32 + int(lane)], 0.0f);
+                        const bool masked = col >= (mask_off + q0 + 1) / 4;
+                        scores[size_t(q0) * size_t(N) + size_t(col)] =
+                            masked ? kSentinel : acc * kInvSqrtD;
+                    }
+                    if (q1 < M) {
+                        float acc = 0.0f;
+                        acc += metal::max(scratch[4 * 32 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[5 * 32 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[6 * 32 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[7 * 32 + int(lane)], 0.0f);
+                        const bool masked = col >= (mask_off + q1 + 1) / 4;
+                        scores[size_t(q1) * size_t(N) + size_t(col)] =
+                            masked ? kSentinel : acc * kInvSqrtD;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        \(KernelScratch.clear("As[pairs * 8 * LDA] Bs red", barrier: false))
+        """,
+    header: qwen4IndexerScoreHeader,
+    ensureRowContiguous: true
+)
+
+/// Head-packed decode/verify score kernel (`DARKBLOOM_QWEN4_QSA_HEADPACK_SCORE`
+/// =32 BN=32 SGS=4, =64 BN=64 SGS=8; W7F aliases): each threadgroup stages the
+/// `bn` pooled key rows with coalesced uint4 loads into threadgroup memory and
+/// processes pairs of query rows (`(M+1)/2` pairs, M <= 8). Rows 0..3 carry
+/// query 2p's four heads and rows 4..7 carry query 2p+1's (zeros past M); one
+/// 8-row/8-key MMA chain per pair and d-step. Head-order ReLU sum, mask and
+/// scale match the parent wide kernel, so every score keeps the same bits.
+private func decodeHeadpackSource(bn: Int, sgs: Int) -> String {
+    """
+            constexpr int BN = \(bn);
+            constexpr int SGS = \(sgs);
+            constexpr int THREADS = 32 * SGS;
+            constexpr int H = 4;
+            constexpr int D = 128;
+            constexpr int LDA = D + 8;
+            constexpr int LDB = D + 8;
+            constexpr int MAX_PAIRS = 4;
+            constexpr float kInvSqrtD = 0.08838834764831845f;
+            const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint tile_n = threadgroup_position_in_grid.x;
+            const int M = int(queries_shape[2]);
+            const int N = int(pooled_shape[2]);
+            const int mask_off = int(mask_q_offset[0]);
+            const int tiles_n = (N + BN - 1) / BN;
+            if (int(tile_n) >= tiles_n || int(tid) >= THREADS) {
+                // The whole threadgroup returns here, before it uses threadgroup memory.
+                return;
+            }
+
+            const ulong q_h = ulong(queries_strides[1]);
+            const ulong q_m = ulong(queries_strides[2]);
+            const ulong q_d = ulong(queries_strides[3]);
+            const ulong k_n = ulong(pooled_strides[2]);
+            const ulong k_d = ulong(pooled_strides[3]);
+            const int c_col = int(tile_n) * BN;
+            const int pairs = (M + 1) / 2;
+
+            alignas(16) threadgroup T As[MAX_PAIRS * 8 * LDA];
+            for (int i = int(tid); i < pairs * 8 * D; i += THREADS) {
+                const int rowall = i / D;
+                const int d = i - rowall * D;
+                const int p = rowall / 8;
+                const int r = rowall - p * 8;
+                const int qrow = p * 2 + (r >= 4 ? 1 : 0);
+                const int h = r & 3;
+                As[rowall * LDA + d] = qrow < M
+                    ? queries[ulong(h) * q_h + ulong(qrow) * q_m + ulong(d) * q_d]
+                    : T(0);
+            }
+            alignas(16) threadgroup T Bs[BN * LDB];
+            if (c_col + BN <= N && k_d == 1 && k_n == ulong(D)) {
+                for (int i = int(tid); i < BN * (D / 8); i += THREADS) {
+                    const int r = i / (D / 8);
+                    const int d8 = i - r * (D / 8);
+                    *((threadgroup uint4*)(Bs + r * LDB) + d8) =
+                        *((const device uint4*)(pooled + ulong(c_col + r) * k_n) + d8);
+                }
+            } else {
+                for (int i = int(tid); i < BN * D; i += THREADS) {
+                    const int r = i / D;
+                    const int d = i - r * D;
+                    const int gn = c_col + r;
+                    Bs[r * LDB + d] = gn < N
+                        ? pooled[ulong(gn) * k_n + ulong(d) * k_d]
+                        : T(0);
+                }
+            }
+            alignas(16) threadgroup float red[SGS * 8 * 8];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            using Frag = QsaBaseMMAFrag<float>;
+            const short2 coord = Frag::get_coord(ushort(lane));
+            const int sm = int(coord.y);
+            const int sn = int(coord.x);
+            const int col_base = c_col + int(sg) * 8;
+            for (int p = 0; p < pairs; ++p) {
+                QsaMMATile<float, 1, 1> C;
+                C.clear();
+                STEEL_PRAGMA_UNROLL
+                for (int d = 0; d < D; d += 8) {
+                    QsaMMATile<float, 1, 1> Atile;
+                    Atile.template load<T, 1, 1, LDA, 1>(
+                        &As[(p * 8 + sm) * LDA + d + sn]);
+                    QsaMMATile<float, 1, 1> Btile;
+                    Btile.template load<T, 1, 1, 1, LDB>(
+                        &Bs[(int(sg) * 8 + sn) * LDB + d + sm]);
+                    qsa_tile_matmad<float, 1, 1, 1>(C, Atile, Btile, C);
+                }
+                threadgroup float* scratch = &red[int(sg) * (8 * 8)];
+                const thread auto& frag = C.frag_at(0, 0);
+                STEEL_PRAGMA_UNROLL
+                for (int e = 0; e < 2; ++e) {
+                    scratch[sm * 8 + sn + e] = frag[e];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (int(lane) < 8) {
+                    const int col = col_base + int(lane);
+                    const int q0 = p * 2;
+                    const int q1 = p * 2 + 1;
+                    if (col < N && q0 < M) {
+                        float acc = 0.0f;
+                        acc += metal::max(scratch[0 * 8 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[1 * 8 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[2 * 8 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[3 * 8 + int(lane)], 0.0f);
+                        const bool masked = col >= (mask_off + q0 + 1) / 4;
+                        scores[size_t(q0) * size_t(N) + size_t(col)] =
+                            masked ? kSentinel : acc * kInvSqrtD;
+                    }
+                    if (col < N && q1 < M) {
+                        float acc = 0.0f;
+                        acc += metal::max(scratch[4 * 8 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[5 * 8 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[6 * 8 + int(lane)], 0.0f);
+                        acc += metal::max(scratch[7 * 8 + int(lane)], 0.0f);
+                        const bool masked = col >= (mask_off + q1 + 1) / 4;
+                        scores[size_t(q1) * size_t(N) + size_t(col)] =
+                            masked ? kSentinel : acc * kInvSqrtD;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        \(KernelScratch.clear("As[pairs * 8 * LDA] Bs red", barrier: false))
+        """
+}
+
+private let decodeHeadpack4Kernel = MLXFast.metalKernel(
+    name: "darkbloom_qwen4_qsa_indexer_score_decode_headpack4",
+    inputNames: ["queries", "pooled", "mask_q_offset"],
+    outputNames: ["scores"],
+    source: decodeHeadpackSource(bn: 32, sgs: 4),
+    header: qwen4IndexerScoreHeader,
+    ensureRowContiguous: false
+)
+
+private let decodeHeadpack4WideKernel = MLXFast.metalKernel(
+    name: "darkbloom_qwen4_qsa_indexer_score_decode_headpack4_64",
+    inputNames: ["queries", "pooled", "mask_q_offset"],
+    outputNames: ["scores"],
+    source: decodeHeadpackSource(bn: 64, sgs: 8),
+    header: qwen4IndexerScoreHeader,
+    ensureRowContiguous: false
+)
+
+
+private let decodeHeadpackOverlayKernel = MLXFast.metalKernel(
+    name: "darkbloom_qwen4_qsa_indexer_score_decode_headpack4_overlay",
+    inputNames: ["queries", "pooled", "overlay", "mask_q_offset", "layout"],
+    outputNames: ["scores"],
+    source: """
+            constexpr int BN = 32;
+            constexpr int SGS = 4;
+            constexpr int THREADS = 32 * SGS;
+            constexpr int H = 4;
+            constexpr int D = 128;
+            constexpr int LDA = D + 8;
+            constexpr int LDB = D + 8;
+            constexpr float kInvSqrtD = 0.08838834764831845f;
+            const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint sg = simdgroup_index_in_threadgroup;
+            const uint lane = thread_index_in_simdgroup;
+            const uint tile_n = threadgroup_position_in_grid.x;
+            const int recent_start = int(layout[0]);
+            const int N = int(layout[2]);
+            const int mask_off = int(mask_q_offset[0]);
+            const int tiles_n = (N + BN - 1) / BN;
+            if (int(tile_n) >= tiles_n || int(tid) >= THREADS) {
+                // The whole threadgroup returns here, before it uses threadgroup memory.
+                return;
+            }
+
+            const ulong q_h = ulong(queries_strides[1]);
+            const ulong q_d = ulong(queries_strides[3]);
+            const ulong k_n = ulong(pooled_strides[2]);
+            const ulong k_d = ulong(pooled_strides[3]);
+            const ulong o_n = ulong(overlay_strides[2]);
+            const ulong o_d = ulong(overlay_strides[3]);
+            const int c_col = int(tile_n) * BN;
+
+            alignas(16) threadgroup T As[8 * LDA];
+            for (int i = int(tid); i < 8 * D; i += THREADS) {
+                const int r = i / D;
+                const int d = i - r * D;
+                As[r * LDA + d] = r < H
+                    ? queries[ulong(r) * q_h + ulong(d) * q_d]
+                    : T(0);
+            }
+            alignas(16) threadgroup T Bs[BN * LDB];
+            if (c_col + BN <= N && k_d == 1 && o_d == 1 && k_n == ulong(D) && o_n == ulong(D)) {
+                for (int i = int(tid); i < BN * (D / 8); i += THREADS) {
+                    const int r = i / (D / 8);
+                    const int d8 = i - r * (D / 8);
+                    const int gn = c_col + r;
+                    const device T* src = gn < recent_start
+                        ? pooled + ulong(gn) * k_n
+                        : overlay + ulong(gn - recent_start) * o_n;
+                    *((threadgroup uint4*)(Bs + r * LDB) + d8) =
+                        *((const device uint4*)src + d8);
+                }
+            } else {
+                for (int i = int(tid); i < BN * D; i += THREADS) {
+                    const int r = i / D;
+                    const int d = i - r * D;
+                    const int gn = c_col + r;
+                    T v = T(0);
+                    if (gn < N) {
+                        v = gn < recent_start
+                            ? pooled[ulong(gn) * k_n + ulong(d) * k_d]
+                            : overlay[ulong(gn - recent_start) * o_n + ulong(d) * o_d];
+                    }
+                    Bs[r * LDB + d] = v;
+                }
+            }
+            alignas(16) threadgroup float red[SGS * 8 * 8];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            using Frag = QsaBaseMMAFrag<float>;
+            const short2 coord = Frag::get_coord(ushort(lane));
+            const int sm = int(coord.y);
+            const int sn = int(coord.x);
+            const int col_base = c_col + int(sg) * 8;
+            QsaMMATile<float, 1, 1> C;
+            C.clear();
+            STEEL_PRAGMA_UNROLL
+            for (int d = 0; d < D; d += 8) {
+                QsaMMATile<float, 1, 1> Atile;
+                Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + d + sn]);
+                QsaMMATile<float, 1, 1> Btile;
+                Btile.template load<T, 1, 1, 1, LDB>(
+                    &Bs[(int(sg) * 8 + sn) * LDB + d + sm]);
+                qsa_tile_matmad<float, 1, 1, 1>(C, Atile, Btile, C);
+            }
+            threadgroup float* scratch = &red[int(sg) * (8 * 8)];
+            const thread auto& frag = C.frag_at(0, 0);
+            STEEL_PRAGMA_UNROLL
+            for (int e = 0; e < 2; ++e) {
+                scratch[sm * 8 + sn + e] = frag[e];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (int(lane) < 8) {
+                const int col = col_base + int(lane);
+                if (col < N) {
+                    float acc = 0.0f;
+                    acc += metal::max(scratch[0 * 8 + int(lane)], 0.0f);
+                    acc += metal::max(scratch[1 * 8 + int(lane)], 0.0f);
+                    acc += metal::max(scratch[2 * 8 + int(lane)], 0.0f);
+                    acc += metal::max(scratch[3 * 8 + int(lane)], 0.0f);
+                    const bool masked = col >= (mask_off + 1) / 4;
+                    scores[size_t(col)] = masked ? kSentinel : acc * kInvSqrtD;
+                }
+            }
+            threadgroup_clear(tid, THREADS, As, Bs, red);
+        """,
+    header: qwen4IndexerScoreHeader,
+    ensureRowContiguous: false
 )
 
 /// Threadgroup scans, radix bin selection, and 512-element ascending bitonic
@@ -683,10 +1457,9 @@ let qwen4WideAscendingTopKSource = """
         const uint row = threadgroup_position_in_grid.x;
         const uint rows = uint(scores_shape[1]);
         const uint K = uint(scores_shape[2]);
-        // The dispatch has exactly THREADS threads (`wideTopKThreads`, `Qwen4ExpWideSelect.topKThreads`).
-        // The whole threadgroup returns here, before it uses threadgroup memory.
-        if (row >= rows || K < uint(TOPK)) {
-            return;
+        if (row >= rows || tid >= uint(THREADS) || K < uint(TOPK)) {
+            // The whole threadgroup returns here, before it uses threadgroup memory.
+                return;
         }
 
         alignas(16) threadgroup atomic_uint hist[BINS];
@@ -694,7 +1467,7 @@ let qwen4WideAscendingTopKSource = """
         alignas(16) threadgroup uint partial_a[kSimdgroups];
         alignas(16) threadgroup uint partial_b[kSimdgroups];
         alignas(16) threadgroup uint state[4];
-        alignas(16) threadgroup atomic_uint out_count[1];
+        threadgroup atomic_uint out_count;
 
         const uint lane = tid & 31u;
         const uint simd = tid >> 5;
@@ -755,7 +1528,7 @@ let qwen4WideAscendingTopKSource = """
         // Pass 3: low 10 bits (shift = 0, 1024 bins).
         atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
         if (tid == 0u) {
-            atomic_store_explicit(&out_count[0], 0, memory_order_relaxed);
+            atomic_store_explicit(&out_count, 0, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (use_reg) {
@@ -786,14 +1559,14 @@ let qwen4WideAscendingTopKSource = """
             if (use_reg) {
                 for (uint j = 0u; j < reg_n; ++j) {
                     if (reg_keys[j] >= threshold) {
-                        const uint slot = atomic_fetch_add_explicit(&out_count[0], 1, memory_order_relaxed);
+                        const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
                         sel_idx[slot] = j * uint(THREADS) + tid;
                     }
                 }
             } else {
                 for (uint index = tid; index < K; index += uint(THREADS)) {
                     if (qwen4_ordered_key_32(row_scores[index]) >= threshold) {
-                        const uint slot = atomic_fetch_add_explicit(&out_count[0], 1, memory_order_relaxed);
+                        const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
                         sel_idx[slot] = index;
                     }
                 }
@@ -808,7 +1581,7 @@ let qwen4WideAscendingTopKSource = """
                     ? (use_reg ? reg_keys[c & 7] : qwen4_ordered_key_32(row_scores[index]))
                     : 0u;
                 if (valid && key > threshold) {
-                    const uint slot = atomic_fetch_add_explicit(&out_count[0], 1, memory_order_relaxed);
+                    const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
                     sel_idx[slot] = index;
                 }
                 if (tie_remaining > 0u) {
@@ -817,7 +1590,7 @@ let qwen4WideAscendingTopKSource = """
                         is_eq ? 1u : 0u, lane, simd, partial_a, partial_b, state[3]);
                     const uint chunk_eq = state[3];
                     if (is_eq && (chunk_eq - pre_inc) < tie_remaining) {
-                        const uint slot = atomic_fetch_add_explicit(&out_count[0], 1, memory_order_relaxed);
+                        const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
                         sel_idx[slot] = index;
                     }
                     tie_remaining = chunk_eq >= tie_remaining ? 0u : (tie_remaining - chunk_eq);
@@ -834,7 +1607,11 @@ let qwen4WideAscendingTopKSource = """
         if (tid < uint(TOPK)) {
             row_out[tid] = int(sel_idx[tid]);
         }
-        threadgroup_clear(tid, uint(THREADS), hist, sel_idx, partial_a, partial_b, state, out_count);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            atomic_store_explicit(&out_count, 0, memory_order_relaxed);
+        }
+        threadgroup_zero_arrays(tid, THREADS, hist, sel_idx, partial_a, partial_b, state);
     """
 
 /// Stage 1 of 2-stage multi-TG Top-512 (`N > 8,192`): `P` threadgroups per
@@ -857,10 +1634,9 @@ let qwen4TwoStageTopKStage1Source = """
         const uint row = threadgroup_position_in_grid.y;
         const uint rows = uint(scores_shape[1]);
         const uint K = uint(scores_shape[2]);
-        // The dispatch has exactly THREADS threads (`wideTopKThreads`, `Qwen4ExpWideSelect.topKThreads`).
-        // The whole threadgroup returns here, before it uses threadgroup memory.
-        if (row >= rows || p >= P || K < uint(TOPK)) {
-            return;
+        if (row >= rows || p >= P || tid >= uint(THREADS) || K < uint(TOPK)) {
+            // The whole threadgroup returns here, before it uses threadgroup memory.
+                return;
         }
 
         const uint slice_start = uint((ulong(p) * ulong(K)) / ulong(P));
@@ -883,16 +1659,15 @@ let qwen4TwoStageTopKStage1Source = """
                     out_idx[tid] = 0xFFFFFFFFu;
                 }
             }
-            // slice_count is the same for the whole threadgroup.
             // The whole threadgroup returns here, before it uses threadgroup memory.
-            return;
+                return;
         }
 
         alignas(16) threadgroup atomic_uint hist[BINS];
         alignas(16) threadgroup uint partial_a[kSimdgroups];
         alignas(16) threadgroup uint partial_b[kSimdgroups];
         alignas(16) threadgroup uint state[4];
-        alignas(16) threadgroup atomic_uint out_count[1];
+        threadgroup atomic_uint out_count;
 
         const uint lane = tid & 31u;
         const uint simd = tid >> 5;
@@ -950,7 +1725,7 @@ let qwen4TwoStageTopKStage1Source = """
         // Pass 3: low 10 bits (shift = 0, 1024 bins).
         atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
         if (tid == 0u) {
-            atomic_store_explicit(&out_count[0], 0, memory_order_relaxed);
+            atomic_store_explicit(&out_count, 0, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (use_reg) {
@@ -982,7 +1757,7 @@ let qwen4TwoStageTopKStage1Source = """
                 for (uint j = 0u; j < reg_n; ++j) {
                     const uint key = reg_keys[j];
                     if (key >= threshold) {
-                        const uint slot = atomic_fetch_add_explicit(&out_count[0], 1, memory_order_relaxed);
+                        const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
                         out_keys[slot] = key;
                         out_idx[slot] = slice_start + j * uint(THREADS) + tid;
                     }
@@ -991,7 +1766,7 @@ let qwen4TwoStageTopKStage1Source = """
                 for (uint off = tid; off < slice_count; off += uint(THREADS)) {
                     const uint key = qwen4_ordered_key_32(row_scores[slice_start + off]);
                     if (key >= threshold) {
-                        const uint slot = atomic_fetch_add_explicit(&out_count[0], 1, memory_order_relaxed);
+                        const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
                         out_keys[slot] = key;
                         out_idx[slot] = slice_start + off;
                     }
@@ -1007,7 +1782,7 @@ let qwen4TwoStageTopKStage1Source = """
                     ? (use_reg ? reg_keys[c & 3] : qwen4_ordered_key_32(row_scores[slice_start + off]))
                     : 0u;
                 if (valid && key > threshold) {
-                    const uint slot = atomic_fetch_add_explicit(&out_count[0], 1, memory_order_relaxed);
+                    const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
                     out_keys[slot] = key;
                     out_idx[slot] = slice_start + off;
                 }
@@ -1017,7 +1792,7 @@ let qwen4TwoStageTopKStage1Source = """
                         is_eq ? 1u : 0u, lane, simd, partial_a, partial_b, state[3]);
                     const uint chunk_eq = state[3];
                     if (is_eq && (chunk_eq - pre_inc) < tie_remaining) {
-                        const uint slot = atomic_fetch_add_explicit(&out_count[0], 1, memory_order_relaxed);
+                        const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
                         out_keys[slot] = key;
                         out_idx[slot] = slice_start + off;
                     }
@@ -1028,7 +1803,11 @@ let qwen4TwoStageTopKStage1Source = """
                 }
             }
         }
-        threadgroup_clear(tid, uint(THREADS), hist, partial_a, partial_b, state, out_count);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            atomic_store_explicit(&out_count, 0, memory_order_relaxed);
+        }
+        threadgroup_zero_arrays(tid, THREADS, hist, partial_a, partial_b, state);
     """
 
 /// Stage 2 of 2-stage multi-TG Top-512: 1 TG of 1,024 threads per row reduces
@@ -1036,166 +1815,169 @@ let qwen4TwoStageTopKStage1Source = """
 /// top-512 under `(key desc, index desc)` and bitonic-sorts indices ascending.
 /// Shared by `Qwen4ExpDecodeSelector` and `Qwen4ExpWideSelect`.
 let qwen4TwoStageTopKStage2Source = """
-        constexpr int TOPK = 512;
-        constexpr int THREADS = 1024;
-        constexpr int BINS = 2048;
-        constexpr int LOW_BINS = 1024;
-        constexpr uint kSimdgroups = THREADS / 32;
+            constexpr int TOPK = 512;
+            constexpr int THREADS = 1024;
+            constexpr int BINS = 2048;
+            constexpr int LOW_BINS = 1024;
+            constexpr uint kSimdgroups = THREADS / 32;
 
-        const uint tid = thread_position_in_threadgroup.x;
-        const uint row = threadgroup_position_in_grid.x;
-        const uint rows = uint(stage1_keys_shape[1]);
-        const uint M = uint(stage1_keys_shape[2]);
-        // The dispatch has exactly THREADS threads (`wideTopKThreads`, `Qwen4ExpWideSelect.topKThreads`).
-        // The whole threadgroup returns here, before it uses threadgroup memory.
-        if (row >= rows || M < uint(TOPK)) {
-            return;
-        }
-
-        alignas(16) threadgroup atomic_uint hist[BINS];
-        alignas(16) threadgroup uint sel_idx[TOPK];
-        alignas(16) threadgroup uint partial_a[kSimdgroups];
-        alignas(16) threadgroup uint partial_b[kSimdgroups];
-        alignas(16) threadgroup uint state[4];
-        alignas(16) threadgroup atomic_uint out_count[1];
-
-        const uint lane = tid & 31u;
-        const uint simd = tid >> 5;
-        const device uint* row_keys =
-            stage1_keys + size_t(row) * size_t(stage1_keys_strides[1]);
-        const device uint* row_idx =
-            stage1_indices + size_t(row) * size_t(stage1_indices_strides[1]);
-
-        // Score radix Pass 1: top 11 bits (shift = 21).
-        atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
-        atomic_store_explicit(&hist[tid + uint(THREADS)], 0, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint pos = tid; pos < M; pos += uint(THREADS)) {
-            if (row_idx[pos] != 0xFFFFFFFFu) {
-                atomic_fetch_add_explicit(&hist[row_keys[pos] >> 21], 1, memory_order_relaxed);
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint row = threadgroup_position_in_grid.x;
+            const uint rows = uint(stage1_keys_shape[1]);
+            const uint M = uint(stage1_keys_shape[2]);
+            if (row >= rows || tid >= uint(THREADS) || M < uint(TOPK)) {
+                // The whole threadgroup returns here, before it uses threadgroup memory.
+                return;
             }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        qsa_find_bin_1024(hist, BINS, 0u, uint(TOPK), tid, lane, simd, partial_a, partial_b, state);
-        const uint d1 = state[0];
-        const uint above1 = state[1];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Score radix Pass 2: middle 11 bits (shift = 10).
-        atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
-        atomic_store_explicit(&hist[tid + uint(THREADS)], 0, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint pos = tid; pos < M; pos += uint(THREADS)) {
-            if (row_idx[pos] != 0xFFFFFFFFu) {
-                const uint key = row_keys[pos];
-                if ((key >> 21) == d1) {
-                    atomic_fetch_add_explicit(&hist[(key >> 10) & 0x7FFu], 1, memory_order_relaxed);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        qsa_find_bin_1024(hist, BINS, above1, uint(TOPK), tid, lane, simd, partial_a, partial_b, state);
-        const uint prefix22 = (d1 << 11) | state[0];
-        const uint above2 = state[1];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            alignas(16) threadgroup atomic_uint hist[BINS];
+            alignas(16) threadgroup uint sel_idx[TOPK];
+            alignas(16) threadgroup uint partial_a[kSimdgroups];
+            alignas(16) threadgroup uint partial_b[kSimdgroups];
+            alignas(16) threadgroup uint state[4];
+            threadgroup atomic_uint out_count;
 
-        // Score radix Pass 3: low 10 bits (shift = 0).
-        atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
-        if (tid == 0u) {
-            atomic_store_explicit(&out_count[0], 0, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint pos = tid; pos < M; pos += uint(THREADS)) {
-            if (row_idx[pos] != 0xFFFFFFFFu) {
-                const uint key = row_keys[pos];
-                if ((key >> 10) == prefix22) {
-                    atomic_fetch_add_explicit(&hist[key & 0x3FFu], 1, memory_order_relaxed);
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        qsa_find_bin_1024(hist, LOW_BINS, above2, uint(TOPK), tid, lane, simd, partial_a, partial_b, state);
-        const uint threshold = (prefix22 << 10) | state[0];
-        const uint greater_total = state[1];
-        const uint eq_total = state[2];
-        const uint tie_budget = uint(TOPK) - greater_total;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint lane = tid & 31u;
+            const uint simd = tid >> 5;
+            const device uint* row_keys =
+                stage1_keys + size_t(row) * size_t(stage1_keys_strides[1]);
+            const device uint* row_idx =
+                stage1_indices + size_t(row) * size_t(stage1_indices_strides[1]);
 
-        if (eq_total <= tie_budget) {
-            for (uint pos = tid; pos < M; pos += uint(THREADS)) {
-                const uint idx = row_idx[pos];
-                if (idx != 0xFFFFFFFFu && row_keys[pos] >= threshold) {
-                    const uint slot = atomic_fetch_add_explicit(&out_count[0], 1, memory_order_relaxed);
-                    sel_idx[slot] = idx;
-                }
-            }
-        } else {
-            // Exact (key desc, index desc) tie split: find the tie_budget-th
-            // largest original index among entries with key == threshold via
-            // 3-pass 11-bit radix on the distinct original indices.
+            // Score radix Pass 1: top 11 bits (shift = 21).
             atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
             atomic_store_explicit(&hist[tid + uint(THREADS)], 0, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint pos = tid; pos < M; pos += uint(THREADS)) {
-                const uint idx = row_idx[pos];
-                if (idx != 0xFFFFFFFFu && row_keys[pos] == threshold) {
-                    atomic_fetch_add_explicit(&hist[idx >> 21], 1, memory_order_relaxed);
+                if (row_idx[pos] != 0xFFFFFFFFu) {
+                    atomic_fetch_add_explicit(&hist[row_keys[pos] >> 21], 1, memory_order_relaxed);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            qsa_find_bin_1024(hist, BINS, 0u, tie_budget, tid, lane, simd, partial_a, partial_b, state);
-            const uint id1 = state[0];
-            const uint iabove1 = state[1];
+            qsa_find_bin_1024(hist, BINS, 0u, uint(TOPK), tid, lane, simd, partial_a, partial_b, state);
+            const uint d1 = state[0];
+            const uint above1 = state[1];
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
+            // Score radix Pass 2: middle 11 bits (shift = 10).
             atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
             atomic_store_explicit(&hist[tid + uint(THREADS)], 0, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint pos = tid; pos < M; pos += uint(THREADS)) {
-                const uint idx = row_idx[pos];
-                if (idx != 0xFFFFFFFFu && row_keys[pos] == threshold && (idx >> 21) == id1) {
-                    atomic_fetch_add_explicit(&hist[(idx >> 10) & 0x7FFu], 1, memory_order_relaxed);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            qsa_find_bin_1024(hist, BINS, iabove1, tie_budget, tid, lane, simd, partial_a, partial_b, state);
-            const uint iprefix22 = (id1 << 11) | state[0];
-            const uint iabove2 = state[1];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint pos = tid; pos < M; pos += uint(THREADS)) {
-                const uint idx = row_idx[pos];
-                if (idx != 0xFFFFFFFFu && row_keys[pos] == threshold && (idx >> 10) == iprefix22) {
-                    atomic_fetch_add_explicit(&hist[idx & 0x3FFu], 1, memory_order_relaxed);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            qsa_find_bin_1024(hist, LOW_BINS, iabove2, tie_budget, tid, lane, simd, partial_a, partial_b, state);
-            const uint idx_threshold = (iprefix22 << 10) | state[0];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (uint pos = tid; pos < M; pos += uint(THREADS)) {
-                const uint idx = row_idx[pos];
-                if (idx != 0xFFFFFFFFu) {
+                if (row_idx[pos] != 0xFFFFFFFFu) {
                     const uint key = row_keys[pos];
-                    if (key > threshold || (key == threshold && idx >= idx_threshold)) {
-                        const uint slot = atomic_fetch_add_explicit(&out_count[0], 1, memory_order_relaxed);
-                        sel_idx[slot] = idx;
+                    if ((key >> 21) == d1) {
+                        atomic_fetch_add_explicit(&hist[(key >> 10) & 0x7FFu], 1, memory_order_relaxed);
                     }
                 }
             }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            qsa_find_bin_1024(hist, BINS, above1, uint(TOPK), tid, lane, simd, partial_a, partial_b, state);
+            const uint prefix22 = (d1 << 11) | state[0];
+            const uint above2 = state[1];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        qsa_bitonic_sort_512_1024(sel_idx, tid);
-        device int* row_out = indices + size_t(row) * size_t(TOPK);
-        if (tid < uint(TOPK)) {
-            row_out[tid] = int(sel_idx[tid]);
-        }
-        threadgroup_clear(tid, uint(THREADS), hist, sel_idx, partial_a, partial_b, state, out_count);
-    """
+            // Score radix Pass 3: low 10 bits (shift = 0).
+            atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+            if (tid == 0u) {
+                atomic_store_explicit(&out_count, 0, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint pos = tid; pos < M; pos += uint(THREADS)) {
+                if (row_idx[pos] != 0xFFFFFFFFu) {
+                    const uint key = row_keys[pos];
+                    if ((key >> 10) == prefix22) {
+                        atomic_fetch_add_explicit(&hist[key & 0x3FFu], 1, memory_order_relaxed);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            qsa_find_bin_1024(hist, LOW_BINS, above2, uint(TOPK), tid, lane, simd, partial_a, partial_b, state);
+            const uint threshold = (prefix22 << 10) | state[0];
+            const uint greater_total = state[1];
+            const uint eq_total = state[2];
+            const uint tie_budget = uint(TOPK) - greater_total;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (eq_total <= tie_budget) {
+                for (uint pos = tid; pos < M; pos += uint(THREADS)) {
+                    const uint idx = row_idx[pos];
+                    if (idx != 0xFFFFFFFFu && row_keys[pos] >= threshold) {
+                        const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
+                        sel_idx[slot] = idx;
+                    }
+                }
+            } else {
+                // Exact (key desc, index desc) tie split: find the tie_budget-th
+                // largest original index among entries with key == threshold via
+                // 3-pass 11-bit radix on the distinct original indices.
+                atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+                atomic_store_explicit(&hist[tid + uint(THREADS)], 0, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint pos = tid; pos < M; pos += uint(THREADS)) {
+                    const uint idx = row_idx[pos];
+                    if (idx != 0xFFFFFFFFu && row_keys[pos] == threshold) {
+                        atomic_fetch_add_explicit(&hist[idx >> 21], 1, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                qsa_find_bin_1024(hist, BINS, 0u, tie_budget, tid, lane, simd, partial_a, partial_b, state);
+                const uint id1 = state[0];
+                const uint iabove1 = state[1];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+                atomic_store_explicit(&hist[tid + uint(THREADS)], 0, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint pos = tid; pos < M; pos += uint(THREADS)) {
+                    const uint idx = row_idx[pos];
+                    if (idx != 0xFFFFFFFFu && row_keys[pos] == threshold && (idx >> 21) == id1) {
+                        atomic_fetch_add_explicit(&hist[(idx >> 10) & 0x7FFu], 1, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                qsa_find_bin_1024(hist, BINS, iabove1, tie_budget, tid, lane, simd, partial_a, partial_b, state);
+                const uint iprefix22 = (id1 << 11) | state[0];
+                const uint iabove2 = state[1];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                atomic_store_explicit(&hist[tid], 0, memory_order_relaxed);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint pos = tid; pos < M; pos += uint(THREADS)) {
+                    const uint idx = row_idx[pos];
+                    if (idx != 0xFFFFFFFFu && row_keys[pos] == threshold && (idx >> 10) == iprefix22) {
+                        atomic_fetch_add_explicit(&hist[idx & 0x3FFu], 1, memory_order_relaxed);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                qsa_find_bin_1024(hist, LOW_BINS, iabove2, tie_budget, tid, lane, simd, partial_a, partial_b, state);
+                const uint idx_threshold = (iprefix22 << 10) | state[0];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint pos = tid; pos < M; pos += uint(THREADS)) {
+                    const uint idx = row_idx[pos];
+                    if (idx != 0xFFFFFFFFu) {
+                        const uint key = row_keys[pos];
+                        if (key > threshold || (key == threshold && idx >= idx_threshold)) {
+                            const uint slot = atomic_fetch_add_explicit(&out_count, 1, memory_order_relaxed);
+                            sel_idx[slot] = idx;
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            qsa_bitonic_sort_512_1024(sel_idx, tid);
+            device int* row_out = indices + size_t(row) * size_t(TOPK);
+            if (tid < uint(TOPK)) {
+                row_out[tid] = int(sel_idx[tid]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                atomic_store_explicit(&out_count, 0, memory_order_relaxed);
+            }
+            threadgroup_zero_arrays(tid, THREADS, hist, sel_idx, partial_a, partial_b, state);
+        """
 
 let qwen4TwoStageTopKStage2Kernel = MLXFast.metalKernel(
     name: "darkbloom_qwen4_qsa_topk_ascending_stage2",
@@ -1223,3 +2005,161 @@ private let twoStageTopKStage1Kernel = MLXFast.metalKernel(
     header: qwen4IndexerScoreHeader + qwen4TopK1024Header,
     ensureRowContiguous: true
 )
+
+let qwen4NarrowScoreLowTGSource = """
+        constexpr int BN = 64;
+        constexpr int H = 4;
+        constexpr int D = 128;
+        constexpr int LDA = DK + 8;
+        constexpr int LDB = DK + 8;
+        constexpr float kInvSqrtD = 0.08838834764831845f;
+        const float kSentinel = as_type<float>(uint(0xFF7FFFFF));
+
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const uint tile_n = threadgroup_position_in_grid.x;
+        const int M = int(queries_shape[2]);
+        const int N = int(pooled_shape[2]);
+        const int tiles_n = (N + BN - 1) / BN;
+        if (int(tile_n) >= tiles_n || int(tid) >= 64) {
+            // The whole threadgroup returns here, before it uses threadgroup memory.
+                return;
+        }
+
+        const int c_col = int(tile_n) * BN;
+        const int sg_n = int(sg) * 32;
+        const int mask_off = int(mask_q_offset[0]);
+        const ulong q_h = ulong(queries_strides[1]);
+        const ulong q_m = ulong(queries_strides[2]);
+        const ulong q_d = ulong(queries_strides[3]);
+        const ulong k_n = ulong(pooled_strides[2]);
+        const ulong k_d = ulong(pooled_strides[3]);
+
+        alignas(16) threadgroup T Bs[BN * LDB];
+        alignas(16) threadgroup T As[H * 8 * LDA];
+
+        using Frag = QsaBaseMMAFrag<float>;
+        QsaMMATile<float, 1, 4> Ctile[H];
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < H; ++h) {
+            Ctile[h].clear();
+        }
+        const short2 coord = Frag::get_coord(ushort(lane));
+
+        for (int d0 = 0; d0 < D; d0 += DK) {
+            for (int i = int(tid); i < H * 8 * DK; i += 64) {
+                const int h = i / (8 * DK);
+                const int rem = i - h * (8 * DK);
+                const int r = rem / DK;
+                const int d = rem - r * DK;
+                As[(h * 8 + r) * LDA + d] = r < M
+                    ? queries[ulong(h) * q_h + ulong(r) * q_m + ulong(d0 + d) * q_d]
+                    : T(0);
+            }
+            if (c_col + BN <= N && k_d == 1) {
+                for (int i = int(tid); i < BN * (DK / 8); i += 64) {
+                    const int r = i / (DK / 8);
+                    const int d8 = i - r * (DK / 8);
+                    *((threadgroup uint4*)(Bs + r * LDB) + d8) =
+                        *((const device uint4*)(pooled + ulong(c_col + r) * k_n + ulong(d0)) + d8);
+                }
+            } else {
+                for (int i = int(tid); i < BN * DK; i += 64) {
+                    const int r = i / DK;
+                    const int d = i - r * DK;
+                    const int gn = c_col + r;
+                    Bs[r * LDB + d] = gn < N
+                        ? pooled[ulong(gn) * k_n + ulong(d0 + d) * k_d]
+                        : T(0);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            STEEL_PRAGMA_UNROLL
+            for (int h = 0; h < H; ++h) {
+                STEEL_PRAGMA_UNROLL
+                for (int d = 0; d < DK; d += 8) {
+                    QsaMMATile<float, 1, 1> Atile;
+                    QsaMMATile<float, 1, 4> Btile;
+                    Atile.template load<T, 1, 1, LDA, 1>(
+                        &As[(h * 8 + coord.y) * LDA + d + coord.x]);
+                    Btile.template load<T, 1, 1, 1, LDB>(
+                        &Bs[(sg_n + coord.x) * LDB + d + coord.y]);
+                    qsa_tile_matmad<float, 1, 4, 1>(Ctile[h], Atile, Btile, Ctile[h]);
+                }
+            }
+            if (d0 + DK < D) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        QsaMMATile<float, 1, 4> Acc;
+        Acc.clear();
+        STEEL_PRAGMA_UNROLL
+        for (int h = 0; h < H; ++h) {
+            STEEL_PRAGMA_UNROLL
+            for (int t = 0; t < 8; ++t) {
+                Acc.elems()[t] += metal::max(Ctile[h].elems()[t], 0.0f);
+            }
+        }
+
+        const short sm = coord.y;
+        const short sn = coord.x;
+        const int row = sm;
+        STEEL_PRAGMA_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            const thread auto& frag = Acc.frag_at(0, j);
+            STEEL_PRAGMA_UNROLL
+            for (int e = 0; e < 2; ++e) {
+                const int col = c_col + sg_n + j * 8 + sn + e;
+                const bool masked = col >= (mask_off + row + 1) / 4;
+                if (row < M && col < N) {
+                    scores[size_t(row) * size_t(N) + size_t(col)] =
+                        masked ? kSentinel : frag[e] * kInvSqrtD;
+                }
+            }
+        }
+        threadgroup_clear(tid, 64, Bs, As);
+    """
+
+private let narrowScoreLowTGKernel = MLXFast.metalKernel(
+    name: "darkbloom_qwen4_qsa_indexer_score_narrow_low_tg",
+    inputNames: ["queries", "pooled", "mask_q_offset"],
+    outputNames: ["scores"],
+    source: qwen4NarrowScoreLowTGSource,
+    header: qwen4IndexerScoreHeader,
+    ensureRowContiguous: true
+)
+
+// Adapt the existing 64-key single-request kernel without changing its
+// arithmetic. This entry point is used only by the narrow three-row route.
+extension Qwen4ExpDecodeSelector {
+    static func score3Source() -> String? {
+        var code = decodeHeadpackSource(bn: 64, sgs: 8)
+        let setup = """
+            const uint r3 = threadgroup_position_in_grid.y;
+            const device T* pooled = pooled0;
+            if (r3 == 1u) pooled = pooled1;
+            if (r3 == 2u) pooled = pooled2;
+            const int N = int(row_params[1u + 2u * r3]);
+            const size_t stride3 = size_t(row_params[0]);
+            queries += size_t(r3) * size_t(queries_strides[0]);
+            scores += size_t(r3) * size_t(M) * stride3;
+            """
+        let edits = [
+            ("constexpr int MAX_PAIRS = 4;", "constexpr int MAX_PAIRS = 1;"),
+            ("const int N = int(pooled_shape[2]);", setup),
+            ("int(mask_q_offset[0])", "int(row_params[2u + 2u * r3])"),
+            ("ulong(pooled_strides[2])", "ulong(D)"),
+            ("ulong(pooled_strides[3])", "1ul"),
+            ("size_t(q0) * size_t(N)", "size_t(q0) * stride3"),
+            ("size_t(q1) * size_t(N)", "size_t(q1) * stride3"),
+        ]
+        for (old, new) in edits {
+            guard code.components(separatedBy: old).count == 2 else { return nil }
+            code = code.replacingOccurrences(of: old, with: new)
+        }
+        return code
+    }
+}

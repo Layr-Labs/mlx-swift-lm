@@ -40,15 +40,25 @@ public enum ThreadgroupScratch {
           }
         }
 
-        // Zero whole arrays between two barriers. Every thread calls it once, after the
-        // arrays' last use; lid is its index and threads is the threadgroup size.
+        // Zero whole arrays after their last use. Every thread calls it once; lid is its
+        // index and threads is the threadgroup size. One barrier first, so no thread still
+        // reads them. None after: the arrays are not used again, so no later access needs
+        // ordering against these stores.
         template <typename... Arrays>
         inline void threadgroup_clear(
             const uint lid, const uint threads, threadgroup Arrays&... arrays) {
           metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
           const int cleared[] = {0, (threadgroup_zero_array(arrays, lid, threads), 0)...};
           (void)cleared;
-          metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        }
+
+        // threadgroup_clear without its barrier, for a kernel whose own threadgroup
+        // barrier already follows every use of the arrays.
+        template <typename... Arrays>
+        inline void threadgroup_zero_arrays(
+            const uint lid, const uint threads, threadgroup Arrays&... arrays) {
+          const int cleared[] = {0, (threadgroup_zero_array(arrays, lid, threads), 0)...};
+          (void)cleared;
         }
 
         #endif

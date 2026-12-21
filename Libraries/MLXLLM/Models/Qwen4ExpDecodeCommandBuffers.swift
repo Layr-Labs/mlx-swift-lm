@@ -19,6 +19,22 @@ import MLXLMCommon
 enum Qwen4ExpDecodeCommandBuffers {
     static let decodeKey = "DARKBLOOM_QWEN4_DECODE_CB_OPS"
     static let mtpKey = "DARKBLOOM_QWEN4_MTP_CB_OPS"
+    /// Plain B=1 single-command-buffer opt-in: when
+    /// `DARKBLOOM_QWEN4_PLAIN_SINGLE_CB=1` and `DARKBLOOM_QWEN4_DECODE_CB_OPS`
+    /// is unset, plain decode uses one large command buffer (100000
+    /// operations). MTP rounds keep `DARKBLOOM_QWEN4_MTP_CB_OPS` unchanged.
+    static let plainSingleCBKey = "DARKBLOOM_QWEN4_PLAIN_SINGLE_CB"
+    static let plainSingleCBOperations = 100_000
+
+    static func plainSingleCB(_ raw: String?) -> Bool {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        else { return false }
+        return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
+    }
+
+    static func plainSingleCB(environment: [String: String]) -> Bool {
+        plainSingleCB(environment[plainSingleCBKey])
+    }
 
     /// Dispatches per command buffer unless overridden: Inkling2's measured
     /// value for a hybrid model whose expert banks pass MLX's input bound.
@@ -39,7 +55,43 @@ enum Qwen4ExpDecodeCommandBuffers {
 
     /// Read once per process. `DARKBLOOM_QWEN4_DECODE_CB_OPS=0` restores MLX's
     /// defaults for plain decode; `DARKBLOOM_QWEN4_MTP_CB_OPS=0` for MTP rounds.
-    static let decode = limits(ProcessInfo.processInfo.environment[decodeKey])
+    /// An explicit non-empty, non-whitespace `DARKBLOOM_QWEN4_PLAIN_SINGLE_CB`
+    /// value decides the single-buffer opt-in; when it is unset or
+    /// empty/whitespace-only, `modelQualified` (a `qwen4_moe` model on Apple
+    /// M5 Ultra under `DARKBLOOM_QWEN4_PLAIN_LONGCTX_STACK`) selects the same
+    /// 100000-operation plain decode command buffer. Empty or whitespace-only
+    /// values are treated as unset (canonical Qwen4 rule);
+    /// `LaunchAgent.passthroughEnvironment` drops empty values, so foreground
+    /// and installed service agree.
+    static func decodeOperations(
+        environment: [String: String], modelQualified: Bool = false
+    ) -> Int? {
+        if let raw = environment[decodeKey] { return operations(raw) }
+        if let raw = environment[plainSingleCBKey],
+            !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return plainSingleCB(raw) ? plainSingleCBOperations : operations(nil)
+        }
+        if modelQualified, Qwen4ExpPlainLongCtxStack.requested(environment: environment) {
+            return plainSingleCBOperations
+        }
+        return operations(nil)
+    }
+
+    static func decodeLimits(
+        environment: [String: String], modelQualified: Bool = false
+    ) -> GPU.CommandBufferLimits? {
+        decodeOperations(environment: environment, modelQualified: modelQualified).map {
+            GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
+        }
+    }
+
+    static let decode: GPU.CommandBufferLimits? = {
+        decodeLimits(environment: ProcessInfo.processInfo.environment)
+    }()
+    static let decodeQualified: GPU.CommandBufferLimits? = {
+        decodeLimits(environment: Qwen4ExpEnvironment.snapshot, modelQualified: true)
+    }()
     static let mtp = limits(ProcessInfo.processInfo.environment[mtpKey])
 
     /// Tests only: replaces the environment's choice for both kinds of step
@@ -48,12 +100,17 @@ enum Qwen4ExpDecodeCommandBuffers {
     nonisolated(unsafe) static var overrideForTesting: GPU.CommandBufferLimits??
 
     static var currentDecode: GPU.CommandBufferLimits? { overrideForTesting ?? decode }
+    static func currentDecode(modelQualified: Bool) -> GPU.CommandBufferLimits? {
+        overrideForTesting ?? (modelQualified ? decodeQualified : decode)
+    }
     static var currentMTP: GPU.CommandBufferLimits? { overrideForTesting ?? mtp }
 }
 
 extension Qwen4ExpTextModel: CBv2DecodeCommandBufferLimitsProviding {
     public var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
-        Qwen4ExpDecodeCommandBuffers.currentDecode
+        Qwen4ExpDecodeCommandBuffers.currentDecode(
+            modelQualified: Qwen4ExpPlainLongCtxStack.qualifiedInProcess(
+                modelType: configuration.modelType))
     }
 
     public var speculativeCommandBufferLimits: GPU.CommandBufferLimits? {

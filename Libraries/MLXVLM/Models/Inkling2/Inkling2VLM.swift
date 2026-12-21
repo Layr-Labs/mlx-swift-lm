@@ -244,7 +244,22 @@ extension Inkling2VLM: CBv2RecurrentLanguageModelPrefillForwardable {
     }
 }
 
+extension Inkling2VLM: CBv2MTPDynamicTreeVerifying, CBv2CertifiedTokenModel {
+    public func supportsDynamicTreeVerify(rows: Int) -> Bool {
+        languageModel.supportsDynamicTreeVerify(rows: rows)
+    }
+
+    public var cbv2SupportsCertifiedTokens: Bool { languageModel.cbv2SupportsCertifiedTokens }
+    public var cbv2SupportsPrefillCertifiedTokens: Bool { languageModel.cbv2SupportsPrefillCertifiedTokens }
+    public var cbv2CertifiedVocabularySize: Int { languageModel.cbv2CertifiedVocabularySize }
+    public func cbv2WarmCertifiedTokens() { languageModel.cbv2WarmCertifiedTokens() }
+}
+
 extension Inkling2VLM: CBv2DecodeCommandBufferLimitsProviding {
+    public var usesInklingCommandBufferOverrides: Bool { true }
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        languageModel.prefillCommandBufferLimits
+    }
     public var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
         languageModel.decodeCommandBufferLimits
     }

@@ -992,6 +992,92 @@ public final class AdmissionV2: CBv2StepCapacity, @unchecked Sendable {
 
     // MARK: CBv2StepCapacity
 
+    /// Project finish and this step independently from the same ledger.
+    /// A partial rollback can leave MTP bytes charged on a cold request.
+    /// Reuse that charge once, only for tokens actually reserved this step.
+    func reserveFairTailCells(
+        _ rows: [(id: CBv2RequestID, start: Int, now: Int, remaining: Int)]
+    ) -> TailReservation {
+        guard rows.count == 3, Set(rows.map(\.id)).count == 3 else { return .refused }
+        lock.lock()
+        defer { lock.unlock() }
+        return reserveTailCellsLocked(rows)
+    }
+
+    enum TailReservation: Equatable {
+        case reserved, insufficientRoom, refused, ownerDenied
+    }
+
+    private func reserveTailCellsLocked(
+        _ rows: [(id: CBv2RequestID, start: Int, now: Int, remaining: Int)]
+    ) -> TailReservation {
+        var current = (base: ledgerBytes, nominal: physicalFloor.nominalBytes)
+        var finish = current
+        var updates: [(CBv2RequestID, Int, Int)] = []
+
+        func projection(
+            _ prior: (base: Int, nominal: Int), _ old: Int, _ new: Int,
+            retained: Int, rate: Int
+        ) -> (base: Int, nominal: Int)? {
+            guard new >= old, retained >= 0, retained == 0 || rate > 0,
+                let a = allocatedBytesChecked(forTokens: old),
+                let b = allocatedBytesChecked(forTokens: new), b >= a,
+                // Even an unreserve of the whole step must not increase the charge.
+                // Rounded auxiliary pools can be flat across a short tail.
+                let rollback = Self.multiply(rate, new - old), b - a >= rollback,
+                let refund = Self.multiply(rate, min(retained, new - old)),
+                let base = Self.add(prior.base, (b - a) - refund), base >= 0,
+                let nominal = projectedNominal(
+                    from: prior.nominal, oldTokens: old, newTokens: new,
+                    oldAllocated: a, newAllocated: b)
+            else { return nil }
+            return (base, nominal)
+        }
+
+        for row in rows {
+            let retained = mtpRetainedTokens[row.id] ?? 0
+            let rate = mtpRateLocked(row.id)
+            guard row.start > 0, row.start.isMultiple(of: 2048),
+                (2 ... 10_240).contains(row.remaining),
+                row.now == 0 || row.now == min(2048, row.remaining),
+                let old = reservedTokens[row.id], old == row.start,
+                (reservedExactBytes[row.id] ?? 0) == 0,
+                contiguousCheckpointOwners[row.id] == nil, checkpointRequestOwners[row.id] == nil,
+                let end = Self.add(old, row.remaining),
+                let all = projection(finish, old, end, retained: retained, rate: rate)
+            else { return .refused }
+            finish = all
+            if row.now > 0 {
+                guard let next = Self.add(old, row.now),
+                    let active = projection(current, old, next, retained: retained, rate: rate)
+                else { return .refused }
+                current = active
+                updates.append((row.id, next, retained - min(retained, row.now)))
+            }
+        }
+        guard updates.count == 1 || updates.count == 3,
+            let endCharge = physicalFloor.chargedBytes(base: finish.base, nominal: finish.nominal),
+            let charge = physicalFloor.chargedBytes(base: current.base, nominal: current.nominal)
+        else { return .refused }
+        guard endCharge <= mutationCeiling, charge <= mutationCeiling else {
+            return .insufficientRoom
+        }
+        // One process-owner transaction. A denial leaves all local state
+        // untouched, including the MTP retained-token ledger.
+        do {
+            try acceptProcessChargeLocked(charge)
+        } catch {
+            return .ownerDenied
+        }
+        for (id, tokens, left) in updates {
+            reservedTokens[id] = tokens
+            mtpRetainedTokens[id] = left > 0 ? left : nil
+        }
+        physicalFloor.nominalBytes = current.nominal
+        ledgerBytes = current.base
+        return .reserved
+    }
+
     public func reserve(id: CBv2RequestID, additionalTokens: Int) throws {
         try reserve(id: id, additionalTokens: additionalTokens, additionalBytes: 0)
     }
@@ -999,6 +1085,18 @@ public final class AdmissionV2: CBv2StepCapacity, @unchecked Sendable {
     public func reserve(
         id: CBv2RequestID, additionalTokens: Int, additionalBytes: Int
     ) throws {
+        var localLimit = false
+        try reserveReportingLocalLimit(
+            id: id, additionalTokens: additionalTokens, additionalBytes: additionalBytes,
+            localLimit: &localLimit)
+    }
+
+    // Report only a denial at this ledger's ceiling. Overflow, invalid inputs and
+    // a process-owner veto must never authorize an alternate reservation.
+    func reserveReportingLocalLimit(
+        id: CBv2RequestID, additionalTokens: Int, additionalBytes: Int, localLimit: inout Bool
+    ) throws {
+        localLimit = false
         guard additionalTokens >= 0, additionalBytes >= 0 else {
             throw CBv2KVError.backendIneligible(reason: "negative KV reservation")
         }
@@ -1037,6 +1135,7 @@ public final class AdmissionV2: CBv2StepCapacity, @unchecked Sendable {
             throw CBv2KVError.capacityExhausted(needed: Int.max, available: 0)
         }
         guard charged <= mutationCeiling else {
+            localLimit = chargedLedgerBytes <= mutationCeiling
             throw CBv2KVError.capacityExhausted(
                 needed: max(0, charged - chargedLedgerBytes),
                 available: max(0, reserveCeiling - chargedLedgerBytes))

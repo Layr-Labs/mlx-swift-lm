@@ -663,7 +663,9 @@ extension UnitTests {
                     format, ["Sure. " + frame[..<split], frame[split...] + " Done."],
                     streamed: false)
                 #expect(result.calls.count == 1, "\(format): off")
-                #expect(result.text == " Done.", "\(format): off \(result.text.debugDescription)")
+                // LFM2 (#304) came after the fix: its frames keep the text either way.
+                let expected = format == .lfm2 ? "Sure.  Done." : " Done."
+                #expect(result.text == expected, "\(format): off \(result.text.debugDescription)")
             }
         }
 

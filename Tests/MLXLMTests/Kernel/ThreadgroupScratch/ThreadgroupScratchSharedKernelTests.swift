@@ -106,8 +106,10 @@ extension KernelTests {
                     normal([rows, width], seed: 4, dtype: residualType),
                     normal([width], seed: 5), MLXArray([Float(1e-6)]),
                 ],
+                // CP measures MLX's norm rounding forms; either pair compiles and checks the wipe.
                 template: [
                     ("T", DType.bfloat16), ("RT", residualType), ("D", width), ("LOOPED", looped),
+                    ("MEAN_FORM", 0), ("PRODUCT_FORM", 0),
                 ],
                 grid: (rows * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[rows, width], [rows, width]], outputDTypes: [.bfloat16, .bfloat16])

@@ -28,20 +28,18 @@ the full native runner labels; these jobs have no hosted fallback. The
 repository's approval still determines the image and the network policy.
 Each macOS job names its VM size ([Job sizes](#job-sizes)).
 
-The test shards start beside Build and Metal library, as soon as the shard
-map is ready, as Layr-Labs/d-inference's test jobs do. Each one queues for
-its Mac, checks out and selects Xcode while the build runs, then
-`.github/scripts/wait-for-products.py` holds it until both jobs have
-succeeded (it reads the run's jobs every 15 s and fails when either did not
-succeed). Before, the shards were created only when the build ended, and
-their queue and setup (p50 107 s from the build's end to the download,
-runs 44750661761 to 44868059797) came after it. In the first run with early
-start (44881140704) it took 2 to 13 s. The cost: each shard's Mac idles for
-most of the build. In that run the shards waited 289 to 355 s, 356
-vCPU-minutes in all (about $0.36 at $0.001 per vCPU-minute). A shard whose
-build failed fails at the wait instead of being skipped. The wait counts
-against the shard's 45-minute job timeout, so no step gets more time than
-before; it ends with an error after 30 minutes.
+The test shards start when Build and Metal library have succeeded
+(`needs: [plan, build, metallib]`). From 2026-11-21 to 2026-12-17 they
+started beside the build and waited for its products, which saved a p50 of
+107 s per run. In 48 h to 2026-12-17, 36 Fork Tests runs had a Build that
+failed or was cancelled; their shards still took 443 Darkbloom VMs that
+booted, checked out and failed at the wait. A VM has written about 1.5 GiB
+by the end of its checkout (run 50217598442), so the shards now start only
+for a build that succeeded.
+
+A new push to the same ref cancels the older Fork Tests run, on main too.
+The build cache key is the Xcode and the hash of `Package.swift`. A run on
+main saves an entry only when that key misses.
 
 There are 16 test shards. The run ends with the slowest shard, usually one
 on a slow Mac, so fewer seconds of tests per shard end it sooner. #478's
@@ -60,6 +58,28 @@ earlier 16-shard run the 12x32 build was placed after all of its shards
 (129 s, against 33 to 69 s with 12 or 14 shards). Since the runner plane
 places jobs round robin, the build of a 16-shard run started 39 s after it
 was queued, before any of its shards (run 44937126105).
+
+By 2026-12-16 the suite had grown to 9,198 tests on the base while the map
+still carried its 169 to 170 s estimates: 961 of those tests were in no shard
+and ran in the rest runs, split by test count rather than duration. In the
+green run 49841740631 (PR #621, 16 native shards on 4x24) the measured "Run
+the shard" was 160 to 490 s, longest shard 2 at 490 s (shard 16 379 s, shard
+15 364 s), and the old map's durations plus process overhead predicted 207 to
+462 s. A new `test_shards.py plan --shards 16` from that run's durations of
+the 9,198 base tests maps every base test and predicts 298 to 303 s per
+shard (its `estimated_seconds` is 308) against 207 to 462 s before; the
+longest predicted shard drops from 462 s to 303 s. The plan keeps the 16
+native shards, merges groups with the default settings into one process,
+and leaves every rest run selecting zero tests for the base list. Every
+test still runs exactly once; groups, extra passes, settings, timeouts and
+the hosted audio shard do not change.
+
+Each run's timeout is enforced by a timer in `test_shards.py run` that
+kills the run's process group even when the test process prints no output.
+Before, the deadline was checked only when a line arrived, so a silent hang
+could hold a shard until its 45-minute job timeout and lose its results.
+Killing the group also stops the child test runner; the retry after a
+stopped process and the exactly-once and strict checks are unchanged.
 
 Every native shard ends with a rest run. The rest runs share the tests that
 no shard names, which are mostly the new suites of a pull request, until a
@@ -98,6 +118,12 @@ The existing watchdog has a default 30-minute wait threshold and at most
 one rescue; a rerun of these native-only jobs still requests native
 runners. Job timeouts also remain in force. These limits are not a promise
 of a 24-hour native queue.
+
+Check the shard map, Fork Diff Check and the Pages render job request
+`darkbloom-linux-arm64-run-${{ github.run_id }}`. As with the macOS
+jobs below, the runner can take jobs only from its own run. These direct
+Linux jobs have no fallback; revert the suffix before rolling back to a
+plane that cannot admit run-scoped labels.
 
 The GitHub-hosted Pages job still packages and publishes the rendered
 artifact through the `github-pages` environment. The disabled native

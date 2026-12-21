@@ -12,6 +12,10 @@ public enum JSONValue: Hashable, Codable, Sendable {
     case array([JSONValue])
     case object([String: JSONValue])
 
+    /// The most arrays and objects open at once, from the document's root.
+    /// Decoding recurses per level; a task's stack does not hold `JSONDecoder`'s 512.
+    public static let maximumDecodingDepth = 64
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
 
@@ -25,6 +29,11 @@ public enum JSONValue: Hashable, Codable, Sendable {
             self = .double(double)
         } else if let string = try? container.decode(String.self) {
             self = .string(string)
+        } else if decoder.codingPath.count >= Self.maximumDecodingDepth {
+            // An array or object here would open one level past the bound.
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "JSON nests deeper than \(Self.maximumDecodingDepth) levels")
         } else if let array = try? container.decode([JSONValue].self) {
             self = .array(array)
         } else if let object = try? container.decode([String: JSONValue].self) {
@@ -91,7 +100,7 @@ public enum JSONValue: Hashable, Codable, Sendable {
     /// `{"limit": 1}` becomes `{"limit": true}` — so the boolean case is keyed
     /// on the boxed type instead of on a cast that a number also satisfies.
     private static func from(_ number: NSNumber) -> JSONValue {
-        if CFGetTypeID(number) == CFBooleanGetTypeID() {
+        if LMPlatformCompat.nsNumberIsBoolean(number) {
             return .bool(number.boolValue)
         }
         if let int = number as? Int {

@@ -455,17 +455,19 @@ final class Inkling2EngineStepState: Inkling2StepState {
         }
         func submit() {
             if CBv2StepProfiler.enabled {
-                let t0 = CFAbsoluteTimeGetCurrent()
+                let t0 = lmWallTimeNow()
                 asyncEval(roots)
                 CBv2StepProfiler.record(
-                    "v2.inkling2.layer.early_submit", seconds: CFAbsoluteTimeGetCurrent() - t0)
+                    "v2.inkling2.layer.early_submit", seconds: lmWallTimeNow() - t0)
             } else {
                 asyncEval(roots)
             }
         }
-        if isLongPrefill && Inkling2Model.prefillCommandBufferOperations == nil {
-            GPU.withCommandBufferLimits(
-                GPU.CommandBufferLimits(operations: 0, megabytes: 0), submit)
+        if isLongPrefill {
+            let limits =
+                Inkling2Model.prefillCommandBufferLimits
+                ?? GPU.CommandBufferLimits(operations: 0, megabytes: 0)
+            GPU.withCommandBufferLimits(limits, submit)
         } else {
             submit()
         }
@@ -591,11 +593,10 @@ extension Inkling2Model {
                 }
                 return res
             }
-            if let limits = Self.prefillCommandBufferLimits {
-                return GPU.withCommandBufferLimits(limits, flushRemaining)
-            }
-            return GPU.withCommandBufferLimits(
-                GPU.CommandBufferLimits(operations: 0, megabytes: 0), flushRemaining)
+            let limits =
+                Self.prefillCommandBufferLimits
+                ?? GPU.CommandBufferLimits(operations: 0, megabytes: 0)
+            return GPU.withCommandBufferLimits(limits, flushRemaining)
         }
         return runModel()
     }
@@ -758,6 +759,7 @@ extension Inkling2Model: CBv2RecurrentLanguageModelPrefillForwardable {
 /// operation count only (see `FlintDecodeCommandBuffers`); results never depend
 /// on the partitioning.
 extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
+    public var usesInklingCommandBufferOverrides: Bool { true }
     public var decodeCommandBufferLimits: GPU.CommandBufferLimits? {
         Self.decodeCommandBufferOperations.map {
             GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
@@ -778,15 +780,16 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     /// Operations per decode command buffer: 400 (M5 Max: 400 and 1000 decode
     /// ~10 % faster than 100 at one and eight streams).
     /// `DARKBLOOM_INKLING2_DECODE_CB_OPS` overrides it; 0 keeps MLX's defaults.
-    static let decodeCommandBufferOperations = commandBufferOperations(
-        Inkling2Env.raw("DARKBLOOM_INKLING2_DECODE_CB_OPS"))
+    static let decodeCommandBufferOperationsKey = "DARKBLOOM_INKLING2_DECODE_CB_OPS"
+    static let decodeCommandBufferOperations = resolvedDecodeOperations()
 
-    static let mtpCommandBufferOperationsKey = "DARKBLOOM_INKLING2_MTP_CB_OPS"
+    static func resolvedDecodeOperations(environment: [String: String] = Inkling2Env.current) -> Int? {
+        commandBufferOperations(Inkling2Env.raw(decodeCommandBufferOperationsKey, environment: environment))
+    }
 
-    /// Operations per MTP-round command buffer: 400, as decode.
-    /// `DARKBLOOM_INKLING2_MTP_CB_OPS` overrides it; 0 keeps MLX's defaults.
-    static let mtpCommandBufferOperations = commandBufferOperations(
-        Inkling2Env.raw(mtpCommandBufferOperationsKey))
+    public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {
+        Self.prefillCommandBufferLimits
+    }
 
     static var prefillCommandBufferOperationsKey: String {
         Inkling2PrefillSwitches.prefillCommandBufferOperationsKey
@@ -803,5 +806,24 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static func commandBufferOperations(_ raw: String?) -> Int? {
         guard let raw, let value = Int(raw) else { return 400 }
         return value > 0 ? value : nil
+    }
+}
+
+extension Inkling2Model: CBv2MTPDynamicTreeVerifying {
+    public func supportsDynamicTreeVerify(rows: Int) -> Bool {
+        let text = configuration.text
+        let headDim = text.headDim
+        let gqa = text.kvHeads > 0 ? text.attentionHeads / text.kvHeads : Int.max
+        return (rows == 3 || rows == 4)
+            && Inkling2SiblingVerify.enabled
+            && Inkling2DecodeSwitches.paged8Active
+            && PagedAttentionKernel.partitionTargetThreadgroups == 0
+            && headDim % 32 == 0
+            && gqa <= 8
+            && text.relativeDimensions <= Inkling2PagedAttention.maximumRelativeDim
+            && Inkling2PagedAttention.split8ThreadgroupBytes(headDim: headDim)
+                <= Inkling2DecodeSwitches.nonNAXThreadgroupLimit
+            && Inkling2PagedAttention.sequential8ThreadgroupBytes(headDim: headDim)
+                <= Inkling2DecodeSwitches.nonNAXThreadgroupLimit
     }
 }

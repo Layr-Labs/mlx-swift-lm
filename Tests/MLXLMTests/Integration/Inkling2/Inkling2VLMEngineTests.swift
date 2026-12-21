@@ -13,6 +13,24 @@ import Testing
 /// features ride as causal embedding spans at scalar positions.
 @Suite(.serialized, .tags(.integration))
 struct Inkling2VLMEngineTests {
+    @Test func wrapperKeepsIndependentCommandBufferLimits() throws {
+        let model = try Inkling2TinyVLM.model()
+        let decode = Inkling2Model.resolvedDecodeOperations().map {
+            GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
+        }
+        let mtp = Inkling2Model.resolvedMTPOperations().map {
+            GPU.CommandBufferLimits(operations: $0, megabytes: 1 << 20)
+        }
+        #expect(model.decodeCommandBufferLimits == decode)
+        #expect(model.speculativeCommandBufferLimits == mtp)
+        #expect(model.usesInklingCommandBufferOverrides)
+        #expect(model.prefillCommandBufferLimits == model.languageModel.prefillCommandBufferLimits)
+        #expect(model.cbv2CertifiedVocabularySize == model.languageModel.cbv2CertifiedVocabularySize)
+        for width in [2, 3, 4, 5] {
+            #expect(model.supportsDynamicTreeVerify(rows: width) == model.languageModel.supportsDynamicTreeVerify(rows: width))
+        }
+    }
+
     static func engine(_ model: Inkling2VLM, chunk: Int = 16) throws -> (EngineV2, PagedKVBackend) {
         let kinds = model.cbv2LayerKinds
         let paged = try PagedKVBackend(

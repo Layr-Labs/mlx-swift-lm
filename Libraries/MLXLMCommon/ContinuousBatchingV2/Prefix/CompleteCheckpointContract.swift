@@ -192,6 +192,9 @@ public struct CBv2CompleteCheckpointManifest: Codable, Sendable, Equatable {
     /// Shares the same ownership boundary as prefixTokens, including shape arrays.
     public var tensors: [CBv2CheckpointTensorDescriptor] { metadata.tensors }
     public var attentionLayers: [CBv2CheckpointAttentionLayer]? { metadata.attentionLayers }
+    public var tokenByteTopologies: [CBv2CheckpointTokenByteTopology]? {
+        metadata.tokenByteTopologies
+    }
     private(set) var metadata: CBv2CheckpointManifestMemory
 
     public init(
@@ -199,6 +202,7 @@ public struct CBv2CompleteCheckpointManifest: Codable, Sendable, Equatable {
         prefixTokens: [Int], cacheSalt: String?, assistantCodecID: String?,
         tensors: [CBv2CheckpointTensorDescriptor], backendLayout: String = Self.layout,
         attentionLayers: [CBv2CheckpointAttentionLayer]? = nil,
+        tokenByteTopologies: [CBv2CheckpointTokenByteTopology]? = nil,
         mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false,
         nativeBlockState: CBv2NativeBlockCheckpointState? = nil,
         glm5NextState: CBv2GLM5NextCheckpointState? = nil,
@@ -215,7 +219,8 @@ public struct CBv2CompleteCheckpointManifest: Codable, Sendable, Equatable {
             checkpointQuantization: checkpointQuantization,
             checkpointNativeDTypes: checkpointNativeDTypes,
             metadata: .init(
-                tokens: prefixTokens, tensors: tensors, attentionLayers: attentionLayers))
+                tokens: prefixTokens, tensors: tensors, attentionLayers: attentionLayers,
+                tokenByteTopologies: tokenByteTopologies))
     }
 
     init(
@@ -354,6 +359,11 @@ public struct CBv2CompleteCheckpointManifest: Codable, Sendable, Equatable {
             let layer = tensor.layer ?? -1
             if tensor.role == .keys { keyDescriptors[layer] = tensor }
             if tensor.role == .values { valueDescriptors[layer] = tensor }
+        }
+        if usesGLM5NextLayout || usesLossyNativeCheckpoint {
+            guard tokenByteTopologies == nil else { throw CBv2CompleteCheckpointError.invalidManifest }
+        } else {
+            try validateTokenByteTopologyRecords()
         }
         if usesGLM5NextLayout {
             try validateGLM5NextStructure()

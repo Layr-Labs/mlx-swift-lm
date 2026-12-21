@@ -1236,6 +1236,9 @@ enum Inkling2ExactFP32 {
     /// unchanged otherwise (including when `w` is already `.bfloat16` or caching is disabled).
     static func exactWeight(_ w: MLXArray) -> MLXArray {
         guard exactWeightCacheActive else { return w }
+        if let copy = Inkling2WeightCopies.current?.copy(w, requireEvaluated: true) {
+            return copy
+        }
         return exactWeights.copy(w)
     }
 

@@ -45,11 +45,14 @@ extension EngineLoopV2 {
     func mtpRecurrentForwardWithHidden(
         ids: [CBv2RequestID], tokens: MLXArray, caches: [CBv2AttendingLayerCache],
         positionIds: MLXArray?, phase: CBv2ForwardPhase,
-        model recurrentModel: any CBv2RecurrentMTPSteppableModel
+        model recurrentModel: any CBv2RecurrentMTPSteppableModel,
+        beforeBind: ((Int) -> Void)? = nil
     ) throws -> (
         logits: MLXArray, lastHidden: MLXArray,
         evaluations: [CBv2RecurrentStateEvaluation], innerState: [MLXArray]
     ) {
+        beforeBind?(deferredRecurrentCommits.count)
+        flushDeferredRecurrentCommits()
         let evaluations = ids.map { id -> CBv2RecurrentStateEvaluation in
             guard let state = recurrentStates[id] else {
                 preconditionFailure("CBv2 recurrent MTP state missing for \(id)")
