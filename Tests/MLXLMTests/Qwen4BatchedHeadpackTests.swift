@@ -314,7 +314,15 @@ struct Qwen4BatchedHeadpackTests {
         let parent = Qwen4ExpBatchedSparseSelect.select(
             merged, wide: true, batchedHeadpack: nil)
         eval(fallback.scores, fallback.selected, parent.scores, parent.selected)
-        #expect(Self.bits(fallback.scores) == Self.bits(parent.scores))
+        // Each query writes only its row's block count. The rectangular tail is uninitialized.
+        func validScores(_ scores: MLXArray) -> [UInt32] {
+            withOverlay.blocks.enumerated().flatMap { row, blocks in
+                let start = row * queryTokens
+                return Self.bits(scores[0, start ..< (start + queryTokens), ..<blocks])
+            }
+        }
+        let expectedScores = validScores(parent.scores)
+        #expect(validScores(fallback.scores) == expectedScores)
         #expect(
             fallback.selected.asArray(Int32.self) == parent.selected.asArray(Int32.self))
         // Load-time self-check (all binding classes, both overlay kinds),
@@ -332,7 +340,7 @@ struct Qwen4BatchedHeadpackTests {
             withOverlay, wide: true, batchedHeadpack: 32)
         #expect(Qwen4ExpBatchedHeadpackInvocation.snapshot() == 1)
         eval(batched.scores, batched.selected)
-        #expect(Self.bits(batched.scores) == Self.bits(parent.scores))
+        #expect(validScores(batched.scores) == expectedScores)
         #expect(
             batched.selected.asArray(Int32.self) == parent.selected.asArray(Int32.self))
     }

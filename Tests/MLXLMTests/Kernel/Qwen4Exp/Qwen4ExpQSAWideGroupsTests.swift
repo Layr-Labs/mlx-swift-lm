@@ -91,7 +91,7 @@ extension KernelTests {
             }
         }
 
-        @Test func theV2WidePathIsScopeGatedToQualifiedQwen4MoEOnM5Ultra() {
+        @Test func theV2WidePathIsScopeGatedToQualifiedQwen4MoEOnM5UltraAndMax() {
             let env = [
                 Qwen4ExpDecodeSelector.versionKey: "1",
                 Qwen4ExpDecodeSelector.environmentKey: "1",
@@ -114,7 +114,13 @@ extension KernelTests {
                     !Qwen4ExpDecodeSelector.applies(modelType: modelType, enabled: true),
                     "\(modelType)")
             }
-            for gpu in ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M4 Max", "Apple M3 Ultra", ""] {
+            // Max requires an explicit V2 opt-in even when the selector is enabled.
+            #expect(Qwen4ExpDecodeSelector.usesV2(
+                modelType: "qwen4_moe", gpu: "Apple M5 Max", environment: env))
+            #expect(!Qwen4ExpDecodeSelector.usesV2(
+                modelType: "qwen4_moe", gpu: "Apple M5 Max",
+                environment: [Qwen4ExpDecodeSelector.environmentKey: "1"]))
+            for gpu in ["Apple M5", "Apple M5 Pro", "Apple M4 Max", "Apple M3 Ultra", ""] {
                 #expect(
                     !Qwen4ExpDecodeSelector.usesV2(
                         modelType: "qwen4_moe", gpu: gpu, environment: env),

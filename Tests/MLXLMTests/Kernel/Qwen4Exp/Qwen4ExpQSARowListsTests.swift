@@ -516,7 +516,11 @@ final class Qwen4ExpQSARowListsTests: XCTestCase {
             }
         }
         XCTAssertNil(ratio, "ratio 8 falls back")
-        let stridedKeys = MLXArray.zeros([1, 2, 2600, 257], dtype: .bfloat16)[0..., 0..., 0..., 0..<256]
+        // MLX strides are stable only after evaluation. Use a packed backing with one pad lane.
+        let backing = MLXArray.zeros([1, 2, 2600, 257], dtype: .bfloat16).contiguous()
+        let stridedKeys = backing[0..., 0..., 0..., 0..<256]
+        eval(stridedKeys)
+        XCTAssertEqual(stridedKeys.asData(access: .noCopy).strides[2], 257)
         let strided = Qwen4ExpQSARowLists.$enabledOverride.withValue(true) {
             Qwen4ExpQSARowLists.$availableOverride.withValue(true) {
                 Qwen4ExpQSARowLists.attend(
