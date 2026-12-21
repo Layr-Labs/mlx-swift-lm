@@ -231,7 +231,7 @@
     "threadgroup half b[5]; | b": {"count": 1, "reason": "The helper test reads back cleared bytes."},
     "threadgroup uchar c[3]; | c": {"count": 1, "reason": "The helper test reads back cleared bytes."}
   },
-  "Tests/MLXLMTests/Unit/Qwen4ExpOwnedScratchTests.swift": {
+  "Tests/MLXLMTests/Kernel/Qwen4Exp/Qwen4ExpOwnedScratchTests.swift": {
     "owned: shared_v": {"count": 1, "reason": "GPU probe: SIMD group 1 lanes 0...3 write shared_v before the one threadgroup_barrier; afterwards only SIMD group 0 reads it, and its lanes 0...3 zero one element each after simdgroup_barrier.", "requires": {"shared_v[lane] = x[lane] * 2.0f;": 1, "simdgroup_barrier(mem_flags::mem_threadgroup);": 1}}
   }
 }
