@@ -1030,15 +1030,17 @@ final class Qwen4ExpNGramEmbedding: Module {
         let rows = ids.size / heads
         if !mmap {
             // lit-fuse-002 + 1-launch parallel grouped gather on decode/verify windows.
-            if decode, let scaled = shardGather?.scaledValues(
-                ids, shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+            if decode,
+                let scaled = shardGather?.scaledValues(
+                    ids, shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
             {
                 Qwen4ExpPLEResidentGatherInvocation.recordGPU()
                 return scaled.reshaped(rows, heads * tables.headEmbedDim)
             }
             // 1-launch parallel grouped gather on prefill windows (replaces 16 gathers + stack + dequant + mul).
-            if !decode, let scaled = shardGather?.groupedPrefillScaledValues(
-                ids, shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+            if !decode,
+                let scaled = shardGather?.groupedPrefillScaledValues(
+                    ids, shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
             {
                 Qwen4ExpPLEResidentGatherInvocation.recordGPU()
                 return scaled.reshaped(rows, heads * tables.headEmbedDim)
@@ -1168,64 +1170,64 @@ final class Qwen4ExpNGramEmbedding: Module {
                     let workItems = copies
                     let destinationRowCount = unique.count
                     #if os(Linux)
-                        nonisolated(unsafe) let packedPtr = packedBase
-                        nonisolated(unsafe) let scalePtr = scaleBase
-                        nonisolated(unsafe) let biasPtr = biasBase
-                        for index in workItems.indices {
-                            let work = workItems[index]
-                            do {
-                                try work.file.copyIndexedRows(
-                                    key: work.weight,
-                                    sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: packedPtr)
-                                try work.file.copyIndexedRows(
-                                    key: work.scales,
-                                    sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: scalePtr)
-                                try work.file.copyIndexedRows(
-                                    key: work.biases,
-                                    sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: biasPtr)
-                            } catch {
-                                failure.lock()
-                                if captured == nil { captured = error }
-                                failure.unlock()
-                            }
+                    nonisolated(unsafe) let packedPtr = packedBase
+                    nonisolated(unsafe) let scalePtr = scaleBase
+                    nonisolated(unsafe) let biasPtr = biasBase
+                    for index in workItems.indices {
+                        let work = workItems[index]
+                        do {
+                            try work.file.copyIndexedRows(
+                                key: work.weight,
+                                sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: packedPtr)
+                            try work.file.copyIndexedRows(
+                                key: work.scales,
+                                sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: scalePtr)
+                            try work.file.copyIndexedRows(
+                                key: work.biases,
+                                sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: biasPtr)
+                        } catch {
+                            failure.lock()
+                            if captured == nil { captured = error }
+                            failure.unlock()
                         }
+                    }
                     #else
-                        DispatchQueue.concurrentPerform(iterations: workItems.count) { index in
-                            let work = workItems[index]
-                            do {
-                                try work.file.copyIndexedRows(
-                                    key: work.weight,
-                                    sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: packedBase)
-                                try work.file.copyIndexedRows(
-                                    key: work.scales,
-                                    sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: scaleBase)
-                                try work.file.copyIndexedRows(
-                                    key: work.biases,
-                                    sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: biasBase)
-                            } catch {
-                                failure.lock()
-                                if captured == nil { captured = error }
-                                failure.unlock()
-                            }
+                    DispatchQueue.concurrentPerform(iterations: workItems.count) { index in
+                        let work = workItems[index]
+                        do {
+                            try work.file.copyIndexedRows(
+                                key: work.weight,
+                                sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: packedBase)
+                            try work.file.copyIndexedRows(
+                                key: work.scales,
+                                sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: scaleBase)
+                            try work.file.copyIndexedRows(
+                                key: work.biases,
+                                sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: biasBase)
+                        } catch {
+                            failure.lock()
+                            if captured == nil { captured = error }
+                            failure.unlock()
                         }
+                    }
                     #endif
                 }
             }
@@ -1470,58 +1472,58 @@ final class Qwen4ExpNGramEmbedding: Module {
                     let workItems = copies
                     let destinationRowCount = slot.rows
                     #if os(Linux)
-                        nonisolated(unsafe) let packedPtr = packedDest
-                        nonisolated(unsafe) let scalePtr = scaleDest
-                        nonisolated(unsafe) let biasPtr = biasDest
-                        for index in workItems.indices {
-                            let work = workItems[index]
-                            do {
-                                try work.file.copyIndexedRows(
-                                    key: work.weight, sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: packedPtr)
-                                try work.file.copyIndexedRows(
-                                    key: work.scales, sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: scalePtr)
-                                try work.file.copyIndexedRows(
-                                    key: work.biases, sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: biasPtr)
-                            } catch {
-                                failure.lock()
-                                if captured == nil { captured = error }
-                                failure.unlock()
-                            }
+                    nonisolated(unsafe) let packedPtr = packedDest
+                    nonisolated(unsafe) let scalePtr = scaleDest
+                    nonisolated(unsafe) let biasPtr = biasDest
+                    for index in workItems.indices {
+                        let work = workItems[index]
+                        do {
+                            try work.file.copyIndexedRows(
+                                key: work.weight, sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: packedPtr)
+                            try work.file.copyIndexedRows(
+                                key: work.scales, sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: scalePtr)
+                            try work.file.copyIndexedRows(
+                                key: work.biases, sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: biasPtr)
+                        } catch {
+                            failure.lock()
+                            if captured == nil { captured = error }
+                            failure.unlock()
                         }
+                    }
                     #else
-                        DispatchQueue.concurrentPerform(iterations: workItems.count) { index in
-                            let work = workItems[index]
-                            do {
-                                try work.file.copyIndexedRows(
-                                    key: work.weight, sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: packedDest)
-                                try work.file.copyIndexedRows(
-                                    key: work.scales, sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: scaleDest)
-                                try work.file.copyIndexedRows(
-                                    key: work.biases, sourceRows: work.sourceRows,
-                                    destRows: work.destRows,
-                                    destinationRowCount: destinationRowCount,
-                                    destination: biasDest)
-                            } catch {
-                                failure.lock()
-                                if captured == nil { captured = error }
-                                failure.unlock()
-                            }
+                    DispatchQueue.concurrentPerform(iterations: workItems.count) { index in
+                        let work = workItems[index]
+                        do {
+                            try work.file.copyIndexedRows(
+                                key: work.weight, sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: packedDest)
+                            try work.file.copyIndexedRows(
+                                key: work.scales, sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: scaleDest)
+                            try work.file.copyIndexedRows(
+                                key: work.biases, sourceRows: work.sourceRows,
+                                destRows: work.destRows,
+                                destinationRowCount: destinationRowCount,
+                                destination: biasDest)
+                        } catch {
+                            failure.lock()
+                            if captured == nil { captured = error }
+                            failure.unlock()
                         }
+                    }
                     #endif
                 }
             }
@@ -1880,7 +1882,8 @@ final class Qwen4ExpPLELayer: Module {
             }
             Qwen4ExpPLEDeferredInvocation.recordDeferred()
         } else {
-            embeddings = embedGPU(hidden: hidden, history: history, inputWidth: width, decode: decode)
+            embeddings = embedGPU(
+                hidden: hidden, history: history, inputWidth: width, decode: decode)
             Qwen4ExpPLEDeferredInvocation.recordEager()
         }
         Qwen4ExpDecodeProfile.dumpTensor("ple.history", layer: modelLayerIndex, history)
@@ -2088,7 +2091,8 @@ final class Qwen4ExpPLELayer: Module {
                     finalConv: fast.newConv, finalSSM: finalHistory,
                     materializedByteCount: finalBytes + inputBytes,
                     evaluationRoots: final + replayInputs,
-                    strictReplayRetainedByteCount: inputBytes, strictReplayRetainedRoots: replayInputs,
+                    strictReplayRetainedByteCount: inputBytes,
+                    strictReplayRetainedRoots: replayInputs,
                     fullAcceptanceRetainedByteCount: finalBytes, fullAcceptanceRetainedRoots: final,
                     replay: { keep in
                         let nextConv: MLXArray
@@ -2096,8 +2100,10 @@ final class Qwen4ExpPLELayer: Module {
                             nextConv = normed[0..., (keep - stateLength) ..< keep, 0...]
                         } else {
                             nextConv = concatenated(
-                                [convState[0..., keep ..< stateLength, 0...],
-                                 normed[0..., 0 ..< keep, 0...]], axis: 1)
+                                [
+                                    convState[0..., keep ..< stateLength, 0...],
+                                    normed[0..., 0 ..< keep, 0...],
+                                ], axis: 1)
                         }
                         let nextHistory = history[0..., keep ..< (keep + context)]
                             .asType(.float32).reshaped([1, 1, 1, context])
