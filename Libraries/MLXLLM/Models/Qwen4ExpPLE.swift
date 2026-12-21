@@ -310,8 +310,12 @@ final class Qwen4ExpSafeTensorMMap {
         // `.mappedIfSafe` may silently fall back to a full heap copy.
         // Checkpoints are verified local regular files; require an actual
         // read-only VM mapping so load/reload residency cannot unexpectedly
-        // duplicate a 30 GiB learned table.
-        let mapped = try Data(contentsOf: url, options: [.alwaysMapped])
+        // duplicate a 30 GiB learned table. A verified file is mapped only when
+        // its path still names the file the verifying pass read.
+        let mapped =
+            try (source as? any WeightFileDigestSource)?.measuredFile.map {
+                try Self.map(url, verifiedAs: $0)
+            } ?? Data(contentsOf: url, options: [.alwaysMapped])
         if let source, source.byteCount != mapped.count {
             throw Qwen4ExpPLEError.safetensors(
                 "\(url.lastPathComponent) is not the size that was verified")
@@ -339,6 +343,44 @@ final class Qwen4ExpSafeTensorMMap {
             }
             if advised { Qwen4ExpPLEMadvise.recordRandomMapping() }
         }
+    }
+
+    /// A read-only mapping of the regular file at `url`, refused unless it is the
+    /// file `identity` names.
+    private static func map(_ url: URL, verifiedAs identity: WeightFileIdentity) throws -> Data {
+        let name = url.lastPathComponent
+        let fd = try openRegularFile(url)
+        defer { close(fd) }
+        var status = stat()
+        guard fstat(fd, &status) == 0, WeightFileIdentity(status) == identity else {
+            throw Qwen4ExpPLEError.safetensors("\(name) is not the file that was verified")
+        }
+        let count = Int(status.st_size)
+        guard count > 0 else { throw Qwen4ExpPLEError.safetensors("empty file: \(name)") }
+        guard let base = mmap(nil, count, PROT_READ, MAP_SHARED, fd, 0), base != MAP_FAILED else {
+            throw Qwen4ExpPLEError.safetensors(
+                "\(name) could not be mapped: \(String(cString: strerror(errno)))")
+        }
+        return Data(
+            bytesNoCopy: base, count: count,
+            deallocator: .custom { pointer, count in _ = munmap(pointer, count) })
+    }
+
+    /// Opens `url` read-only without waiting on a FIFO or device, and refuses
+    /// anything but a regular file.
+    static func openRegularFile(_ url: URL) throws -> Int32 {
+        let name = url.lastPathComponent
+        let fd = open(url.path(percentEncoded: false), O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw Qwen4ExpPLEError.safetensors(
+                "\(name) could not be opened: \(String(cString: strerror(errno)))")
+        }
+        var status = stat()
+        guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
+            close(fd)
+            throw Qwen4ExpPLEError.safetensors("\(name) is not a regular file")
+        }
+        return fd
     }
 
     /// Parses a safetensors header with `read(offset, count)`; returns where the
@@ -634,7 +676,9 @@ public enum Qwen4ExpPLETableRanges {
         for (file, keys) in keysByFile {
             let url = root.appendingPathComponent(file).standardizedFileURL
             guard url.path.hasPrefix(root.path + "/") else { continue }
-            let handle = try FileHandle(forReadingFrom: url)
+            let handle = FileHandle(
+                fileDescriptor: try Qwen4ExpSafeTensorMMap.openRegularFile(url),
+                closeOnDealloc: true)
             defer { try? handle.close() }
             let byteCount = Int(try handle.seekToEnd())
             let (payloadStart, tensors) = try Qwen4ExpSafeTensorMMap.header(

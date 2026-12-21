@@ -647,24 +647,28 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     static func loadStandaloneWeights(
         from directory: URL
     ) throws -> [String: MLXArray] {
-        let urls: [URL]
+        // A verified snapshot of the directory gives the files and their bytes.
+        let files: [CheckpointFile]
         do {
-            urls = try FileManager.default.contentsOfDirectory(
-                at: directory, includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles]
-            )
-            .filter { $0.pathExtension == "safetensors" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            files =
+                try verifiedTopLevelSafetensorFiles(in: directory)
+                ?? FileManager.default.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                )
+                .filter { $0.pathExtension == "safetensors" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .map { CheckpointFile(url: $0) }
         } catch {
             throw Qwen4ExpInlineMTPError.invalidWeightIndex(String(describing: error))
         }
-        guard !urls.isEmpty, urls.count <= 64 else {
+        guard !files.isEmpty, files.count <= 64 else {
             throw Qwen4ExpInlineMTPError.missingWeights
         }
 
         var weights: [String: MLXArray] = [:]
-        for url in urls {
-            let (shard, _) = try loadArraysAndMetadata(url: url)
+        for file in files {
+            let (shard, _) = try file.loadArraysAndMetadata()
             for (key, value) in shard {
                 guard !key.isEmpty, key.utf8.count <= 1024 else {
                     throw Qwen4ExpInlineMTPError.invalidWeightIndex(
