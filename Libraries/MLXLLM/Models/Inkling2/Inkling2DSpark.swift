@@ -260,6 +260,7 @@ public struct Inkling2DSparkCertifiedUnembed {
     /// Per row (one threadgroup): over the listed rows in that row's reach
     /// (`reachHigh >= tau`, inside the vocabulary), the first maximum of
     /// `table[bf16(exact + bias)]`; MLX's argMax rule for NaN (the first NaN).
+    /// A row with no candidate (a NaN `tau`) drafts id 0, never -1.
     private static let rowSelectionSource = """
         const uint r = threadgroup_position_in_grid.x;
         const uint tid = thread_index_in_threadgroup;
@@ -303,7 +304,8 @@ public struct Inkling2DSparkCertifiedUnembed {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (tid == 0) {
-            token[r] = int(nans[0] != 0xFFFFFFFFu ? nans[0] : indices[0]);
+            const uint picked = nans[0] != 0xFFFFFFFFu ? nans[0] : indices[0];
+            token[r] = int(picked != 0xFFFFFFFFu ? picked : 0u);
         }
         """
 
