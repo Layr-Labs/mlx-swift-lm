@@ -32,12 +32,13 @@ import Darwin
 private func prefetchShards(_ urls: [URL]) {
     DispatchQueue.concurrentPerform(iterations: urls.count) { idx in
         let path = urls[idx].path
-        let fd = open(path, O_RDONLY)
+        // Never wait on a FIFO or device in a weight file's place.
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return }
         defer { close(fd) }
 
         var sb = stat()
-        guard fstat(fd, &sb) == 0 else { return }
+        guard fstat(fd, &sb) == 0, sb.st_mode & S_IFMT == S_IFREG else { return }
 
         var ra = radvisory(ra_offset: 0, ra_count: Int32(min(Int(sb.st_size), Int(Int32.max))))
         _ = fcntl(fd, F_RDADVISE, &ra)
@@ -58,10 +59,18 @@ struct SafetensorSpan {
 /// Reads the 8-byte header length and the JSON header only. Throws when the file is not a
 /// well-formed safetensors file; callers fall back to loading the file whole.
 func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
+    try safetensorSpansInFileOrder(CheckpointFile(url: url))
+}
+
+/// The tensors of `file` in file order, its header read through its verified source when it
+/// has one.
+func safetensorSpansInFileOrder(_ file: CheckpointFile) throws -> [SafetensorSpan] {
     struct Malformed: Error {}
 
-    // Read through the installed weight-file source, like the tensors themselves.
-    let source = try WeightFileSources.source(for: url)
+    let url = file.url
+    // Read through the file's verified source, or the installed weight-file source, like the
+    // tensors themselves.
+    let source = try file.source ?? WeightFileSources.source(for: url)
     let handle = source == nil ? try FileHandle(forReadingFrom: url) : nil
     defer { try? handle?.close() }
     func read(_ count: Int, at offset: Int) throws -> Data? {
@@ -216,15 +225,25 @@ func loadModelCheckpoint(urls: [URL], excludedNamespaces: [String] = []) throws
 func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bool) throws
     -> ModelCheckpoint
 {
-    if MappedWeightResidency.isEnabled(),
-        let mapped = (try? MappedWeightLoading.loadModelCheckpoint(urls: urls, isRead: isRead))
+    try loadModelCheckpoint(files: urls.map { CheckpointFile(url: $0) }, isRead: isRead)
+}
+
+/// Only tensors whose names pass `isRead` are read. A file with a verified source is read only
+/// through it, header included; the mapped loader, which maps files by path, reads only a load
+/// with no verified file.
+func loadModelCheckpoint(files: [CheckpointFile], isRead: @escaping @Sendable (String) -> Bool)
+    throws -> ModelCheckpoint
+{
+    if MappedWeightResidency.isEnabled(), files.allSatisfy({ $0.source == nil }),
+        let mapped =
+            (try? MappedWeightLoading.loadModelCheckpoint(urls: files.map(\.url), isRead: isRead))
             ?? nil
     {
         return mapped
     }
     struct WorkItem {
         let file: Int
-        let url: URL
+        let checkpointFile: CheckpointFile
         /// tensors this item evaluates; nil evaluates every tensor in the file that is read
         let names: [String]?
     }
@@ -232,8 +251,8 @@ func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bo
     let items: [WorkItem] = {
         var spansPerFile = [[SafetensorSpan]?]()
         var totalBytes: Int64 = 0
-        for url in urls {
-            let spans = (try? safetensorSpansInFileOrder(url: url))?.filter { isRead($0.name) }
+        for file in files {
+            let spans = (try? safetensorSpansInFileOrder(file))?.filter { isRead($0.name) }
             spansPerFile.append(spans)
             totalBytes += spans?.reduce(0) { $0 + $1.byteCount } ?? 0
         }
@@ -241,26 +260,27 @@ func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bo
         let concurrency = weightLoadConcurrency()
         let groupBytes = max(minimumBytesPerLoadGroup, totalBytes / Int64(concurrency))
         var items = [WorkItem]()
-        for (file, url) in urls.enumerated() {
-            if let spans = spansPerFile[file], !spans.isEmpty {
+        for (index, file) in files.enumerated() {
+            if let spans = spansPerFile[index], !spans.isEmpty {
                 let bytes = spans.reduce(0) { $0 + $1.byteCount }
                 let groupCount = max(1, Int(bytes / groupBytes))
                 for range in contiguousLoadGroups(
                     byteCounts: spans.map(\.byteCount), groupCount: groupCount)
                 {
                     items.append(
-                        WorkItem(file: file, url: url, names: spans[range].map(\.name)))
+                        WorkItem(
+                            file: index, checkpointFile: file, names: spans[range].map(\.name)))
                 }
             } else {
                 // An empty list reads only the metadata of a file with nothing to read.
-                let names: [String]? = spansPerFile[file] == nil ? nil : []
-                items.append(WorkItem(file: file, url: url, names: names))
+                let names: [String]? = spansPerFile[index] == nil ? nil : []
+                items.append(WorkItem(file: index, checkpointFile: file, names: names))
             }
         }
         return items
     }()
 
-    let state = ConcurrentLoadState(fileCount: urls.count)
+    let state = ConcurrentLoadState(fileCount: files.count)
     DispatchQueue.concurrentPerform(iterations: items.count) { index in
         let item = items[index]
         do {
@@ -269,7 +289,7 @@ func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bo
                 // Explicitly the CPU stream: `Load` has no GPU implementation and the arrays
                 // land in unified memory either way. The concurrency comes from evaluating
                 // disjoint groups from many threads, not from the stream itself.
-                let (all, metadata) = try loadArraysAndMetadata(url: item.url, stream: .cpu)
+                let (all, metadata) = try item.checkpointFile.loadArraysAndMetadata(stream: .cpu)
 
                 var selected = [String: MLXArray]()
                 if let names = item.names {
@@ -436,6 +456,9 @@ public enum WeightFileSelection: Sendable, Equatable {
 /// Jina reranker's `projector.safetensors`. They are appended, so a file the index already names
 /// is not loaded twice, and names that are not present are ignored.
 ///
+/// This reads the directory as it is now. A load reads a directory that has a verified
+/// ``WeightFileSnapshot`` through ``checkpointFiles(in:selection:additionalFiles:)`` instead.
+///
 /// - Parameters:
 ///   - modelDirectory: directory holding the weight files
 ///   - selection: how to choose the files, see ``WeightFileSelection``
@@ -499,8 +522,12 @@ private func indexedWeightURLs(in modelDirectory: URL) throws -> [URL]? {
 /// The conventionally named weight files among `present`, matching `mlx_lm.utils.load_model`'s
 /// `model*.safetensors` glob, with `weight*.safetensors` and then everything as fallbacks.
 private func conventionalWeightURLs(in present: [URL]) -> [URL] {
+    conventionalWeightFiles(in: present, name: \.lastPathComponent)
+}
+
+private func conventionalWeightFiles<File>(in present: [File], name: (File) -> String) -> [File] {
     for prefix in ["model", "weight"] {
-        let matches = present.filter { $0.lastPathComponent.hasPrefix(prefix) }
+        let matches = present.filter { name($0).hasPrefix(prefix) }
         if !matches.isEmpty {
             return matches
         }
@@ -516,6 +543,70 @@ private func topLevelSafetensorURLs(in modelDirectory: URL) -> [URL] {
         contents
         .filter { $0.pathExtension == "safetensors" }
         .sorted { $0.lastPathComponent < $1.lastPathComponent }
+}
+
+/// The weight files a load of `modelDirectory` reads.
+///
+/// When the process verified the directory (``WeightFileSnapshots``), the files are chosen by
+/// the rules of ``safetensorWeightURLs(in:selection:additionalFiles:)`` from the snapshot's
+/// verified files, never from a new listing of the directory, and each is read only through
+/// its verified source. The snapshot's own `model.safetensors.index.json` decides whether the
+/// index applies: a verified index is read from its verified bytes, and a load whose verified
+/// index cannot be read fails instead of falling back to file names. Otherwise the directory is
+/// listed and its files are read as before.
+func checkpointFiles(
+    in modelDirectory: URL,
+    selection: WeightFileSelection = .automatic,
+    additionalFiles: [String] = []
+) throws -> [CheckpointFile] {
+    guard let snapshot = try WeightFileSnapshots.snapshot(for: modelDirectory) else {
+        return try safetensorWeightURLs(
+            in: modelDirectory, selection: selection, additionalFiles: additionalFiles
+        ).map { CheckpointFile(url: $0) }
+    }
+    let verified = snapshot.fileNames
+    let present = snapshot.topLevelSafetensorNames
+    var selected: [String]
+    switch selection {
+    case .allFilesPresent:
+        selected = present
+    case .automatic:
+        selected =
+            try indexedWeightNames(in: snapshot, verified: verified)
+            ?? conventionalWeightFiles(in: present, name: { $0 })
+    }
+    var seen = Set(selected)
+    for name in additionalFiles {
+        guard let name = snapshotRelativeName(name), verified.contains(name),
+            seen.insert(name).inserted
+        else {
+            continue
+        }
+        selected.append(name)
+    }
+    return try selected.map { try snapshot.file(named: $0, in: modelDirectory) }
+}
+
+/// The files named by the snapshot's verified `model.safetensors.index.json`, or `nil` when it
+/// verified no index or the index names a file it did not verify. `verified` is the snapshot's
+/// ``WeightFileSnapshot/fileNames``.
+private func indexedWeightNames(in snapshot: any WeightFileSnapshot, verified: Set<String>)
+    throws -> [String]?
+{
+    let indexName = "model.safetensors.index.json"
+    guard verified.contains(indexName) else {
+        return nil
+    }
+    let index = try JSONDecoder().decode(
+        SafetensorsIndex.self, from: snapshot.contents(of: indexName))
+    var names = Set<String>()
+    for file in Set(index.weightMap.values) {
+        guard let name = snapshotRelativeName(file), verified.contains(name) else {
+            return nil
+        }
+        names.insert(name)
+    }
+    return names.isEmpty ? nil : names.sorted()
 }
 
 /// Load model weights.
@@ -560,7 +651,7 @@ public func loadWeights(
     }
 
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
-    let weightURLs = try safetensorWeightURLs(
+    let weightFiles = try checkpointFiles(
         in: modelDirectory,
         selection: weightFileSelection,
         additionalFiles: additionalFiles ?? [])
@@ -569,7 +660,7 @@ public func loadWeights(
         ?? quantization.map { .init(quantization: $0, perLayerQuantization: [:]) }
     let excludedNamespaces =
         try prepareComponents(
-            of: model, urls: weightURLs, excluded: excludedComponents,
+            of: model, files: weightFiles, excluded: excludedComponents,
             loading: componentLoading, perLayerQuantization: perLayerQuantization)
         + model.excludedCheckpointNamespaces
 
@@ -579,7 +670,8 @@ public func loadWeights(
     let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
     var packedCheckpoint: ModelCheckpoint?
     let packedEnvironment = ProcessInfo.processInfo.environment
-    if !(model is any PrismHadamardLoading),
+    // A packed copy is read by path, so a load of verified files never uses one.
+    if !(model is any PrismHadamardLoading), weightFiles.allSatisfy({ $0.source == nil }),
         PackedWeightFormat.isEnabled(environment: packedEnvironment),
         let packedModelType = PackedSourceIdentity.modelType(inDirectory: modelDirectory)
     {
@@ -597,7 +689,7 @@ public func loadWeights(
                 }
             packedCheckpoint = try PackedWeightLoader.loadCheckpoint(
                 packURL: packURL, modelDirectory: modelDirectory, modelType: packedModelType,
-                urls: weightURLs, requiredParameterKeys: requiredParameterKeys,
+                urls: weightFiles.map(\.url), requiredParameterKeys: requiredParameterKeys,
                 requiresNgramShards: requiresNgramShards, environment: packedEnvironment,
                 isRead: { name in
                     exclusions.mapName(name) != nil && checkpointFilter?(name) != false
@@ -620,7 +712,7 @@ public func loadWeights(
         // would explicitly pull the 30 GiB SSD table into the unified buffer
         // cache even though the key filter below never evaluates those arrays.
         if filterOwner?.skipWholeShardPrefetch != true {
-            prefetchShards(weightURLs)
+            prefetchShards(weightFiles.map(\.url))
             mark("rdadvise")
         } else {
             mark("rdadvise skipped (checkpoint filter)")
@@ -629,7 +721,7 @@ public func loadWeights(
         // The model's checkpoint filter applies before any array is evaluated:
         // excluded tensors are never read.
         checkpoint = try loadModelCheckpoint(
-            urls: weightURLs,
+            files: weightFiles,
             isRead: { name in
                 exclusions.mapName(name) != nil && checkpointFilter?(name) != false
             })

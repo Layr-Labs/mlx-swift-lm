@@ -138,14 +138,38 @@ public class AnyOnDemandComponent: @unchecked Sendable {
 
     /// The component's tensors, prepared by the model.
     struct Source {
-        let urls: [URL]
+        /// The files the model loaded from, with the verified sources it read them through:
+        /// a later load reads the same bytes.
+        let files: [CheckpointFile]
         let namespaces: [String]
         let perLayerQuantization: BaseConfiguration.PerLayerQuantization?
         let prepare: (ModelCheckpoint) throws -> ModelCheckpoint
 
+        init(
+            files: [CheckpointFile], namespaces: [String],
+            perLayerQuantization: BaseConfiguration.PerLayerQuantization?,
+            prepare: @escaping (ModelCheckpoint) throws -> ModelCheckpoint
+        ) {
+            self.files = files
+            self.namespaces = namespaces
+            self.perLayerQuantization = perLayerQuantization
+            self.prepare = prepare
+        }
+
+        /// Files read by their URLs, with no verified sources.
+        init(
+            urls: [URL], namespaces: [String],
+            perLayerQuantization: BaseConfiguration.PerLayerQuantization?,
+            prepare: @escaping (ModelCheckpoint) throws -> ModelCheckpoint
+        ) {
+            self.init(
+                files: urls.map { CheckpointFile(url: $0) }, namespaces: namespaces,
+                perLayerQuantization: perLayerQuantization, prepare: prepare)
+        }
+
         func checkpoint() throws -> ModelCheckpoint {
             let namespaces = namespaces
-            var checkpoint = try loadModelCheckpoint(urls: urls) { name in
+            var checkpoint = try loadModelCheckpoint(files: files) { name in
                 namespaces.contains { CheckpointNameMapping.relativeName(name, in: $0) != nil }
             }
             checkpoint.perLayerQuantization = perLayerQuantization
@@ -213,12 +237,12 @@ func loadOnDemandComponents(_ components: [AnyOnDemandComponent]) async throws {
     }
 }
 
-/// Arrange `model`'s component modules for a load from `urls`, while the loader has exclusive
+/// Arrange `model`'s component modules for a load from `files`, while the loader has exclusive
 /// access to the model.
 ///
 /// Returns the serialized namespaces the load must not read.
 func prepareComponents(
-    of model: BaseLanguageModel, urls: [URL], excluded: Set<ModelComponent>,
+    of model: BaseLanguageModel, files: [CheckpointFile], excluded: Set<ModelComponent>,
     loading: ComponentLoading, perLayerQuantization: BaseConfiguration.PerLayerQuantization?
 ) throws -> [String] {
     guard let model = model as? any ModelComponentsProviding else { return [] }
@@ -235,7 +259,7 @@ func prepareComponents(
         holder?.setSource(
             deferred
                 ? .init(
-                    urls: urls, namespaces: parts.flatMap(\.namespaces),
+                    files: files, namespaces: parts.flatMap(\.namespaces),
                     perLayerQuantization: perLayerQuantization,
                     prepare: { [weak model] checkpoint in
                         guard let model else { throw OnDemandComponentError.unavailable(component) }
