@@ -224,7 +224,9 @@ def:
             (steps with prompt work too with `DARKBLOOM_CBV2_LAYER_SUBMIT_PREFILL=1`).
             Admission refuses a prompt id that is negative, does not fit `Int32`, or reaches the
             smallest token table the model indexes directly (`CBv2TokenIDOutOfRange`,
-            `CBv2TokenTables`), before anything narrows or indexes with it.
+            `CBv2TokenTables`), before anything narrows or indexes with it. An assistant that indexes
+            token tables of its own states them (`CBv2MTPAssistantTokenTableProviding`); a drafter
+            whose stated tables do not fit the target's output runs as plain decode.
             Opt-in `packedPrefillMixesSamples` (`DARKBLOOM_CBV2_PACKED_PREFILL_MIXED_SAMPLE`,
             default off) packs equal-length prompt chunks into one rectangular forward even when
             only some rows sample this step; the sampling rows are sliced out and the rest keep
@@ -563,6 +565,21 @@ def:
         Loaders that open model files themselves, including the ParoQuant loader's configuration and
         generation configuration reads, read through `weightFileContents(of:)`, so a process that installs
         a `WeightFileSources` opener serves them its verified bytes (`WeightFileChunksTests`).
+        A process that verified a model directory can also install a `WeightFileSnapshots` resolver.
+        `loadWeights` then chooses its shards from that snapshot's verified file names (its verified
+        `model.safetensors.index.json`, or the conventional names) instead of listing the directory
+        again, and reads each shard, header included, only through the snapshot's source for it
+        (`MLX.loadArraysAndMetadata(source:url:)`); a component that loads on first use reads the same
+        sources. A verified index or shard that cannot be read fails the load. The Flint, Gemma 4
+        assistant and standalone Qwen MTP loaders take their file lists from the snapshot the same way.
+        Without a resolver, or for a directory it does not know, loads list the directory as before
+        (`WeightFileSnapshotTests`, `ModelComponentTests`). A `WeightFileDigestSource` names the file its
+        verifying pass read (`measuredFile`, device and inode), and the Qwen4 SSD n-gram table maps a
+        verified file only when its path still names that file, so a folder replaced after the read fails
+        the load instead of mapping other bytes (`Qwen4ExpSafeTensorMMapTests`). Shard prefetch and the
+        table's header reads open without waiting on a FIFO and skip anything but a regular file. The
+        packed and memory-mapped weight loaders, which read files by path, load only weights that have
+        no verified source.
       globs:
         - "Libraries/MLXLMCommon/*.swift"
         - "Libraries/MLXLMCommon/ParoQuant/PairwiseRotation.swift"
@@ -570,6 +587,8 @@ def:
         - "Libraries/MLXLMCommon/ParoQuant/ParoQuantLoader.swift"
         - "changelog.d/residual-rmsnorm-m4-opt-in.md"
         - "Tests/MLXLMTests/ResidualRMSNormM4GateTests.swift"
+        - "Tests/MLXLMTests/ModelComponentTests.swift"
+        - "Tests/MLXLMTests/WeightFileSnapshotTests.swift"
         - "Tests/MLXLMTests/ReasoningEventEmitterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/StopStringFilterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/VideoReaderRetryTests.swift"
@@ -1058,7 +1077,9 @@ def:
             any (`Inkling2ImageLimitError`).
             The DSpark drafter (`mtp.safetensors`) drives MTP with row-exact rectangular verification and its
             own durable prefix-checkpoint layout. Its private paged pool is granted the segmented pool's own
-            charge for its one row (`PagedKVPool.segmentedRowReservationBytes`). Rows that cannot speculate
+            charge for its one row (`PagedKVPool.segmentedRowReservationBytes`). It loads only when
+            `markov_w1` has a row for every id the target samples and its vocabulary fits inside the
+            target's output. Rows that cannot speculate
             record the drafter's prompt history (`checkpointsNonSpeculatingRows`), so they save the same
             checkpoints as a drafting row. The vision tower, processor and VLM wrapper are in the
             vision-language section.

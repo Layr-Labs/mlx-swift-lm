@@ -845,24 +845,28 @@ public final class Qwen35InlineMTPAssistant: Module, @unchecked Sendable {
     static func loadStandaloneWeights(
         from directory: URL, requiredFormat: String? = nil
     ) throws -> [String: MLXArray] {
-        let urls: [URL]
+        // A verified snapshot of the directory gives the files and their bytes.
+        let files: [CheckpointFile]
         do {
-            urls = try FileManager.default.contentsOfDirectory(
-                at: directory, includingPropertiesForKeys: [.isRegularFileKey],
-                options: [.skipsHiddenFiles]
-            )
-            .filter { $0.pathExtension == "safetensors" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            files =
+                try verifiedTopLevelSafetensorFiles(in: directory)
+                ?? FileManager.default.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                )
+                .filter { $0.pathExtension == "safetensors" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .map { CheckpointFile(url: $0) }
         } catch {
             throw Qwen35InlineMTPError.invalidWeightIndex(String(describing: error))
         }
-        guard !urls.isEmpty, urls.count <= 64 else {
+        guard !files.isEmpty, files.count <= 64 else {
             throw Qwen35InlineMTPError.missingWeights
         }
 
         var weights: [String: MLXArray] = [:]
-        for url in urls {
-            let (shard, metadata) = try loadArraysAndMetadata(url: url)
+        for file in files {
+            let (shard, metadata) = try file.loadArraysAndMetadata()
             if let requiredFormat, metadata["format"] != requiredFormat {
                 throw Qwen35InlineMTPError.invalidWeightIndex(
                     "standalone tensor metadata must declare format=\(requiredFormat)")

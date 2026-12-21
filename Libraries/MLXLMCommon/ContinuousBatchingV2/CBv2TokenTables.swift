@@ -58,6 +58,26 @@ public protocol CBv2TokenTableProviding {
     var cbv2TokenTables: CBv2TokenTables? { get }
 }
 
+/// A speculative-decoding assistant that indexes token tables of its own. A
+/// round seeds it with the target's sampled token, and each draft is fed back.
+/// It never indexes them with prompt ids, so only the target's output counts.
+public protocol CBv2MTPAssistantTokenTableProviding: AnyObject {
+    /// `directRowCounts`: the tables it indexes with a seed or a draft.
+    /// `logitsWidth`: every draft is below it.
+    var cbv2AssistantTokenTables: CBv2TokenTables { get }
+}
+
+extension CBv2TokenTables {
+    /// Whether an assistant with these tables fits a target whose logits are
+    /// `targetLogitsWidth` wide: a row for every id the target can sample, and
+    /// no draft the target cannot sample, so every draft has a row too.
+    public func assistantFits(targetLogitsWidth: Int) -> Bool {
+        guard let rows = rowCount else { return false }
+        return targetLogitsWidth > 0 && rows >= targetLogitsWidth && logitsWidth > 0
+            && logitsWidth <= targetLogitsWidth
+    }
+}
+
 /// A prompt token id outside the model's tables.
 public struct CBv2TokenIDOutOfRange: Error, Equatable, CustomStringConvertible {
     /// Position of the first refused id in the prompt.

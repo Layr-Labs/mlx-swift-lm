@@ -20,15 +20,19 @@ extension FlintModel {
     /// a default INT4 policy. Keep this adaptation model-owned; never infer bits
     /// from arbitrary malformed shapes or change the generic loader's defaults.
     public func loadFlintWeights(from directory: URL) throws {
-        let files = try FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil
-        )
-        .filter { $0.pathExtension == "safetensors" }
-        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        // A verified snapshot of the directory gives the files and their bytes.
+        let files =
+            try verifiedTopLevelSafetensorFiles(in: directory)
+            ?? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil
+            )
+            .filter { $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .map { CheckpointFile(url: $0) }
         guard !files.isEmpty else { throw FlintCheckpointError.invalid("no weight shards") }
         var weights = [String: MLXArray]()
         for file in files {
-            for (key, value) in try loadArrays(url: file) {
+            for (key, value) in try file.loadArraysAndMetadata().0 {
                 guard weights.updateValue(value, forKey: key) == nil else {
                     throw FlintCheckpointError.invalid("duplicate tensor \(key)")
                 }
