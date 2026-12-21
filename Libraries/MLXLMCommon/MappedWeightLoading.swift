@@ -2,7 +2,8 @@
 //
 // Lazy, zero-copy weight loading over memory-mapped safetensors shards.
 //
-// Opt in with DARKBLOOM_MMAP_WEIGHTS=1/true/yes/on. When enabled, loadModelCheckpoint
+// Opt in with DARKBLOOM_MMAP_WEIGHTS=1/true/yes/on (default off until the Gemma 4
+// correctness gate and decode A/B). When enabled, loadModelCheckpoint
 // maps each file's read-tensor ranges page-aligned (MAP_PRIVATE, clean
 // file-backed pages), wraps each range once in an MLXArray over the mapping
 // via MLXArray(rawPointer:) and builds every tensor as a zero-copy
@@ -449,17 +450,28 @@ enum MappedWeightLoading {
                     guard offset >= 0, offset + tensor.byteCount <= range.length else {
                         return nil
                     }
-                    let flat = asStrided(
-                        base, [tensor.byteCount], strides: [1], offset: offset)
-                    let typed = flat.view(dtype: tensor.dtype.mlxDType)
-                    let shaped = typed.reshaped(tensor.shape)
-                    weights[tensor.name] = shaped
+                    // MLX custom Metal kernels bind fewer than eight elements
+                    // in the constant address space. A dtype-aligned view can
+                    // still have a half-word buffer offset (Gemma layer_scalar).
+                    // Give these tiny arguments independent offset-zero storage.
+                    let smallArgument = tensor.byteCount / tensor.dtype.byteSize < 8
+                    if smallArgument {
+                        // Read the live base: MLX may have copied a rejected
+                        // no-copy buffer and released the raw mapping already.
+                        let bytes = base.asData(access: .noCopy).data.subdata(
+                            in: offset ..< (offset + tensor.byteCount))
+                        weights[tensor.name] = MLXArray(
+                            bytes, tensor.shape, dtype: tensor.dtype.mlxDType)
+                    } else {
+                        let flat = asStrided(
+                            base, [tensor.byteCount], strides: [1], offset: offset)
+                        let typed = flat.view(dtype: tensor.dtype.mlxDType)
+                        weights[tensor.name] = typed.reshaped(tensor.shape)
+                    }
                     weightMetadata[tensor.name] = index.metadata
-                    let rangeRelativeOffset =
-                        tensor.absoluteOffset(dataStart: index.dataStart) - range.fileOffset
                     MappedRangeCache.shared.noteTensor(
                         byteCount: tensor.byteCount,
-                        zeroCopyCandidate: rangeRelativeOffset % tensor.dtype.byteSize == 0)
+                        zeroCopyCandidate: !smallArgument && offset % tensor.dtype.byteSize == 0)
                 }
             }
         }

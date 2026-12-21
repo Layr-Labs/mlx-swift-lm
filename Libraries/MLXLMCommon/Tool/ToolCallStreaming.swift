@@ -166,7 +166,7 @@ enum ToolArgumentJSON {
     }
 
     static func decodeObject(_ text: String) -> [String: JSONValue]? {
-        try? JSONDecoder().decode([String: JSONValue].self, from: Data(text.utf8))
+        GeneratedJSON.decoded([String: JSONValue].self, from: Data(text.utf8))
     }
 }
 

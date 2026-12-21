@@ -13,8 +13,8 @@ Stacked cleanly on `Layr-Labs/mlx-swift-lm#676` (`b15302f9`), this Train-B conso
   - `#636` (`DARKBLOOM_GEMMA4_VISION_POS_GATHER`): exact 2D vision position-embedding gather (bit-identical).
   - `#627` (`DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS`): chained decode past deferred waiters (reconciled with `#676`'s `warmShortSuffixClaimID`).
   - `#637` (`DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS`): mixed carry-ready/carry-missing MTP cohorts keep their positive depth.
-- **Opt-in allocator pressure governor** (`#660`, `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR=1`): busy-step trimming and finalized-step graph root release default off after a measured 6–8% B4 decode and 10% cold 64K TTFT cost on M5 Ultra.
-- **Opt-in mapped weights** (`#646`, `DARKBLOOM_MMAP_WEIGHTS=1`): the lazy `MAP_PRIVATE` safetensors loader with parked warm reuse defaults off pending a Gemma 4 correctness fix. With mapped weights, the first token was correct, then the model emitted zeros.
+- **Opt-in allocator pressure governor** (`#660`, `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR=1`): release finalized graph roots and sample pressure every 50 ms; the default cache threshold requires 80% MLX memory pressure. Default off until B4/64K decode and TTFT A/B on M5 Ultra (the ungated governor cost 6–8% B4 decode and 10% cold 64K TTFT).
+- **Opt-in mapped weights** (`#646`, `DARKBLOOM_MMAP_WEIGHTS=1`): lazy `MAP_PRIVATE` safetensors loading with parked warm reuse and owned storage for tiny arguments such as Gemma 4 layer scalars. Default off until the Gemma 4 correctness gate and decode A/B.
 - **CI, Proof Gate & Harnesses**:
   - `#668`: per-chip NAX kernel enablement proof ledger & probe (no-op when unset).
   - `#674`: deterministic CBv2 replay & token-exactness harness + fix for `CBv2ConcurrencyIsolationFuzzTests` gauge-drain race on seed 7.

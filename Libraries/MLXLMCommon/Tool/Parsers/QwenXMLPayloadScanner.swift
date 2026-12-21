@@ -1,7 +1,9 @@
 // Copyright © 2026 Apple Inc.
 
 import Foundation
+#if canImport(os)
 import os
+#endif
 
 /// Shared structural scanner for the Qwen XML function dialect:
 /// `<function=name><parameter=key>value</parameter>...</function>`.
@@ -42,7 +44,11 @@ enum QwenXMLPayloadScanner {
         case malformed(consumed: String.Index)
     }
 
+    #if canImport(os)
     static let log = Logger(subsystem: "darkbloom", category: "ToolCallParser")
+    #else
+    static let log = LinuxLogger(subsystem: "darkbloom", category: "ToolCallParser")
+    #endif
 
     static let functionOpen = "<function="
     static let functionClose = "</function>"

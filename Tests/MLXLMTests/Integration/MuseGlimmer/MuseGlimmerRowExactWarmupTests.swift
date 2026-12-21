@@ -69,7 +69,7 @@ struct MuseGlimmerRowExactWarmupTests {
         }
         let m = try Fixture.mixed(dtype: dtype)
         try m.setRowExactWindows(true, environment: Self.off)
-        let cold = try run(m)
+        let cold = try MuseGlimmerNumerics.$groupedOverride.withValue(false) { try run(m) }
         m.warmRowExactWindows()
         let after = try run(m)
         let warmed = try Fixture.mixed(dtype: dtype)

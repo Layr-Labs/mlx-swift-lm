@@ -151,11 +151,15 @@ public enum Qwen4ExpHCHybrid: Sendable {
         guard rows > 0, rows.isMultiple(of: 8), width > 0, width.isMultiple(of: widestBlock)
         else { return nil }
         let scaleCols = width / groupSize
+        let downWeightCols = width * d.bits / 32
+        let injectWeightCols = width * i.bits / 32
         guard d.weight.dtype == .uint32, i.weight.dtype == .uint32,
-            d.weight.shape == [rows, width * d.bits / 32],
-            i.weight.shape == [hcCount, width * i.bits / 32],
-            d.scales.shape == [rows, scaleCols], i.scales.shape == [hcCount, scaleCols],
-            dBiases.shape == d.scales.shape, iBiases.shape == i.scales.shape,
+            d.weight.shape2 == (rows, downWeightCols),
+            i.weight.ndim == 2, i.weight.shape2 == (hcCount, injectWeightCols),
+            d.scales.ndim == 2, d.scales.shape2 == (rows, scaleCols),
+            i.scales.ndim == 2, i.scales.shape2 == (hcCount, scaleCols),
+            dBiases.ndim == 2, dBiases.shape2 == (rows, scaleCols),
+            iBiases.ndim == 2, iBiases.shape2 == (hcCount, scaleCols),
             d.scales.dtype == .bfloat16, dBiases.dtype == .bfloat16,
             i.scales.dtype == .bfloat16, iBiases.dtype == .bfloat16
         else { return nil }

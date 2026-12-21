@@ -7,12 +7,20 @@
 // ids per the contract); the engine thread only ever does graph-build +
 // asyncEval. Cancellation drops the row at the next step boundary, O(1).
 
-import CryptoKit
 import Foundation
 import MLX
-import os
 
-private let log = Logger(subsystem: "darkbloom", category: "CBv2Engine")
+#if canImport(CryptoKit)
+    import CryptoKit
+#else
+    import Crypto
+#endif
+#if canImport(os)
+    import os
+    private let log = Logger(subsystem: "darkbloom", category: "CBv2Engine")
+#else
+    private let log = LinuxLogger(subsystem: "darkbloom", category: "CBv2Engine")
+#endif
 
 /// Breaks the stream-initializer cycle while preserving the exact stream
 /// generation in its abandonment callback. The identifier is installed
@@ -148,6 +156,11 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     var hasNativeCompletionTracking: Bool { nativeShutdownState != nil }
     private let issuedNativeExecutionContract: CBv2NativeExecutionContract?
     private let loop: EngineLoopV2
+    /// Live Exact Turn Continuation requests. The lock also serializes a
+    /// continuation's idle check and registration against the cancellation
+    /// scan an arriving request runs after its own registration.
+    private let continuationLock = NSLock()
+    private var liveContinuations: Set<CBv2RequestID> = []
     private let admission: AdmissionV2
 
     /// Reports the actual admission owner, not a provider capability marker.
@@ -160,6 +173,18 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
     /// Retained for runtime KV re-slicing (`updateKVBytesCapacity`); all
     /// step-path access goes through the loop.
     private let backend: CBv2KVBackend
+
+    /// Call after a completed benchmark operation; logical extents are not
+    /// physical allocator receipts or admission capacity credits.
+    @_spi(Diagnostics)
+    public func selectiveKVStatistics() -> CBv2SelectiveKVStatistics? {
+        (backend as? CBv2ContiguousKVBackend)?.selectiveKVStatistics
+    }
+    /// Immutable experiment configuration; observing it does not read live rows.
+    @_spi(Diagnostics)
+    public func selectiveKVPolicy() -> CBv2SelectiveKVPolicy? {
+        (backend as? CBv2ContiguousKVBackend)?.config.selectiveRetention
+    }
     let schedulerConfig: CBv2SchedulerConfig
     private let loopConfig: CBv2EngineLoopConfig
     private let gauges: CBv2EngineGauges
@@ -357,6 +382,13 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         // factory requests this optional default profile. Commit a wider copy
         // only after repricing and genuine budget installation below.
         var schedulerConfig = schedulerConfig
+        // A query-conditioned working set is not an exact reusable prefix.
+        // Fence every cache form, including direct SDK callers.
+        let selective = (backend as? CBv2ContiguousKVBackend)?.config.selectiveRetention != nil
+        if selective { schedulerConfig.enablePrefixCache = false }
+        let prefixCache = selective ? nil : prefixCache
+        let hybridPrefixCache = selective ? nil : hybridPrefixCache
+        let completePrefixCache = selective ? nil : completePrefixCache
         let nativeID = UUID()
         self.nativeShutdownEngineID = nativeID
         self.issuedNativeExecutionContract = nativeExecutionContract
@@ -413,7 +445,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         // argmaxes. Only the two known argmax-equivalent implementations may
         // activate it; custom samplers fail safe to ordinary target decode.
         let samplerSupportsMTP =
-            sampler is CBv2DefaultSampler || sampler is CBv2GreedySampler
+            !selective && (sampler is CBv2DefaultSampler || sampler is CBv2GreedySampler)
         let mtpDriver: CBv2MTPRoundDriver?
         if samplerSupportsMTP && modelCapabilities.supportsMTP {
             mtpDriver = CBv2MTPRoundDriver.build(
@@ -763,6 +795,17 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 }
             }
         }
+        // Model-mandated partitions take precedence over a template hint.
+        if let grid = schedulerConfig.canonicalPrefillGridTokens,
+            grid <= 0 || grid > schedulerConfig.maxBatchedTokensPerStep
+                || modelCapabilities.prefillChunkAlignment != nil
+                || modelCapabilities.requiresFixedPrefillChunkGrid
+                || modelCapabilities.prefillPartitionIgnoresCompany
+                || ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_CANONICAL_PREFILL"] == "0"
+        {
+            schedulerConfig.canonicalPrefillGridTokens = nil
+            schedulerConfig.canonicalBoundaryRule = nil
+        }
         self.schedulerConfig = schedulerConfig
         // MiMo target-only EXTRA scratch is independent of the assistant bound.
         // Charge every request conservatively; only a real admitted verification
@@ -984,6 +1027,10 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 scheduler.mixedPrefillLayers = modelCapabilities.mixedPrefillLayers
             }
         }
+        if let cap = schedulerConfig.prefillHoldWaitersCap {
+            log.info(
+                "CBv2 prefill hold waiters cap: \(cap, privacy: .public) steps")
+        }
         if schedulerConfig.mixedStepPrefillTokenCap == nil,
             let raw = ProcessInfo.processInfo.environment[
                 "DARKBLOOM_CBV2_MIXED_PREFILL_CAP"],
@@ -992,6 +1039,20 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             scheduler.mixedStepPrefillTokenCap = cap
             log.info(
                 "CBv2 mixed-step prefill cap: \(cap, privacy: .public) tokens")
+        }
+        if let cap = schedulerConfig.multiDecodeHoldCap {
+            log.info(
+                "CBv2 multi-decode hold cap: \(cap, privacy: .public) steps")
+        }
+        if schedulerConfig.decodePriorityEnabled {
+            log.info(
+                "CBv2 decode priority active: maxRows=\(schedulerConfig.prefillDecodeMaxRows ?? 0, privacy: .public) budget=\(schedulerConfig.prefillDecodeBudget ?? 0, privacy: .public)"
+            )
+        }
+        if let budget = schedulerConfig.prefillDecodeBudget {
+            log.info(
+                "CBv2 prefill-decode budget: budget=\(budget, privacy: .public) fixed=\(schedulerConfig.decodeFixedCost, privacy: .public) row=\(schedulerConfig.decodeRowCost, privacy: .public) token=\(schedulerConfig.prefillTokenCost, privacy: .public)"
+            )
         }
         // Prove every range through the checkpoint, including inherited ranges.
         let checkpointGrid =
@@ -1136,18 +1197,32 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             let needsGrid =
                 (model as? any CBv2HistoricalAttentionCheckpointProviding)?
                 .cbv2RequiresHistoricalPrefillGrid == true
-            let codec = CBv2CompleteCheckpointCodec(
-                identity: completePrefixCache.identity, layerKinds: layerKinds,
-                recurrentSpec: nil, kvDTypes: segmentedPool.layerDTypes,
-                assistant: nil, admission: admission, pagedConfig: pagedCheckpointConfig,
-                checkpointQuantization: checkpointQuantization,
-                historicalPrefillPolicy: .select(
-                    schedulerConfig, needsGrid: needsGrid, hasMTP: mtpDriver != nil,
-                    quantizedCheckpoint: checkpointQuantization != nil,
-                    quantizedPages: pagedCheckpointConfig.quantization != nil))
-            self.completePrefixCache = completePrefixCache
-            self.completeCheckpointCodec = codec
-            self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)
+            let policy = CBv2CompleteCheckpointCodec.HistoricalPrefillPolicy.select(
+                schedulerConfig, needsGrid: needsGrid, hasMTP: mtpDriver != nil,
+                quantizedCheckpoint: checkpointQuantization != nil,
+                quantizedPages: pagedCheckpointConfig.quantization != nil)
+            if policy == .recompute {
+                // Do not bind a store whose codec skips every capture and rejects
+                // every restore: leaving completePrefixCache nil lets callers
+                // (e.g. EngineV2Bridge) close the store instead of advertising an
+                // inactive ready tier.
+                log.info(
+                    "CBv2 complete prefix cache disabled: HistoricalPrefillPolicy.recompute (maxConcurrentRequests=\(schedulerConfig.maxConcurrentRequests, privacy: .public))"
+                )
+                self.completePrefixCache = nil
+                self.completeCheckpointCodec = nil
+                self.completeCheckpointCapture = nil
+            } else {
+                let codec = CBv2CompleteCheckpointCodec(
+                    identity: completePrefixCache.identity, layerKinds: layerKinds,
+                    recurrentSpec: nil, kvDTypes: segmentedPool.layerDTypes,
+                    assistant: nil, admission: admission, pagedConfig: pagedCheckpointConfig,
+                    checkpointQuantization: checkpointQuantization,
+                    historicalPrefillPolicy: policy)
+                self.completePrefixCache = completePrefixCache
+                self.completeCheckpointCodec = codec
+                self.completeCheckpointCapture = .init(codec: codec, store: completePrefixCache)
+            }
         } else {
             self.completePrefixCache = nil
             self.completeCheckpointCodec = nil
@@ -1242,7 +1317,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
                 || modelCapabilities.dualTierCheckpoints
                 ? self.hybridPrefixCache : nil,
             completeCheckpointCapture: self.completeCheckpointCapture,
-            recurrentCheckpointChunkGrid: checkpointGrid
+            recurrentCheckpointChunkGrid: checkpointGrid ?? schedulerConfig.canonicalPrefillGridTokens
                 ?? ((modelCapabilities.alignsRecurrentCheckpointsToPrefillChunks
                     || modelCapabilities.requiresFixedPrefillChunkGrid)
                     ? schedulerConfig.prefillChunkSize : nil),
@@ -1688,6 +1763,7 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         // (The scheduler's own `duplicateRequestID` rejection remains the
         // engine-thread backstop.)
         let stream = try registerSubmission(request)
+        cancelContinuations(forArrivalOf: request)
 
         // Vision requests, HEAVY half: materialize the image embeddings ONCE,
         // here on the submit thread (the one provider call per request —
@@ -1714,9 +1790,29 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
             request,
             prefixLookup: makePrefixLookup(for: request),
             residentPrefixProbe: makeResidentPrefixProbe(for: request),
-            multimodal: multimodal)
+            multimodal: multimodal,
+            endsPromptPreparation: Self.promptPreparation?.take(for: loop) == true)
         return (stream.makeStream(), stream)
     }
+
+    /// Announces a request that is being rendered and tokenized for this
+    /// engine. While any are announced, an idle engine holds the first prompt
+    /// step of a lone queued request until they are queued too, at most
+    /// `DARKBLOOM_CBV2_PREP_HOLD_MAX_MS` (default 500; 0 disables). A running
+    /// request is never held. Submit inside `EngineV2.$promptPreparation
+    /// .withValue(preparation)`, which ends it as its request is queued, and
+    /// call `endPromptPreparation(_:)` on every path (later calls do nothing).
+    public func beginPromptPreparation() -> CBv2PromptPreparation {
+        loop.beginPromptPreparation()
+    }
+
+    /// Ends `preparation` if its submit has not. Idempotent.
+    public func endPromptPreparation(_ preparation: CBv2PromptPreparation) {
+        preparation.end()
+    }
+
+    /// The preparation a submit on this task ends (`beginPromptPreparation()`).
+    @TaskLocal public static var promptPreparation: CBv2PromptPreparation?
 
     /// Submit only when the authoritative engine-queue projection can reach
     /// this request's first token by the absolute monotonic deadline.
@@ -1784,12 +1880,17 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
 
         try requireRequestCanEverFit(request)
         let stream = try registerSubmission(request)
+        cancelContinuations(forArrivalOf: request)
 
         let outcome = await loop.enqueueForFirstTokenDeadline(
             request,
             prefixLookup: makePrefixLookup(for: request),
             residentPrefixProbe: makeResidentPrefixProbe(for: request),
             admission: firstTokenDeadline)
+        // Admitted or refused, this request no longer holds another's step.
+        if Self.promptPreparation?.take(for: loop) == true {
+            loop.promptPreparationEnded(recheck: true)
+        }
         return try await withTaskCancellationHandler {
             switch outcome {
             case .admitted(let projectedWork, let admittedAt):
@@ -2476,5 +2577,146 @@ extension EngineV2 {
     /// only: every step computes what it computed.
     public func setIdleResidencyHeartbeat(interval: Duration?) {
         loop.setIdleResidencyHeartbeat(interval: interval)
+    }
+}
+
+// MARK: - Exact Turn Continuation
+
+/// The frontier (first-token) logits of one request, captured on the
+/// engine's own prefill path with its prefix cache in force.
+@_spi(Benchmarking)
+public struct CBv2FrontierLogits: Sendable {
+    public let digest: CBv2PrefillLogitDigest
+    /// The vector's raw bytes in the dtype the model produced.
+    public let raw: Data
+}
+
+extension EngineV2 {
+    /// Re-prefill the next turn's known prefix while the engine is idle, so
+    /// the exact resident bank holds that prefix's state when the turn
+    /// arrives. `promptTokens` should end on the canonical grid: the bank
+    /// keeps only grid boundaries. Nothing is submitted (nil) while another
+    /// request is live; the caller tries again at the next idle point. The
+    /// request is prefill-only (its one sampled token is discarded) and has
+    /// the lowest priority, and any later submission cancels it. A cancelled
+    /// continuation still publishes the grid boundaries it finished.
+    public func submitContinuation(
+        id: CBv2RequestID, promptTokens: [Int], cacheSalt: String?
+    ) throws -> AsyncStream<CBv2Event>? {
+        try submitContinuation(
+            CBv2Request(id: id, promptTokens: promptTokens, maxTokens: 1, cacheSalt: cacheSalt))
+    }
+
+    /// As above for a caller-built request (a provider slot that staged its
+    /// durable tier under `prefixCacheReceiptID`). Only the id, prompt, cache
+    /// scope and receipt are kept; the rest is the continuation's own.
+    public func submitContinuation(_ input: CBv2Request) throws -> AsyncStream<CBv2Event>? {
+        guard input.allowsSharedPrefixCache, !input.hasOutOfBandCheckpointInput,
+            schedulerConfig.canonicalPrefillGridTokens != nil, input.promptTokens.count > 1,
+            hybridPrefixCache != nil || prefixCache != nil || residentPrefixBackend != nil
+                || completePrefixCache != nil
+        else { return nil }
+        var request = CBv2Request(
+            id: input.id, promptTokens: input.promptTokens,
+            sampling: CBv2SamplingParams(temperature: 0), maxTokens: 1, priority: Int.min / 2,
+            cacheSalt: input.cacheSalt, prefixCacheEnabled: true,
+            prefixCacheReceiptID: input.prefixCacheReceiptID)
+        request.isContinuation = true
+        let id = request.id
+        continuationLock.lock()
+        defer { continuationLock.unlock() }
+        guard loop.registeredStreamCount() == 0 else { return nil }
+        let events = try submitOrdinary(request).events
+        liveContinuations = [id]
+        return events
+    }
+
+    /// Any other submission cancels the live continuations. It runs after
+    /// the arrival registered its own stream, so a continuation either sees
+    /// the arrival in its idle check or is registered before this scan.
+    private func cancelContinuations(forArrivalOf request: CBv2Request) {
+        guard !request.isContinuation else { return }
+        continuationLock.lock()
+        let ids = liveContinuations
+        liveContinuations.removeAll()
+        continuationLock.unlock()
+        for id in ids { cancel(id) }
+    }
+
+    /// Benchmark seam: start capturing `requestID`'s frontier logits. The loop
+    /// holds one capture hook; callers serialize captures.
+    @_spi(Benchmarking)
+    public func beginFrontierLogitCapture(requestID: CBv2RequestID) -> AnyObject {
+        let box = CBv2FrontierLogitBox()
+        loop.setPrefillFrontierCapture { id, logits in
+            guard id == requestID else { return }
+            box.deliver(logits)
+        }
+        return box
+    }
+
+    /// Benchmark seam: wait for the capture begun above, hash and copy the
+    /// vector on the engine queue, and clear the hook.
+    @_spi(Benchmarking)
+    public func finishFrontierLogitCapture(_ handle: AnyObject, timeout: TimeInterval) throws
+        -> CBv2FrontierLogits
+    {
+        defer { loop.setPrefillFrontierCapture(nil) }
+        guard nativeShutdownState == nil,
+            let box = handle as? CBv2FrontierLogitBox,
+            let captured = box.wait(seconds: timeout)
+        else {
+            throw CBv2PrefillLogitDigestError.prefillProducedNoLogits(seconds: timeout)
+        }
+        return try loop.onEngineQueueSync {
+            let digest = try Self.digest(frontierLogits: captured)
+            let vector = captured.ndim == 2 ? captured[0] : captured
+            return CBv2FrontierLogits(digest: digest, raw: vector.asData(access: .copy).data)
+        }
+    }
+
+    /// Benchmark seam: per-tensor SHA-256 of the resident checkpoint at
+    /// exactly `tokens.count` in the `cacheSalt` scope (full-attention rows
+    /// `[0, p)`, recurrent conv and SSM state), or nil without one.
+    @_spi(Benchmarking)
+    public func residentCheckpointDigests(cacheSalt: String?, tokens: [Int]) -> [String: String]? {
+        guard let arrays = hybridPrefixCache?.checkpointArrays(cacheSalt: cacheSalt, tokens: tokens)
+        else { return nil }
+        return loop.onEngineQueueSync {
+            var result: [String: String] = [:]
+            for (name, array) in arrays {
+                let bytes = array.asData(access: .copy).data
+                result[name] = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            }
+            return result
+        }
+    }
+
+    /// Benchmark seam: the resident bank's counters, if it exists.
+    @_spi(Benchmarking)
+    public var residentBankStats: CBv2HybridPrefixCacheStats? { hybridPrefixCache?.stats }
+
+    /// Benchmark seam: the resident page index's counters, if it exists.
+    @_spi(Benchmarking)
+    public var benchmarkResidentPageStats: String? {
+        (backend as? PagedKVBackend)?.residentPrefixCacheStats.map { "\($0)" }
+    }
+
+    /// Benchmark seam: the scheduler geometry this engine runs.
+    @_spi(Benchmarking)
+    public var benchmarkSchedulerConfig: CBv2SchedulerConfig { schedulerConfig }
+
+    /// Benchmark seam: which prefix tiers this engine hosts.
+    @_spi(Benchmarking)
+    public var benchmarkPrefixTiers: [String] {
+        var tiers: [String] = []
+        if hybridPrefixCache != nil { tiers.append("resident_recurrent_bank") }
+        if prefixCache != nil { tiers.append("snapshot_prefix_cache") }
+        if residentPrefixBackend != nil { tiers.append("resident_paged_blocks") }
+        if (backend as? PagedKVBackend)?.residentPrefixIndex != nil {
+            tiers.append("resident_paged_index")
+        }
+        if completePrefixCache != nil { tiers.append("ssd_complete_checkpoints") }
+        return tiers
     }
 }

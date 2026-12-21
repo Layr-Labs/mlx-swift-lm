@@ -320,7 +320,8 @@ extension KernelTests {
                 }
                 let window = attention.indexerWindow(
                     projected: projected, positions: MLXArray(ramps, [rows, columns]))
-                eval(q, k, window.queries, window.rawKeys, window.positions)
+                let windowQueries = try #require(window.queries)
+                eval(q, k, windowQueries, window.rawKeys, window.positions)
                 for row in 0 ..< rows {
                     let r = row ..< row + 1
                     let one = MLXArray([Int32(offsets[row])])
@@ -330,11 +331,12 @@ extension KernelTests {
                         projected: projected[r],
                         positions: Qwen4ExpTextPositions.synthesized(
                             offset: offsets[row], length: columns))
-                    eval(oneQ, oneK, oneWindow.queries, oneWindow.rawKeys, oneWindow.positions)
+                    let oneQueries = try #require(oneWindow.queries)
+                    eval(oneQ, oneK, oneQueries, oneWindow.rawKeys, oneWindow.positions)
                     #expect(bits(q[r]) == bits(oneQ), "\(label) row=\(row) q rope")
                     #expect(bits(k[r]) == bits(oneK), "\(label) row=\(row) k rope")
                     #expect(
-                        bits(window.queries[r]) == bits(oneWindow.queries),
+                        bits(windowQueries[r]) == bits(oneQueries),
                         "\(label) row=\(row) index queries")
                     #expect(
                         bits(window.rawKeys[r]) == bits(oneWindow.rawKeys),

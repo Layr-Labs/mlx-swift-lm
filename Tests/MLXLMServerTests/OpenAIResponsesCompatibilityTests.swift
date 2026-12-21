@@ -599,7 +599,9 @@ struct OpenAIResponsesCompatibilityTests {
     @Test(arguments: [false, true])
     func structuredAssistantTextIsCheckedOnAllFourPaths(withCall: Bool) async throws {
         let object = #"{"city":"San Francisco"}"#
-        let deep = String(repeating: "[", count: 64) + "1" + String(repeating: "]", count: 64)
+        // Inside the object, `deep` reaches `JSONValue.maximumDecodingDepth` (64); `tooDeep` passes it.
+        let deep = String(repeating: "[", count: 63) + "1" + String(repeating: "]", count: 63)
+        let tooDeep = "[" + deep + "]"
         for format in [
             OpenAIResponseTextFormat(type: .jsonObject),
             .init(
@@ -622,7 +624,8 @@ struct OpenAIResponsesCompatibilityTests {
                 (#"{"city":NaN}"#, false), (#"{"city":Infinity}"#, false),
                 (#"{"city":-Infinity}"#, false), ("{'city':1}", false), ("{city:1}", false),
                 ("\u{FEFF}" + object, false),
-                ("{\"city\":\(deep)}", true), (#"{"city":[-1.25e+2,3E-7]}"#, true),
+                ("{\"city\":\(deep)}", true), ("{\"city\":\(tooDeep)}", false),
+                (#"{"city":[-1.25e+2,3E-7]}"#, true),
                 (#"{"city":"\u96EA\uD83D\uDE00"}"#, true),
                 (#"{"city":[1,"\",} ,] \\ // /* */"]}"#, true),
             ] {

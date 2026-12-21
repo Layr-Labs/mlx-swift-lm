@@ -153,7 +153,7 @@ enum Qwen4ExpGDNL2QK {
         name: "qwen4_gdn_l2_qk", inputNames: ["conv", "qs"],
         outputNames: ["qn", "kn"], source: source, ensureRowContiguous: false)
 
-    private static let source = """
+    static let source = """
         constexpr int N_READS = 4;
         const uint lane = thread_index_in_simdgroup;
         const uint head = threadgroup_position_in_grid.y;
@@ -239,6 +239,12 @@ enum Qwen4ExpGDNGatedNorm {
             weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16,
             out.dim(1) >= 1, out.dim(1) <= 16
         else { return nil }
+        return launch(out: out, gate: gate, weight: weight, eps: eps)
+    }
+
+    private static func launch(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float)
+        -> MLXArray
+    {
         let rows = out.size / 128
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         return kernel(
@@ -246,6 +252,122 @@ enum Qwen4ExpGDNGatedNorm {
             template: [("T", out.dtype)],
             grid: (32, rows, 1), threadGroup: (32, 1, 1),
             outputShapes: [out.shape], outputDTypes: [out.dtype])[0]
+    }
+
+    // MARK: Prompt windows
+
+    /// Prompt windows (more than 16 rows) take the same launch where the
+    /// load-time check matched the two launches at prompt widths. MLX picks
+    /// `rms_single_row` with one SIMD group for a 128-value axis at any row
+    /// count. `DARKBLOOM_QWEN4_GDN_PROMPT_FUSED_NORM=0` keeps two launches.
+    static let promptFlag = "DARKBLOOM_QWEN4_GDN_PROMPT_FUSED_NORM"
+    /// The switch, read once. A lab process may flip it between requests.
+    nonisolated(unsafe) static var promptEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot[promptFlag]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+    private static let promptLock = NSLock()
+    nonisolated(unsafe) private static var promptVerified = false
+
+    /// `DARKBLOOM_QWEN4_GDN_PROMPT_Z_STRIDED=0` copies strided `z` before the
+    /// gated norm (legacy `ensureRowContiguous: true`).
+    nonisolated(unsafe) static var promptZStridedEnabled: Bool = {
+        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_GDN_PROMPT_Z_STRIDED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }()
+
+    /// `gdn.gatedOutputNorm(out, gate:)` for a prompt window of a `qwen4L2`
+    /// layer with a sigmoid gate; nil where not covered or not verified.
+    static func applyPrompt(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float)
+        -> MLXArray?
+    {
+        guard promptEnabled, promptLock.withLock({ promptVerified }), Qwen4ExpFusions.isEnabled,
+            Device.defaultDevice().deviceType == .gpu,
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            out.ndim == 4, out.dim(1) > 16, out.dim(-1) == 128, out.dtype == .bfloat16,
+            gate.shape == out.shape, gate.dtype == .bfloat16,
+            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16
+        else { return nil }
+        return launchPrompt(out: out, gate: gate, weight: weight, eps: eps)
+    }
+
+    static func launchPrompt(out: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float)
+        -> MLXArray
+    {
+        guard promptZStridedEnabled else {
+            return launch(out: out, gate: gate, weight: weight, eps: eps)
+        }
+        let rows = out.size / 128
+        let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
+        return stridedGateKernel(
+            [contiguous(out), gate, contiguous(weight), epsilon],
+            template: [("T", out.dtype)],
+            grid: (32, rows, 1), threadGroup: (32, 1, 1),
+            outputShapes: [out.shape], outputDTypes: [out.dtype])[0]
+    }
+
+    /// Load-time check at prompt widths against `MLXFast.rmsNorm` plus
+    /// `Qwen4ExpFusions.gatedNormFinish` (the two launches it replaces), on
+    /// the layer's norm weight. Inside `withError`: a mismatch or a launch
+    /// error keeps the two launches.
+    @discardableResult
+    static func preCheckPrompt(weight: MLXArray, eps: Float, valueHeads: Int) -> Bool {
+        promptLock.withLock { promptVerified = false }
+        guard promptEnabled, Qwen4ExpFusions.isEnabled, Device.defaultDevice().deviceType == .gpu,
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16, valueHeads > 0
+        else { return false }
+        prepare(eps: eps)
+        var failed = 0
+        let widths = [17, 77, 512]
+        let ok: Bool? = try? withError { error -> Bool in
+            for (index, width) in widths.enumerated() {
+                for (trial, magnitude) in [Float(0.02), 1, 40].enumerated() {
+                    let key = MLXRandom.split(
+                        key: MLXRandom.key(UInt64(0x4E4F_0000 + index * 8 + trial)), into: 2)
+                    let out = (MLXRandom.normal([1, width, valueHeads, 128], key: key[0])
+                        * magnitude).asType(.bfloat16)
+                    let zDim = valueHeads * 128
+                    let gate: MLXArray
+                    if promptZStridedEnabled, trial % 2 == 1 {
+                        // Strided view matching Qwen35 fused in-projection (`stride = 12352`).
+                        let fusedWidth = max(12_352, 8192 + zDim)
+                        let fused = (MLXRandom.normal([1, width, fusedWidth], key: key[1]) * 3)
+                            .asType(.bfloat16)
+                        gate = fused[0..., 0..., 8192 ..< (8192 + zDim)]
+                            .reshaped(1, width, valueHeads, 128)
+                    } else {
+                        gate = (MLXRandom.normal([1, width, valueHeads, 128], key: key[1]) * 3)
+                            .asType(.bfloat16)
+                    }
+                    let got = launchPrompt(out: out, gate: gate, weight: weight, eps: eps)
+                    let want = Qwen4ExpFusions.gatedNormFinish(
+                        MLXFast.rmsNorm(out, weight: weight, eps: eps), gate
+                    ).asType(out.dtype)
+                    try error.check()
+                    let same =
+                        got.shape == want.shape && got.dtype == want.dtype
+                        ? all(got.view(dtype: .uint16) .== want.view(dtype: .uint16))
+                        : MLXArray(false)
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    try checkedEval(same)
+                    if !same.item(Bool.self) { failed += 1 }
+                }
+            }
+            return failed == 0
+        }
+        let passed = ok == true
+        promptLock.withLock { promptVerified = passed }
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-gdn-prompt-norm] load-time check: "
+                    + (passed
+                        ? "\(widths.count * 3) probes matched\n"
+                        : (ok == nil ? "launch error" : "\(failed) probes mismatched")
+                            + ", two launches kept\n")).utf8))
+        return passed
     }
 
     /// The epsilon constant evaluates on first use; create it before any
@@ -258,7 +380,12 @@ enum Qwen4ExpGDNGatedNorm {
         name: "qwen4_gdn_gated_rms_norm", inputNames: ["x", "gate", "w", "eps"],
         outputNames: ["y"], source: source, header: header, ensureRowContiguous: true)
 
-    private static let header = """
+    private static let stridedGateKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_gated_rms_norm_strided_gate", inputNames: ["x", "gate", "w", "eps"],
+        outputNames: ["y"], source: stridedGateSource, header: header,
+        ensureRowContiguous: false)
+
+    static let header = """
         struct Qwen4NormSigmoid {
           template <typename U>
           U operator()(U x) thread {
@@ -270,7 +397,7 @@ enum Qwen4ExpGDNGatedNorm {
 
     // `rms_single_row` (axis 128, N_READS = 4, one SIMD group; its second
     // SIMD sum adds zeros) with the norm weight, then the sigmoid gate.
-    private static let source = """
+    static let source = """
         constexpr int N_READS = 4;
         constexpr int D = 128;
         const uint lane = thread_index_in_simdgroup;
@@ -290,6 +417,42 @@ enum Qwen4ExpGDNGatedNorm {
         for (int i = 0; i < N_READS; i++) {
           const T normed = w[lane * N_READS + i] * static_cast<T>(thread_x[i] * inv_mean);
           const float g = Qwen4NormSigmoid()(static_cast<float>(gr[i]));
+          yr[i] = static_cast<T>(g * static_cast<float>(normed));
+        }
+        """
+
+    // Identical arithmetic to `source`, reading `gate` via its strides so a
+    // strided `z` view from the fused in-projection avoids a 4 MiB copy per layer.
+    private static let stridedGateSource = """
+        constexpr int N_READS = 4;
+        constexpr int D = 128;
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.y;
+        const uint hv = uint(gate_shape[2]);
+        const uint s_len = uint(gate_shape[1]);
+        const uint b_idx = row / (s_len * hv);
+        const uint rem = row % (s_len * hv);
+        const uint t_idx = rem / hv;
+        const uint h_idx = rem % hv;
+        const device T* xr = x + size_t(row) * D + lane * N_READS;
+        const size_t g_base = size_t(b_idx) * size_t(gate_strides[0])
+            + size_t(t_idx) * size_t(gate_strides[1])
+            + size_t(h_idx) * size_t(gate_strides[2]);
+        const size_t g_s3 = size_t(gate_strides[3]);
+        device T* yr = y + size_t(row) * D + lane * N_READS;
+        float thread_x[N_READS];
+        float acc = 0;
+        for (int i = 0; i < N_READS; i++) {
+          thread_x[i] = xr[i];
+          acc += thread_x[i] * thread_x[i];
+        }
+        acc = simd_sum(acc);
+        acc = simd_sum(lane == 0 ? acc : 0.0f);
+        const float inv_mean = metal::precise::rsqrt(acc / D + eps[0]);
+        for (int i = 0; i < N_READS; i++) {
+          const T normed = w[lane * N_READS + i] * static_cast<T>(thread_x[i] * inv_mean);
+          const float g = Qwen4NormSigmoid()(
+              static_cast<float>(gate[g_base + size_t(lane * N_READS + i) * g_s3]));
           yr[i] = static_cast<T>(g * static_cast<float>(normed));
         }
         """
@@ -356,7 +519,8 @@ enum Qwen4ExpGDNFusedStep {
         guard qkv.ndim == 3, convState.ndim == 3, convState.dtype == .bfloat16,
             convState.dim(0) == qkv.dim(0), convState.dim(2) == qkv.dim(2),
             convState.dim(1) == 3,
-            ssm.shape == [qkv.dim(0), valueHeads, 128, 128], ssm.dtype == .float32
+            ssm.ndim == 4, ssm.dim(0) == qkv.dim(0), ssm.dim(1) == valueHeads,
+            ssm.dim(2) == 128, ssm.dim(3) == 128, ssm.dtype == .float32
         else { return nil }
         return launch(
             Qwen4ExpGDNVecState.scope ? vecKernel : kernel, convStates: [convState],
@@ -410,12 +574,11 @@ enum Qwen4ExpGDNFusedStep {
     @TaskLocal static var rowStatesOverride: Bool?
     static var rowStates: Bool { rowStatesOverride ?? rowStatesByEnvironment }
 
-    private static func launch(
-        _ kernel: MLXFast.MLXFastKernel, convStates: [MLXArray], states: [MLXArray],
+    static func eligible(
         qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, convWeight: MLXArray,
         aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
-        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
-    ) -> Output? {
+        normWeight: MLXArray, keyHeads: Int, valueHeads: Int
+    ) -> Bool {
         guard isEnabled, Qwen4ExpGDNL2QK.isEnabled,
             Qwen4ExpGDNL2QK.gatesOverride ?? Qwen4ExpGDNL2QK.gatesEnabled,
             Qwen4ExpGDNGatedNorm.isEnabled, Qwen4ExpGDNFusedConvolution.enabled(),
@@ -430,31 +593,98 @@ enum Qwen4ExpGDNFusedStep {
             qkv.dim(2) == (2 * keyHeads + valueHeads) * 128,
             z.ndim == 4, z.dim(0) == qkv.dim(0), z.dim(1) == qkv.dim(1),
             z.dim(2) == valueHeads, z.dim(3) == 128, z.dtype == .bfloat16,
-            a.ndim == 3, b.shape == a.shape, a.dim(0) == qkv.dim(0), a.dim(1) == qkv.dim(1),
-            a.dim(2) == valueHeads, a.dtype == .bfloat16, b.dtype == .bfloat16,
-            aLog.shape == [valueHeads], dtBias.shape == [valueHeads],
+            a.ndim == 3, b.ndim == 3, b.shape3 == a.shape3, a.dim(0) == qkv.dim(0),
+            a.dim(1) == qkv.dim(1), a.dim(2) == valueHeads, a.dtype == .bfloat16,
+            b.dtype == .bfloat16,
+            aLog.ndim == 1, aLog.dim(0) == valueHeads,
+            dtBias.ndim == 1, dtBias.dim(0) == valueHeads,
             aLog.dtype == .bfloat16, dtBias.dtype == .bfloat16,
-            normWeight.shape == [128], normWeight.dtype == .bfloat16,
+            normWeight.ndim == 1, normWeight.dim(0) == 128, normWeight.dtype == .bfloat16,
             qScale.dtype == .bfloat16, qScale.size == 1
+        else { return false }
+        return true
+    }
+
+    private struct LaunchKey: Hashable {
+        let kernel: ObjectIdentifier
+        let batch: Int
+        let steps: Int
+        let keyHeads: Int
+        let valueHeads: Int
+        let channels: Int
+        let rowsPerSimdgroup: Int
+    }
+
+    private static let launchCacheLimit = 64
+    private static let launchCacheLock = NSLock()
+    nonisolated(unsafe) private static var launchCache:
+        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+
+    private static func cachedLaunch(
+        for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
+    ) -> MLXFast.MLXFastKernel.Launch {
+        launchCacheLock.withLock {
+            if let cached = launchCache[key] { return cached }
+            let launch = build()
+            if launchCache.count < launchCacheLimit {
+                launchCache[key] = launch
+            }
+            return launch
+        }
+    }
+
+    private static func launch(
+        _ kernel: MLXFast.MLXFastKernel, convStates: [MLXArray], states: [MLXArray],
+        qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, convWeight: MLXArray,
+        aLog: MLXArray, dtBias: MLXArray, qScale: MLXArray,
+        normWeight: MLXArray, eps: Float, keyHeads: Int, valueHeads: Int
+    ) -> Output? {
+        guard
+            eligible(
+                qkv: qkv, z: z, a: a, b: b, convWeight: convWeight, aLog: aLog, dtBias: dtBias,
+                qScale: qScale, normWeight: normWeight, keyHeads: keyHeads,
+                valueHeads: valueHeads)
         else { return nil }
         let batch = qkv.dim(0)
         let steps = qkv.dim(1)
         let channels = qkv.dim(2)
+        let rps = rowsPerSimdgroup
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
-        let outputs = kernel(
-            [qkv, z, a, b] + convStates + [convWeight] + states
-                + [aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon],
-            template: [
-                ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
-                ("C", channels), ("S", steps), ("RPS", rowsPerSimdgroup),
-            ],
-            grid: (32, 128 / rowsPerSimdgroup, batch * valueHeads),
-            threadGroup: (32, 128 / rowsPerSimdgroup, 1),
-            outputShapes: [
-                [batch, steps, valueHeads, 128], [batch, steps, 3, channels],
-                [batch, steps, valueHeads, 128, 128],
-            ],
-            outputDTypes: [.bfloat16, .bfloat16, .float32])
+        let prepared = cachedLaunch(
+            for: LaunchKey(
+                kernel: ObjectIdentifier(kernel),
+                batch: batch,
+                steps: steps,
+                keyHeads: keyHeads,
+                valueHeads: valueHeads,
+                channels: channels,
+                rowsPerSimdgroup: rps)
+        ) {
+            kernel.prepare(
+                template: [
+                    ("T", MLX.DType.bfloat16), ("HK", keyHeads), ("HV", valueHeads),
+                    ("C", channels), ("S", steps), ("RPS", rps),
+                ],
+                grid: (32, 128 / rps, batch * valueHeads),
+                threadGroup: (32, 128 / rps, 1),
+                outputShapes: [
+                    [batch, steps, valueHeads, 128], [batch, steps, 3, channels],
+                    [batch, steps, valueHeads, 128, 128],
+                ],
+                outputDTypes: [.bfloat16, .bfloat16, .float32])
+        }
+        let inputs: [MLXArray]
+        if convStates.count == 1, states.count == 1 {
+            inputs = [
+                qkv, z, a, b, convStates[0], convWeight, states[0],
+                aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon,
+            ]
+        } else {
+            inputs =
+                [qkv, z, a, b] + convStates + [convWeight] + states
+                + [aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon]
+        }
+        let outputs = prepared(inputs)
         return Output(normed: outputs[0], convStack: outputs[1], stateStack: outputs[2])
     }
 
@@ -604,7 +834,7 @@ enum Qwen4ExpGDNFusedStep {
         return out
     }
 
-    private static let rowsSource: String = {
+    static let rowsSource: String = {
         let select = (1 ..< maximumStateRows).map { row in
             "      case \(row): row_state = state_in\(row); break;"
         }.joined(separator: "\n")
@@ -635,7 +865,7 @@ enum Qwen4ExpGDNFusedStep {
         return rows
     }()
 
-    private static let source = """
+    static let source = """
         constexpr int D = 128;
         constexpr int N_READS = 4;
         constexpr int KEPT = 3;
@@ -647,12 +877,12 @@ enum Qwen4ExpGDNFusedStep {
         const uint bb = n / uint(HV);
         const uint hv = n % uint(HV);
         const uint hk = hv / uint(HV / HK);
-        threadgroup T tq[S * D];
-        threadgroup T tk[S * D];
-        threadgroup T tv[S * D];
-        threadgroup T ty[S * D];
-        threadgroup float tg_g[S];
-        threadgroup float tg_beta[S];
+        alignas(16) threadgroup T tq[S * D];
+        alignas(16) threadgroup T tk[S * D];
+        alignas(16) threadgroup T tv[S * D];
+        alignas(16) threadgroup T ty[S * D];
+        alignas(16) threadgroup float tg_g[S];
+        alignas(16) threadgroup float tg_beta[S];
 
         // SIMD group s < S's gated-norm inputs (z gate and norm weight),
         // loaded up front.
@@ -851,9 +1081,12 @@ enum Qwen4ExpGDNFusedStep {
                 static_cast<T>(g * static_cast<float>(normed));
           }
         }
+        threadgroup_clear(sg * 32 + lane, NSG * 32, tq, tk, tv, ty, tg_g, tg_beta);
         """
 
-    private static let header = """
+    static let header = ThreadgroupScratch.metalSource + helpers
+
+    private static let helpers = """
         // MLX's `Sigmoid` functor (`metal::precise::exp`): the conv's
         // SiLU equals the unfused depthwise conv + compiled `silu`.
         struct Qwen4StepConvSigmoid {

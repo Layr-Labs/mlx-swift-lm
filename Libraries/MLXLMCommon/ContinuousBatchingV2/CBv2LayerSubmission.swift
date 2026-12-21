@@ -111,15 +111,29 @@ public final class CBv2LayerSubmission {
         scope.boundary(layer: layer, arrays())
     }
 
+    /// A model's own submission point inside a prompt step (before its first
+    /// attention layer has reached `layerBoundary`): the same partial
+    /// submission, outside the per-attention-layer stride count. Evaluation
+    /// order only. A no-op without an open scope.
+    public static func modelBoundary(_ arrays: @autoclosure () -> [MLXArray]) {
+        guard lock.withLock({ openScopes > 0 }), let scope = current else { return }
+        guard !scope.failed, scope.mayEvaluate() else { return }
+        scope.enqueue(arrays())
+    }
+
     private func boundary(layer: Int, _ arrays: [MLXArray]) {
         guard layer != lastLayer else { return }
         lastLayer = layer
         defer { layers += 1 }
         guard !failed, layers % stride == 0, mayEvaluate() else { return }
+        enqueue(arrays)
+    }
+
+    private func enqueue(_ arrays: [MLXArray]) {
         // A model may hold host-backed inputs that are not filled yet.
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         guard mayEvaluate() else { return }
-        let start = CBv2StepProfiler.enabled ? CFAbsoluteTimeGetCurrent() : 0
+        let start = CBv2StepProfiler.enabled ? lmWallTimeNow() : 0
         attempts += 1
         do {
             try withError { error in
@@ -133,7 +147,7 @@ public final class CBv2LayerSubmission {
         }
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record(
-                "v2.layer.submit", seconds: CFAbsoluteTimeGetCurrent() - start)
+                "v2.layer.submit", seconds: lmWallTimeNow() - start)
         }
     }
 }

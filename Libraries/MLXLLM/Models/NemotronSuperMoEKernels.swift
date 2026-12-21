@@ -1,4 +1,5 @@
 import MLX
+import MLXLMCommon
 
 /// Super MoE kernels that replace short op chains bit for bit.
 ///
@@ -15,16 +16,12 @@ import MLX
 /// experts per token: `min(8, k)` partial sums over every `min(8, k)`-th
 /// expert, then added in order) and rounded once to the output dtype.
 enum NemotronSuperMoEKernels {
-    private static let selectKernel = MLXFast.metalKernel(
-        name: "nemotron_super_expert_select",
-        inputNames: ["gates", "bias", "scale_factor"],
-        outputNames: ["indices", "scores"],
-        source: """
+    static let selectSource = """
             const uint row = threadgroup_position_in_grid.x;
             const uint e = thread_position_in_threadgroup.x;
-            threadgroup float keys[E];
-            threadgroup float chosen_scores[K];
-            threadgroup float denominator[1];
+            alignas(16) threadgroup float keys[E];
+            alignas(16) threadgroup float chosen_scores[K];
+            alignas(16) threadgroup float denominator[1];
             float sigmoid_value = 0.0f;
             float key = 0.0f;
             if (e < E) {
@@ -70,7 +67,15 @@ enum NemotronSuperMoEKernels {
                 }
                 scores[size_t(row) * K + rank] = value * scale_factor[0];
             }
-            """)
+            threadgroup_clear(e, threads_per_threadgroup.x, keys, chosen_scores, denominator);
+        """
+
+    private static let selectKernel = MLXFast.metalKernel(
+        name: "nemotron_super_expert_select",
+        inputNames: ["gates", "bias", "scale_factor"],
+        outputNames: ["indices", "scores"],
+        source: selectSource,
+        header: ThreadgroupScratch.metalSource)
 
     /// Whether `select` reproduces `groupExpertSelect` for this configuration.
     static func supports(experts: Int, topK: Int, groups: Int) -> Bool {

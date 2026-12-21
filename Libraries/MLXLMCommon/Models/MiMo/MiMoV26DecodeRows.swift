@@ -61,11 +61,11 @@ enum MiMoV26DecodeRows {
 
     private static var deviceClass: Character? {
         #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
-            let name = GPU.deviceInfo().architecture
-            guard name.hasPrefix("applegpu_") else { return nil }
-            return name.last
+        let name = GPU.deviceInfo().architecture
+        guard name.hasPrefix("applegpu_") else { return nil }
+        return name.last
         #else
-            return nil
+        return nil
         #endif
     }
 
@@ -77,7 +77,8 @@ enum MiMoV26DecodeRows {
     private static let second = MLXFast.metalKernel(
         name: "mimo_fp32partial_rows_pass2",
         inputNames: ["partials", "sums", "maxs"], outputNames: ["out"],
-        source: MiMoV26DecodeRowsMetalSources.pass2, ensureRowContiguous: true)
+        source: MiMoV26DecodeRowsMetalSources.pass2, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true)
 
     /// Only genuine singleton, full-causal native MiMo verification calls.
     /// SWA, spans, softcap, arbitrary masks, batching and unknown devices use

@@ -1,7 +1,8 @@
 # CBv2 allocator pressure governor and step graph-root release
 
-Status: **default off**. M5 Ultra measurements showed 6–8% lower B4 decode
-throughput and 10% higher cold 64K time to first token with the governor enabled.
+Status: **opt-in (`DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR=1`), pressure gated; default off until B4/64K decode and TTFT A/B**. The former unconditional 2 GiB cache
+threshold coincided with 6–8% lower B4 decode throughput and 10% higher cold
+64K time to first token on M5 Ultra. The revised policy needs device qualification.
 
 The sibling SW-37 idle trim (`DARKBLOOM_CBV2_IDLE_ALLOCATOR_CACHE_TRIM`,
 PR #639) returns MLX's freed-buffer cache once every registered CBv2 engine has
@@ -34,17 +35,16 @@ ownership; it does not replace SW-37 and does not change the idle trim.
 
 ## Switch
 
-Set `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR=1` before starting the process.
-Only `1`, `true`, `yes` and `on` (trimmed, case-insensitive) enable it.
-Unset, empty and unknown values leave it off. The optional limits below
-do not enable it. The process reads the configuration once.
+Unset or `1`, `true`, `yes` and `on` (trimmed, case-insensitive) enable it.
+Set `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR=1` before startup to enable it.
+Empty and unknown values disable it. The process reads the configuration once.
 
 Optional limits (plain unsigned decimal integers; an invalid value keeps the
 default):
 
 | variable | default | accepted range | meaning |
 |---|---|---|---|
-| `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR_CACHE_HIGH_MB` | 2048 | 1...1048576 | Reclaim when `Memory.cacheMemory >= MiB` |
+| `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR_CACHE_HIGH_MB` | 2048 under pressure | 1...1048576 | An explicit valid threshold reclaims at that many MiB regardless of byte pressure. |
 | `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR_RESOURCE_HIGH_PERCENT` | 80 | 1...100 | Clear when `Memory.numResources >= floor(resourceLimit * percent / 100)` (at least 1; limit 0 disables) |
 | `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR_COOLDOWN_MS` | 1000 | 0...600000 | Minimum interval between pressure decisions |
 
@@ -70,7 +70,9 @@ decremented. `Memory.clearCache()` therefore never runs under
    (native faults or failed required work) do not set the completion flag: no
    governor call runs and roots stay with the step/native tracking until
    existing teardown, unchanged from the parent.
-2. **Read the allocator once.** `Memory.snapshot()` (consistent allocator-lock
+2. **Sample the allocator.** By default sample at most once per 50 ms across
+   engines. An explicit valid cache threshold or pending retained sweep uses
+   every finalized step. Read `Memory.memoryLimit`, `Memory.snapshot()` (consistent allocator-lock
    `activeMemory`, `cacheMemory`, `peakMemory`), `Memory.numResources`,
    `Memory.resourceLimit`, and `CBv2RetainedKVSegments.retainedBytes`.
 3. **Evaluate the pure pressure policy under a lock** (arithmetic only):
@@ -79,8 +81,9 @@ decremented. `Memory.clearCache()` therefore never runs under
      cache now (`retainedSweep`), bypassing the cooldown, once per request. If
      retained bytes grew instead, the baseline moves up to cover the new
      backing.
-   - Otherwise, pressure is `cacheBytes >= cacheHighWater` or
-     `numResources >= resourceHighWaterCount`. If pressure holds:
+   - By default, require at least 2 GiB cached and active plus cached bytes at
+     least 80% of the positive MLX memory limit. Resource-count pressure
+     (`numResources >= resourceHighWaterCount`) remains independent. If pressure holds:
      - Clear the cache when `cacheHighWater` or `cacheBytes > 0`.
      - Request a retained-KV release when `retainedBytes > 0`; remember its
        baseline for the follow-up sweep.
@@ -91,7 +94,7 @@ decremented. `Memory.clearCache()` therefore never runs under
    `Memory.clearCache()` run after the lock is dropped. The governor never
    stores an engine, step or tensor.
 
-The policy lock is held only for the state-machine call; hooks run after it is
+The policy lock covers sampling decisions and policy arithmetic; hooks run after it is
 released. There is deliberately no `StreamOrDevice.default.stream.synchronize()`
 in the pressure path. A finalized chained step overlaps the successor's GPU
 graph; a default-stream sync here would stall that pipeline. `Memory.clearCache()`
@@ -152,7 +155,7 @@ metric.
 - The provider LaunchAgent forwards explicit values for all four keys.
   `MLXMemoryGuard`, the provider pressure monitor and `KVPoolReclaimer`
   operate independently of the governor.
-- Rollback: unset `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` (or set `0`). The static
+- Rollback: leave `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` unset or set it to `0`. The static
   configuration parses to nil, `CBv2AllocatorGovernor.shared` is nil, and
   `finishAllocatorGovernorStep` returns immediately, so no governor step mutation, lock,
   snapshot, retained-release request, cache clear or graph-root release runs.

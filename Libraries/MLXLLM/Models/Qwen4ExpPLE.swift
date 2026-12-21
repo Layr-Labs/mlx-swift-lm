@@ -295,8 +295,16 @@ final class Qwen4ExpSafeTensorMMap {
     private let dataOrigin: Int
     private let tensors: [String: Tensor]
     let advise: Bool
+    /// The process's installed source for this file. With one, the header is read
+    /// through it, and rows are checked against its block digests or read through it.
+    private let source: (any WeightFileSource)?
+    private let blocks: WeightFileBlockDigests?
 
-    init(url: URL, advise: Bool? = nil) throws {
+    convenience init(url: URL, advise: Bool? = nil) throws {
+        try self.init(url: url, advise: advise, source: WeightFileSources.source(for: url))
+    }
+
+    init(url: URL, advise: Bool?, source: (any WeightFileSource)?) throws {
         self.url = url
         self.advise = advise ?? Qwen4ExpPLEMadvise.isEnabled()
         // `.mappedIfSafe` may silently fall back to a full heap copy.
@@ -304,62 +312,23 @@ final class Qwen4ExpSafeTensorMMap {
         // read-only VM mapping so load/reload residency cannot unexpectedly
         // duplicate a 30 GiB learned table.
         let mapped = try Data(contentsOf: url, options: [.alwaysMapped])
-        guard mapped.count >= 8 else {
-            throw Qwen4ExpPLEError.safetensors("header too small: \(url.lastPathComponent)")
-        }
-        let rawHeaderSize = mapped.prefix(8).withUnsafeBytes {
-            $0.load(as: UInt64.self).littleEndian
-        }
-        guard rawHeaderSize <= UInt64(Self.maxHeaderBytes) else {
+        if let source, source.byteCount != mapped.count {
             throw Qwen4ExpPLEError.safetensors(
-                "header exceeds \(Self.maxHeaderBytes) bytes: \(url.lastPathComponent)")
+                "\(url.lastPathComponent) is not the size that was verified")
         }
-        let headerSize = Int(rawHeaderSize)
-        let headerEnd = 8 + headerSize
-        guard headerEnd <= mapped.count else {
-            throw Qwen4ExpPLEError.safetensors("header overflow: \(url.lastPathComponent)")
-        }
-        let headerJSON = mapped.subdata(in: 8 ..< headerEnd)
-        guard let object = try JSONSerialization.jsonObject(with: headerJSON) as? [String: Any]
-        else {
-            throw Qwen4ExpPLEError.safetensors("header JSON: \(url.lastPathComponent)")
-        }
-        var parsed: [String: Tensor] = [:]
-        for (key, raw) in object {
-            if key == "__metadata__" { continue }
-            guard let entry = raw as? [String: Any],
-                let dtype = entry["dtype"] as? String,
-                !dtype.isEmpty,
-                let shapeRaw = entry["shape"] as? [Any],
-                let offsets = entry["data_offsets"] as? [Any],
-                offsets.count == 2
-            else {
-                throw Qwen4ExpPLEError.safetensors(
-                    "malformed tensor entry \(key) in \(url.lastPathComponent)")
-            }
-            let shape = try shapeRaw.map { value in
-                guard let dimension = Self.nonnegativeInteger(value) else {
-                    throw Qwen4ExpPLEError.safetensors(
-                        "invalid shape for \(key) in \(url.lastPathComponent)")
-                }
-                return dimension
-            }
-            guard let dataStart = Self.nonnegativeInteger(offsets[0]),
-                let dataEnd = Self.nonnegativeInteger(offsets[1]),
-                dataEnd >= dataStart
-            else {
-                throw Qwen4ExpPLEError.safetensors(
-                    "invalid data offsets for \(key) in \(url.lastPathComponent)")
-            }
-            parsed[key] = Tensor(
-                dtype: dtype,
-                shape: shape,
-                dataStart: dataStart,
-                dataEnd: dataEnd)
+        let (headerEnd, parsed) = try Self.header(
+            byteCount: mapped.count, name: url.lastPathComponent
+        ) { offset, count in
+            guard let source else { return mapped.subdata(in: offset ..< offset + count) }
+            var bytes = Data(count: count)
+            try bytes.withUnsafeMutableBytes { try source.read(into: $0, at: offset) }
+            return bytes
         }
         self.data = mapped
         self.dataOrigin = headerEnd
         self.tensors = parsed
+        self.source = source
+        self.blocks = (source as? any WeightFileDigestSource)?.chunkDigests.blocks
         Qwen4ExpPLEResourceMetrics.adjustMappedFiles(by: 1)
         if self.advise {
             // Rows are read at random; read-ahead around each one is wasted I/O.
@@ -372,9 +341,67 @@ final class Qwen4ExpSafeTensorMMap {
         }
     }
 
+    /// Parses a safetensors header with `read(offset, count)`; returns where the
+    /// payload starts and each tensor's entry.
+    static func header(
+        byteCount: Int, name: String, read: (Int, Int) throws -> Data
+    ) throws -> (payloadStart: Int, tensors: [String: Tensor]) {
+        guard byteCount >= 8 else {
+            throw Qwen4ExpPLEError.safetensors("header too small: \(name)")
+        }
+        let rawHeaderSize = try read(0, 8).withUnsafeBytes {
+            $0.loadUnaligned(as: UInt64.self).littleEndian
+        }
+        guard rawHeaderSize <= UInt64(Self.maxHeaderBytes) else {
+            throw Qwen4ExpPLEError.safetensors(
+                "header exceeds \(Self.maxHeaderBytes) bytes: \(name)")
+        }
+        let headerSize = Int(rawHeaderSize)
+        let headerEnd = 8 + headerSize
+        guard headerEnd <= byteCount else {
+            throw Qwen4ExpPLEError.safetensors("header overflow: \(name)")
+        }
+        let headerJSON = try read(8, headerSize)
+        guard let object = try JSONSerialization.jsonObject(with: headerJSON) as? [String: Any]
+        else {
+            throw Qwen4ExpPLEError.safetensors("header JSON: \(name)")
+        }
+        var parsed: [String: Tensor] = [:]
+        for (key, raw) in object {
+            if key == "__metadata__" { continue }
+            guard let entry = raw as? [String: Any],
+                let dtype = entry["dtype"] as? String,
+                !dtype.isEmpty,
+                let shapeRaw = entry["shape"] as? [Any],
+                let offsets = entry["data_offsets"] as? [Any],
+                offsets.count == 2
+            else {
+                throw Qwen4ExpPLEError.safetensors("malformed tensor entry \(key) in \(name)")
+            }
+            let shape = try shapeRaw.map { value in
+                guard let dimension = Self.nonnegativeInteger(value) else {
+                    throw Qwen4ExpPLEError.safetensors("invalid shape for \(key) in \(name)")
+                }
+                return dimension
+            }
+            guard let dataStart = Self.nonnegativeInteger(offsets[0]),
+                let dataEnd = Self.nonnegativeInteger(offsets[1]),
+                dataEnd >= dataStart
+            else {
+                throw Qwen4ExpPLEError.safetensors("invalid data offsets for \(key) in \(name)")
+            }
+            parsed[key] = Tensor(
+                dtype: dtype,
+                shape: shape,
+                dataStart: dataStart,
+                dataEnd: dataEnd)
+        }
+        return (headerEnd, parsed)
+    }
+
     private static func nonnegativeInteger(_ value: Any) -> Int? {
         guard let number = value as? NSNumber,
-            CFGetTypeID(number) != CFBooleanGetTypeID(),
+            !LMPlatformCompat.nsNumberIsBoolean(number),
             let integer = Int(number.stringValue), integer >= 0
         else { return nil }
         // Parsing the integer spelling avoids Double(Int.max) rounding up
@@ -522,12 +549,22 @@ final class Qwen4ExpSafeTensorMMap {
         }
         let origin = dataOrigin + tensor.dataStart
         let limit = tensor.shape[0]
+        let checked = blocks.flatMap {
+            $0.covers(origin ..< dataOrigin + tensor.dataEnd) ? $0 : nil
+        }
+        let verifiedBlock = checked.map { WeightFileVerifiedBlock(capacity: $0.blockSize) }
+        // Checked rows go in file order, so rows that share a block check it once.
+        let order =
+            checked == nil
+            ? Array(sourceRows.indices)
+            : sourceRows.indices.sorted { sourceRows[$0] < sourceRows[$1] }
         try data.withUnsafeBytes { raw in
             guard let srcBase = raw.baseAddress else {
                 throw Qwen4ExpPLEError.safetensors("PLE mmap row gather has a null buffer")
             }
             let dstBase = UnsafeMutableRawPointer(destination)
-            for (output, row) in sourceRows.enumerated() {
+            for output in order {
+                let row = sourceRows[output]
                 guard row >= 0, row < limit else {
                     throw Qwen4ExpPLEError.safetensors(
                         "row \(row) out of range for shape \(tensor.shape)")
@@ -542,8 +579,19 @@ final class Qwen4ExpSafeTensorMMap {
                 guard end <= dataOrigin + tensor.dataEnd else {
                     throw Qwen4ExpPLEError.safetensors("row slice overflow")
                 }
-                dstBase.advanced(by: destinationRow * rowBytes)
-                    .copyMemory(from: srcBase.advanced(by: start), byteCount: rowBytes)
+                let rowDestination = dstBase.advanced(by: destinationRow * rowBytes)
+                if let checked, let verifiedBlock {
+                    try checked.copy(
+                        start ..< end, from: srcBase, to: rowDestination, through: verifiedBlock,
+                        path: url.path)
+                } else if let source {
+                    try source.read(
+                        into: UnsafeMutableRawBufferPointer(start: rowDestination, count: rowBytes),
+                        at: start)
+                } else {
+                    rowDestination.copyMemory(
+                        from: srcBase.advanced(by: start), byteCount: rowBytes)
+                }
             }
         }
     }
@@ -563,6 +611,52 @@ final class Qwen4ExpSafeTensorMMap {
                 destinationRowCount: rows.count,
                 destination: destBase)
         }
+    }
+}
+
+/// Where a snapshot's PLE n-gram tables lie in its files, so the pass that verifies
+/// the files can also take the block digests `Qwen4ExpSafeTensorMMap` checks rows against.
+public enum Qwen4ExpPLETableRanges {
+    /// The byte ranges of every n-gram table tensor, keyed by the file name the index
+    /// gives. Empty for a snapshot without n-gram tables.
+    public static func byteRanges(inSnapshot directory: URL) throws -> [String: [Range<Int>]] {
+        let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
+        guard FileManager.default.fileExists(atPath: indexURL.path) else { return [:] }
+        let index = try JSONSerialization.jsonObject(with: Data(contentsOf: indexURL))
+        guard let weightMap = (index as? [String: Any])?["weight_map"] as? [String: String]
+        else { return [:] }
+        var keysByFile: [String: [String]] = [:]
+        for (key, file) in weightMap where isTableTensor(key) {
+            keysByFile[file, default: []].append(key)
+        }
+        let root = directory.standardizedFileURL
+        var ranges: [String: [Range<Int>]] = [:]
+        for (file, keys) in keysByFile {
+            let url = root.appendingPathComponent(file).standardizedFileURL
+            guard url.path.hasPrefix(root.path + "/") else { continue }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let byteCount = Int(try handle.seekToEnd())
+            let (payloadStart, tensors) = try Qwen4ExpSafeTensorMMap.header(
+                byteCount: byteCount, name: file
+            ) { offset, count in
+                try handle.seek(toOffset: UInt64(offset))
+                let bytes = try handle.read(upToCount: count) ?? Data()
+                guard bytes.count == count else {
+                    throw Qwen4ExpPLEError.safetensors("short header read: \(file)")
+                }
+                return bytes
+            }
+            ranges[file] = keys.compactMap { tensors[$0] }.map {
+                payloadStart + $0.dataStart ..< payloadStart + $0.dataEnd
+            }
+        }
+        return ranges
+    }
+
+    static func isTableTensor(_ key: String) -> Bool {
+        key.contains(".ple.ple_embedding.ngram_embedding.")
+            && [".weight", ".scales", ".biases"].contains { key.hasSuffix($0) }
     }
 }
 
@@ -886,11 +980,25 @@ final class Qwen4ExpNGramEmbedding: Module {
     /// Rows for GPU ids `[..., ngramHeads]`. A resident table gathers them on
     /// the GPU without reading the ids back; SSD rows (and the resident
     /// fallback) evaluate the ids and copy on the host.
-    func gather(_ ids: MLXArray) -> MLXArray {
+    func gather(_ ids: MLXArray, decode: Bool = false) -> MLXArray {
         let heads = tables.ngramHeads
         precondition(ids.dim(-1) == heads, "PLE GPU ids must be [..., ngramHeads]")
         let rows = ids.size / heads
         if !mmap {
+            // lit-fuse-002 + 1-launch parallel grouped gather on decode/verify windows.
+            if decode, let scaled = shardGather?.scaledValues(
+                ids, shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+            {
+                Qwen4ExpPLEResidentGatherInvocation.recordGPU()
+                return scaled.reshaped(rows, heads * tables.headEmbedDim)
+            }
+            // 1-launch parallel grouped gather on prefill windows (replaces 16 gathers + stack + dequant + mul).
+            if !decode, let scaled = shardGather?.groupedPrefillScaledValues(
+                ids, shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+            {
+                Qwen4ExpPLEResidentGatherInvocation.recordGPU()
+                return scaled.reshaped(rows, heads * tables.headEmbedDim)
+            }
             if let values = shardGather?.values(ids, shards: ngramEmbedding.shards) {
                 Qwen4ExpPLEResidentGatherInvocation.recordGPU()
                 return values.reshaped(rows, heads * tables.headEmbedDim)
@@ -908,7 +1016,12 @@ final class Qwen4ExpNGramEmbedding: Module {
     @discardableResult
     func prepareResidentGather() -> Bool {
         guard !mmap, let shardGather else { return false }
-        return shardGather.prepare(shards: ngramEmbedding.shards)
+        let bound = shardGather.prepare(shards: ngramEmbedding.shards)
+        if bound {
+            shardGather.prepareScaled(
+                shards: ngramEmbedding.shards, weightScale: ngramEmbedding.weightScale)
+        }
+        return bound
     }
 
     private func gatherFlat(_ flat: [Int], rows: Int) -> MLXArray {
@@ -1008,33 +1121,68 @@ final class Qwen4ExpNGramEmbedding: Module {
                         let scaleBase = scaleDest.baseAddress,
                         let biasBase = biasDest.baseAddress
                     else { return }
-                    DispatchQueue.concurrentPerform(iterations: copies.count) { index in
-                        let work = copies[index]
-                        do {
-                            try work.file.copyIndexedRows(
-                                key: work.weight,
-                                sourceRows: work.sourceRows,
-                                destRows: work.destRows,
-                                destinationRowCount: unique.count,
-                                destination: packedBase)
-                            try work.file.copyIndexedRows(
-                                key: work.scales,
-                                sourceRows: work.sourceRows,
-                                destRows: work.destRows,
-                                destinationRowCount: unique.count,
-                                destination: scaleBase)
-                            try work.file.copyIndexedRows(
-                                key: work.biases,
-                                sourceRows: work.sourceRows,
-                                destRows: work.destRows,
-                                destinationRowCount: unique.count,
-                                destination: biasBase)
-                        } catch {
-                            failure.lock()
-                            if captured == nil { captured = error }
-                            failure.unlock()
+                    let workItems = copies
+                    let destinationRowCount = unique.count
+                    #if os(Linux)
+                        nonisolated(unsafe) let packedPtr = packedBase
+                        nonisolated(unsafe) let scalePtr = scaleBase
+                        nonisolated(unsafe) let biasPtr = biasBase
+                        for index in workItems.indices {
+                            let work = workItems[index]
+                            do {
+                                try work.file.copyIndexedRows(
+                                    key: work.weight,
+                                    sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: packedPtr)
+                                try work.file.copyIndexedRows(
+                                    key: work.scales,
+                                    sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: scalePtr)
+                                try work.file.copyIndexedRows(
+                                    key: work.biases,
+                                    sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: biasPtr)
+                            } catch {
+                                failure.lock()
+                                if captured == nil { captured = error }
+                                failure.unlock()
+                            }
                         }
-                    }
+                    #else
+                        DispatchQueue.concurrentPerform(iterations: workItems.count) { index in
+                            let work = workItems[index]
+                            do {
+                                try work.file.copyIndexedRows(
+                                    key: work.weight,
+                                    sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: packedBase)
+                                try work.file.copyIndexedRows(
+                                    key: work.scales,
+                                    sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: scaleBase)
+                                try work.file.copyIndexedRows(
+                                    key: work.biases,
+                                    sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: biasBase)
+                            } catch {
+                                failure.lock()
+                                if captured == nil { captured = error }
+                                failure.unlock()
+                            }
+                        }
+                    #endif
                 }
             }
         }
@@ -1275,27 +1423,62 @@ final class Qwen4ExpNGramEmbedding: Module {
                     let packedDest = packedBase.assumingMemoryBound(to: UInt32.self)
                     let scaleDest = scaleBase.assumingMemoryBound(to: UInt16.self)
                     let biasDest = biasBase.assumingMemoryBound(to: UInt16.self)
-                    DispatchQueue.concurrentPerform(iterations: copies.count) { index in
-                        let work = copies[index]
-                        do {
-                            try work.file.copyIndexedRows(
-                                key: work.weight, sourceRows: work.sourceRows,
-                                destRows: work.destRows, destinationRowCount: slot.rows,
-                                destination: packedDest)
-                            try work.file.copyIndexedRows(
-                                key: work.scales, sourceRows: work.sourceRows,
-                                destRows: work.destRows, destinationRowCount: slot.rows,
-                                destination: scaleDest)
-                            try work.file.copyIndexedRows(
-                                key: work.biases, sourceRows: work.sourceRows,
-                                destRows: work.destRows, destinationRowCount: slot.rows,
-                                destination: biasDest)
-                        } catch {
-                            failure.lock()
-                            if captured == nil { captured = error }
-                            failure.unlock()
+                    let workItems = copies
+                    let destinationRowCount = slot.rows
+                    #if os(Linux)
+                        nonisolated(unsafe) let packedPtr = packedDest
+                        nonisolated(unsafe) let scalePtr = scaleDest
+                        nonisolated(unsafe) let biasPtr = biasDest
+                        for index in workItems.indices {
+                            let work = workItems[index]
+                            do {
+                                try work.file.copyIndexedRows(
+                                    key: work.weight, sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: packedPtr)
+                                try work.file.copyIndexedRows(
+                                    key: work.scales, sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: scalePtr)
+                                try work.file.copyIndexedRows(
+                                    key: work.biases, sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: biasPtr)
+                            } catch {
+                                failure.lock()
+                                if captured == nil { captured = error }
+                                failure.unlock()
+                            }
                         }
-                    }
+                    #else
+                        DispatchQueue.concurrentPerform(iterations: workItems.count) { index in
+                            let work = workItems[index]
+                            do {
+                                try work.file.copyIndexedRows(
+                                    key: work.weight, sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: packedDest)
+                                try work.file.copyIndexedRows(
+                                    key: work.scales, sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: scaleDest)
+                                try work.file.copyIndexedRows(
+                                    key: work.biases, sourceRows: work.sourceRows,
+                                    destRows: work.destRows,
+                                    destinationRowCount: destinationRowCount,
+                                    destination: biasDest)
+                            } catch {
+                                failure.lock()
+                                if captured == nil { captured = error }
+                                failure.unlock()
+                            }
+                        }
+                    #endif
                 }
             }
         }
@@ -1361,7 +1544,7 @@ final class Qwen4ExpNGramEmbedding: Module {
             throw Qwen4ExpPLEError.missingModelDirectory
         }
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
-        let data = try Data(contentsOf: indexURL)
+        let data = try weightFileContents(of: indexURL)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
             let weightMap = object["weight_map"] as? [String: String]
         else {
@@ -1496,6 +1679,7 @@ final class Qwen4ExpPLELayer: Module {
     /// Decode and verify windows' n-gram ids in one launch
     /// (`Qwen4ExpNGramIDKernel`, `qwen4_moe`).
     let ngramIDKernel: Bool
+    private var chainsChecked = false
 
     @ModuleInfo(key: "ple_embedding") var pleEmbedding: Qwen4ExpNGramEmbedding
     @ModuleInfo(key: "key_proj") var keyProj: Linear
@@ -1562,6 +1746,15 @@ final class Qwen4ExpPLELayer: Module {
         let convState =
             cache?[1]
             ?? MLXArray.zeros([batch, shortConvStateLen, hidden.dim(-1)], dtype: hidden.dtype)
+        if let fast = Qwen4ExpPLEConvKernel.applyForward(
+            hidden: hidden, gated: gated, normed: normed, convState: convState,
+            conv1d: conv1d, shortConvStateLen: shortConvStateLen, convDilation: convDilation,
+            addResidual: false)
+        {
+            cache?[1] = fast.newConv
+            if let cache { cache.offset += width }
+            return fast.output
+        }
         let convOut = shortConv(normed, state: convState)
         let convInput = concatenated([convState, normed], axis: 1)
         cache?[1] =
@@ -1583,15 +1776,19 @@ final class Qwen4ExpPLELayer: Module {
         inputIds: MLXArray,
         recurrentState: [CBv2RecurrentStateEvaluation],
         captureRecurrentWindow: Bool = false,
-        tieState: Bool = false
+        tieState: Bool = false,
+        addResidual: Bool = false,
+        decode: Bool = false
     ) -> MLXArray {
         if captureRecurrentWindow {
             return cbv2ForwardCaptured(
-                hidden, inputIds: inputIds, recurrentState: recurrentState)
+                hidden, inputIds: inputIds, recurrentState: recurrentState,
+                addResidual: addResidual)
         }
         let batch = hidden.dim(0)
         precondition(recurrentState.count == batch, "Qwen4 PLE CBv2 row count mismatch")
         let width = inputIds.dim(1)
+        let fused = decode && chainsChecked && Qwen4ExpPLEFusedChains.applies(hidden, width: width)
         let tokens = inputIds.asType(.int64)
         let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex)
         var previousRows: [MLXArray] = []
@@ -1600,7 +1797,7 @@ final class Qwen4ExpPLELayer: Module {
         convRows.reserveCapacity(batch)
         for evaluation in recurrentState {
             let state = evaluation.inputState(modelLayerIndex: pleIndex)
-            previousRows.append(contextFromSSM(state?.ssm))
+            previousRows.append(contextFromSSM(state?.ssm, fused: fused))
             convRows.append(
                 state?.conv
                     ?? MLXArray.zeros(
@@ -1639,7 +1836,7 @@ final class Qwen4ExpPLELayer: Module {
             }
             Qwen4ExpPLEDeferredInvocation.recordDeferred()
         } else {
-            embeddings = embedGPU(hidden: hidden, history: history, inputWidth: width)
+            embeddings = embedGPU(hidden: hidden, history: history, inputWidth: width, decode: decode)
             Qwen4ExpPLEDeferredInvocation.recordEager()
         }
         Qwen4ExpDecodeProfile.dumpTensor("ple.history", layer: modelLayerIndex, history)
@@ -1650,11 +1847,58 @@ final class Qwen4ExpPLELayer: Module {
             let state = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
             return g + shortConv(n, state: state)
         }
-        let (gated, normed) = mix(hidden: pleInput, embeddings: embeddings, mask: nil)
+        let (gated, normed) = mix(
+            hidden: pleInput, embeddings: embeddings, mask: nil, fused: fused)
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
         Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
+        if let fast = Qwen4ExpPLEConvKernel.applyForward(
+            hidden: hidden, gated: gated, normed: normed, convState: convState,
+            conv1d: conv1d, shortConvStateLen: shortConvStateLen, convDilation: convDilation,
+            addResidual: addResidual)
+        {
+            let tie = !fused && tieState && width >= Qwen4ExpGDNPrefill.minimumTokens
+            let nextSSM = history[0..., (-tables.contextLen)...]
+                .asType(.float32)
+                .reshaped([batch, 1, 1, tables.contextLen])
+            var staged: [MLXArray] = []
+            for (row, evaluation) in recurrentState.enumerated() {
+                let conv = fast.newConv[row ..< row + 1]
+                let ssm = nextSSM[row ..< row + 1]
+                if tie { staged += [conv, ssm] }
+                do {
+                    try evaluation.stage(modelLayerIndex: pleIndex, conv: conv, ssm: ssm)
+                } catch {
+                    preconditionFailure(
+                        "Qwen4 PLE CBv2 stage failed at layer \(modelLayerIndex): \(error)")
+                }
+            }
+            return tie ? Qwen4ExpGDNPrefill.tie(fast.output, to: staged) : fast.output
+        }
+        if fused {
+            // One concatenation serves the conv and the staged tail; silu,
+            // `gated + conv` and the caller's residual add run in one kernel.
+            let convInput = concatenated([convState, normed], axis: 1)
+            let conv = conv1d(convInput)
+            let newConv = convInput[0..., (-shortConvStateLen)..., 0...]
+            let nextSSM = history[0..., (-tables.contextLen)...]
+                .asType(.float32)
+                .reshaped([batch, 1, 1, tables.contextLen])
+            for (row, evaluation) in recurrentState.enumerated() {
+                do {
+                    try evaluation.stage(
+                        modelLayerIndex: pleIndex, conv: newConv[row ..< row + 1],
+                        ssm: nextSSM[row ..< row + 1])
+                } catch {
+                    preconditionFailure(
+                        "Qwen4 PLE CBv2 stage failed at layer \(modelLayerIndex): \(error)")
+                }
+            }
+            return addResidual
+                ? Qwen4ExpPLEFusedChains.residualTail(hidden: hidden, gated: gated, conv: conv)
+                : gated + silu(conv)
+        }
         let convOut = shortConv(normed, state: convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convOut", layer: modelLayerIndex, convOut)
         // Prompt windows only, as `Qwen4ExpGDNPrefill`: decode and
@@ -1686,7 +1930,8 @@ final class Qwen4ExpPLELayer: Module {
             }
         }
         let output = gated + convOut
-        return tie ? Qwen4ExpGDNPrefill.tie(output, to: staged) : output
+        let result = tie ? Qwen4ExpGDNPrefill.tie(output, to: staged) : output
+        return addResidual ? hidden + result : result
     }
 
     /// Per-position conv/SSM stacks for Lightning MTP rectangular verify.
@@ -1694,12 +1939,14 @@ final class Qwen4ExpPLELayer: Module {
     func cbv2ForwardCaptured(
         _ hidden: MLXArray,
         inputIds: MLXArray,
-        recurrentState: [CBv2RecurrentStateEvaluation]
+        recurrentState: [CBv2RecurrentStateEvaluation],
+        addResidual: Bool = false
     ) -> MLXArray {
         let batch = hidden.dim(0)
         let width = inputIds.dim(1)
         precondition(recurrentState.count == batch, "Qwen4 PLE CBv2 row count mismatch")
         precondition(width >= 1, "Qwen4 PLE capture-verify window must be non-empty")
+        let fused = chainsChecked && Qwen4ExpPLEFusedChains.applies(hidden, width: width)
         let tokens = inputIds.asType(.int64)
         let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(modelLayerIndex)
         var previousRows: [MLXArray] = []
@@ -1708,7 +1955,7 @@ final class Qwen4ExpPLELayer: Module {
         convRows.reserveCapacity(batch)
         for evaluation in recurrentState {
             let state = evaluation.inputState(modelLayerIndex: pleIndex)
-            previousRows.append(contextFromSSM(state?.ssm))
+            previousRows.append(contextFromSSM(state?.ssm, fused: fused))
             convRows.append(
                 state?.conv
                     ?? MLXArray.zeros(
@@ -1753,16 +2000,145 @@ final class Qwen4ExpPLELayer: Module {
             }
             Qwen4ExpPLEDeferredInvocation.recordDeferred()
         } else {
-            embeddings = embedGPU(hidden: hidden, history: history, inputWidth: width)
+            embeddings = embedGPU(
+                hidden: hidden, history: history, inputWidth: width,
+                decode: width <= Qwen4ExpPLEFusedChains.maximumWidth)
             Qwen4ExpPLEDeferredInvocation.recordEager()
         }
         Qwen4ExpDecodeProfile.dumpTensor("ple.history", layer: modelLayerIndex, history)
         Qwen4ExpDecodeProfile.dumpTensor("ple.embeddings", layer: modelLayerIndex, embeddings)
-        let (gated, normed) = mix(hidden: hidden, embeddings: embeddings, mask: nil)
+        let mixEmbeddings =
+            batch == 1 && (2 ... 4).contains(width)
+            ? Qwen4ExpWeightWarm.warmPLEKeyProj(
+                embeddings, weight: keyProj.weight, anchor: hidden)
+            : embeddings
+        let (gated, normed) = mix(
+            hidden: hidden, embeddings: mixEmbeddings, mask: nil, fused: fused)
         let convState = convRows.count == 1 ? convRows[0] : concatenated(convRows, axis: 0)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convState", layer: modelLayerIndex, convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.gated", layer: modelLayerIndex, gated)
         Qwen4ExpDecodeProfile.dumpTensor("ple.normed", layer: modelLayerIndex, normed)
+        // A single, deferred window usually commits completely. Keep just
+        // its final convolution state and reconstruct a shorter state on
+        // partial acceptance from the two input strips. Both convolution
+        // forms have already been checked by the PLE preparation step.
+        let context = tables.contextLen
+        let replayStacks = Qwen4ExpGDNDeferred.replayWindow(rows: batch, positions: width)
+        if batch == 1, (2 ... 4).contains(width), context > 0, shortConvStateLen > 0,
+            replayStacks,
+            let fast = Qwen4ExpPLEConvKernel.applyForward(
+                hidden: hidden, gated: gated, normed: normed, convState: convState,
+                conv1d: conv1d, shortConvStateLen: shortConvStateLen,
+                convDilation: convDilation, addResidual: addResidual)
+        {
+            let stateLength = convState.dim(1)
+            let finalHistory = history[0..., width ..< (width + context)]
+                .asType(.float32).reshaped([1, 1, 1, context])
+            let replayInputs = [convState, normed, history]
+            let inputBytes = replayInputs.reduce(0) { $0 + $1.nbytes }
+            let final = [fast.newConv, finalHistory]
+            let finalBytes = fast.newConv.nbytes + finalHistory.nbytes
+            do {
+                try recurrentState[0].stagePrefixReplay(
+                    modelLayerIndex: pleIndex, positions: width,
+                    finalConv: fast.newConv, finalSSM: finalHistory,
+                    materializedByteCount: finalBytes + inputBytes,
+                    evaluationRoots: final + replayInputs,
+                    strictReplayRetainedByteCount: inputBytes, strictReplayRetainedRoots: replayInputs,
+                    fullAcceptanceRetainedByteCount: finalBytes, fullAcceptanceRetainedRoots: final,
+                    replay: { keep in
+                        let nextConv: MLXArray
+                        if keep >= stateLength {
+                            nextConv = normed[0..., (keep - stateLength) ..< keep, 0...]
+                        } else {
+                            nextConv = concatenated(
+                                [convState[0..., keep ..< stateLength, 0...],
+                                 normed[0..., 0 ..< keep, 0...]], axis: 1)
+                        }
+                        let nextHistory = history[0..., keep ..< (keep + context)]
+                            .asType(.float32).reshaped([1, 1, 1, context])
+                        return CBv2RecurrentLayerState(conv: nextConv, ssm: nextHistory)
+                    })
+            } catch {
+                preconditionFailure("Qwen4 PLE compact replay stage failed: \(error)")
+            }
+            return fast.output
+        }
+        if let fast = Qwen4ExpPLEConvKernel.applyCaptured(
+            hidden: hidden, gated: gated, normed: normed, convState: convState,
+            conv1d: conv1d, shortConvStateLen: shortConvStateLen, convDilation: convDilation,
+            addResidual: addResidual)
+        {
+            for (row, evaluation) in recurrentState.enumerated() {
+                let convStack =
+                    batch == 1
+                    ? fast.convStacks.reshaped([width, shortConvStateLen, hidden.dim(-1)])
+                    : fast.convStacks[row]
+                let rowHistory = history[row ..< (row + 1)].asType(.float32)
+                let ssmStack = concatenated(
+                    (0 ..< width).map { position in
+                        rowHistory[0..., (position + 1) ..< (position + 1 + tables.contextLen)]
+                    }, axis: 0
+                ).reshaped([width, 1, 1, tables.contextLen])
+                do {
+                    if replayStacks {
+                        try Qwen4ExpGDNDeferred.stageAsReplay(
+                            evaluation, modelLayerIndex: pleIndex, positions: width,
+                            convStack: convStack, ssmStack: ssmStack)
+                    } else {
+                        try evaluation.stageCaptured(
+                            modelLayerIndex: pleIndex,
+                            conv: convStack, ssm: ssmStack, positions: width)
+                    }
+                } catch {
+                    preconditionFailure(
+                        "Qwen4 PLE CBv2 captured stage failed at layer \(modelLayerIndex): \(error)"
+                    )
+                }
+            }
+            return fast.output
+        }
+        if fused {
+            // One concatenation for the conv and the stacks; each row's SSM
+            // stack casts its history once, not once per position.
+            let convInput = concatenated([convState, normed], axis: 1)
+            let conv = conv1d(convInput)
+            for (row, evaluation) in recurrentState.enumerated() {
+                let convStack = concatenated(
+                    (0 ..< width).map { position in
+                        convInput[
+                            row ..< (row + 1),
+                            (position + 1) ..< (position + 1 + shortConvStateLen),
+                            0...]
+                    }, axis: 0)
+                let rowHistory = history[row ..< (row + 1)].asType(.float32)
+                let ssmStack = concatenated(
+                    (0 ..< width).map { position in
+                        rowHistory[0..., (position + 1) ..< (position + 1 + tables.contextLen)]
+                    }, axis: 0
+                ).reshaped([width, 1, 1, tables.contextLen])
+                do {
+                    if replayStacks {
+                        // The GDN layers stage compact prefix replays; one
+                        // transaction takes one mode.
+                        try Qwen4ExpGDNDeferred.stageAsReplay(
+                            evaluation, modelLayerIndex: pleIndex, positions: width,
+                            convStack: convStack, ssmStack: ssmStack)
+                    } else {
+                        try evaluation.stageCaptured(
+                            modelLayerIndex: pleIndex,
+                            conv: convStack, ssm: ssmStack, positions: width)
+                    }
+                } catch {
+                    preconditionFailure(
+                        "Qwen4 PLE CBv2 captured stage failed at layer \(modelLayerIndex): \(error)"
+                    )
+                }
+            }
+            return addResidual
+                ? Qwen4ExpPLEFusedChains.residualTail(hidden: hidden, gated: gated, conv: conv)
+                : gated + silu(conv)
+        }
         let convOut = shortConv(normed, state: convState)
         Qwen4ExpDecodeProfile.dumpTensor("ple.convOut", layer: modelLayerIndex, convOut)
         let convInput = concatenated([convState, normed], axis: 1)
@@ -1784,40 +2160,74 @@ final class Qwen4ExpPLELayer: Module {
                     .reshaped([1, 1, 1, tables.contextLen])
                 }, axis: 0)
             do {
-                try evaluation.stageCaptured(
-                    modelLayerIndex: pleIndex,
-                    conv: convStack, ssm: ssmStack, positions: width)
+                if replayStacks {
+                    // The GDN layers stage compact prefix replays
+                    // (`Qwen4ExpGDNDeferred`); one transaction takes one mode.
+                    try Qwen4ExpGDNDeferred.stageAsReplay(
+                        evaluation, modelLayerIndex: pleIndex, positions: width,
+                        convStack: convStack, ssmStack: ssmStack)
+                } else {
+                    try evaluation.stageCaptured(
+                        modelLayerIndex: pleIndex,
+                        conv: convStack, ssm: ssmStack, positions: width)
+                }
             } catch {
                 preconditionFailure(
                     "Qwen4 PLE CBv2 captured stage failed at layer \(modelLayerIndex): \(error)")
             }
         }
-        return gated + convOut
+        let output = gated + convOut
+        return addResidual ? hidden + output : output
     }
 
-    private func embedGPU(hidden: MLXArray, history: MLXArray, inputWidth: Int) -> MLXArray {
+    private func embedGPU(
+        hidden: MLXArray, history: MLXArray, inputWidth: Int, decode: Bool = false
+    ) -> MLXArray {
         let ids =
             (ngramIDKernel
                 ? Qwen4ExpNGramIDKernel.apply(
                     history: history, inputWidth: inputWidth, tables: tables) : nil)
             ?? Qwen4ExpNGramIDs.gpuIds(history: history, inputWidth: inputWidth, tables: tables)
-        let gathered = pleEmbedding.gather(ids)
+        let gathered = pleEmbedding.gather(ids, decode: decode)
         return gathered.reshaped(hidden.dim(0), hidden.dim(1), tables.embedDim)
             .asType(hidden.dtype)
     }
 
     private func mix(
-        hidden: MLXArray, embeddings: MLXArray, mask: MLXArray?
+        hidden: MLXArray, embeddings: MLXArray, mask: MLXArray?, fused: Bool = false
     ) -> (MLXArray, MLXArray) {
         // Exact affine QMV like every other Qwen4 projection: stock
         // QuantizedLinear switches kernels between one row and a verify
         // window (qmv vs qmv_wide), so MTP verify columns would score with
         // different key/value bits than serial decode.
-        let keys = normKey(Qwen4ExpAffineQMM.apply(keyProj, embeddings)).reshaped(
+        let rawKeys: MLXArray
+        let values: MLXArray
+        if let pair = Qwen4ExpVerifyFold8.projectPair(embeddings, keyProj, valueProj) {
+            (rawKeys, values) = pair
+        } else {
+            rawKeys = Qwen4ExpAffineQMM.apply(keyProj, embeddings)
+            values = Qwen4ExpAffineQMM.apply(valueProj, embeddings)
+        }
+        if mask == nil,
+            let fast = Qwen4ExpPLEMixKernel.apply(
+                hidden: hidden, rawKeys: rawKeys, values: values,
+                normKey: normKey, normQuery: normQuery, normConv: normConv,
+                hcCount: hcCount, hiddenSize: hiddenSize)
+        {
+            return (fast.gated, fast.normed)
+        }
+        let keys = normKey(rawKeys).reshaped(
             hidden.dim(0), hidden.dim(1), hcCount, hiddenSize)
-        let values = Qwen4ExpAffineQMM.apply(valueProj, embeddings)
         let queries = normQuery(hidden).reshaped(
             hidden.dim(0), hidden.dim(1), hcCount, hiddenSize)
+        if fused, mask == nil {
+            // `Qwen4ExpPLEFusedChains.gate`: the chain below in one launch.
+            let gated = Qwen4ExpPLEFusedChains.gate(
+                dot: (keys * queries).sum(axis: -1, keepDims: true),
+                values4: values.expandedDimensions(axis: -2), hiddenSize: hiddenSize
+            ).reshaped(hidden.shape)
+            return (gated, normConv(gated))
+        }
         var gate = (keys * queries).sum(axis: -1, keepDims: true)
         gate = gate / sqrt(Float(hiddenSize))
         // Fusion `mx.maximum(mx.abs(gate), 1e-6)`: the Python scalar is weak
@@ -1858,8 +2268,11 @@ final class Qwen4ExpPLELayer: Module {
     }
 
     /// CBv2 stores PLE history as float32 `[1,1,1,contextLen]` (exact for token ids).
-    private func contextFromSSM(_ tensor: MLXArray?) -> MLXArray {
+    private func contextFromSSM(_ tensor: MLXArray?, fused: Bool = false) -> MLXArray {
         guard let tensor else { return eosContext(batch: 1) }
+        if fused {
+            return Qwen4ExpPLEFusedChains.context(tensor.reshaped([1, tables.contextLen]))
+        }
         return tensor.asType(.int32).reshaped([1, tables.contextLen]).asType(.int64)
     }
 
@@ -1880,6 +2293,14 @@ final class Qwen4ExpPLELayer: Module {
 
     func prepareResidentGather() {
         pleEmbedding.prepareResidentGather()
+        chainsChecked = Qwen4ExpPLEFusedChains.check(hiddenSize: hiddenSize, hcCount: hcCount)
+        Qwen4ExpPLEMixKernel.preCheck(
+            normKey: normKey, normQuery: normQuery, normConv: normConv,
+            hcCount: hcCount, hiddenSize: hiddenSize)
+        Qwen4ExpPLEConvKernel.preCheck(
+            conv1d: conv1d, shortConvStateLen: shortConvStateLen,
+            convDilation: convDilation, channels: hcCount * hiddenSize)
+        Qwen4ExpVerifyFold8.preCheck([keyProj, valueProj], widths: [1, 2, 3, 4])
     }
 
     /// Called after the engine drains, before the model container is dropped.

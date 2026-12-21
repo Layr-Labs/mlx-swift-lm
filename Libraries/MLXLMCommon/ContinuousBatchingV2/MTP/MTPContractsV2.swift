@@ -39,6 +39,18 @@ public protocol CBv2MTPPolicyTopTwoProviding: AnyObject {
     func cbv2MTPTopTwo(_ logits: MLXArray) -> (ids: MLXArray, values: MLXArray)
 }
 
+/// Additive target capability for fusing reserved-token masking, non-finite
+/// detection, and exact top-two extraction into one vocabulary scan during
+/// rectangular MTP verification when raw logits are not otherwise consumed.
+/// Credit: benbuschmann, submission 547322bc.
+public protocol CBv2MTPPolicyTopTwoNonFiniteProviding: CBv2MTPPolicyTopTwoProviding {
+    var cbv2MTPTopTwoNonFiniteAvailable: Bool { get }
+    func cbv2WithDeferredLogitsMask<R>(_ body: () throws -> R) rethrows -> R
+    func cbv2MTPTopTwoAndNonFinite(
+        _ logits: MLXArray
+    ) -> (ids: MLXArray, values: MLXArray, nonFinite: MLXArray)
+}
+
 /// Runtime availability for type-erased model adapters whose static wrapper
 /// type cannot express whether the wrapped target implements top-two.
 public protocol CBv2MTPPolicyTopTwoCapabilityProviding: AnyObject {
@@ -459,6 +471,18 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// round driver is built. Policy only: tokens are the target's at any
     /// depth. Nil (the default) never caps.
     func cohortMaximumDraftDepth(decodeRows: Int) -> Int?
+    /// Opt in to recording a width-gate-narrowed round at the depth it actually
+    /// verified: the engine rewrites the step measurement's decision to the
+    /// executed depth and the controller samples that depth's cost instead of
+    /// rejecting the sample, marking planned depths the gate could not execute
+    /// so exploration does not repeat them. Policy only: tokens are unchanged.
+    /// Default false keeps the controller's existing sampling.
+    var recordsExecutedDraftDepth: Bool { get }
+    /// Optional qualification override forcing a fixed step-global draft depth
+    /// for this stateful drafter's rows. The round driver applies it after the
+    /// drafter's width and depth caps; policy only: tokens are the target's at
+    /// any depth. Nil (the default) keeps the configured depth policy.
+    var fixedDraftTokensOverride: Int? { get }
     /// Opt in to draft a grammar-verified row (a token constraint outside an
     /// opted-in free span, under `CBv2MTPConfig.constrainedSpeculation`) only
     /// while it is the plan's one decode row: a plan of two or more decode
@@ -522,6 +546,15 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// the target verification graph. Each step's graph is the same either
     /// way, so outputs are unchanged. Default false.
     var submitsEveryDraftStepEarly: Bool { get }
+    /// True when the round's newest draft step ran no device work (e.g. a
+    /// context-copy step on a full-depth copy round), so an intermediate
+    /// early `asyncEval` ahead of the target window is redundant. Default false.
+    func draftStepHasNoDeviceWork(_ state: any CBv2MTPRequestState, planned: Int) -> Bool
+    /// Opt in to poll a round's acceptance packet until its work finishes
+    /// (non-blocking checks, at most 50 ms, then the ordinary read) instead
+    /// of parking the engine thread in the event wait, so finalize starts as
+    /// soon as the verification ends. Values are unchanged. Default false.
+    var pollsAcceptanceReadback: Bool { get }
     /// Host values of trusted target tokens the request just committed, at
     /// absolute positions `start...`: prompt and decode inputs, each round's
     /// seed and each round's kept tokens (a position may repeat with the same
@@ -584,6 +617,14 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     ) -> [MLXArray]?
     /// Explicitly sever device-array ownership on finish/cancel/preemption.
     func releaseRequestState(_ requestState: any CBv2MTPRequestState)
+    /// One-request rounds: called after each of the round's draft steps
+    /// (`drafted` steps so far, `planned` the round's depth). A depth at or
+    /// below `drafted` ends the round's drafting there; the drafter has
+    /// already dropped any later proposal from its own state. nil continues.
+    /// Every depth verifies exactly. Default nil.
+    func narrowedDraftDepth(
+        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int?
     /// Called after ordinary-decode history observed a row, when every array
     /// the state holds comes from finished steps. A drafter may rewrite its
     /// queued history here (the same rows in the same order) and returns the
@@ -600,9 +641,20 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// takes speculative writes (`EngineLoopV2.mtpStorageEligible`), as
     /// ordinary-decode history requires. Default false.
     var stepHistoryRequiresSpeculativeStorage: Bool { get }
+    /// Called by the MTP-step prompt path right after the final prompt chunk
+    /// was observed (the row that samples the first token). A drafter may fold
+    /// the queued prompt history into its own state there and return the
+    /// arrays to evaluate; they join that step's evaluation, so the work runs
+    /// with the prompt, before the first token is read back, instead of in the
+    /// first draft round. Drafter state only: target values are unchanged.
+    /// Default: nothing.
+    func primeObservedPromptHistory(requestState: any CBv2MTPRequestState) -> [MLXArray]
 }
 
 extension CBv2MTPRequestStatefulDrafter {
+    public func primeObservedPromptHistory(requestState: any CBv2MTPRequestState) -> [MLXArray] {
+        []
+    }
     public func historyMaintenanceTargets(requestState: any CBv2MTPRequestState) -> [MLXArray] {
         []
     }
@@ -614,9 +666,15 @@ extension CBv2MTPRequestStatefulDrafter {
     public var pricesCohortPlainStepsAsChained: Bool { false }
     public var cohortMaximumDraftRows: Int? { nil }
     public func cohortMaximumDraftDepth(decodeRows: Int) -> Int? { nil }
+    public var recordsExecutedDraftDepth: Bool { false }
+    public var fixedDraftTokensOverride: Int? { nil }
     public var constrainedRowsDraftOnlyAlone: Bool { false }
     public var constrainedRowsMaximumDraftRows: Int { 1 }
     public var submitsEveryDraftStepEarly: Bool { false }
+    public func draftStepHasNoDeviceWork(_ state: any CBv2MTPRequestState, planned: Int) -> Bool {
+        false
+    }
+    public var pollsAcceptanceReadback: Bool { false }
     public func observeCommittedHostTokens(
         _ tokens: ArraySlice<Int>, startingAt start: Int,
         requestState: any CBv2MTPRequestState
@@ -632,6 +690,9 @@ extension CBv2MTPRequestStatefulDrafter {
         requestStates: [any CBv2MTPRequestState]
     ) -> [MLXArray]? { nil }
     public var draftShortlistSize: Int? { nil }
+    public func narrowedDraftDepth(
+        requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],
         requestStates: [any CBv2MTPRequestState]
@@ -654,6 +715,96 @@ public protocol CBv2MTPBatchedBlockDrafter: CBv2MTPRequestStatefulDrafter {
         tokens: [MLXArray], hidden: [MLXArray], requestStates: [any CBv2MTPRequestState],
         depth: Int
     ) -> MLXArray
+}
+
+/// Optional post-verify device-outcome speculation for request-stateful drafters.
+/// Right after a round's verify graph is submitted, the drafter can enqueue the
+/// next round's draft directly behind the verify on the GPU using device-computed
+/// acceptance (`accepted = prefix_match(draftTokens, targetTokens)`), eliminating
+/// host round-trip bubbles and hiding drafter latency behind verify completion.
+public protocol CBv2MTPDeviceOutcomeSpeculating: CBv2MTPRequestStatefulDrafter {
+    /// Builds lazy next-round draft outputs directly from the in-flight verify's
+    /// `[1, k+1]` target tokens, `[1, k+1, hidden]` target hidden, and `[1, k]`
+    /// draft tokens. Returns arrays to submit immediately via `asyncEval`.
+    func speculateNextRound(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> [MLXArray]
+
+    /// Confirms the speculated draft once host finalization validates exact acceptance.
+    func confirmSpeculation(
+        acceptedDrafts: Int, carryTokenIsTarget: Bool, requestState: any CBv2MTPRequestState)
+
+    /// Drops any pending speculation so the next round drafts normally.
+    func dropSpeculation(requestState: any CBv2MTPRequestState)
+
+    /// True when a confirmed zero-copy speculation already covers `depth` and was
+    /// already submitted via `asyncEval`, so `draftBlock` introduces no new lazy ops.
+    func hasConfirmedSpeculation(requestState: any CBv2MTPRequestState, depth: Int) -> Bool
+}
+
+/// A read-only projection of the target features can share the verification
+/// graph. It is never adopted on its own. The device acceptance packet still
+/// orders all selection and writes to drafter state.
+public protocol CBv2MTPEarlyProjecting: CBv2MTPDeviceOutcomeSpeculating {
+    func projectVerifyFeatures(
+        _ hidden: MLXArray, depth: Int, requestState: any CBv2MTPRequestState
+    ) -> MLXArray?
+
+    func speculateNextRound(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState, earlyContext: MLXArray?
+    ) -> [MLXArray]
+}
+
+extension CBv2MTPEarlyProjecting {
+    public func speculateNextRound(
+        targetTokens: MLXArray, targetHidden: MLXArray, draftTokens: MLXArray, depth: Int,
+        draftDepth: Int, requestState: any CBv2MTPRequestState
+    ) -> [MLXArray] {
+        speculateNextRound(
+            targetTokens: targetTokens, targetHidden: targetHidden, draftTokens: draftTokens,
+            depth: depth, draftDepth: draftDepth, requestState: requestState, earlyContext: nil)
+    }
+}
+
+extension CBv2MTPDeviceOutcomeSpeculating {
+    public func hasConfirmedSpeculation(
+        requestState: any CBv2MTPRequestState, depth: Int
+    ) -> Bool { false }
+}
+
+/// Set by the engine (`DARKBLOOM_INKLING2_PL_SPEC=2`) around `speculateNextRound`
+/// behind a prompt-lookup verify: the drafter speculates only where it can
+/// reproduce the plain next-round draft exactly, and a following lookup round
+/// does not adopt that speculation's context K/V.
+public enum CBv2MTPLookupSpeculation {
+    @TaskLocal public static var exactAfterLookup = false
+}
+
+/// Per-round sibling verification state propagated from `EngineLoopV2` to
+/// block drafters so drafting (`draftBlock` / `finishDraft`) and post-verify
+/// speculation (`speculateNextRound`) stay synchronized with the engine's
+/// actual per-round execution gate (including `paged8Active` and storage
+/// `supportsSiblingVerification`).
+public enum CBv2MTPSiblingVerifySpeculation {
+    /// Whether the upcoming round is eligible for dynamic sibling verification
+    /// (false disables RowSkip sibling forks so slot `k - 1` is not wasted on
+    /// an unverified tree branch).
+    @TaskLocal public static var roundAllowsSiblingDraft = true
+    /// Whether the in-flight verification step behind `speculateNextRound`
+    /// actually bound a sibling verification flag (`verify.hasSiblingFlag`).
+    @TaskLocal public static var verifyUsedSiblingFlag = false
+}
+
+/// Optional bypass for request-stateful drafters when an external proposal
+/// (e.g. prompt lookup) supplies the round's draft tokens: records the seed
+/// feature row and staged depth without launching drafter GPU work, keeping
+/// persistent target-feature history exact for subsequent drafter rounds.
+public protocol CBv2MTPExternalDraftBypassing: CBv2MTPRequestStatefulDrafter {
+    func stageExternalDraftRound(
+        seedHidden: MLXArray, depth: Int, requestState: any CBv2MTPRequestState
+    ) -> Bool
 }
 
 /// Coupled proposals for one draft round (`CBv2MTPConfig.coupledProposals`):
@@ -830,6 +981,25 @@ public struct CBv2MTPConfig: Sendable {
         return value.map { ["1", "true", "yes", "on"].contains($0.lowercased()) } ?? false
     }
 
+    /// Opt-in batched grammar-aware MTP verification. Grammar-verified rows
+    /// whose constraints allow a pure speculative preview draw all
+    /// verification columns before one host readback through the same
+    /// per-column sampler transforms (one native work submission on a
+    /// native-tracked engine); any other row or constraint keeps the serial
+    /// per-column walk. Default off; enabled by
+    /// `DARKBLOOM_CBV2_MTP_GRAMMAR_BATCH=1`.
+    public var batchedGrammarVerification: Bool
+    public static func batchedGrammarVerificationSwitch(
+        environment: [String: String]
+    ) -> Bool {
+        guard let value = environment["DARKBLOOM_CBV2_MTP_GRAMMAR_BATCH"] else { return false }
+        return ["1", "true", "yes", "on"].contains(
+            value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+    public static var envBatchedGrammarVerification: Bool {
+        batchedGrammarVerificationSwitch(environment: ProcessInfo.processInfo.environment)
+    }
+
     /// Draft only through opted-in grammar spans. Off preserves request-wide exclusion.
     public var freeSpanSpeculation: Bool
     /// Opt-in: admit rows with presence/frequency penalties to target-prefix
@@ -943,6 +1113,14 @@ public struct CBv2MTPConfig: Sendable {
     public static let envFreeSpanSpeculation = ["1", "true", "yes", "on"].contains(
         ProcessInfo.processInfo.environment["DARKBLOOM_CONSTRAINT_SPANS"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "")
+    /// Adaptive stateless verification only (`fixedDraftTokens == nil`): open
+    /// each request with one probe window at this depth, then decode at the
+    /// depth with the highest expected goodput from the request's own
+    /// acceptance and this engine's measured round cost by depth (kept across
+    /// requests), or ordinary decode, re-probing on a backed-off interval
+    /// (`CBv2MTPDepthController`). nil keeps the incremental controller.
+    public var requestProbeDepth: Int?
+    public static let envRequestProbeDepth: Int? = envSwitch("DARKBLOOM_CBV2_MTP_REQUEST_PROBE") ? 2 : nil
     /// Process-level kill switch: `DARKBLOOM_CBV2_MTP=0/false/no/off`
     /// disables MTP even when the provider enables it (same convention as
     /// `DARKBLOOM_CBV2_COMPILED`). Unset or any other value: no override.
@@ -972,6 +1150,7 @@ public struct CBv2MTPConfig: Sendable {
         ordinaryDecodeHistory: Bool = Self.envOrdinaryDecodeHistory,
         prefillCarry: Bool = Self.envPrefillCarry,
         constrainedSpeculation: Bool = Self.envConstrainedSpeculation,
+        batchedGrammarVerification: Bool = Self.envBatchedGrammarVerification,
         freeSpanSpeculation: Bool = Self.envFreeSpanSpeculation,
         penaltySpeculation: Bool = false,
         repetitionPenaltySpeculation: Bool = false,
@@ -981,7 +1160,8 @@ public struct CBv2MTPConfig: Sendable {
         speculativeBatchLimit: Int = Self.testedMaxSpeculativeBatch,
         maxDraftPromptTokens: Int? = nil,
         coupledProposals: Bool = false,
-        logitBiasSpeculation: Bool = false
+        logitBiasSpeculation: Bool = false,
+        requestProbeDepth: Int? = Self.envRequestProbeDepth
     ) {
         self.enabled = enabled
         self.logitBiasSpeculation = logitBiasSpeculation
@@ -991,6 +1171,7 @@ public struct CBv2MTPConfig: Sendable {
         self.ordinaryDecodeHistory = ordinaryDecodeHistory
         self.prefillCarry = prefillCarry
         self.constrainedSpeculation = constrainedSpeculation
+        self.batchedGrammarVerification = batchedGrammarVerification
         self.freeSpanSpeculation = freeSpanSpeculation
         self.penaltySpeculation = penaltySpeculation
         self.repetitionPenaltySpeculation = repetitionPenaltySpeculation
@@ -1011,6 +1192,9 @@ public struct CBv2MTPConfig: Sendable {
         }
         self.verificationMode = verificationMode
         self.maxAutomaticRectangularTokens = max(0, maxAutomaticRectangularTokens)
+        self.requestProbeDepth = requestProbeDepth.flatMap {
+            resolvedMax > 0 && fixedDraftTokens == nil ? min(max($0, 1), resolvedMax) : nil
+        }
     }
 
     /// The effective on/off state (config AND env kill switch).
@@ -1088,6 +1272,8 @@ public struct CBv2MTPMetrics: Sendable {
     /// Seed steps (eligible rows that decoded eagerly with hidden capture
     /// to establish the drafter carry — no drafts yet).
     public var seedSteps: Int = 0
+    /// Per-round seed counter (matches `roundAudits` granularity).
+    public var seedRounds: Int = 0
     /// Nonblocking assistant graph submissions before target verification.
     public var earlyDraftSubmissions: Int = 0
     /// Cohort draft steps built as shared launches (`draftRowsStep`).
@@ -1105,14 +1291,27 @@ public struct CBv2MTPMetrics: Sendable {
     public var acceptedTokens: Int = 0
     /// Total tokens emitted by MTP rounds (accepted + bonus/correction).
     public var emittedTokens: Int = 0
+    /// Total tokens emitted by the ordinary plain finalize loop (prefill
+    /// first tokens, seed steps and adaptive depth-zero ordinary-decode
+    /// steps) while this driver is attached. Counted only when the opt-in
+    /// `DARKBLOOM_CBV2_MTP_ACCOUNTING=1` is set; zero otherwise.
+    public var plainEmittedTokens: Int = 0
     /// perPositionAccepted[i] = rounds in which draft position i (0-based)
     /// was accepted. Monotonically non-increasing over i within a run.
     public var perPositionAccepted: [Int] = []
     /// Rows that were round-eligible but clamped to plain decode, keyed by
     /// reason ("batch_gate", "kv_headroom", "carry_invalid", ...).
     public var skippedRows: [String: Int] = [:]
-    /// Step selections by depth, including depth zero.
+    /// Step selections by depth, including depth zero. A later clamp in the
+    /// same plan moves its count, so this can decrease between snapshots.
     public var depthSelections: [Int: Int] = [:]
+    /// Planned decode steps by final depth (after every clamp), including
+    /// depth zero. Monotonic: each plan is counted once, when the next plan
+    /// begins, so the newest plan is not yet included.
+    public var plannedDepthSteps: [Int: Int] = [:]
+    /// Request-probe mode: completed probe windows by outcome (`won`, `lost`,
+    /// `measuring`; `CBv2MTPDepthController.probeOutcomes`). Empty otherwise.
+    public var probeOutcomes: [String: Int] = [:]
     /// Stable controller/fallback reasons (warmup, exploration, hysteresis,
     /// unprofitable depth zero, batch gate, token/KV headroom, and so on).
     public var controllerFallbacks: [String: Int] = [:]
@@ -1131,6 +1330,8 @@ public struct CBv2MTPMetrics: Sendable {
     public var costInputs: [CBv2MTPCostInput] = []
     /// Sum of measured wall time for cost-eligible speculative rounds.
     public var totalRoundWallTimeNanos: UInt64 = 0
+    /// Bounded ring buffer of per-round audit records.
+    public var roundAudits = CBv2MTPRoundAuditLog()
 
     public init() {}
 
@@ -1138,8 +1339,291 @@ public struct CBv2MTPMetrics: Sendable {
     /// compatibility with the first engine/provider seam.
     public var proposedTokens: Int { draftedTokens }
 
+    /// Total completion tokens accounted while MTP was attached: verify-round
+    /// emissions plus plain-loop emissions (first tokens, seeds, adaptive
+    /// depth-zero ordinary decode). Equal to the cell's completion tokens when
+    /// `DARKBLOOM_CBV2_MTP_ACCOUNTING` is opted in.
+    public var totalEmittedTokens: Int { emittedTokens + plainEmittedTokens }
+
     /// Mean accepted drafts per round (nil before any round).
     public var meanAcceptedPerRound: Double? {
         rounds > 0 ? Double(acceptedTokens) / Double(rounds) : nil
+    }
+}
+/// A drafter can opt in to rows already selected by the exact target.
+/// Keep this refinement inside the package and the public callback unchanged.
+package protocol CBv2MTPSelectedPrefolding: CBv2MTPRequestStatefulDrafter {
+    func prefoldSelectedVerifyWindow(
+        targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
+        requestState: any CBv2MTPRequestState, selection: CBv2MTPPrefoldSelection?
+    ) -> [MLXArray]?
+}
+
+// MARK: - Speculative Copy-Window Leading-Layer Prefix (Pure DeltaNet)
+
+/// Opaque handle holding pre-computed leading pure-DeltaNet layers (e.g.
+/// layers 0..1) of a predicted next long-match copy verify window.
+
+extension CBv2MTPSpeculativeVerifyPrefix {
+    package var isAdjacent: Bool { false }
+    package var isFiller: Bool { false }
+    package var opensPair: Bool { false }
+    package var carriesPairLead: Bool { false }
+    package var awaitsLateLayers: Bool { false }
+    package var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? {
+        get { nil }
+        set {}
+    }
+}
+
+package protocol CBv2MTPSpeculativeVerifyPrefix: AnyObject {
+    var isAdjacent: Bool { get }
+    /// Only the first layers of a window that is about to pair.
+    var isFiller: Bool { get }
+    /// A short prefix (`pairFillLayers`): the round that adopts it may pair.
+    var opensPair: Bool { get }
+    /// The first layers of a copied window two rounds ahead, together with the
+    /// same layers of the window after it (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD`).
+    var carriesPairLead: Bool { get }
+    /// A pair lead whose last layers are still to be built
+    /// (`DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE`): not adoptable as it is.
+    var awaitsLateLayers: Bool { get }
+    /// On a paired window: the pair lead that follows it. Handed on only when
+    /// this window is adopted, so it is dropped together with it.
+    var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)? { get set }
+    var requestID: CBv2RequestID { get }
+    var expectedTokens: [Int] { get }
+    var expectedPosition: Int { get }
+    var evaluationRoots: [MLXArray] { get }
+}
+
+/// Target model seam for speculatively pre-running leading recurrent layers
+/// (including any resident PLE layer before the first KV-writing attention
+/// layer) of a predicted next copy verify window immediately after verify N.
+package protocol CBv2MTPCopyPrefixTargetProviding: AnyObject {
+    var cbv2MTPCopyPrefixEnabled: Bool { get }
+    var cbv2MTPCopyPrefixStateIndices: [Int] { get }
+    /// The prefix reaches attention layers and needs the bound layer caches.
+    var cbv2MTPCopyPrefixAttends: Bool { get }
+    func cbv2BuildMTPCopyVerifyPrefix(
+        requestID: CBv2RequestID,
+        tokens: [Int],
+        expectedPosition: Int,
+        detachedEvaluation: CBv2RecurrentStateEvaluation,
+        sortMinimumAssignments: Int?,
+        after: MLXArray?,
+        caches: [any CBv2AttendingLayerCache]
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
+    /// Layers of the pair lead (0: none).
+    var cbv2MTPPairLeadLayers: Int { get }
+    /// The first `cbv2MTPPairLeadLayers` recurrent layers of the two copied
+    /// windows after `source` (a paired window computed ahead), submitted here
+    /// layer by layer and started when `after` is ready. Nil where it does not
+    /// apply.
+    func cbv2BuildMTPPairLead(
+        requestID: CBv2RequestID,
+        first: [Int],
+        second: [Int],
+        source: any CBv2MTPSpeculativeVerifyPrefix,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
+    /// The late layers of a lead that `awaitsLateLayers`, started when `after` is
+    /// ready: the whole lead, or nil where it has to be dropped.
+    func cbv2FinishMTPPairLead(
+        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)?
+}
+
+extension CBv2MTPCopyPrefixTargetProviding {
+    package var cbv2MTPCopyPrefixStateIndices: [Int] { [0, 1] }
+    package var cbv2MTPCopyPrefixAttends: Bool { false }
+    package var cbv2MTPPairLeadLayers: Int { 0 }
+    package func cbv2BuildMTPPairLead(
+        requestID: CBv2RequestID,
+        first: [Int],
+        second: [Int],
+        source: any CBv2MTPSpeculativeVerifyPrefix,
+        sortMinimumAssignments: Int?,
+        after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
+    package func cbv2FinishMTPPairLead(
+        _ lead: any CBv2MTPSpeculativeVerifyPrefix, after: MLXArray
+    ) -> (any CBv2MTPSpeculativeVerifyPrefix)? { nil }
+}
+
+/// Drafter seam for predicting the next long-match copy verify window on host
+/// and reporting the current round's exact host copied draft tokens without
+/// GPU readback.
+package protocol CBv2MTPCopyPrefixPredicting: AnyObject {
+    func predictNextCopyVerifyWindow(
+        requestState: any CBv2MTPRequestState,
+        depth: Int
+    ) -> [Int]?
+
+    /// The copied verify window `ahead` rounds after the one in flight
+    /// (1: `predictNextCopyVerifyWindow`).
+    func predictCopyVerifyWindow(
+        requestState: any CBv2MTPRequestState,
+        depth: Int,
+        ahead: Int
+    ) -> [Int]?
+
+    func roundCopiedHostDrafts(
+        requestState: any CBv2MTPRequestState,
+        depth: Int
+    ) -> [Int]?
+
+    func recordCopyPrefixOutcome(
+        requestState: any CBv2MTPRequestState,
+        hit: Bool
+    )
+
+    /// Whether a paired (lockstep) next window may start this round.
+    func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool
+
+    /// Whether pairing is armed next round if this round is accepted in full.
+    func copyPairingArmsNext(requestState: any CBv2MTPRequestState) -> Bool
+
+    /// Lets the next copied round start a window although the last one was dropped.
+    func releaseCopyPrefixHold(requestState: any CBv2MTPRequestState)
+
+    /// Outcome of a staged paired next window (adopted or discarded).
+    func recordCopyPairOutcome(
+        requestState: any CBv2MTPRequestState,
+        hit: Bool
+    )
+}
+
+extension CBv2MTPCopyPrefixPredicting {
+    package func predictCopyVerifyWindow(
+        requestState: any CBv2MTPRequestState, depth: Int, ahead: Int
+    ) -> [Int]? {
+        ahead == 1 ? predictNextCopyVerifyWindow(requestState: requestState, depth: depth) : nil
+    }
+    package func copyPairingArmed(requestState: any CBv2MTPRequestState) -> Bool { true }
+    package func copyPairingArmsNext(requestState: any CBv2MTPRequestState) -> Bool { false }
+    package func releaseCopyPrefixHold(requestState: any CBv2MTPRequestState) {}
+    package func recordCopyPairOutcome(
+        requestState: any CBv2MTPRequestState,
+        hit: Bool
+    ) {}
+}
+
+/// Task-local handoff carrying a candidate pre-computed copy verify prefix into
+/// the target's captured verify forward for strict bit-exact adoption checks.
+package enum CBv2MTPCopyPrefixScope {
+    /// Layers (2 or 3, all recurrent) of the next window that are started in a
+    /// round after which a paired round is expected, mostly the short round that
+    /// only finishes a paired window. They fill the time in which the host reads
+    /// that round back. The next round adopts them, lets the window after it
+    /// catch up alone, and pairs from there on.
+    /// Opt-in only: `DARKBLOOM_QWEN4_MTP_PAIR_FILL=2` or `3`; unset, `0`
+    /// or any other value starts no such prefix.
+    package static let pairFillLayers: Int = {
+        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PAIR_FILL"]
+        else { return 0 }
+        guard let count = Int(raw), (2 ... 3).contains(count) else { return 0 }
+        return count
+    }()
+
+    /// Opt-in only: `DARKBLOOM_QWEN4_MTP_PAIR_FILL_AFTER=1` starts behind the
+    /// pass in flight; unset or `0` starts beside it.
+    package static let pairFillAfterVerify: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PAIR_FILL_AFTER"] == "1"
+
+    /// Set while such a short prefix is built.
+    @TaskLocal package static var fillLayers: Int?
+
+    /// Lives only during one synchronous graph build. Publish the detached
+    /// prefix to the engine only once the graph has been submitted successfully.
+    /// `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE=1`: the pair lead's early layers
+    /// are built inside the paired round's own forward, one command buffer
+    /// between two of the round's, instead of all after it. The engine then
+    /// hands the lead's two windows to the forward (`Adjacent.leadWindows`).
+    package static let pairLeadWeave: Bool = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }()
+
+    package final class Adjacent: @unchecked Sendable {
+        package var prediction: (id: CBv2RequestID, tokens: [Int], position: Int)?
+        /// The two copied windows after the paired one (the pair lead's), when
+        /// the lead may be woven into this round (`pairLeadWeave`).
+        package var leadWindows: (first: [Int], second: [Int])?
+        package var started = false
+        package var prefix: (any CBv2MTPSpeculativeVerifyPrefix)?
+        package var views: [PagedLayerCache] = []
+        package var extraRoots: [MLXArray] = []
+        /// The pair lead behind the paired window this round adopted.
+        package var adoptedLead: (any CBv2MTPSpeculativeVerifyPrefix)?
+        /// The paired window's last layer, when it is left for the time in which
+        /// the host reads this round back. Called once, after the round was
+        /// submitted, with an output the layer has to wait for. Returns the
+        /// finished window and the roots still to evaluate.
+        package var tail:
+            ((MLXArray) -> (prefix: any CBv2MTPSpeculativeVerifyPrefix, roots: [MLXArray])?)?
+    }
+
+    @TaskLocal package static var adjacent: Adjacent?
+
+    package final class Adoption: @unchecked Sendable {
+        package let prefix: any CBv2MTPSpeculativeVerifyPrefix
+        package let actualTokens: [Int]
+        package let actualPosition: Int
+        package var adopted = false
+
+        package init(
+            prefix: any CBv2MTPSpeculativeVerifyPrefix,
+            actualTokens: [Int],
+            actualPosition: Int
+        ) {
+            self.prefix = prefix
+            self.actualTokens = actualTokens
+            self.actualPosition = actualPosition
+        }
+    }
+
+    @TaskLocal package static var current: Adoption?
+}
+
+public struct CBv2MTPRoundAuditRecord: Sendable, Equatable {
+    public static let retainedRecordCap = 8192
+    public var requestID: UInt64
+    public var drafted: Int
+    public var accepted: Int
+    public var committed: Int
+    public init(requestID: UInt64, drafted: Int, accepted: Int, committed: Int) {
+        self.requestID = requestID
+        self.drafted = drafted
+        self.accepted = accepted
+        self.committed = committed
+    }
+}
+
+public struct CBv2MTPRoundAuditLog: Sendable {
+    private var storage: [CBv2MTPRoundAuditRecord] = []
+    private var head = 0
+    public private(set) var dropped: UInt64 = 0
+
+    public var capacity: Int { CBv2MTPRoundAuditRecord.retainedRecordCap }
+    public var count: Int { storage.count }
+
+    public init() {}
+
+    public mutating func append(_ record: CBv2MTPRoundAuditRecord) {
+        if storage.count < capacity {
+            storage.append(record)
+            return
+        }
+        storage[head] = record
+        head = (head + 1) % capacity
+        dropped &+= 1
+    }
+
+    public var records: [CBv2MTPRoundAuditRecord] {
+        guard head > 0 else { return storage }
+        return Array(storage[head...]) + Array(storage[..<head])
     }
 }

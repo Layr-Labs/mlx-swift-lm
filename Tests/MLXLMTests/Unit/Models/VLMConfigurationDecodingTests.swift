@@ -976,6 +976,7 @@ extension UnitTests {
                     "_visionEndTokenId=nil",
                     "_visionStartTokenId=nil",
                     "_vocabSize=nil",
+                    "decision=nil",
                     "modelType=s2",
                     "textConfiguration.attentionBias=false",
                     "textConfiguration.attentionHeads=32",
@@ -1000,6 +1001,7 @@ extension UnitTests {
                     "textConfiguration.normTopkProb=true",
                     "textConfiguration.numExperts=0",
                     "textConfiguration.numExpertsPerTok=0",
+                    "textConfiguration.outputHeadSize=nil",
                     "textConfiguration.partialRotaryFactor=0.25",
                 ]
                     + UnitTests.hybridLayerTypeFields(

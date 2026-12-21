@@ -25,35 +25,41 @@ struct BareKeyJSONParser: Sendable {
     /// Parses `text` as JSON, retrying once with bare object keys quoted.
     func parse(_ text: String) -> (any Sendable)? {
         if let value = tryParseJSON(text) { return value }
-        guard let quoted = quotingBareKeys(text[...]) else { return nil }
+        guard let quoted = quotingBareKeys(text[...], depth: 0) else { return nil }
         return tryParseJSON(quoted)
     }
 
     /// Rewrites `text` with every bare object key quoted.
     ///
     /// Scalars are returned verbatim, so the rewrite reaches keys and nothing else. Returns `nil`
-    /// when a group is unbalanced, a member has no `:`, or a key is not a bare identifier.
-    private func quotingBareKeys(_ text: Substring) -> String? {
+    /// when a group is unbalanced, a member has no `:`, a key is not a bare identifier, or groups
+    /// nest deeper than `GeneratedJSON.maximumDepth`. `depth` counts the groups around `text`.
+    private func quotingBareKeys(_ text: Substring, depth: Int) -> String? {
         let literal = text.trimmingWhitespace()
 
         switch literal.first {
         case "{":
-            guard let body = groupBody(of: literal) else { return nil }
+            guard depth < GeneratedJSON.maximumDepth, let body = groupBody(of: literal) else {
+                return nil
+            }
             var members: [String] = []
             for member in scanner.splitTopLevel(body, separator: ",") {
                 guard let colon = scanner.firstTopLevelIndex(of: ":", in: member),
                     let key = quotedKey(member[..<colon].trimmingWhitespace()),
-                    let value = quotingBareKeys(member[member.index(after: colon)...])
+                    let value = quotingBareKeys(
+                        member[member.index(after: colon)...], depth: depth + 1)
                 else { return nil }
                 members.append("\(key):\(value)")
             }
             return "{\(members.joined(separator: ","))}"
 
         case "[":
-            guard let body = groupBody(of: literal) else { return nil }
+            guard depth < GeneratedJSON.maximumDepth, let body = groupBody(of: literal) else {
+                return nil
+            }
             var elements: [String] = []
             for element in scanner.splitTopLevel(body, separator: ",") {
-                guard let value = quotingBareKeys(element) else { return nil }
+                guard let value = quotingBareKeys(element, depth: depth + 1) else { return nil }
                 elements.append(value)
             }
             return "[\(elements.joined(separator: ","))]"

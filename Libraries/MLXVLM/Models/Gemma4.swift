@@ -694,6 +694,34 @@ private class MultimodalEmbedder: Module {
     func callAsFunction(_ x: MLXArray) -> MLXArray { rmsNormNoScale(proj(x)) }
 }
 
+private let gemma4RowScatterEnabled =
+    ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_ROW_SCATTER"] != "0"
+
+/// Move one row per placeholder, keeping the expanded token-by-channel mask off the host.
+func gemma4ScatterVisualRows(
+    input: MLXArray, mask: MLXArray, source: MLXArray, enabled: Bool? = nil
+) throws -> MLXArray {
+    guard enabled ?? gemma4RowScatterEnabled, input.ndim == 3,
+        mask.shape == Array(input.shape.dropLast()), mask.size <= Int(Int32.max),
+        source.ndim > 0, source.dim(-1) == input.dim(-1), source.dtype == input.dtype
+    else {
+        return try maskedScatter(input: input,
+            mask: MLX.broadcast(expandedDimensions(mask, axis: -1), to: input.shape), source: source)
+    }
+    let flat = mask.flattened()
+    let count = flat.asType(.int32).sum().item(Int.self)
+    guard count > 0 else { return input }
+    let width = input.dim(-1)
+    guard source.size == count * width else {
+        throw VLMError.processing("Gemma4 expected \(count) visual rows of width \(width), got \(source.shape)")
+    }
+    let indices = MLXArray(0 ..< flat.size).asType(.int32)
+    let ordered = sorted(MLX.where(flat, indices, MLXArray(Int32.max)), axis: 0)
+    let rows = input.reshaped(-1, width)
+    rows[ordered[0 ..< count]] = source.reshaped(count, width)
+    return rows.reshaped(input.shape)
+}
+
 private func maskedScatter(input: MLXArray, mask: MLXArray, source: MLXArray) throws -> MLXArray {
     let inputShape = input.shape
     let inputFlat = input.flattened()
@@ -775,8 +803,7 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
             let imgFeatures = encodeVisionFeatures(
                 pixels: pixels, frames: input.image?.frames, dtype: emb.dtype)
             let imgMask = MLX.equal(input.text.tokens, MLXArray(Int32(config.imageTokenId)))
-            let imgMaskExp = MLX.broadcast(expandedDimensions(imgMask, axis: -1), to: emb.shape)
-            emb = try maskedScatter(input: emb, mask: imgMaskExp, source: imgFeatures)
+            emb = try gemma4ScatterVisualRows(input: emb, mask: imgMask, source: imgFeatures)
             visualTokenMask = imgMask
         }
 
@@ -786,8 +813,7 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
             let vidFeatures = encodeVisionFeatures(
                 pixels: videoPixels, frames: input.video?.frames, dtype: emb.dtype, isVideo: true)
             let vidMask = MLX.equal(input.text.tokens, MLXArray(Int32(videoTokenId)))
-            let vidMaskExp = MLX.broadcast(expandedDimensions(vidMask, axis: -1), to: emb.shape)
-            emb = try maskedScatter(input: emb, mask: vidMaskExp, source: vidFeatures)
+            emb = try gemma4ScatterVisualRows(input: emb, mask: vidMask, source: vidFeatures)
             visualTokenMask = visualTokenMask.map { logicalOr($0, vidMask) } ?? vidMask
         }
 

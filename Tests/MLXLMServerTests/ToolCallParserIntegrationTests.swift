@@ -924,6 +924,9 @@ struct ToolCallParserIntegrationTests {
             case .lfm2:
                 #expect(parser.startTag == "<|tool_call_start|>")
                 #expect(parser.endTag == "<|tool_call_end|>")
+            case .dsml:
+                #expect(parser.startTag == "<｜DSML｜tool_calls>")
+                #expect(parser.endTag == "</｜DSML｜tool_calls>")
             case .gemma:
                 #expect(parser.startTag == "<|tool_call>")
                 #expect(parser.endTag == "<tool_call|>")

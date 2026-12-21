@@ -30,6 +30,11 @@ public enum Qwen4ExpReservedTokenMask {
     public static let modelTypes: Set<String> = ["qwen4_moe", "qwen4_moe_text"]
     public static let environmentKey = "DARKBLOOM_QWEN4_RESERVED_TOKEN_MASK"
 
+    /// When true on a fast rectangular MTP verification step, the full-tensor
+    /// `MLX.where` copy in `headLogits` is skipped and the exact same reserved
+    /// slot fill is applied in-register inside `cbv2TopTwoAndNonFiniteRows`.
+    @TaskLocal public static var deferMaskToVerifyReduction = false
+
     /// `environmentKey` as this process started with it: off for `0`,
     /// `false`, `no` or `off`.
     public static let enabledInProcess: Bool = enabled(

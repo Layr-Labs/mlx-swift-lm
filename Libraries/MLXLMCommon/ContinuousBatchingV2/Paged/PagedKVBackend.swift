@@ -50,7 +50,8 @@ private final class PagedGatheredRequestOwner {
 
 public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowRegistering {
     public var usesQuantizedStorage: Bool {
-        pool.groupKeys.contains { $0.quantization != nil }
+        if CBv2StepHotpath.enabled { return pool.poolHasQuantizedStorage }
+        return pool.groupKeys.contains { $0.quantization != nil }
     }
     /// Native tensor snapshots cannot preserve packed rows and their exact
     /// native band. Authenticated complete checkpoints use a separate codec.
@@ -69,6 +70,9 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
     /// paged backend byte-for-byte; the engine discovers the optional native
     /// capability without changing the snapshot-cache contract.
     let residentPrefixIndex: PagedPrefixBlockIndex?
+    /// Opt-in shared COW radix resident prefix cache. nil preserves the parent
+    /// path byte for byte; mutually exclusive with `residentPrefixIndex`.
+    let sharedRadixIndex: PagedSharedRadixCache?
     /// WHEN this backend's slabs become MLX-resident. See
     /// PagedKVSlabCommitment.swift — the default defers the commitment past
     /// engine construction so an idle pool does not pre-empt a co-resident
@@ -103,8 +107,17 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
         layerKinds: [CBv2LayerKind],
         config: PagedKVPoolConfig,
         slabCommitment: PagedKVSlabCommitment = .atFirstAdmission,
-        residentPrefixCache: CBv2PagedPrefixCacheConfig? = nil
+        residentPrefixCache: CBv2PagedPrefixCacheConfig? = nil,
+        sharedRadixPrefixCache: CBv2PagedSharedRadixConfig? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) throws {
+        // Only an explicitly scoped backend can enable radix. Rollback is cold.
+        let sharedRadixPrefixCache = (environment[CBv2PagedSharedRadixConfig.environmentKey] ?? "1") == "1"
+            ? sharedRadixPrefixCache : nil
+        if residentPrefixCache != nil, sharedRadixPrefixCache != nil {
+            throw CBv2KVError.backendIneligible(
+                reason: "residentPrefixCache and sharedRadixPrefixCache are mutually exclusive")
+        }
         for (index, kind) in layerKinds.enumerated() {
             guard kind.kvGeometry != nil else {
                 throw CBv2KVError.backendIneligible(
@@ -114,7 +127,8 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
                 guard config.segmentSizeBytes != nil, config.gatheredAttention != nil,
                     kind.headDim <= 512, kind.valueHeadDim <= 512,
                     kind.qwen4IndexerCompressRatio == nil, !kind.isBidirectional,
-                    residentPrefixCache == nil, slabCommitment != .atConstruction
+                    residentPrefixCache == nil, sharedRadixPrefixCache == nil,
+                    slabCommitment != .atConstruction
                 else {
                     throw CBv2KVError.backendIneligible(
                         reason:
@@ -173,12 +187,28 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
             }
             effectiveConfig.prefixSharingBlockSize = residentPrefixCache.blockSize
         }
+        if let sharedRadixPrefixCache {
+            if let declared = effectiveConfig.prefixSharingBlockSize,
+                declared != sharedRadixPrefixCache.blockSize
+            {
+                throw CBv2KVError.backendIneligible(
+                    reason: "pool prefixSharingBlockSize \(declared) does not match shared "
+                        + "radix cache block size \(sharedRadixPrefixCache.blockSize)")
+            }
+            effectiveConfig.prefixSharingBlockSize = sharedRadixPrefixCache.blockSize
+        }
         self.pool = try PagedKVPool(layerKinds: layerKinds, config: effectiveConfig)
         if let residentPrefixCache {
             self.residentPrefixIndex = try PagedPrefixBlockIndex(
                 pool: pool, layerKinds: layerKinds, config: residentPrefixCache)
         } else {
             self.residentPrefixIndex = nil
+        }
+        if let sharedRadixPrefixCache {
+            self.sharedRadixIndex = try PagedSharedRadixCache(
+                pool: pool, layerKinds: layerKinds, config: sharedRadixPrefixCache)
+        } else {
+            self.sharedRadixIndex = nil
         }
         if slabCommitment == .atConstruction {
             // An eager commit that cannot fit fails the BUILD (throwing
@@ -254,7 +284,11 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
         try preflightGatheredRequest(reserved: false)
         try preparePayloadOrAttention(maximumSequenceLength: maxLength)
         let needs = pageNeeds(layerKinds: layerKinds, maxLength: maxLength)
-        try pool.reserve(needs)
+        if sharedRadixIndex != nil {
+            try reserveWithSharedRadixRelief(needs)
+        } else {
+            try pool.reserve(needs)
+        }
         // The charge succeeded, so this pool is no longer idle. Wire the
         // slabs NOW — before any row can reach `ensurePage` — so a deferred
         // commitment never turns an accepted admission into an unbacked
@@ -344,7 +378,11 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
         let reservation = reservedTokens ?? maxLength
         let needs = pageNeeds(layerKinds: layerKinds, maxLength: reservation)
         if !reserved {
-            try pool.reserve(needs)
+            if sharedRadixIndex != nil {
+                try reserveWithSharedRadixRelief(needs)
+            } else {
+                try pool.reserve(needs)
+            }
         }
         // Same guarantee as `reserve`: every page this row may touch is
         // backed before the row exists. Idempotent and free after the first
@@ -440,7 +478,11 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
             raised.append((row, pages))
         }
         guard !raised.isEmpty else { return }
-        try pool.reserve(needs)
+        if sharedRadixIndex != nil {
+            try reserveWithSharedRadixRelief(needs)
+        } else {
+            try pool.reserve(needs)
+        }
         do {
             try commitSlabs()
         } catch {
@@ -984,6 +1026,9 @@ public final class PagedKVBackend: CBv2KVBackend, GLM5NextCompleteCheckpointRowR
             }
             paged.releaseStorage()
             attentionRowLayers.removeValue(forKey: paged.serial)
+        }
+        if sharedRadixIndex?.isClosed == true {
+            sharedRadixIndex?.evictUnpinnedLeaves()
         }
     }
 

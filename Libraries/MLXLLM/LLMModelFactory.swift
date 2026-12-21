@@ -89,6 +89,7 @@ public enum LLMTypeRegistry {
         "qwen3_next": create(Qwen3NextConfiguration.self, Qwen3NextModel.init),
         "qwen3_5": create(Qwen35Configuration.self, Qwen35Model.init),
         "prism_hadamard_qwen35": { try PrismHadamardQwen35TextModel(configurationData: $0) },
+        "pplx_decider_qwen35": create(Qwen35Configuration.self, Qwen35Model.init),
         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoEModel.init),
         "qwen3_5_text": create(Qwen35TextConfiguration.self, Qwen35TextModel.init),
         "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
@@ -767,7 +768,7 @@ public final class LLMModelFactory: GenericModelFactory {
         let configurationURL = modelDirectory.appending(component: "config.json")
         let configData: Data
         do {
-            configData = try Data(contentsOf: configurationURL)
+            configData = try weightFileContents(of: configurationURL)
         } catch {
             throw ModelFactoryError.configurationFileError(
                 configurationURL.lastPathComponent, configuration.name, error)
@@ -798,7 +799,7 @@ public final class LLMModelFactory: GenericModelFactory {
             var eosTokenIds = baseConfig.effectiveEOSTokenIds
             let generationConfigURL = modelDirectory.appending(component: "generation_config.json")
             let generationConfig: GenerationConfigFile? =
-                if let generationData = try? Data(contentsOf: generationConfigURL) {
+                if let generationData = try? weightFileContents(of: generationConfigURL) {
                     try? JSONDecoder.json5().decode(GenerationConfigFile.self, from: generationData)
                 } else {
                     nil

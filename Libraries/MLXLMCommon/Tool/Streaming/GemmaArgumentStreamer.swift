@@ -100,14 +100,19 @@ struct GemmaArgumentStreamer: ToolCallArgumentStreamer {
             }
             // Numeric marker strings can change type at frame close. Keep
             // their bytes private until the schema-guided parse is complete.
-            if GemmaFunctionParser.schemaCoercionEnabled,
+            if GemmaFunctionParser.schemaCoercionEnabled || GemmaFunctionParser.quotedLiterals,
                 let name, let tools,
                 let parameters = ToolSchemaValidator.parametersSchema(ofToolNamed: name, in: tools)
             {
                 let schema = GemmaFunctionParser.quotedMemberSchema(key, in: parameters)
                 // Normalization uses only declared types to decide whether a
                 // numeric string can convert; a valid numeric probe checks it.
-                if GemmaFunctionParser.numericReading("0", schema: schema) != nil {
+                // A quoted `true` / `false` / `null` that can become its
+                // literal (`quotedLiteralReading`) is held the same way.
+                if GemmaFunctionParser.numericReading("0", schema: schema) != nil
+                    || GemmaFunctionParser.quotedLiteralReading("true", schema: schema) != nil
+                    || GemmaFunctionParser.quotedLiteralReading("null", schema: schema) != nil
+                {
                     lexer = GemmaValueLexer()
                     token = []
                     phase = .heldValue

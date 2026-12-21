@@ -41,7 +41,7 @@ The registry (`NAXKernel`) covers each NAX dispatch family:
 | kernel id | model scope | parent path | parent default |
 |---|---|---|---|
 | `qwen4_moe_prefill_nax_gateup` | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` | MLX sorted gather QMM | on where NAX |
-| `qwen4_hc_prefill_nax` | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` | canonical prefill mixer | on where NAX |
+| `qwen4_hc_prefill_nax` | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` | canonical prefill mixer | off; opt in with `DARKBLOOM_QWEN4_HC_PREFILL_NAX=1` |
 | `qwen4_qsa_nax` | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` | legacy sparse attention | on where NAX |
 | `qwen4_qsa_indexer_nax` | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` | legacy MMA indexer | on where NAX |
 | `gemma4_row_mapped_nax` | `gemma4`, `gemma4_text` | MLX gather QMM | on where NAX |
@@ -60,6 +60,12 @@ The probe's `effectiveEnabled` also applies the parent enable switch
 or always) and hardware availability, so a proof for an opt-in kernel whose
 switch is unset, or a kernel whose kill switch is off, reports
 `parentFallback`.
+
+**HC prefill probe caveat:** The registry still describes `qwen4_hc_prefill_nax`
+as on where available. The probe can therefore report `effectiveEnabled=true`
+with the switch unset. The mixer requires `DARKBLOOM_QWEN4_HC_PREFILL_NAX=1`
+after trimming whitespace, even on a qualified host. Check the switch and
+the invocation count to confirm dispatch.
 
 ## Ledger format
 

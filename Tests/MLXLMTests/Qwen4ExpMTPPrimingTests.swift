@@ -43,7 +43,7 @@ struct Qwen4ExpMTPPrimingTests {
         }
     }
 
-    @Test func onlyM5A3BSkipsMoEReplayByDefaultAndSwitchesStillWin() {
+    @Test func moeTargetsIncludingM5A3BReplayByDefaultAndSwitchesStillWin() {
         let skipKey = Qwen4ExpMTPPriming.skipColdPromptReplayEnvironmentFlag
         let replayKey = Qwen4ExpMTPPriming.skipPromptReplayEnvironmentFlag
         for type in ["qwen4_moe", "qwen4_moe_text"] {
@@ -53,14 +53,20 @@ struct Qwen4ExpMTPPrimingTests {
             target.hiddenLayers = 40
             target.numExperts = 256
             target.numExpertsPerTok = 8
-            for gpu in ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra"] {
-                let skip = Qwen4ExpMTPPriming.defaultReplayPolicy(target, gpu: gpu)
-                #expect(skip == .unprimed)
+            #expect(target.isQwen4A3B)
+            for gpu in ["Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra", "Apple M4"] {
+                let policy = Qwen4ExpMTPPriming.defaultReplayPolicy(target, gpu: gpu)
+                #expect(policy == .full, "\(gpu)")
+                #expect(
+                    Qwen4ExpMTPPriming.replayPolicy(environment: [:], defaultPolicy: policy)
+                        == .full)
                 #expect(
                     Qwen4ExpMTPPriming.replayPolicy(
-                        environment: [replayKey: "0"], defaultPolicy: skip) == .full)
+                        environment: [replayKey: "1"], defaultPolicy: policy) == .unprimed)
+                #expect(
+                    Qwen4ExpMTPPriming.replayPolicy(
+                        environment: [replayKey: "0"], defaultPolicy: policy) == .full)
             }
-            #expect(Qwen4ExpMTPPriming.defaultReplayPolicy(target, gpu: "Apple M4") == .full)
             target.hiddenLayers = 48
             let policy = Qwen4ExpMTPPriming.defaultReplayPolicy(target, gpu: "Apple M5 Ultra")
             #expect(policy == .full)
@@ -102,7 +108,9 @@ struct Qwen4ExpMTPPrimingTests {
         }
         #expect(rows("qwen4_moe_text", nil, -1) == 65_536)
         #expect(rows("qwen4_moe_text", nil, 65_535) == 65_536)
-        #expect(rows("qwen4_moe_text", nil, 65_536) == 131_072)
+        #expect(rows("qwen4_moe_text", nil, 65_536) == 98_304)
+        #expect(rows("qwen4_moe_text", nil, 98_303) == 98_304)
+        #expect(rows("qwen4_moe_text", nil, 98_304) == 131_072)
         #expect(rows("qwen4_moe_text", nil, 151_643) == 151_680)
         #expect(rows("qwen4_moe_text", nil, 151_680) == nil)
         #expect(rows("qwen4_exp_text", nil, 10) == nil)

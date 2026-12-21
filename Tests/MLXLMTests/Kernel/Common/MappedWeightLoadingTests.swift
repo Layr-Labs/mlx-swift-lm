@@ -5,7 +5,7 @@ import Testing
 @testable import MLXLMCommon
 
 extension KernelTests {
-    /// Bit-exact parity of the opt-in DARKBLOOM_MMAP_WEIGHTS loader with the
+    /// Bit-exact parity of the DARKBLOOM_MMAP_WEIGHTS loader with the
     /// stock safetensors loader, plus parked-mapping warm reuse and fallback.
     @Suite(.serialized)
     struct MappedWeightLoadingTests {
@@ -137,7 +137,7 @@ extension KernelTests {
             try writeSafetensors(fixtures(), to: url)
 
             var stock: ModelCheckpoint!
-            try Self.withEnv(nil) {
+            try Self.withEnv("0") {
                 stock = try loadModelCheckpoint(urls: [url], isRead: { _ in true })
                 #expect(stock.mappedRangeHolders.isEmpty)
             }
@@ -242,7 +242,8 @@ extension KernelTests {
         }
 
         private func writePageAlignedSingleTensorSafetensors(
-            name: String, dtype: String, shape: [Int], bytes: Data, to url: URL
+            name: String, dtype: String, shape: [Int], bytes: Data, to url: URL,
+            extraPadding: Int = 0
         ) throws {
             let pageSize = MappedSafetensorsIndex.defaultPageSize
             let header: [String: Any] = [
@@ -253,7 +254,7 @@ extension KernelTests {
             ]
             var headerData = try JSONSerialization.data(withJSONObject: header)
             precondition(8 + headerData.count <= pageSize)
-            let pad = pageSize - (8 + headerData.count)
+            let pad = pageSize - (8 + headerData.count) + extraPadding
             if pad > 0 {
                 headerData.append(Data(repeating: 0x20, count: pad))
             }
@@ -263,6 +264,66 @@ extension KernelTests {
             data.append(headerData)
             data.append(bytes)
             try data.write(to: url)
+        }
+
+        @Test func gemmaLayerScalarAtHalfwordOffsetUsesOwnedStorage() throws {
+            let dir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let url = dir.appendingPathComponent("scalar.safetensors")
+            let key = "language_model.model.layers.10.layer_scalar"
+            try writePageAlignedSingleTensorSafetensors(
+                name: key, dtype: "BF16", shape: [1], bytes: Data([0x80, 0x3F]),
+                to: url, extraPadding: 14)
+            try Self.withEnv("1") {
+                let before = MappedWeightResidency.snapshot()
+                let checkpoint = try loadModelCheckpoint(urls: [url], isRead: { _ in true })
+                let scalar = try #require(checkpoint.weights[key])
+                #expect(MappedWeightResidency.snapshot().copyFallbackBytes == before.copyFallbackBytes + 2)
+                #expect(scalar.asType(.float32).item(Float.self) == 1)
+                #if canImport(Metal)
+                if Device.defaultDevice().deviceType == .gpu {
+                    let read = MLXFast.metalKernel(
+                        name: "mapped_gemma_scalar", inputNames: ["ls"], outputNames: ["y"],
+                        source: "y[0] = float(ls[0]);")
+                    let result = read(
+                        [scalar], grid: (1, 1, 1), threadGroup: (1, 1, 1),
+                        outputShapes: [[1]], outputDTypes: [.float32])
+                    #expect(result[0].item(Float.self) == 1)
+                }
+                #endif
+            }
+        }
+
+        @Test func mappedBackingSurvivesSanitizeBF16AndMaterialization() throws {
+            let dir = try makeTempDir()
+            defer {
+                MappedWeightResidency.releaseParkedMappings()
+                try? FileManager.default.removeItem(at: dir)
+            }
+            let url = dir.appendingPathComponent("tied.safetensors")
+            try writePageAlignedSingleTensorSafetensors(
+                name: "model.embed_tokens.weight", dtype: "F16", shape: [2, 4],
+                bytes: Data([0, 60, 0, 64, 0, 66, 0, 68, 0, 60, 0, 64, 0, 66, 0, 68]), to: url)
+            try Self.withEnv("1") {
+                func prepare() throws -> (MLXArray, MLXArray) {
+                    var checkpoint = try loadModelCheckpoint(urls: [url], isRead: { _ in true })
+                    weak var holder = checkpoint.mappedRangeHolders.first
+                    #expect(holder != nil)
+                    checkpoint = try checkpoint.mapNames { _ in "embed_tokens.weight" }
+                    let tied = try #require(checkpoint.weights["embed_tokens.weight"])
+                    let converted = (tied * Float16(2)).asType(.bfloat16)
+                    checkpoint.weights.removeAll()
+                    withExtendedLifetime(checkpoint.mappedRangeHolders) {
+                        eval(tied, converted)
+                        #expect(holder != nil)
+                    }
+                    return (tied, converted)
+                }
+                let (tied, converted) = try prepare()
+                MappedWeightResidency.releaseParkedMappings()
+                #expect(tied.asType(.float32).asArray(Float.self) == [1, 2, 3, 4, 1, 2, 3, 4])
+                #expect(converted.asType(.float32).asArray(Float.self) == [2, 4, 6, 8, 2, 4, 6, 8])
+            }
         }
 
         /// Regression test for `[CARBON-P1-2]`: a single page-aligned full-range

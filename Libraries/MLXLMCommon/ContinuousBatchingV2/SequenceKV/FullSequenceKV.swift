@@ -96,10 +96,15 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     /// this many rows plus at most one more step (doubling capped there), so
     /// it stays within that bound of the rows held.
     let growthStep: Int?
+    /// Set only by a qualified contiguous backend before publishing a fresh row.
+    var streamsFullHistory = false
 
     private var keys: MLXArray?
     private var values: MLXArray?
     private var capacity: Int
+    package private(set) var directWriteFence: MLXArray?
+    private var directBackingRealized = false
+    package var directOffsetNeedsSync = false
     // New contiguous-v2 only. The scalar lease owns no rows/arrays, avoiding a
     // cycle; its charge survives every typed row and authorized export alias.
     var checkpointBacking: CBv2ContiguousCheckpointBacking?
@@ -142,6 +147,35 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
         (keys?.nbytes ?? 0) + (values?.nbytes ?? 0)
     }
 
+    /// Adopt newly gathered native buffers without allocating and copying a
+    /// second destination. This is request-local storage, never a checkpoint.
+    convenience init(
+        compactedKeys: MLXArray, compactedValues: MLXArray, retainedCount: Int, maxLength: Int
+    ) {
+        precondition(compactedKeys.ndim == 4 && compactedValues.ndim == 4)
+        let capacity = compactedKeys.dim(2)
+        precondition(retainedCount > 0 && retainedCount <= capacity && capacity <= maxLength)
+        precondition(compactedKeys.dim(0) == 1 && compactedValues.dim(0) == 1)
+        precondition(
+            compactedKeys.dim(1) == compactedValues.dim(1)
+                && compactedValues.dim(2) == capacity)
+        precondition(
+            CBv2KVGeometry(
+                kvHeads: compactedKeys.dim(1),
+                keyHeadDim: compactedKeys.dim(3), valueHeadDim: compactedValues.dim(3)) != nil)
+        precondition(
+            compactedKeys.dtype == compactedValues.dtype
+                && [.float16, .bfloat16, .float32].contains(compactedKeys.dtype))
+        self.init(
+            promptLength: retainedCount, maxLength: maxLength,
+            kvHeads: compactedKeys.dim(1), headDim: compactedKeys.dim(3),
+            valueHeadDim: compactedValues.dim(3))
+        keys = compactedKeys
+        values = compactedValues
+        self.capacity = capacity
+        absoluteOffset = retainedCount
+    }
+
     /// Transfer an exclusively owned, fully authenticated native destination.
     /// No prefix copy or lazy assignment may retain the staging buffers.
     init(
@@ -173,7 +207,54 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     deinit {
         keys = nil
         values = nil
+        directWriteFence = nil
         checkpointBacking = nil
+    }
+
+    /// A direct kernel writes into realized storage. Its fence orders the next
+    /// kernel; ordinary MLX reads and buffer replacement need an explicit wait.
+    package func flushDirectWriteFence() {
+        guard let fence = directWriteFence else { return }
+        eval(fence)
+        directWriteFence = nil
+    }
+
+    package func prepareDirectWrite(count n: Int, dtype: DType) -> (
+        keys: MLXArray, values: MLXArray, frontier: Int, capacity: Int, prev: MLXArray?
+    )? {
+        guard n > 0, n <= maxLength - absoluteOffset, headDim == valueHeadDim,
+            dtype == .bfloat16 || dtype == .float16 else { return nil }
+        let needed = absoluteOffset + n
+        if let keys, let values {
+            guard keys.dtype == dtype, values.dtype == dtype else { return nil }
+            if needed > capacity {
+                flushDirectWriteFence()
+                ensureCapacity(needed, keyTemplate: keys, valueTemplate: values)
+                directBackingRealized = false
+            }
+        } else {
+            let size = min(maxLength, max(capacity, needed))
+            let shape = [1, kvHeads, size, headDim]
+            guard let k = try? MLXArray.cbv2HostZeros(shape, dtype: dtype),
+                let v = try? MLXArray.cbv2HostZeros(shape, dtype: dtype) else { return nil }
+            keys = k
+            values = v
+            capacity = size
+            directBackingRealized = true
+        }
+        guard let keys, let values else { return nil }
+        if !directBackingRealized {
+            eval(keys, values)
+            directBackingRealized = true
+        }
+        return (keys, values, absoluteOffset, capacity, directWriteFence)
+    }
+
+    package func commitDirectWrite(count n: Int, fence: MLXArray) {
+        precondition(directBackingRealized && n > 0 && n <= capacity - absoluteOffset)
+        absoluteOffset += n
+        directWriteFence = fence
+        directOffsetNeedsSync = true
     }
 
     public func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
@@ -205,11 +286,14 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
             "CBv2FullSequenceKV: append past maxLength (\(absoluteOffset) + \(n) > \(maxLength)) — admission bug"
         )
 
+        flushDirectWriteFence()
         ensureCapacity(absoluteOffset + n, keyTemplate: newKeys, valueTemplate: newValues)
 
         keys![.ellipsis, absoluteOffset ..< (absoluteOffset + n), 0...] = newKeys
         values![.ellipsis, absoluteOffset ..< (absoluteOffset + n), 0...] = newValues
         absoluteOffset += n
+        directBackingRealized = false
+        directOffsetNeedsSync = false
 
         return (
             keys![.ellipsis, ..<absoluteOffset, 0...],
@@ -218,6 +302,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     }
 
     public func snapshot() -> (keys: MLXArray, values: MLXArray, offset: Int) {
+        flushDirectWriteFence()
         guard let keys, let values else {
             return (
                 MLXArray.zeros([1, kvHeads, 0, headDim], dtype: .float16),
@@ -248,11 +333,15 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
         precondition(
             n <= absoluteOffset,
             "CBv2FullSequenceKV.rollback(\(n)) exceeds retained \(absoluteOffset)")
+        if n > 0 && directBackingRealized {
+            flushDirectWriteFence()
+            directOffsetNeedsSync = true
+        }
         absoluteOffset -= n
     }
 
     func cbv2InnerState() -> [MLXArray] {
-        [keys, values].compactMap { $0 }
+        [keys, values, directWriteFence].compactMap { $0 }
     }
 
     /// Doubling (`step` nil), or with a step: `needed` rounded up to the step,

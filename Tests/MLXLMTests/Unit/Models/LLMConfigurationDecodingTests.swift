@@ -1700,6 +1700,7 @@ extension UnitTests {
                     "normTopkProb=true",
                     "numExperts=0",
                     "numExpertsPerTok=0",
+                    "outputHeadSize=nil",
                     "partialRotaryFactor=0.25",
                 ]
                     + UnitTests.hybridLayerTypeFields(
@@ -1720,6 +1721,7 @@ extension UnitTests {
                 json: #"{"model_type":"s1"}"#,
                 requiredKeys: ["model_type"],
                 fields: [
+                    "decision=nil",
                     "modelType=s1",
                     "textConfig.attentionBias=false",
                     "textConfig.attentionHeads=32",
@@ -1747,6 +1749,7 @@ extension UnitTests {
                     "textConfig.normTopkProb=true",
                     "textConfig.numExperts=0",
                     "textConfig.numExpertsPerTok=0",
+                    "textConfig.outputHeadSize=nil",
                     "textConfig.partialRotaryFactor=0.25",
                 ]
                     + UnitTests.hybridLayerTypeFields(

@@ -60,16 +60,18 @@ private final class GovernorHookRecorder: @unchecked Sendable {
 
 @Suite("CBv2 allocator pressure governor", .serialized)
 struct CBv2AllocatorGovernorTests {
-    @Test func switchRequiresExplicitOptIn() {
+    @Test func switchDefaultsOffAndOptInKeepsPressureGate() {
         let config = CBv2AllocatorGovernorConfig.self
         let key = config.environmentKey
         #expect(config.parse(environment: [:]) == nil)
+        #expect(config.parse(environment: [key: "1"])?.requiresMemoryPressure == true)
         #expect(
             config.parse(environment: [
+                key: "1",
                 config.cacheHighWaterEnvironmentKey: "64",
                 config.resourceHighWaterEnvironmentKey: "95",
                 config.cooldownEnvironmentKey: "0",
-            ]) == nil)
+            ])?.requiresMemoryPressure == false)
         for value in ["", " ", "2", "enabled", "0", "false", "no", "off", " FALSE ", "\tOff\n"] {
             #expect(config.parse(environment: [key: value]) == nil, "\(value)")
         }
@@ -84,6 +86,46 @@ struct CBv2AllocatorGovernorTests {
             #expect(config.processConfiguration == nil)
             #expect(CBv2AllocatorGovernor.shared == nil)
         }
+    }
+
+    @Test func busyCacheStaysHotUntilPressureAndSkippedSamplesStillReleaseRoots() throws {
+        let limits = try #require(CBv2AllocatorGovernorConfig.parse(environment: [CBv2AllocatorGovernorConfig.environmentKey: "1"]))
+        let gib = 1 << 30
+        let hot = CBv2AllocatorGovernorSnapshot(
+            activeBytes: 32 * gib, cacheBytes: 8 * gib, memoryLimitBytes: 100 * gib)
+        let recorder = GovernorHookRecorder(snapshot: hot, now: 0)
+        let governor = CBv2AllocatorGovernor(
+            limits: limits, hooks: .init(
+                snapshot: { recorder.recordSnapshot(); return recorder.currentSnapshot() },
+                clearCache: { recorder.record("clear") },
+                requestRetainedRelease: { recorder.record("release") },
+                nowNanos: { recorder.currentNow() }))
+        #expect(governor.afterStep() == .none)
+        let step = CBv2InFlightStep(
+            assignments: [], participants: [], sampledRows: [], sampledTokens: nil,
+            evalTargets: [MLXArray([Int32(1)])], wallStartedNanos: 0)
+        weak var root = step.evalTargets.first
+        var high = hot
+        high.activeBytes = 72 * gib
+        recorder.set(snapshot: high, now: 49_999_999)
+        #expect(governor.afterStep(step) == .none)
+        #expect(root == nil)
+        #expect(recorder.events.count == 1)
+        recorder.set(snapshot: high, now: 50_000_000)
+        #expect(governor.afterStep().clearCache)
+        #expect(recorder.events == ["snapshot(roots:-1)", "snapshot(roots:-1)", "clear"])
+        #expect(governor.stats().reclaimCount == 1)
+    }
+
+    @Test func resourcePressureIsIndependentOfBytePressure() throws {
+        let limits = try #require(CBv2AllocatorGovernorConfig.parse(environment: [CBv2AllocatorGovernorConfig.environmentKey: "1"]))
+        var policy = CBv2AllocatorGovernorPolicy(limits: limits)
+        var snapshot = governorSnapshot(cache: 1, resources: 80, resourceLimit: 100)
+        snapshot.memoryLimitBytes = Int.max
+        #expect(!snapshot.underPressure)
+        #expect(policy.evaluate(nowNanos: 1, snapshot: snapshot).clearCache)
+        snapshot.activeBytes = Int.max
+        #expect(snapshot.underPressure)
     }
 
     @Test func knobsParseAndInvalidValuesKeepDefaults() throws {

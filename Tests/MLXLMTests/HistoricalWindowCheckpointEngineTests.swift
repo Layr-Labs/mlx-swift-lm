@@ -1196,4 +1196,75 @@ extension HistoricalWindowCheckpointEngineTests {
             assertContiguousReleased(engine, backend)
         }
     }
+
+    func testGridRequiringEngineBindsStoreForServingAndDropsItOnRecompute() async throws {
+        final class GridRequiringHistoricalAttentionModel: CBv2SteppableModel,
+            CBv2HistoricalAttentionCheckpointProviding
+        {
+            let cbv2SupportsHistoricalAttentionCheckpoint = true
+            let cbv2RequiresHistoricalPrefillGrid = true
+            func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
+                MLXArray.zeros([tokens.dim(0), tokens.dim(1), 32], dtype: .float32)
+            }
+        }
+        let kinds = [
+            CBv2LayerKind(attention: .slidingWindow(17), headDim: 64, kvHeads: 1, queryHeads: 2),
+            CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 2),
+        ]
+        func makeEngine(
+            concurrency: Int, soloStripe: Int? = nil,
+            checkpointQuantization: PagedKVQuantizationConfig? = nil
+        ) throws -> (EngineV2, CompleteCheckpointFixtureStore) {
+            let largest = max(chunk, soloStripe ?? chunk)
+            let backend = try PagedKVBackend(
+                layerKinds: kinds,
+                config: .init(
+                    capacityBytes: 8 << 20, maxPrefillChunk: largest,
+                    segmentSizeBytes: 64 << 10, layerDTypes: [.float16, .float16]))
+            let store = CompleteCheckpointFixtureStore()
+            let engine = EngineV2(
+                model: GridRequiringHistoricalAttentionModel(), layerKinds: kinds,
+                backend: backend,
+                cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),
+                sampler: CBv2GreedySampler(),
+                schedulerConfig: .init(
+                    maxConcurrentRequests: concurrency, maxBatchedTokensPerStep: 2 * largest,
+                    prefillChunkSize: chunk, soloPrefillStripeTokens: soloStripe,
+                    enablePrefixCache: true),
+                admissionConfig: .init(watermarkFraction: 0),
+                completePrefixCache: store,
+                checkpointQuantization: checkpointQuantization)
+            return (engine, store)
+        }
+
+        // Lossless width-1 with a non-deterministic solo stripe resolves to
+        // `.recompute` and must drop the store instead of advertising it.
+        let (recomputeEngine, _) = try makeEngine(concurrency: 1, soloStripe: 2 * chunk)
+        XCTAssertNil(recomputeEngine.completePrefixCache)
+        XCTAssertNil(recomputeEngine.completeCheckpointCodec)
+        XCTAssertNil(recomputeEngine.completeCheckpointCapture)
+        await recomputeEngine.shutdown()
+
+        // Lossless width-1 with a fixed grid keeps `.fixed(chunk)`.
+        let (fixedEngine, fixedStore) = try makeEngine(concurrency: 1)
+        XCTAssertTrue(fixedEngine.completePrefixCache === fixedStore)
+        XCTAssertEqual(fixedEngine.completeCheckpointCodec?.historicalPrefillPolicy, .fixed(chunk))
+        XCTAssertNotNil(fixedEngine.completeCheckpointCapture)
+        await fixedEngine.shutdown()
+
+        // Production concurrent and/or lossy-checkpoint serving keeps `.ordinary`.
+        let (concurrentEngine, concurrentStore) = try makeEngine(concurrency: 2)
+        XCTAssertTrue(concurrentEngine.completePrefixCache === concurrentStore)
+        XCTAssertEqual(concurrentEngine.completeCheckpointCodec?.historicalPrefillPolicy, .ordinary)
+        XCTAssertNotNil(concurrentEngine.completeCheckpointCapture)
+        await concurrentEngine.shutdown()
+
+        let (quantizedEngine, quantizedStore) = try makeEngine(
+            concurrency: 1,
+            checkpointQuantization: PagedKVQuantizationSelection.balanced.configuration)
+        XCTAssertTrue(quantizedEngine.completePrefixCache === quantizedStore)
+        XCTAssertEqual(quantizedEngine.completeCheckpointCodec?.historicalPrefillPolicy, .ordinary)
+        XCTAssertNotNil(quantizedEngine.completeCheckpointCapture)
+        await quantizedEngine.shutdown()
+    }
 }

@@ -680,5 +680,128 @@ extension KernelTests {
             }
             Memory.clearCache()
         }
+
+        /// `DARKBLOOM_QWEN4_HEAD_TILE_ROWS6`: on selects the one-chunk `(2, 6)`
+        /// geometry for the 6-row head inside the unrolled envelope; off keeps the
+        /// parent `(4, 3)` two-chunk table; other shapes and widths are unchanged;
+        /// only on-words enable it.
+        @Test func headRows6OneChunkGeometry() {
+            #expect(Qwen4ExpTileQMV.headTileRows6Key == "DARKBLOOM_QWEN4_HEAD_TILE_ROWS6")
+            for raw in ["1", "true", "YES", " on "] {
+                #expect(
+                    Qwen4ExpTileQMV.headTileRows6Enabled(
+                        environment: [Qwen4ExpTileQMV.headTileRows6Key: raw]), "\(raw)")
+            }
+            for raw in [nil, "", "0", "false", "no", "off", "2", "truex"] as [String?] {
+                var env: [String: String] = [:]
+                if let raw { env[Qwen4ExpTileQMV.headTileRows6Key] = raw }
+                #expect(
+                    !Qwen4ExpTileQMV.headTileRows6Enabled(environment: env), "\(raw ?? "unset")")
+            }
+            let off = Qwen4ExpTileQMV.geometry(
+                rows: 6, inputDim: 2048, outputDim: 248_320, bits: 6, rows6OneChunk: false)
+            #expect(off?.rowsPerSimdgroup == 4 && off?.rowsPerThreadgroup == 3)
+            let on = Qwen4ExpTileQMV.geometry(
+                rows: 6, inputDim: 2048, outputDim: 248_320, bits: 6, rows6OneChunk: true)
+            #expect(on?.rowsPerSimdgroup == 2 && on?.rowsPerThreadgroup == 6)
+            let packs = Qwen4ExpAffineQMV.packsPerThread(
+                inputDim: 2048, outputDim: 248_320, bits: 6)
+            #expect(
+                Qwen4ExpTileQMV.withinEnvelope(
+                    bits: 6, packsPerThread: packs, rowsPerSimdgroup: 2, rowsPerThreadgroup: 6))
+            if let on {
+                #expect(Qwen4ExpTileQMV.widthPath(rows: 6, geometry: on) == "one-chunk last6")
+            }
+            for rows in [2, 3, 4, 5, 7, 8, 9, 10, 12, 15, 16] {
+                let parent = Qwen4ExpTileQMV.geometry(
+                    rows: rows, inputDim: 2048, outputDim: 248_320, bits: 6, rows6OneChunk: false)
+                let forced = Qwen4ExpTileQMV.geometry(
+                    rows: rows, inputDim: 2048, outputDim: 248_320, bits: 6, rows6OneChunk: true)
+                #expect(
+                    parent?.rowsPerSimdgroup == forced?.rowsPerSimdgroup
+                        && parent?.rowsPerThreadgroup == forced?.rowsPerThreadgroup,
+                    "rows \(rows)")
+            }
+            let inproj = Qwen4ExpTileQMV.geometry(
+                rows: 6, inputDim: 2048, outputDim: 12_352, bits: 8, rows6OneChunk: true)
+            #expect(inproj?.rowsPerSimdgroup == 2 && inproj?.rowsPerThreadgroup == 6)
+            let outproj = Qwen4ExpTileQMV.geometry(
+                rows: 6, inputDim: 4096, outputDim: 2048, bits: 8, rows6OneChunk: true)
+            #expect(outproj?.rowsPerSimdgroup == 2 && outproj?.rowsPerThreadgroup == 3)
+        }
+
+        /// `DARKBLOOM_QWEN4_OUT_TILE_ROWS6`: on selects the one-chunk `(2, 6)`
+        /// geometry for the 6-row 8-bit 4096 -> 2048 out-projection / QSA
+        /// o-projection inside the unrolled envelope; off keeps the parent
+        /// `(2, 3)` two-chunk table; other shapes, rows and widths are unchanged;
+        /// only on-words enable it.
+        @Test func outRows6OneChunkGeometry() {
+            #expect(Qwen4ExpTileQMV.outTileRows6Key == "DARKBLOOM_QWEN4_OUT_TILE_ROWS6")
+            for raw in ["1", "true", "YES", " on "] {
+                #expect(
+                    Qwen4ExpTileQMV.outTileRows6Enabled(
+                        environment: [Qwen4ExpTileQMV.outTileRows6Key: raw]), "\(raw)")
+            }
+            for raw in [nil, "", "0", "false", "no", "off", "2", "truex"] as [String?] {
+                var env: [String: String] = [:]
+                if let raw { env[Qwen4ExpTileQMV.outTileRows6Key] = raw }
+                #expect(
+                    !Qwen4ExpTileQMV.outTileRows6Enabled(environment: env), "\(raw ?? "unset")")
+            }
+            let off = Qwen4ExpTileQMV.geometry(
+                rows: 6, inputDim: 4096, outputDim: 2048, bits: 8, outRows6OneChunk: false)
+            #expect(off?.rowsPerSimdgroup == 2 && off?.rowsPerThreadgroup == 3)
+            let on = Qwen4ExpTileQMV.geometry(
+                rows: 6, inputDim: 4096, outputDim: 2048, bits: 8, outRows6OneChunk: true)
+            #expect(on?.rowsPerSimdgroup == 2 && on?.rowsPerThreadgroup == 6)
+            let packs = Qwen4ExpAffineQMV.packsPerThread(
+                inputDim: 4096, outputDim: 2048, bits: 8)
+            #expect(packs == 2)
+            #expect(
+                Qwen4ExpTileQMV.withinEnvelope(
+                    bits: 8, packsPerThread: packs, rowsPerSimdgroup: 2, rowsPerThreadgroup: 6))
+            if let on {
+                #expect(Qwen4ExpTileQMV.widthPath(rows: 6, geometry: on) == "one-chunk last6")
+                let kind = Qwen4ExpTileQMV.kind(
+                    bits: 8, groupSize: 64, inputDim: 4096, outputDim: 2048, rows: 6,
+                    geometry: on, dtype: .bfloat16)
+                #expect(kind.contains("k4096 n2048 one-chunk last6 r2 tc6"), "\(kind)")
+            }
+            for rows in [2, 3, 4, 5, 7, 8, 9, 10, 12, 15, 16] {
+                let parent = Qwen4ExpTileQMV.geometry(
+                    rows: rows, inputDim: 4096, outputDim: 2048, bits: 8, outRows6OneChunk: false)
+                let forced = Qwen4ExpTileQMV.geometry(
+                    rows: rows, inputDim: 4096, outputDim: 2048, bits: 8, outRows6OneChunk: true)
+                #expect(
+                    parent?.rowsPerSimdgroup == forced?.rowsPerSimdgroup
+                        && parent?.rowsPerThreadgroup == forced?.rowsPerThreadgroup,
+                    "rows \(rows)")
+            }
+            // The switch is scoped to the 8-bit 4096 -> 2048 projection at rows 6.
+            for (inputDim, outputDim, bits) in [(2048, 12_352, 8), (4096, 2048, 6)] {
+                let forced = Qwen4ExpTileQMV.geometry(
+                    rows: 6, inputDim: inputDim, outputDim: outputDim, bits: bits,
+                    outRows6OneChunk: true)
+                let off = Qwen4ExpTileQMV.geometry(
+                    rows: 6, inputDim: inputDim, outputDim: outputDim, bits: bits,
+                    outRows6OneChunk: false)
+                #expect(
+                    forced?.rowsPerSimdgroup == off?.rowsPerSimdgroup
+                        && forced?.rowsPerThreadgroup == off?.rowsPerThreadgroup,
+                    "\(bits) \(inputDim) -> \(outputDim)")
+            }
+            let inproj = Qwen4ExpTileQMV.geometry(
+                rows: 6, inputDim: 2048, outputDim: 12_352, bits: 8, outRows6OneChunk: true)
+            #expect(inproj?.rowsPerSimdgroup == 2 && inproj?.rowsPerThreadgroup == 6)
+            let headForced = Qwen4ExpTileQMV.geometry(
+                rows: 6, inputDim: 2048, outputDim: 248_320, bits: 6, outRows6OneChunk: true)
+            let headOff = Qwen4ExpTileQMV.geometry(
+                rows: 6, inputDim: 2048, outputDim: 248_320, bits: 6, outRows6OneChunk: false)
+            #expect(
+                headForced?.rowsPerSimdgroup == headOff?.rowsPerSimdgroup
+                    && headForced?.rowsPerThreadgroup == headOff?.rowsPerThreadgroup)
+            #expect(headForced?.rowsPerSimdgroup == 4 && headForced?.rowsPerThreadgroup == 3)
+        }
+
     }
 }

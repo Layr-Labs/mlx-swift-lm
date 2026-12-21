@@ -7,6 +7,8 @@
 // EngineV2, where enqueue, prefix adoption, the verdict, and activation are
 // serialized against engine steps.
 
+import Foundation
+
 /// Caller-owned policy inputs for first-token deadline admission.
 ///
 /// `deadline` is an absolute `ContinuousClock` instant. The engine reads its
@@ -288,6 +290,7 @@ private struct CBv2ProjectionRow {
     let maxTokens: Int
     let isMultimodal: Bool
     let requestAllowsCheckpoint: Bool
+    let requestAllowsLatestCheckpoint: Bool
     let checkpointTargetTokens: Int?
     let isPaused: Bool
     let cancelRequested: Bool
@@ -353,6 +356,30 @@ extension SchedulerV2 {
         return true
     }
 
+    /// `DARKBLOOM_CBV2_DEADLINE_RETIRED_INFLIGHT`: `1`, `true`, `yes` or `on`
+    /// (trimmed, any case) lets the first-token projection place an in-flight
+    /// assignment whose request already FINISHED (no scheduler record) as the
+    /// launched step's decode work that owes nothing further, instead of
+    /// refusing with `invalidInFlightAssignment`. A chained decode successor is
+    /// launched on its predecessor's lazy tokens, so the predecessor's
+    /// finalization can finish a row (stop / EOS) the successor still carries.
+    /// On by default; `0` keeps the refusal. Read once per process; tests set
+    /// `retiredInFlightOverride`.
+    @TaskLocal static var retiredInFlightOverride: Bool? = nil
+    static let retiredInFlightFromEnvironment = retiredInFlightSwitch(
+        environment: ProcessInfo.processInfo.environment)
+    static var retiredInFlightEnabled: Bool {
+        retiredInFlightOverride ?? retiredInFlightFromEnvironment
+    }
+
+    static func retiredInFlightSwitch(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_DEADLINE_RETIRED_INFLIGHT"] else {
+            return true
+        }
+        return ["1", "true", "yes", "on"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
     /// Project scheduler work through `id`'s first sampled token.
     ///
     /// This method is pure: it does not call `plan()`, reserve capacity, read a
@@ -387,11 +414,15 @@ extension SchedulerV2 {
     ) -> CBv2FirstTokenWorkProjection {
         // The projection does not model the opt-in prompt-row ceiling, so it
         // refuses to forecast under it.
-        guard config.maxConcurrentPartialPrefills == 1,
+        // The existing forecast cannot bound rotating cells and credit holds.
+        guard config.schedulerPolicy == .current, !fairShareConfigured, config.maxConcurrentPartialPrefills == 1,
             config.maxConcurrentRequests > 0,
             config.maxBatchedTokensPerStep > 0,
             config.prefillChunkSize > 0,
-            (config.maxPrefillRowsPerStep ?? 0) <= 0
+            (config.maxPrefillRowsPerStep ?? 0) <= 0,
+            config.prefillDecodeBudget == nil,
+            !config.decodePriorityEnabled,
+            config.prefillDecodeMaxRows == nil
         else {
             return .unbounded(reason: .unsupportedScheduler)
         }
@@ -775,6 +806,7 @@ extension SchedulerV2 {
                 maxTokens: max(0, rec.request.maxTokens),
                 isMultimodal: rec.request.multimodal != nil,
                 requestAllowsCheckpoint: rec.canScheduleDemandedShortCheckpoint,
+                requestAllowsLatestCheckpoint: rec.canScheduleDemandedLatestCheckpoint,
                 checkpointTargetTokens: rec.request.prefixCheckpointTargetTokens,
                 isPaused: rec.isPaused,
                 cancelRequested: rec.cancelRequested,
@@ -920,6 +952,7 @@ extension SchedulerV2 {
                 computedTokens: row.computedTokens, proposed: remaining,
                 armedSoloStripeTokens: nil, hasPrefixReuse: true,
                 requestAllowsCheckpoint: row.requestAllowsCheckpoint,
+                requestAllowsLatestCheckpoint: row.requestAllowsLatestCheckpoint,
                 continuation: row.demandedCheckpointContinuation)
             return demanded.count == remaining
         }
@@ -1175,6 +1208,19 @@ extension SchedulerV2 {
             var projectedAssignments: [CBv2ProjectionAssignment] = []
             projectedAssignments.reserveCapacity(inFlightAssignments.count)
             for assignment in inFlightAssignments {
+                if assignment.numTokens == 1, rows[assignment.id] == nil, Self.retiredInFlightEnabled,
+                    record(for: assignment.id) == nil
+                {
+                    // Finished at the predecessor's finalization: its launched
+                    // decode work still runs (charged with the step) and is
+                    // discarded; it owes no further work and samples nothing.
+                    projectedAssignments.append(
+                        CBv2ProjectionAssignment(
+                            id: assignment.id, count: assignment.numTokens,
+                            startComputedTokens: 0, knownTokensBeforeStep: 0,
+                            prefillCount: 0))
+                    continue
+                }
                 guard let row = rows[assignment.id], row.remainingKnownTokens > 0 else {
                     return .unbounded(reason: .invalidInFlightAssignment)
                 }
@@ -1406,6 +1452,7 @@ extension SchedulerV2 {
                     armedSoloStripeTokens: soloStripe?.id == row.id ? soloStripe?.tokens : nil,
                     hasPrefixReuse: row.prefixReusePlan != nil,
                     requestAllowsCheckpoint: row.requestAllowsCheckpoint,
+                    requestAllowsLatestCheckpoint: row.requestAllowsLatestCheckpoint,
                     continuation: row.demandedCheckpointContinuation)
                 let count =
                     row.prefixReusePlan?.clampedChunk(

@@ -1,8 +1,14 @@
 import Foundation
 import MLX
+#if canImport(os)
 import os
+#endif
 
+#if canImport(os)
 private let logger = Logger(subsystem: "mlx-swift-lm", category: "paroquant")
+#else
+private let logger = LinuxLogger(subsystem: "mlx-swift-lm", category: "paroquant")
+#endif
 
 /// Prepared Checkpoint — the once-converted MLX-native form of a PARO
 /// checkpoint, stored beside the original so later loads skip the AutoAWQ

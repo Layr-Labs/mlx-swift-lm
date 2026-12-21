@@ -17,14 +17,24 @@
 // up to and including block i. The versioned SSD layout deliberately does not
 // read hashes produced by the retired textual tuple format.
 
-import CryptoKit
 import Foundation
+
+#if canImport(CryptoKit)
+    import CryptoKit
+#else
+    import Crypto
+#endif
 
 /// Stateless block chain hasher. Configure once per (model, tenant scope)
 /// and reuse; all methods are pure.
 public struct CBv2BlockHasher: Sendable, Equatable {
     public static let version = "darkbloom-block-chain-v1"
     public static let domain = Data("darkbloom.prefix-block-chain.v1".utf8)
+    /// Domain used only when a KV-geometry digest is bound. It is disjoint
+    /// from `domain`, so a nil-geometry hasher stays byte-identical to the
+    /// historical chain and a geometry-bound hash can never collide by input
+    /// structure with it.
+    public static let sharedKVDomain = Data("darkbloom.shared-kv-block-chain.v1".utf8)
 
     /// Media-aware blocks carry this version/domain; blocks strictly before
     /// the first media token keep the v1 hash byte for byte.
@@ -56,18 +66,29 @@ public struct CBv2BlockHasher: Sendable, Equatable {
     public let promptContractID: String
     /// Authenticated cache-scope identity.
     public let scopeID: String
+    /// Optional canonical KV-geometry digest (`CBv2SharedKVRadixGeometry`).
+    /// nil preserves the parent hash byte for byte; non-nil enters the
+    /// shared-KV domain and prefixes the digest so pages from another layout
+    /// or quantization never share a node key.
+    public let geometryDigest: Data?
 
     public init(
         blockSize: Int = CBv2BlockHasher.defaultBlockSize,
         promptContractID: String = "",
-        scopeID: String = ""
+        scopeID: String = "",
+        geometryDigest: Data? = nil
     ) {
         precondition(
             blockSize > 0 && UInt64(blockSize) <= UInt64(UInt32.max),
             "blockSize must fit UInt32")
+        if let geometryDigest {
+            precondition(!geometryDigest.isEmpty, "geometry digest must not be empty")
+            precondition(geometryDigest.count <= Int(UInt32.max))
+        }
         self.blockSize = blockSize
         self.promptContractID = promptContractID
         self.scopeID = scopeID
+        self.geometryDigest = geometryDigest
     }
 
     // MARK: - Single block
@@ -118,17 +139,23 @@ public struct CBv2BlockHasher: Sendable, Equatable {
         precondition(scope.count <= Int(UInt32.max))
         let extraBytes = extraKey?.count ?? 0
         var input = Data()
+        let geometry = geometryDigest
+        let domainData = geometry == nil ? domain : Self.sharedKVDomain + domain
         input.reserveCapacity(
-            domain.count
+            domainData.count
                 + MemoryLayout<UInt32>.size + contractID.count
                 + MemoryLayout<UInt32>.size + scope.count
+                + (geometry.map { MemoryLayout<UInt32>.size + $0.count } ?? 0)
                 + SHA256.Digest.byteCount
                 + MemoryLayout<UInt32>.size
                 + (extraKey == nil ? 0 : MemoryLayout<UInt32>.size + extraBytes)
                 + blockTokens.count * MemoryLayout<UInt32>.size)
-        input.append(domain)
+        input.append(domainData)
         appendLengthPrefixed(contractID, to: &input)
         appendLengthPrefixed(scope, to: &input)
+        if let geometry {
+            appendLengthPrefixed(geometry, to: &input)
+        }
         if let parent {
             precondition(parent.count == 32)
             input.append(parent)

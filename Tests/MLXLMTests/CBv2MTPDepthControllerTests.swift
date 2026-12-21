@@ -1186,6 +1186,132 @@ struct CBv2MTPDepthControllerTests {
         #expect(secondRequest.probabilities == secondInitial)
     }
 
+    /// Executed-depth recording: a planned depth the width gate could not
+    /// execute is remembered for that bucket, so adaptive exploration and
+    /// probes stay at the depths that fit instead of repeating an unexecutable
+    /// depth; with the opt-in off the controller keeps its existing behavior.
+    @Test func narrowedPlannedDepthIsSkippedOnlyWithExecutedDepthRecording() {
+        func exploreAfterNarrowed2to1(_ recorded: Bool) -> [CBv2MTPDepthDecision] {
+            let controller = CBv2MTPDepthController(
+                maxDepth: 3, fixedDepth: nil, maxDepthByDecodeRows: [2],
+                recordsExecutedDraftDepth: recorded)
+            _ = controller.select(plannedDecodeRows: 1, canSpeculate: true)
+            controller.observeCost(decodeRowBucket: 1, depth: 0, wallTimeNanos: 30_000_000)
+            controller.observeCost(decodeRowBucket: 1, depth: 1, wallTimeNanos: 9_000_000)
+            for _ in 0 ..< 20 {
+                controller.observeAcceptance(decodeRowBucket: 1, drafted: 3, accepted: 3)
+            }
+            let planned = controller.select(plannedDecodeRows: 1, canSpeculate: true)
+            #expect(planned.depth == 2 && planned.reason == "explore_cost")
+            controller.noteNarrowedExecution(
+                decodeRowBucket: 1, plannedDepth: planned.depth, actualDepth: 1)
+            return (0 ..< 200).map { _ in
+                controller.select(plannedDecodeRows: 1, canSpeculate: true)
+            }
+        }
+        let recorded = exploreAfterNarrowed2to1(true)
+        #expect(recorded.allSatisfy { $0.depth <= 1 })
+        #expect(recorded.contains { $0.depth == 1 })
+        let legacy = exploreAfterNarrowed2to1(false)
+        #expect(legacy.allSatisfy { $0.depth == 2 && $0.reason == "explore_cost" })
+    }
+
+    /// A width-gate-narrowed round measures the depth it executed only when the
+    /// drafter opts into executed-depth recording; the rewritten decision is
+    /// sampled at that depth, and the unmodified path keeps rejecting the
+    /// mismatched round (no cost sample).
+    @Test func narrowedMeasurementRecordsExecutedDepthOnlyWhenDrafterOptsIn() throws {
+        let model = MTPControllerTestModel()
+        let config = CBv2MTPConfig(
+            enabled: true, maxDraftTokens: 2, maxSpeculativeBatch: 1,
+            fixedDraftTokens: 2, verificationMode: .rectangular)
+        let opted = MTPControllerTestStatefulDrafter(target: model, recordsExecuted: true)
+        let driver = try #require(
+            CBv2MTPRoundDriver.build(model: model, drafter: opted, config: config))
+        #expect(driver.recordsExecutedDraftDepth)
+        driver.beginPlan(plannedDecodeRows: 1, canSpeculate: true)
+        let planned = driver.planDecision
+        #expect(planned.depth == 2)
+        let rewritten = driver.decisionRecordingExecutedDepth(
+            planned: planned, actualDepth: 1, seedOnly: false)
+        #expect(rewritten.depth == 1 && rewritten.reason == planned.reason)
+        #expect(!rewritten.isExploration)
+        #expect(driver.metricsSnapshot().selectedDepth == 1)
+        #expect(driver.metricsSnapshot().depthSelections[1] == 1)
+        #expect(driver.metricsSnapshot().depthSelections[2] == nil)
+        driver.recordStepCost(
+            CBv2MTPStepMeasurement(
+                decision: rewritten, actualDepth: 1, costEligible: true,
+                chained: false, seedOnly: false),
+            wallTimeNanos: 9_000_000, finalizedPlainWork: false,
+            finalizedSeedIDs: [], finalizedVerification: true, claimedSeedCostNanos: 0)
+        let sampled = driver.metricsSnapshot().costInputs.first { $0.depth == 1 }
+        #expect(sampled?.samples == 1)
+
+        let legacyDrafter = MTPControllerTestStatefulDrafter(
+            target: model, recordsExecuted: false)
+        let legacy = try #require(
+            CBv2MTPRoundDriver.build(model: model, drafter: legacyDrafter, config: config))
+        #expect(!legacy.recordsExecutedDraftDepth)
+        legacy.beginPlan(plannedDecodeRows: 1, canSpeculate: true)
+        let legacyPlanned = legacy.planDecision
+        let unchanged = legacy.decisionRecordingExecutedDepth(
+            planned: legacyPlanned, actualDepth: 1, seedOnly: false)
+        #expect(unchanged == legacyPlanned)
+        #expect(legacy.metricsSnapshot().selectedDepth == 2)
+        legacy.recordStepCost(
+            CBv2MTPStepMeasurement(
+                decision: unchanged, actualDepth: 1, costEligible: true,
+                chained: false, seedOnly: false),
+            wallTimeNanos: 9_000_000, finalizedPlainWork: false,
+            finalizedSeedIDs: [], finalizedVerification: true, claimedSeedCostNanos: 0)
+        #expect(legacy.metricsSnapshot().costInputs.isEmpty)
+    }
+
+    /// Policy OFF must keep the parent marginal offer width (`config.maxDraftTokens`)
+    /// even when cohort width caps are configured: the width cap trims the
+    /// marginal offer only when the drafter records executed draft depth
+    /// (policy ON). A two-row plan is driven past warmup and exploration with a
+    /// cap of one; OFF offers three, ON offers one.
+    @Test func policyOffMarginalOfferKeepsParentWidthUnderCohortCaps() throws {
+        func offered(recordsExecuted: Bool) throws -> CBv2MTPDepthDecision {
+            let model = MTPControllerTestModel()
+            let drafter = MTPControllerTestStatefulDrafter(
+                target: model, recordsExecuted: recordsExecuted)
+            let config = CBv2MTPConfig(
+                enabled: true, maxDraftTokens: 3, maxSpeculativeBatch: 4,
+                fixedDraftTokens: nil, verificationMode: .automatic,
+                maxAutomaticRectangularTokens: 8)
+            let driver = try #require(
+                CBv2MTPRoundDriver.build(model: model, drafter: drafter, config: config))
+            driver.maximumDepthByDecodeRowsForTesting = [3, 1]
+            driver.beginPlan(plannedDecodeRows: 2, canSpeculate: true)
+            let baseline = driver.controllerDecision
+            #expect(baseline.depth == 0 && baseline.reason == "warmup_baseline")
+            record(
+                driver, decision: baseline, actualDepth: 0,
+                wallTimeNanos: 10_000_000, finalizedPlainWork: true)
+            // The raw cost estimator ignores a positive depth's first sample,
+            // so the exploration is recorded twice before the controller
+            // advances to a non-exploration plan.
+            for _ in 0 ..< 2 {
+                driver.beginPlan(plannedDecodeRows: 2, canSpeculate: true)
+                let exploration = driver.controllerDecision
+                #expect(exploration.depth == 1 && exploration.reason == "explore_cost")
+                record(
+                    driver, decision: exploration, actualDepth: 1,
+                    wallTimeNanos: 12_000_000, finalizedVerification: true)
+            }
+            driver.beginPlan(plannedDecodeRows: 2, canSpeculate: true)
+            #expect(!driver.controllerDecision.isExploration)
+            return driver.planDecision
+        }
+        let off = try offered(recordsExecuted: false)
+        #expect(off.depth == 3 && off.reason == "marginal_offer")
+        let on = try offered(recordsExecuted: true)
+        #expect(on.depth == 1 && on.reason == "marginal_offer")
+    }
+
     private func makeDriver(maxDepth: Int) throws -> CBv2MTPRoundDriver {
         let model = MTPControllerTestModel()
         return try #require(
@@ -1370,11 +1496,57 @@ private final class MTPControllerTestDrafter: CBv2MTPDrafter {
     }
 }
 
-private final class MTPControllerTestModel: CBv2MTPSteppableModel {
+private final class MTPControllerTestStatefulDrafter: CBv2MTPRequestStatefulDrafter {
+    final class Capture: CBv2MTPPreparedCapture {}
+    final class State: CBv2MTPRequestState {
+        var committedInputCount: Int { 0 }
+        var stagedInputCount: Int { 0 }
+    }
+    let target: MTPControllerTestModel
+    let recordsExecuted: Bool
+    init(target: MTPControllerTestModel, recordsExecuted: Bool) {
+        self.target = target
+        self.recordsExecuted = recordsExecuted
+    }
+    var mtpTargetIdentity: ObjectIdentifier? { ObjectIdentifier(target) }
+    var recordsExecutedDraftDepth: Bool { recordsExecuted }
+    func makeRequestState() -> any CBv2MTPRequestState { State() }
+    func observeCommittedTarget(
+        _ observation: CBv2MTPCommittedTargetObservation,
+        requestState: any CBv2MTPRequestState
+    ) {}
+    func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture { Capture() }
+    func draftStep(tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture)
+        -> (tokens: MLXArray, hidden: MLXArray)
+    {
+        (tokens, hidden)
+    }
+    func draftStep(
+        tokens: MLXArray, hidden: MLXArray, shortlist: MLXArray?,
+        requestState: any CBv2MTPRequestState
+    ) -> (tokens: MLXArray, hidden: MLXArray) {
+        (tokens, hidden)
+    }
+    func evaluationTargets(for requestState: any CBv2MTPRequestState) -> [MLXArray] { [] }
+    func finalizeRound(
+        requestState: any CBv2MTPRequestState, confirmedInputTokens: Int,
+        committedDraftTokens: MLXArray, committedTargetHidden: MLXArray
+    ) {}
+    func discardRound(requestState: any CBv2MTPRequestState) {}
+    func releaseRequestState(_ requestState: any CBv2MTPRequestState) {}
+}
+
+private final class MTPControllerTestModel: CBv2MTPSteppableModel, CBv2MTPPolicyTopTwoProviding {
     let mtpCaptureLayers: CBv2MTPCaptureLayers? = .init(full: 0, sliding: 0)
+    // The stateful test drafter needs a target that serves request-stateful MTP.
+    var supportsRequestStatefulMTP: Bool { true }
     var mtpTargetIdentity: ObjectIdentifier? { ObjectIdentifier(self) }
 
     func forward(tokens: MLXArray, caches: [CBv2AttendingLayerCache]) -> MLXArray {
+        fatalError("controller tests do not execute model graphs")
+    }
+
+    func cbv2MTPTopTwo(_ logits: MLXArray) -> (ids: MLXArray, values: MLXArray) {
         fatalError("controller tests do not execute model graphs")
     }
 

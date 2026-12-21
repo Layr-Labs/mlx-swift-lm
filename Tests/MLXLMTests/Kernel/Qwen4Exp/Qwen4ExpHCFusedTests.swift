@@ -68,6 +68,72 @@ extension KernelTests {
             return mixer
         }
 
+        @Test func foldedB3RequiresOriginalRowsAndExplicitWidth() {
+            typealias F = Qwen4ExpHCFused
+            let valid = [
+                "MLXFAST_QWEN4_HC_PAIRS": "1", "DARKBLOOM_PREFIX_CACHE": "0",
+                "DARKBLOOM_PREFIX_CACHE_MEMORY": "0",
+                "DARKBLOOM_QWEN4_MTP_COHORT_MAX_DEPTH": "1",
+                "DARKBLOOM_QWEN4_MTP_FIXED_DEPTH": "3",
+            ]
+            let allowed = F.requestedFoldedWidth
+            #expect(allowed(valid, "Apple M5 Ultra", "applegpu_g17d") == nil)
+            for width in [3, 6] {
+                var env = valid
+                env[F.foldedWidthKey] = String(width)
+                #expect(allowed(env, "Apple M5 Ultra", "applegpu_g17d") == width)
+                #expect(allowed(env, "Apple M5 Max", "applegpu_g17s") == nil)
+                #expect(allowed(env, "Apple M5 Ultra", "unknown") == nil)
+                for b in 1 ... 8 {
+                    for t in 1 ... 8 {
+                        let ok = F.foldedShape(batch: b, columns: t, width: width)
+                        #expect(ok == (b == 3 && t * b == width))
+                    }
+                }
+                for k in ["DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS", "DARKBLOOM_QWEN4_MTP_HEAD6",
+                    "DARKBLOOM_QWEN4_MTP_ACCEPT3", "DARKBLOOM_QWEN4_GDN_MULTIROW_DEFERRED"]
+                {
+                    var other = env
+                    other[k] = "0"
+                    #expect(allowed(other, "Apple M5 Ultra", "applegpu_g17d") == nil)
+                }
+                if width == 6 {
+                    var other = env
+                    other["DARKBLOOM_QWEN4_MTP_COHORT_MAX_DEPTH"] = "2"
+                    #expect(allowed(other, "Apple M5 Ultra", "applegpu_g17d") == nil)
+                }
+                for s in ["03", " 3", "6 ", "1", "0", "true", "8"] {
+                    env[F.foldedWidthKey] = s
+                    #expect(allowed(env, "Apple M5 Ultra", "applegpu_g17d") == nil)
+                }
+            }
+        }
+
+        #if DEBUG
+        @Test(.enabled(if: ProcessInfo.processInfo.environment["DARKBLOOM_FOLD3_DEVICE_TEST"] == "1"))
+        func foldedB3BothResidualFormsMatch() throws {
+            try #require(Device.defaultDevice().deviceType == .gpu)
+            try #require(GPU.deviceInfo().architecture == "applegpu_g17d")
+            try #require(Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra")
+            Qwen4ExpHCFused.resetActVerdictsForTesting()
+            defer { Qwen4ExpHCFused.resetActVerdictsForTesting() }
+            let mixers = (0 ..< 3).map {
+                Self.mixer(Self.cases[0], seed: UInt64(87_100 + $0 * 8), modelType: "qwen4_moe")
+            }
+            for m in mixers {
+                let checks = m.preCheckActOnce()
+                try #require(checks.checked > 0 && checks.failed == 0)
+            }
+            for width in [3, 6] {
+                let matched = try Qwen4ExpHCFused.compareFoldedForTesting(mixers, width: width)
+                #expect(matched)
+            }
+            let invalid = try Qwen4ExpHCFused.compareFoldedForTesting(mixers, width: 4)
+            #expect(!invalid)
+            #expect(mixers.allSatisfy { $0.foldedUpmix == nil })
+        }
+        #endif
+
         @Test(arguments: cases)
         func fusedMixerMatchesTheCompiledTrace(_ c: Case) throws {
             let mixer = Self.mixer(c, seed: UInt64(9400 + c.hidden + c.downBits + c.upBits))
@@ -691,6 +757,15 @@ extension KernelTests {
         /// banks) and MLX's qmm (8-bit, below the W8 floor).
         @Test(arguments: cases)
         func prefillMixerMatchesTheCanonicalGraph(_ c: Case) throws {
+            for optIn in [false, true] {
+                try Support.withEnvironment([Qwen4ExpHCPrefillNax.envFlag: optIn ? "1" : nil]) {
+                    #expect(Qwen4ExpHCPrefillNax.isEnabled() == optIn)
+                    try checkPrefillMixer(c, optIn: optIn)
+                }
+            }
+        }
+
+        private func checkPrefillMixer(_ c: Case, optIn: Bool) throws {
             let seed = UInt64(9700 + c.hidden + c.downBits + c.upBits)
             let mixer = Self.mixer(c, seed: seed)
             let final = Self.mixer(c, seed: seed, useCombine: false)
@@ -701,7 +776,7 @@ extension KernelTests {
                 let injection = (sigmoid(Support.input([1, tokens, 4], seed: seed + 2)) * 2)
                     .asType(.bfloat16)
                 eval(injection)
-                let label = "\(c) T=\(tokens)"
+                let label = "\(c) T=\(tokens) NAX opt-in=\(optIn)"
                 try #require(mixer.prefillPlan(hyper) != nil, "\(label)")
                 #expect(
                     mixer.canInjectThenProject(branch: branch, hyper: hyper, injection: injection))
@@ -714,12 +789,14 @@ extension KernelTests {
                 let finalMixed = final.mix(hyper)
                 eval(folded.0, folded.1, folded.2, plain.0, plain.2, finalMixed)
                 #expect(Qwen4ExpHCFusedInvocation.prefillSnapshot() == before + 3, "\(label)")
-                // The tensor-unit up projection serves rows MLX gives its NAX qmm.
-                let nax =
-                    Qwen4ExpHCPrefillNax.available && tokens >= Qwen4ExpHCPrefillNax.minimumRows
-                    && !Qwen4ExpAffineQMM.matchesGeometry(
+                // The opt-in up projection yields to the affine tile where it applies.
+                let affine = Qwen4ExpAffineQMM.isEnabled()
+                    && Qwen4ExpAffineQMM.matchesGeometry(
                         tokens: tokens, inputDim: c.lowRank, outputDim: 4 * c.hidden,
                         bits: c.upBits, groupSize: 64)
+                let nax = optIn && Qwen4ExpHCPrefillNax.available
+                    && NAXKernelEnablement.provenForHost(.qwen4HCPrefillNAX)
+                    && tokens >= Qwen4ExpHCPrefillNax.minimumRows && !affine
                 #expect(
                     Qwen4ExpHCPrefillNaxInvocation.snapshot() - naxBefore == (nax ? 3 : 0),
                     "\(label)")
@@ -751,8 +828,11 @@ extension KernelTests {
             let c = Self.cases[2]
             let mixer = Self.mixer(c, seed: 9950)
             let hyper = Support.input([1, 300, 4 * c.hidden], seed: 9951)
-            let on = mixer(hyper)
-            eval(on.0, on.2)
+            let on = Support.withEnvironment([Qwen4ExpHCPrefillNax.envFlag: "1"]) {
+                let on = mixer(hyper)
+                eval(on.0, on.2)
+                return on
+            }
             let off = Support.withEnvironment([Qwen4ExpHCPrefillNax.envFlag: "0"]) {
                 #expect(!Qwen4ExpHCPrefillNax.isEnabled())
                 let off = mixer(hyper)
@@ -800,14 +880,18 @@ extension KernelTests {
 
 // `Qwen4ExpHCFoldRPT8` (`DARKBLOOM_QWEN4_HC_RPT8`): the folded launch at 8 down rows.
 extension KernelTests.Qwen4ExpHCFusedTests {
-    /// The switch is opt-in: an on word on any Qwen4 model; off unset, for
-    /// other words and for other models. The mixer and its plans carry it.
-    @Test func rpt8SwitchIsOptIn() throws {
+    /// Unset and unrecognized values use the model default. Explicit words
+    /// override it only for Qwen4. The mixer and its plans carry the result.
+    @Test func rpt8SwitchDefaultsOnForQwen4MoE() throws {
         let key = Qwen4ExpHCFoldRPT8.environmentKey
         #expect(key == "DARKBLOOM_QWEN4_HC_RPT8")
         #expect(Qwen4ExpHCFoldRPT8.downRows == 8 && Qwen4ExpHCFoldRPT8.minTokens == 3)
-        #expect(!Qwen4ExpHCFoldRPT8.applies(modelType: "qwen4_moe", environment: [:]))
-        for off in ["0", "false", "no", "off", "2"] {
+        for env in [[:], [key: "2"]] {
+            #expect(Qwen4ExpHCFoldRPT8.applies(modelType: "qwen4_moe", environment: env))
+            #expect(Qwen4ExpHCFoldRPT8.applies(modelType: "qwen4_moe_text", environment: env))
+            #expect(!Qwen4ExpHCFoldRPT8.applies(modelType: "qwen4_exp", environment: env))
+        }
+        for off in ["0", "false", "no", "off", " OFF "] {
             #expect(!Qwen4ExpHCFoldRPT8.applies(modelType: "qwen4_moe", environment: [key: off]))
         }
         for on in ["1", "true", "yes", "on", " ON "] {

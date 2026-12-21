@@ -8,11 +8,9 @@ name: Fork Tests
 # One job builds the package and its tests, and lists the tests. Another job
 # builds the full Metal library at the same time. Both hand their products to
 # the test jobs as artifacts. Runs on main also save them in the Actions
-# cache, for later runs to restore. The test jobs start beside them, as soon
-# as the shard map is ready: each gets its Mac, checks out and selects Xcode
-# during the build, then waits for both jobs
-# (.github/scripts/wait-for-products.py), downloads the products and runs.
-# Each test job runs one shard of .github/test-shards.json.
+# cache, for later runs to restore. The test jobs start when both jobs have
+# succeeded, so a failed build starts no test Mac. Each test job runs one
+# shard of .github/test-shards.json.
 # .github/scripts/test_shards.py runs the shards and checks that each listed
 # test runs exactly once.
 #
@@ -33,9 +31,9 @@ permissions:
 
 concurrency:
   group: fork-tests-${{ github.ref }}
-  # A new push to a pull request cancels the older run. Runs on main are not
-  # cancelled once they start.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A new push to the same ref cancels the older run, on main too: the newest
+  # run tests the newest commit and saves the caches.
+  cancel-in-progress: true
 
 env:
   # Float32 parity oracles require full precision on TF32-capable GPUs.
@@ -52,17 +50,22 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
+      - name: Check Metal threadgroup scratch cleanup
+        run: |
+          python3 -B scripts/test_check_threadgroup.py
+          python3 -B scripts/check_threadgroup.py
+
       - name: Test the shard tool
         run: python3 .github/scripts/test_shards_test.py
+
+      - name: Check Inkling Metal scratch cleanup
+        run: python3 -B scripts/check-inkling-scratch.py
 
       - name: Test the runner sizes and the resource sampler
         # Fails when a macOS job names no signed VM size (FORKDIFF.md, Job sizes).
         run: |
           python3 .github/scripts/test-runner-sizes.py
           python3 .github/scripts/test-ci-resource-sampler.py
-
-      - name: Test the wait for the products
-        run: python3 .github/scripts/test-wait-for-products.py
 
       - name: Test that every action is pinned
         # The organization starts no workflow that uses an action by a tag.
@@ -111,6 +114,11 @@ jobs:
         # samples memory and busy vCPUs. It never fails the job.
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
 
+      - name: Start the disk use report
+        timeout-minutes: 3
+        continue-on-error: true
+        run: python3 .github/scripts/disk-use.py start
+
       - name: Test the suite runner scripts
         # Checks that scripts/run-nested-suite.sh, which developers use to
         # run one suite, fails when a suite executes zero tests or skips a
@@ -127,9 +135,9 @@ jobs:
           df -h "$GITHUB_WORKSPACE"
 
       - name: Restore the build cache
-        # The key ends with the commit. A run restores the newest build of
-        # the same Xcode, and the build then recompiles only what changed.
-        # Later runs restore the entry that this job saves.
+        # The key is the Xcode and Package.swift, which pins every package
+        # revision. The build recompiles only what changed since the entry.
+        # A run on main saves a new entry only when the key misses.
         id: cache
         if: env.CI_ACTIONS_CACHE != 'off'
         uses: actions/cache/restore@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
@@ -138,10 +146,9 @@ jobs:
             ~/Library/Caches/org.swift.swiftpm
             ~/Library/org.swift.swiftpm
             .build
-          key: fork-build-v1-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-${{ hashFiles('Package.swift') }}-${{ github.sha }}
+          key: fork-build-v3-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-${{ hashFiles('Package.swift') }}
           restore-keys: |
-            fork-build-v1-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-${{ hashFiles('Package.swift') }}-
-            fork-build-v1-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-
+            fork-build-v3-${{ runner.os }}-xcode-${{ steps.xcode.outputs.version }}-
 
       - name: Remove cached Metal libraries and coverage data
         # The metallib job builds the Metal library from the current sources.
@@ -168,11 +175,14 @@ jobs:
         # restored objects of a file whose content did not change. The
         # checkout gives every file a new modification time.
         # SwiftPM gives the C and C++ files to the selected Xcode's clang (CC).
+        # --product builds the test product only. A test target depends on a
+        # macro, so SwiftPM builds the test product for the host (-tool);
+        # --build-tests also built every library again for the executables.
         run: |
           start=$(date +%s)
           # Swift 6.4 defaults to Swift Build; every SwiftPM call here uses the native
           # build system, so --skip-build and --show-bin-path find these products.
-          CC=$(xcrun -f clang) swift build --build-system native --build-tests --enable-code-coverage --disable-index-store \
+          CC=$(xcrun -f clang) swift build --build-system native --product mlx-swift-lmPackageTests --enable-code-coverage --disable-index-store \
             -debug-info-format none \
             -Xswiftc -enable-incremental-file-hashing
           elapsed=$(( $(date +%s) - start ))
@@ -238,6 +248,14 @@ jobs:
             .build
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
+      - name: Report the disk use
+        # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
+        # continue-on-error: a stuck report never fails the job.
+        if: ${{ always() }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python3 .github/scripts/disk-use.py end
+
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
         if: ${{ always() }}
@@ -270,6 +288,11 @@ jobs:
         # Report-only (.github/scripts/ci-resource-sampler.py): every 5 s it
         # samples memory and busy vCPUs. It never fails the job.
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
+
+      - name: Start the disk use report
+        timeout-minutes: 3
+        continue-on-error: true
+        run: python3 .github/scripts/disk-use.py start
 
       - name: Select Xcode
         id: xcode
@@ -330,6 +353,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Report the disk use
+        # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
+        # continue-on-error: a stuck report never fails the job.
+        if: ${{ always() }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python3 .github/scripts/disk-use.py end
+
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
         if: ${{ always() }}
@@ -338,7 +369,7 @@ jobs:
   list:
     name: Check the shard map
     needs: build
-    runs-on: [self-hosted, linux, ARM64, darkbloom-linux-arm64]
+    runs-on: [self-hosted, linux, ARM64, "darkbloom-linux-arm64-run-${{ github.run_id }}"]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -357,17 +388,10 @@ jobs:
 
   test:
     name: Test shard ${{ matrix.shard }}
-    # No `needs: [build, metallib]`: the shards start beside them, so their
-    # Macs, checkouts and Xcode are ready when the products are. "Wait for
-    # the products" holds the downloads until both jobs have succeeded.
-    needs: plan
+    needs: [plan, build, metallib]
     runs-on: [self-hosted, macOS, ARM64, "darkbloom-macos-arm64-4x24-run-${{ github.run_id }}"]
     permissions:
       contents: read
-      # wait-for-products.py reads this run's jobs.
-      actions: read
-    # The wait counts against the job's 45 minutes, so no step that ran
-    # before the early start gets more time.
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -381,14 +405,13 @@ jobs:
         # samples memory and busy vCPUs. It never fails the job.
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
 
+      - name: Start the disk use report
+        timeout-minutes: 3
+        continue-on-error: true
+        run: python3 .github/scripts/disk-use.py start
+
       - name: Select Xcode
         uses: ./.github/actions/select-xcode
-
-      - name: Wait for the products
-        # Fails when Build or Metal library did not succeed, or after 30 minutes.
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/wait-for-products.py
 
       - name: Download the test products
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -440,6 +463,14 @@ jobs:
           path: ~/Library/Logs/DiagnosticReports/*
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Report the disk use
+        # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
+        # continue-on-error: a stuck report never fails the job.
+        if: ${{ always() }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python3 .github/scripts/disk-use.py end
 
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.
@@ -673,6 +704,11 @@ jobs:
         # samples memory and busy vCPUs. It never fails the job.
         run: python3 .github/scripts/ci-resource-sampler.py start "$RUNNER_TEMP/resource-samples"
 
+      - name: Start the disk use report
+        timeout-minutes: 3
+        continue-on-error: true
+        run: python3 .github/scripts/disk-use.py start
+
       - name: Select Xcode
         uses: ./.github/actions/select-xcode
 
@@ -780,6 +816,14 @@ jobs:
         with:
           name: coverage-report
           path: ${{ runner.temp }}/coverage-report.txt
+
+      - name: Report the disk use
+        # Report-only (.github/scripts/disk-use.py): bytes written since the start step, and where.
+        # continue-on-error: a stuck report never fails the job.
+        if: ${{ always() }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python3 .github/scripts/disk-use.py end
 
       - name: Report the resource samples
         # Prints the peaks that size this job (FORKDIFF.md, Job sizes). Report-only.

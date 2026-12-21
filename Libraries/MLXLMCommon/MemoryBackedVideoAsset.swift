@@ -1,3 +1,4 @@
+#if canImport(AVFoundation)
 // Copyright © 2026 Eigen Labs.
 
 @preconcurrency import AVFoundation
@@ -448,3 +449,4 @@ private final class MemoryAssetResourceLoader: NSObject,
         // do not retry, fetch another URL, or materialize a fallback file.
     }
 }
+#endif

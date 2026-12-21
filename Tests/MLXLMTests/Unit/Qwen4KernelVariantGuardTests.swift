@@ -90,6 +90,8 @@ extension UnitTests {
         // MARK: - The table
 
         enum Verdict {
+            /// A diagnostic reached through a same-named string binding.
+            case diagnostic(prefix: String)
             /// One value per checkpoint (or per process), though it reads a shape
             /// or a per-call-sounding name: why.
             case perModel(String)
@@ -119,6 +121,11 @@ extension UnitTests {
                     return keys.contains(site.name)
                         || keys.contains("\(site.name) = \(site.expression)")
                 case .interpolation:
+                    if case .diagnostic(let prefix) = verdict,
+                        site.literalPrefix?.hasPrefix(prefix) != true
+                    {
+                        return false
+                    }
                     return keys.contains("\\(\(site.expression))")
                 }
             }
@@ -140,7 +147,220 @@ extension UnitTests {
         /// Every keyed value that reads a per-call-looking quantity, judged. On
         /// integration 97ad2168 the A3B path's per-process total is about 150-200
         /// bounded variants (lanes/TESTAUDIT-KERNEL-VARIANTS.md).
+        static func window(_ file: String, _ key: String, _ check: String) -> Entry {
+            Entry(
+                file, [key],
+                .bounded(
+                    variants: "2...4", "decode and verify window", owner: "DECODE",
+                    relies: [(file, check)]))
+        }
+
         static let boundedKernelVariants: [Entry] = [
+            window(
+                "Qwen4ExpExpertFrontLanes.swift", "W = rows",
+                "guard (2 ... 4).contains(rows), singleDedupMode.enabled"),
+            window("Qwen4ExpExpertTail.swift", "W = rows", "guard (2 ... 4).contains(rows)"),
+            window(
+                "Qwen4ExpExpertWords.swift", "W = rows",
+                "guard Self.wordsEnabled, (2 ... 4).contains(rows)"),
+            window(
+                "Qwen4ExpTileR4.swift", "TOKENS_PER_TG = rows", "guard (2 ... 4).contains(rows)"),
+            window("Qwen4ExpPlaneHead.swift", "TC = rows", "for rows in 2 ... 4"),
+            window("Qwen4ExpVerifyTile8.swift", "TC = rows", "for rows in 2 ... 4"),
+            Entry(
+                "Qwen4ExpVerifyTile8.swift", [#"\(rows)"#],
+                .bounded(
+                    variants: "2 or ROWS", "literal Metal loop bounds", owner: "MTP",
+                    relies: [
+                        ("Qwen4ExpVerifyTile8.swift", "rows: \"2\""),
+                        ("Qwen4ExpVerifyTile8.swift", "rows: \"ROWS\""),
+                    ])),
+            Entry(
+                "Qwen4Exp.swift",
+                [#"\(ok ? "1 ok, 0 mismatched" : "0 ok, 1 mismatched (fallback to embedTokens)")"#],
+                .diagnostic(prefix: "[qwen4-target-embed] load-time self-check:")),
+            Entry(
+                "Qwen4ExpDecodeProfile.swift", [#"\(base + column)"#, #"\(column)"#],
+                .diagnostic(prefix: "pos\\(base + column).")),
+            Entry(
+                "Qwen4ExpPlaneHead.swift",
+                [#"\(bad)"#, #"\(bad == 0 ? "served (274.1 MB)" : "fallback")"#],
+                .diagnostic(prefix: "[qwen4-plane-head-f16] 16-bit factors:")),
+            Entry(
+                "Qwen4ExpExpertTail.swift", [#"\(rows)"#, #"\(shape.rows)"#, #"\(shape.tokens)"#],
+                .diagnostic(prefix: "expert tail rows=")),
+            Entry(
+                "Qwen4ExpExpertTail.swift", [#"\(rows)"#], .diagnostic(prefix: "expert tail cold ")),
+            Entry(
+                "Qwen4ExpHCFused.swift", [#"\(downRows)"#],
+                .diagnostic(prefix: "mixer projection rows=")),
+            Entry(
+                "Qwen4ExpVerifyTile8.swift", [#"\(rows)"#], .diagnostic(prefix: "8-bit verify K=")),
+            Entry(
+                "Qwen4ExpDecodePV.swift", ["DC = 256 / partitions", "OPARTS = partitions"],
+                .bounded(
+                    variants: "8, 16, 32", "value tuning probes", owner: "DECODE",
+                    relies: [("Qwen4ExpDecodePV.swift", "for op in [32, 16, 8]")])),
+            Entry(
+                "Qwen4ExpParallelQSA.swift", ["DC = scoresDimChunk"],
+                .bounded(
+                    variants: "32, 64", "explicit or tuned score tile", owner: "DECODE",
+                    relies: [
+                        ("Qwen4ExpParallelQSA.swift", "$0 == \"1\" ? 32 : 64"),
+                        ("Qwen4ExpDecodePV.swift", "if wins { bestDC = 32 }"),
+                        ("Qwen4ExpDecodePV.swift", "var bestDC = 64"),
+                    ])),
+            Entry(
+                "Qwen4ExpDraftListPick.swift", ["PREFIX = prefixRows"],
+                .bounded(
+                    variants: "49152, 65536, 98304", "draft vocabulary prefixes", owner: "MTP",
+                    relies: [
+                        (
+                            "Qwen4ExpDraftListPick.swift",
+                            "supportedWidePrefixes: Set<Int> = [49_152, 65_536, 98_304]"
+                        ),
+                        (
+                            "Qwen4ExpDraftListPick.swift",
+                            "supportedWidePrefixes.contains(prefixRows)"
+                        ),
+                    ])),
+            Entry(
+                "Qwen4ExpExpertFrontLanes.swift", [#"\(rows)"#],
+                .bounded(
+                    variants: "2, 4", "small front tile", owner: "DECODE",
+                    relies: [
+                        (
+                            "Qwen4ExpSmallRows.swift",
+                            "numbers(\"FRONT\", rows, count: 2), n[0] == 2 || n[0] == 4"
+                        )
+                    ])),
+            Entry(
+                "Qwen4ExpExpertTail.swift", [#"\(tokens)"#, #"\(shape.rows)"#, "R = shape.rows"],
+                .bounded(
+                    variants: "1...3 tokens, 2 or 4 outputs", "small tail tile", owner: "DECODE",
+                    relies: [
+                        (
+                            "Qwen4ExpSmallRows.swift",
+                            "numbers(\"TAIL\", rows, count: 2), n[0] == 2 || n[0] == 4"
+                        ),
+                        ("Qwen4ExpSmallRows.swift", "n[1] == 1 || n[1] == rows"),
+                        ("Qwen4ExpSmallRows.swift", "guard rows == 2 || rows == 3"),
+                    ])),
+            Entry(
+                "Qwen4ExpMoEFrontDedup.swift", ["W = rows", "W = key.rows"],
+                .bounded(
+                    variants: "2...4", "deduplicated window", owner: "DECODE",
+                    relies: [
+                        ("Qwen4ExpMoEFrontDedup.swift", "static let maxRows = 4"),
+                        ("Qwen4ExpMoEFrontDedup.swift", "(2 ... maxRows).contains(rows)"),
+                    ])),
+            Entry("Qwen4ExpGDNDeferred.swift", ["C = channels"], .perModel("packed QKV channels")),
+            Entry(
+                "Qwen4ExpGDNDeferred.swift", ["S = steps"],
+                .bounded(
+                    variants: "2...16", "deferred verify window", owner: "MTP",
+                    relies: [
+                        ("Qwen4ExpGDNDeferred.swift", "positions >= 2 && positions <= 16"),
+                        ("Qwen4ExpGDNDeferred.swift", "(2 ... 8).contains(steps)"),
+                    ])),
+            Entry(
+                "Qwen4ExpGDNPrefillSeq.swift", ["Dk = q.dim(3)", "Hk = q.dim(2)"],
+                .perModel("key width and heads")),
+            Entry(
+                "Qwen4ExpHCFused.swift",
+                [
+                    #"\(tokens * downRows * 31)"#, #"\(injects)"#, #"\(per)"#, #"\(tokens)"#,
+                    #"\(downRows)"#,
+                ],
+                .bounded(
+                    variants: "(2,1), (2,4), (3,1)", "small mixer window and down rows",
+                    owner: "DECODE",
+                    relies: [
+                        ("Qwen4ExpSmallRows.swift", "n == 1 || (n == 4 && rows == 2)"),
+                        ("Qwen4ExpSmallRows.swift", "guard rows == 2 || rows == 3"),
+                        ("Qwen4ExpHCFused.swift", "let per = downRows == 1 ? 1 : tokens"),
+                        ("Qwen4ExpHCFused.swift", "let injects = 4 * tokens / per"),
+                    ])),
+            Entry(
+                "Qwen4ExpHCFused.swift", [#"\(combineWriter)"#],
+                .bounded(
+                    variants: "2", "activation or plain writer", owner: "DECODE",
+                    relies: [("Qwen4ExpHCFused.swift", "let combineWriter =\n        act")])),
+            Entry(
+                "Qwen4ExpHCPrefillNax.swift", ["DB = sm == 1"],
+                .bounded(variants: "true, false", "double buffering", owner: "PREFILL", relies: [])),
+            Entry(
+                "Qwen4ExpHCUpmixLanes.swift", ["PACKS_PER_THREAD = packs"],
+                .perModel("HC projection width")),
+            Entry(
+                "Qwen4ExpLocalTileFold.swift", ["PARTIAL = rows % tc == 0 ? 0 : 1"],
+                .bounded(variants: "0, 1", "tile remainder", owner: "DECODE", relies: [])),
+            Entry(
+                "Qwen4ExpPLEGroupedGather.swift", ["GROUPS = groupsCount"],
+                .perModel("embedding quantization groups")),
+            Entry(
+                "Qwen4ExpPLEMixKernel.swift", ["HC = hcCount"], .perModel("hyper-connection count")),
+            Entry(
+                "Qwen4ExpPairAttention.swift",
+                ["TC = candidateShape.tokens", "ROWS = candidateShape.rows"],
+                .bounded(
+                    variants: "8 x 2...3 or 4 x 2...4", "paired attention tiles", owner: "MTP",
+                    relies: [
+                        ("Qwen4ExpPairAttention.swift", "n[0] == 8 && (n[1] == 2 || n[1] == 3)"),
+                        ("Qwen4ExpPairAttention.swift", "n[0] == 4 && [2, 3, 4].contains(n[1])"),
+                    ])),
+            Entry(
+                "Qwen4ExpPrefillFusions.swift", ["K = topK"], .perModel("routed experts per token")),
+            Entry(
+                "Qwen4ExpPrefillMoERoute.swift", ["BM = tileRows"],
+                .bounded(
+                    variants: "32, 64, 128", "sort tile rows", owner: "PREFILL",
+                    relies: [
+                        (
+                            "Qwen4ExpPrefillMoERoute.swift",
+                            "tileRows == 32 || tileRows == 64 || tileRows == 128"
+                        )
+                    ])),
+            Entry(
+                "Qwen4ExpPrefillMoENax.swift", [#"\(tileRows)"#],
+                .bounded(
+                    variants: "32, 64", "NAX kernel factories", owner: "PREFILL",
+                    relies: [
+                        ("Qwen4ExpPrefillMoENax.swift", "makeKernel(tileRows: 32"),
+                        ("Qwen4ExpPrefillMoENax.swift", "makeKernel(tileRows: 64"),
+                    ])),
+            Entry(
+                "Qwen4ExpRMSNormKernel.swift", ["QG = fastQG"],
+                .bounded(
+                    variants: "0, 1, 2, 4", "qualified QK lane groups", owner: "DECODE",
+                    relies: [("Qwen4ExpQSAQKLanes.swift", "for qg in [1, 2, 4]")])),
+            Entry(
+                "Qwen4ExpSmallRows.swift", ["TC = rows", "ROWS = shape.rows"],
+                .bounded(
+                    variants: "2, 3 tokens; 2...8 outputs", "small projections", owner: "DECODE",
+                    relies: [
+                        ("Qwen4ExpSmallRows.swift", "guard rows == 2 || rows == 3"),
+                        ("Qwen4ExpSmallRows.swift", "(2 ... 8).contains(n[0]), n[0] * rows <= 16"),
+                    ])),
+            Entry(
+                "Qwen4ExpTileR4.swift", ["K_SIZE = inputDim", "PACKS_PER_THREAD = packs"],
+                .perModel("packed input width")),
+            Entry(
+                "Qwen4ExpVerifyFold8.swift", ["TC = tokenRows"],
+                .bounded(
+                    variants: "1...4, 8", "verify width", owner: "MTP",
+                    relies: [
+                        ("Qwen4ExpVerifyFold8.swift", "(1 ... 4).contains(tokenRows)"),
+                        ("Qwen4ExpVerifyFold8.swift", "tokenRows == 8"),
+                    ])),
+            Entry(
+                "CBv2ParallelArgMax.swift", ["CHUNK = block"],
+                .bounded(
+                    variants: "1024, 8192", "vocabulary reduction blocks", owner: "CBv2",
+                    relies: [
+                        ("CBv2ParallelArgMax.swift", "? 1_024 : chunk"),
+                        ("CBv2ParallelArgMax.swift", "static let chunk = 8_192"),
+                    ])),
             // The sampler's top-k-first draw: its scan bitmap is one value per vocabulary.
             Entry(
                 "CBv2TopKFirstDraw.swift", ["WORDS"],
@@ -178,7 +398,7 @@ extension UnitTests {
             Entry(
                 "Qwen4ExpRMSNormKernel.swift",
                 [
-                    "D = dimensions", "G = width / dimensions", "TG = threads", "HQ = queryHeads",
+                    "D = dimensions", "G = groups", "TG = threads", "HQ = queryHeads",
                     "HK = keyHeads",
                 ],
                 .perModel("the norm's width and group, and the query / key head counts")),
@@ -207,6 +427,41 @@ extension UnitTests {
                     ]
                 )),
             Entry(
+                "GatedDeltaConvolution.swift", ["D = dim"],
+                .perModel("the gated output norm's width (its weight's length)")),
+            // Norms (CP): one width and one measured rounding form per model and dtype.
+            Entry(
+                "RMSNormMeanForm.swift", ["D = width"],
+                .perModel("the probed norm width: the model's norm widths, measured at load")),
+            Entry(
+                "ResidualRMSNorm.swift",
+                ["MEAN_FORM = forms.mean.rawValue", "PRODUCT_FORM = forms.product"],
+                .perModel("MLX's measured rounding forms for the model's norm width and dtype")),
+            // Side-by-side paged attention (CP #420): the model's heads per round,
+            // or none for attends shorter than sideBySideMinimumTokens.
+            Entry(
+                "PagedAttentionKernel.swift", ["HRED = side"],
+                .bounded(
+                    variants: "absent or the model's heads per round",
+                    "side-by-side heads per round", owner: "CP #420",
+                    relies: [
+                        (
+                            "PagedAttentionKernel.swift",
+                            "return sideBySideHeadsPerRound(headDim: headDim, gqa: gqa)"
+                        )
+                    ])),
+            Entry(
+                "PagedSegmentAttention.swift", ["HRED = side"],
+                .bounded(
+                    variants: "absent or the model's heads per round",
+                    "side-by-side heads per round", owner: "CP #420",
+                    relies: [
+                        (
+                            "PagedAttentionKernel.swift",
+                            "return sideBySideHeadsPerRound(headDim: headDim, gqa: gqa)"
+                        )
+                    ])),
+            Entry(
                 "Qwen4ExpGDNDecodeFusions.swift", ["HV = valueHeads", "C = channels"],
                 .perModel("the GDN value heads and conv channels")),
             Entry(
@@ -215,6 +470,19 @@ extension UnitTests {
                     variants: "1...16", "the call's tokens", owner: "DECODE",
                     relies: [("Qwen4ExpGDNDecodeFusions.swift", "(1 ... 16).contains(qkv.dim(1))")])
             ),
+            Entry(
+                "Qwen4ExpGDNWindowPrefill.swift", ["C = channels"],
+                .perModel("the GDN conv channels (the input's last axis)")),
+            Entry(
+                "Qwen4ExpGDNWindowPrefill.swift", ["S = steps"],
+                .bounded(
+                    variants: "2...16", "the prompt window's tokens", owner: "PREFILL",
+                    relies: [
+                        (
+                            "Qwen4ExpGDNWindowPrefill.swift",
+                            "(minimumTokens ... maximumTokens).contains(steps)"
+                        )
+                    ])),
             Entry(
                 "Qwen35BatchDecodeProjection.swift", ["V = perTile"],
                 .bounded(
@@ -243,7 +511,7 @@ extension UnitTests {
                     relies: [("Qwen4ExpHCFused.swift", "tokens == 1 ? modelSplit : 16")])),
             Entry(
                 "Qwen4ExpHCFused.swift",
-                ["RPT = foldRows", "PFW = Qwen4ExpHCFold.prefetch(tokens: tokens)"],
+                ["RPT = foldRows", "PFW = pfw"],
                 .bounded(
                     variants:
                         "RPT 2, 4, 8; PFW false, true (one token: 2 + true; several: 4 + false, "
@@ -253,6 +521,10 @@ extension UnitTests {
                     owner: "DECODE",
                     relies: [
                         ("Qwen4ExpHCFold.swift", "tokens == 1 ? 2 : 4"),
+                        (
+                            "Qwen4ExpHCFused.swift",
+                            "let pfw = hasFold ? Qwen4ExpHCFold.prefetch(tokens: tokens) : false"
+                        ),
                         (
                             "Qwen4ExpHCFold.swift",
                             "static func prefetch(tokens: Int) -> Bool { tokens == 1 }"
@@ -300,6 +572,30 @@ extension UnitTests {
                 .bounded(
                     variants: "1, 2, 4, 8", "the rows' binding class (stage B's score kernel)",
                     owner: "DECODE",
+                    relies: [
+                        (
+                            "Qwen4ExpBatchedSparseSelect.swift",
+                            "static let bindingClasses = [1, 2, 4, 8]"
+                        )
+                    ])),
+            Entry(
+                "Qwen4ExpBatchedHeadpack.swift", [#"\(bindings)"#],
+                .bounded(
+                    variants: "1, 2, 4, 8",
+                    "the rows' binding class (batched headpack score kernel, opt-in)",
+                    owner: "C",
+                    relies: [
+                        (
+                            "Qwen4ExpBatchedSparseSelect.swift",
+                            "static let bindingClasses = [1, 2, 4, 8]"
+                        )
+                    ])),
+            Entry(
+                "Qwen4ExpSelectorStream.swift", [#"\(bindings)"#, #"\(selects)"#],
+                .bounded(
+                    variants: "1, 2, 4, 8",
+                    "the rows' binding class (streaming stage B score kernel, opt-in)",
+                    owner: "C",
                     relies: [
                         (
                             "Qwen4ExpBatchedSparseSelect.swift",
@@ -393,9 +689,15 @@ extension UnitTests {
                 "PagedSegmentAttention.swift",
                 ["COLS = count", "CPT = cpt", "GROUPS = groups", #"\(count)"#, #"\(cpt)"#],
                 .bounded(
-                    variants: "2...8", "the multi-query window's columns",
+                    variants: "1...8",
+                    "the multi-query window's columns, including optional singleton",
                     owner: "base CBv2 paged (nearest MTP)",
-                    relies: [("PagedSegmentAttention.swift", "return (2 ... 8).contains(columns)")])
+                    relies: [
+                        (
+                            "PagedSegmentAttention.swift",
+                            "return ((allowSingleColumn ? 1 : 2) ... 8).contains(columns)"
+                        )
+                    ])
             ),
             Entry(
                 "PagedQuantizedAttention.swift", ["D", "GQA", "HPT", "NSG", "R"],
@@ -455,6 +757,18 @@ extension UnitTests {
                     "the selected slots of a window of 1 to 6 columns",
                     owner: "base (QSA selected gather; nearest DECODE)",
                     relies: [("PagedLayerCache.swift", "(1 ... 6).contains(keys.dim(2))")])),
+            Entry(
+                "PagedSelectedGather.swift", [#"\(slots)"#],
+                .bounded(
+                    variants: "2, 4 (1 is the parent one-slot kernel)",
+                    "the selected-block slots packed into one gather threadgroup (W15 batched sparse decode)",
+                    owner: "DECODE",
+                    relies: [
+                        (
+                            "PagedSelectedGather.swift",
+                            "precondition([1, 2, 4].contains(slotsPerThreadgroup))"
+                        )
+                    ])),
             Entry(
                 "PagedSelectedGather.swift",
                 [
@@ -572,6 +886,7 @@ extension UnitTests {
                 "Qwen4ExpDecodeRouting.swift R", "PagedSegmentTransfers.swift VBASE",
                 "PagedAttentionKernel.swift PTOK", "Qwen4ExpQSAMetal.swift OPARTS",
                 "GatedDelta.swift Dk", "PagedSelectedGather.swift R",
+                "Qwen4ExpWeightWarm.swift LINES2",
             ] {
                 #expect(found.contains(known), "\(known) not found by the scan")
             }
@@ -598,6 +913,14 @@ extension UnitTests {
                             grid: (32, 1, batch * length), threadGroup: (32, 1, 1),
                             outputShapes: [[length]], outputDTypes: [x.dtype])
                         precondition(rows > 0, "rows \(rows)")
+                        _ = pageKernel(name: "page_\(length)", source: "int n = \(batch);")
+                        _ = makeScanV3Kernel("scan_\(rows + 1)", fp16: false, f16: false)
+                    }
+                    static func pageKernel(name: String, source: String) {
+                        MLXFast.metalKernel(name: name, source: source)
+                    }
+                    static func makeScanV3Kernel(_ name: String, fp16: Bool, f16: Bool) {
+                        MLXFast.metalKernel(name: name, source: "fixed")
                     }
                 }
                 """#
@@ -615,11 +938,14 @@ extension UnitTests {
                 sites.filter { KernelKeyScan.perCallReason($0) != nil }.map {
                     $0.kind == .template ? $0.name : "\\(\($0.expression))"
                 })
-            #expect(flagged == ["L", "B", #"\(rows)"#], "\(flagged)")
+            #expect(
+                flagged == ["L", "B", #"\(rows)"#, #"\(batch)"#, #"\(length)"#, #"\(rows + 1)"#],
+                "\(flagged)")
             let all = Set(sites.map { $0.kind == .template ? $0.name : "\\(\($0.expression))" })
             #expect(
                 all == [
                     "T", "H", "L", "B", "R", #"\(rows)"#, #"\(Self.maxRows)"#, #"\(heads * 2)"#,
+                    #"\(batch)"#, #"\(length)"#, #"\(rows + 1)"#,
                 ],
                 "\(all)")
             let length = try #require(sites.first { $0.name == "L" })

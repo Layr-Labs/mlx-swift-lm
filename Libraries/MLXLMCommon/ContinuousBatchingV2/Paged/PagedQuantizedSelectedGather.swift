@@ -13,66 +13,72 @@ enum PagedQuantizedSelectedGather {
         outputNames: ["fence"], source: "fence[0] = previous[0] + 1;",
         ensureRowContiguous: false)
 
+    static func source(bindings: Int) -> String {
+        let pointers = (0 ..< bindings).map { "segment\($0)" }.joined(separator: ", ")
+        return """
+            const uint d = thread_position_in_threadgroup.x;
+            const int h = int(threadgroup_position_in_grid.y);
+            const int selected = int(threadgroup_position_in_grid.z);
+            const int token = indices[int64_t(selected) * indices_strides[0]];
+            const int count = indices_shape[0];
+            const bool valid = token >= 0 && token < parameters[0];
+            const bool recent = valid && token >= parameters[1]
+                && token - parameters[1] < parameters[2];
+            const size_t target = ((size_t)h * count + selected) * D + d;
+            alignas(16) threadgroup float keys[D];
+            device T* output = destination;
+            if (recent) {
+                const int64_t k = int64_t(h) * native_keys_strides[0]
+                    + int64_t(token - parameters[1]) * native_keys_strides[1]
+                    + int64_t(d) * native_keys_strides[2];
+                const int64_t v = int64_t(h) * native_values_strides[0]
+                    + int64_t(token - parameters[1]) * native_values_strides[1]
+                    + int64_t(d) * native_values_strides[2];
+                output[target] = native_keys[k];
+                output[(size_t)H * count * D + target] = native_values[v];
+            } else if (valid) {
+                const device uchar* buffers[\(bindings)] = {\(pointers)};
+                const int page = table[token / S];
+                int binding = -1;
+                for (int i = 0; i < N; i++) {
+                    if (page > bounds[2 * i] && page < bounds[2 * i + 1]) {
+                        binding = i;
+                        break;
+                    }
+                }
+                if (binding >= 0) {
+                    constexpr int KROW = D * KB / 8 + 8 * (D / G);
+                    constexpr int VROW = D * VB / 8 + 8 * (D / G);
+                    const int local = page - bounds[2 * binding];
+                    const size_t row = ((size_t)local * H + h) * S + token % S;
+                    keys[d] = cbv2::quant_load<KB, D, G>(buffers[binding] + row * KROW, d);
+                    const float value = cbv2::quant_load<VB, D, G>(
+                        buffers[binding] + size_t(value_offsets[binding]) + row * VROW, d);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    for (uint stride = 1; stride < ROTATION; stride <<= 1) {
+                        const float a = keys[d];
+                        const float b = keys[d ^ stride];
+                        const float next = (d & stride) ? b - a : a + b;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        keys[d] = next;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                    const float key = ROTATION == 0 ? keys[d]
+                        : keys[d] * rsqrt(float(ROTATION)) * cbv2::quant_sign(d % max(ROTATION, 1));
+                    output[target] = T(key);
+                    output[(size_t)H * count * D + target] = T(value);
+                }
+            }
+            // The threadgroup is (D, 1, 1) and every branch above is uniform across it:
+            // every thread reaches this clear.
+            threadgroup_clear(d, D, keys);
+            if (h == 0 && d == 0 && selected == 0) fence[0] = previous[0] + 1;
+            """
+    }
+
     private static func kernel(bindings: Int) -> MLXFast.MLXFastKernel {
         lock.withLock {
             if let existing = kernels[bindings] { return existing }
-            let pointers = (0 ..< bindings).map { "segment\($0)" }.joined(separator: ", ")
-            let source = """
-                const uint d = thread_position_in_threadgroup.x;
-                const int h = int(threadgroup_position_in_grid.y);
-                const int selected = int(threadgroup_position_in_grid.z);
-                const int token = indices[int64_t(selected) * indices_strides[0]];
-                const int count = indices_shape[0];
-                const bool valid = token >= 0 && token < parameters[0];
-                const bool recent = valid && token >= parameters[1]
-                    && token - parameters[1] < parameters[2];
-                const size_t target = ((size_t)h * count + selected) * D + d;
-                threadgroup float keys[D];
-                device T* output = destination;
-                if (recent) {
-                    const int64_t k = int64_t(h) * native_keys_strides[0]
-                        + int64_t(token - parameters[1]) * native_keys_strides[1]
-                        + int64_t(d) * native_keys_strides[2];
-                    const int64_t v = int64_t(h) * native_values_strides[0]
-                        + int64_t(token - parameters[1]) * native_values_strides[1]
-                        + int64_t(d) * native_values_strides[2];
-                    output[target] = native_keys[k];
-                    output[(size_t)H * count * D + target] = native_values[v];
-                } else if (valid) {
-                    const device uchar* buffers[\(bindings)] = {\(pointers)};
-                    const int page = table[token / S];
-                    int binding = -1;
-                    for (int i = 0; i < N; i++) {
-                        if (page > bounds[2 * i] && page < bounds[2 * i + 1]) {
-                            binding = i;
-                            break;
-                        }
-                    }
-                    if (binding >= 0) {
-                        constexpr int KROW = D * KB / 8 + 8 * (D / G);
-                        constexpr int VROW = D * VB / 8 + 8 * (D / G);
-                        const int local = page - bounds[2 * binding];
-                        const size_t row = ((size_t)local * H + h) * S + token % S;
-                        keys[d] = cbv2::quant_load<KB, D, G>(buffers[binding] + row * KROW, d);
-                        const float value = cbv2::quant_load<VB, D, G>(
-                            buffers[binding] + size_t(value_offsets[binding]) + row * VROW, d);
-                        threadgroup_barrier(mem_flags::mem_threadgroup);
-                        for (uint stride = 1; stride < ROTATION; stride <<= 1) {
-                            const float a = keys[d];
-                            const float b = keys[d ^ stride];
-                            const float next = (d & stride) ? b - a : a + b;
-                            threadgroup_barrier(mem_flags::mem_threadgroup);
-                            keys[d] = next;
-                            threadgroup_barrier(mem_flags::mem_threadgroup);
-                        }
-                        const float key = ROTATION == 0 ? keys[d]
-                            : keys[d] * rsqrt(float(ROTATION)) * cbv2::quant_sign(d % max(ROTATION, 1));
-                        output[target] = T(key);
-                        output[(size_t)H * count * D + target] = T(value);
-                    }
-                }
-                if (h == 0 && d == 0 && selected == 0) fence[0] = previous[0] + 1;
-                """
             let made = MLXFast.metalKernel(
                 name: "cbv2_quantized_selected_gather_bound\(bindings)",
                 inputNames: (0 ..< bindings).map { "segment\($0)" }
@@ -80,7 +86,8 @@ enum PagedQuantizedSelectedGather {
                         "table", "indices", "parameters", "native_keys", "native_values",
                         "bounds", "value_offsets", "destination", "previous",
                     ],
-                outputNames: ["fence"], source: source, header: PagedQuantizedMetal.header,
+                outputNames: ["fence"], source: source(bindings: bindings),
+                header: PagedQuantizedMetal.header,
                 ensureRowContiguous: false, mutableInputs: ["destination"])
             kernels[bindings] = made
             return made

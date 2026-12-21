@@ -64,77 +64,83 @@ enum MiMoV26DecodeRouter {
     private static let kernel = MLXFast.metalKernel(
         name: "mimo_v26_decode_router_gemv",
         inputNames: ["vec", "mat"], outputNames: ["out"],
-        source: """
-            constexpr int TM = 4;
-            constexpr int TN = 4;
-            constexpr int SN = 32;
-            constexpr int BN = 8;
-            constexpr int blockM = 4;
-            constexpr int blockN = BN * SN * TN;
-            threadgroup float tgp_memory[ROWS * BN * (blockM + TM)];
-            uint tid = threadgroup_position_in_grid.x;
-            uint simd_gid = simdgroup_index_in_threadgroup;
-            uint simd_lid = thread_index_in_simdgroup;
-            int thrN = simd_lid;
-            int sgN = simd_gid;
-            int bn = (SN * sgN + thrN) * TN;
-            int out_row = tid * blockM;
-            const device W* matp = mat + size_t(out_row) * KDIM;
+        source: source, header: ThreadgroupScratch.metalSource, ensureRowContiguous: true)
 
-            float result[ROWS][TM];
+    static let source = """
+        constexpr int TM = 4;
+        constexpr int TN = 4;
+        constexpr int SN = 32;
+        constexpr int BN = 8;
+        constexpr int blockM = 4;
+        constexpr int blockN = BN * SN * TN;
+        alignas(16) threadgroup float tgp_memory[ROWS * BN * (blockM + TM)];
+        uint tid = threadgroup_position_in_grid.x;
+        uint simd_gid = simdgroup_index_in_threadgroup;
+        uint simd_lid = thread_index_in_simdgroup;
+        int thrN = simd_lid;
+        int sgN = simd_gid;
+        int bn = (SN * sgN + thrN) * TN;
+        int out_row = tid * blockM;
+        const device W* matp = mat + size_t(out_row) * KDIM;
+
+        float result[ROWS][TM];
+        for (int r = 0; r < ROWS; r++) {
+            for (int tm = 0; tm < TM; tm++) { result[r][tm] = 0; }
+        }
+        for (int i = 0; i < KDIM / blockN; ++i) {
+            float v_coeff[ROWS][TN];
             for (int r = 0; r < ROWS; r++) {
-                for (int tm = 0; tm < TM; tm++) { result[r][tm] = 0; }
+                for (int tn = 0; tn < TN; tn++) {
+                    v_coeff[r][tn] = static_cast<float>(vec[size_t(r) * KDIM + bn + tn]);
+                }
             }
-            for (int i = 0; i < KDIM / blockN; ++i) {
-                float v_coeff[ROWS][TN];
+            int mat_offset = 0;
+            for (int tm = 0; tm < TM; tm++) {
+                float inter[TN];
+                for (int tn = 0; tn < TN; tn++) {
+                    inter[tn] = static_cast<float>(matp[mat_offset + bn + tn]);
+                }
                 for (int r = 0; r < ROWS; r++) {
                     for (int tn = 0; tn < TN; tn++) {
-                        v_coeff[r][tn] = static_cast<float>(vec[size_t(r) * KDIM + bn + tn]);
+                        result[r][tm] += inter[tn] * v_coeff[r][tn];
                     }
                 }
-                int mat_offset = 0;
-                for (int tm = 0; tm < TM; tm++) {
-                    float inter[TN];
-                    for (int tn = 0; tn < TN; tn++) {
-                        inter[tn] = static_cast<float>(matp[mat_offset + bn + tn]);
-                    }
-                    for (int r = 0; r < ROWS; r++) {
-                        for (int tn = 0; tn < TN; tn++) {
-                            result[r][tm] += inter[tn] * v_coeff[r][tn];
-                        }
-                    }
-                    mat_offset += KDIM;
-                }
-                bn += blockN;
+                mat_offset += KDIM;
             }
+            bn += blockN;
+        }
+        for (int r = 0; r < ROWS; r++) {
+            for (int tm = 0; tm < TM; tm++) {
+                for (ushort sn = (SN / 2); sn >= 1; sn >>= 1) {
+                    result[r][tm] += simd_shuffle_down(result[r][tm], sn);
+                }
+            }
+        }
+        threadgroup float* tgp_results = tgp_memory + sgN * (blockM + TM);
+        if (thrN == 0) {
             for (int r = 0; r < ROWS; r++) {
                 for (int tm = 0; tm < TM; tm++) {
-                    for (ushort sn = (SN / 2); sn >= 1; sn >>= 1) {
-                        result[r][tm] += simd_shuffle_down(result[r][tm], sn);
-                    }
+                    tgp_results[r * BN * (blockM + TM) + tm] = result[r][tm];
                 }
             }
-            threadgroup float* tgp_results = tgp_memory + sgN * (blockM + TM);
-            if (thrN == 0) {
-                for (int r = 0; r < ROWS; r++) {
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgN == 0 && thrN == 0) {
+            for (int r = 0; r < ROWS; r++) {
+                for (int sgn = 1; sgn < BN; sgn++) {
                     for (int tm = 0; tm < TM; tm++) {
-                        tgp_results[r * BN * (blockM + TM) + tm] = result[r][tm];
+                        result[r][tm] += tgp_memory[
+                            r * BN * (blockM + TM) + sgn * (blockM + TM) + tm];
                     }
                 }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sgN == 0 && thrN == 0) {
-                for (int r = 0; r < ROWS; r++) {
-                    for (int sgn = 1; sgn < BN; sgn++) {
-                        for (int tm = 0; tm < TM; tm++) {
-                            result[r][tm] += tgp_memory[
-                                r * BN * (blockM + TM) + sgn * (blockM + TM) + tm];
-                        }
-                    }
-                    for (int tm = 0; tm < TM; tm++) {
-                        out[size_t(r) * NOUT + out_row + tm] = result[r][tm];
-                    }
+                for (int tm = 0; tm < TM; tm++) {
+                    out[size_t(r) * NOUT + out_row + tm] = result[r][tm];
                 }
             }
-            """, ensureRowContiguous: true)
+        }
+        threadgroup_clear(
+            thread_index_in_threadgroup,
+            threads_per_threadgroup.x * threads_per_threadgroup.y * threads_per_threadgroup.z,
+            tgp_memory);
+        """
 }

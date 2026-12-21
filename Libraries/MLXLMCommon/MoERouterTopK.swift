@@ -19,12 +19,12 @@ import MLX
 /// `selection` determines the winning experts; `values` supplies the scores
 /// returned for those experts. Keeping them separate covers routers such as
 /// Qwen 3, which selects on logits but weights experts with probabilities.
-private let routerTopKSource = """
+let routerTopKSource = """
     uint row = threadgroup_position_in_grid.y;
     uint t = thread_position_in_threadgroup.x;
 
-    threadgroup ulong sk[E_];
-    threadgroup float top_v[K_];
+    alignas(16) threadgroup ulong sk[E_];
+    alignas(16) threadgroup float top_v[K_];
 
     float v = static_cast<float>(selection[row * E_ + t]);
     uint b = (v == 0.0f) ? 0u : as_type<uint>(v);
@@ -55,6 +55,7 @@ private let routerTopKSource = """
             scores[row * K_ + q] = NORMALIZE_ ? (s / acc) : s;
         }
     }
+    threadgroup_clear(t, E_, sk, top_v);
     """
 
 private final class RouterTopKKernel: Sendable {
@@ -66,7 +67,8 @@ private final class RouterTopKKernel: Sendable {
             name: "router_topk_norm",
             inputNames: ["selection", "values"],
             outputNames: ["inds", "scores"],
-            source: routerTopKSource
+            source: routerTopKSource,
+            header: ThreadgroupScratch.metalSource
         )
     }
 }

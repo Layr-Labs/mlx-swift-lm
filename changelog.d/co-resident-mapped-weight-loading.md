@@ -1,5 +1,5 @@
-### Co-resident mapped weight loading (opt-in)
+### Co-resident mapped weight loading
 
-- Add default-off `DARKBLOOM_MMAP_WEIGHTS`: `MappedSafetensorsIndex` validates safetensors headers, dtypes and byte ranges (guarding UInt64 header lengths before narrowing and rejecting JSON booleans) and merges read tensors into page-aligned file ranges split at about 1 GiB (never over Int32.max); `MappedWeightLoading` maps those ranges privately and builds zero-copy MLX tensor views, falling back to the stock loader for malformed, empty or oversized files, including tensors beyond Int32.max MLX shape limits.
+- Keep `DARKBLOOM_MMAP_WEIGHTS` opt-in (default off pending the Gemma 4 gate and decode A/B). `MappedSafetensorsIndex` validates headers, dtypes and byte ranges and merges read tensors into page-aligned ranges split at about 1 GiB. Tiny Metal arguments get offset-zero storage. Malformed, empty or oversized files fall back to the stock loader.
 - Dropped mappings park in a bounded LRU keyed by path, range and stat fingerprint for warm re-entry; `MappedWeightResidency` exposes active/parked counts, bytes, creations, reuses and copy-fallback bytes. `loadModelCheckpoint(urls:isRead:)` takes the mapped path only while the switch is on and the mapped loader returns a checkpoint.
 - Add Unit tests for the pure index/range parser and Kernel parity/reuse tests; the Kernel suite needs the Metal library and remains unrun here.

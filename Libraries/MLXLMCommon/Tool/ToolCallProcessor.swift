@@ -1307,9 +1307,7 @@ public class ToolCallProcessor {
         }
         text = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard let data = text.data(using: .utf8),
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
+        guard let root = GeneratedJSON.object(from: Data(text.utf8)) as? [String: Any] else {
             let hasToolKeys =
                 text.contains("\"name\"")
                 && (text.contains("\"arguments\"") || text.contains("\"parameters\""))
@@ -1340,8 +1338,7 @@ public class ToolCallProcessor {
         if argumentValue is [String: Any] {
             argumentsAreValid = true
         } else if let string = argumentValue as? String,
-            let data = string.data(using: .utf8),
-            (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil
+            GeneratedJSON.object(from: Data(string.utf8)) is [String: Any]
         {
             argumentsAreValid = true
         } else {
@@ -1460,6 +1457,15 @@ public class ToolCallProcessor {
             guard toolCallBuffer.hasPrefix("<|") || toolCallBuffer.hasPrefix("<start_"),
                 parser.acceptedStartTags.contains(where: { $0.hasPrefix(toolCallBuffer) })
             else { return nil }
+            // A held proper prefix of a start tag (`<|`, `<|tool_c`,
+            // `<start_`) opened no frame either: Gemma 4 writes its call start
+            // as one special token, so the prefix is the answer's own text. It
+            // leaves as text and is no failed call (`GemmaHeldStartAtLimit`).
+            if GemmaHeldStartAtLimit.isEnabled {
+                let held = toolCallBuffer
+                resetFrame()
+                return [.text(held)]
+            }
         } else if state != .collectingToolCall {
             return nil
         }
@@ -1507,6 +1513,7 @@ public class ToolCallProcessor {
             _ = frameEOS(returnBufferedText: false)
             return []
         }
+        if let held = releaseHeldStartTag() { return [.text(held)] }
         var segments: [ToolCallStreamSegment] = []
         let payloadEnd = payloadEndAtEOS()
         if state == .collectingToolCall, callStream != nil {
@@ -1567,6 +1574,9 @@ public class ToolCallProcessor {
             resetFrame()
             return nil
         }
+        if let held = releaseHeldStartTag() {
+            return returnBufferedText ? held : nil
+        }
 
         let parsed = frameParseEOS(String(toolCallBuffer[..<payloadEndAtEOS()]))
         toolCalls.append(contentsOf: parsed)
@@ -1579,6 +1589,16 @@ public class ToolCallProcessor {
             return buffered
         }
         return nil
+    }
+
+    /// At the end of generation, a held proper prefix of a start tag (`<`,
+    /// `<tool_c`) opened no frame: it is text, not a frame that failed to
+    /// parse. Returns it and resets the frame; nil when a frame is open.
+    private func releaseHeldStartTag() -> String? {
+        guard state == .potentialToolCall else { return nil }
+        let held = toolCallBuffer
+        resetFrame()
+        return held
     }
 
     private func resetFrame() {
@@ -1633,6 +1653,12 @@ public class ToolCallProcessor {
     private func frameParse(_ content: String) -> ToolCall? {
         guard let call = parser.parse(content: content, tools: tools) else { return nil }
         return frameAccepts(call) ? call : nil
+    }
+
+    /// Every call of one closed frame: one for most formats, while LFM2 lists
+    /// all of a turn's calls in one frame.
+    private func frameParseCalls(_ content: String) -> [ToolCall] {
+        parser.parseFrame(content: content, tools: tools).filter { frameAccepts($0) }
     }
 
     private func frameParseEOS(_ content: String) -> [ToolCall] {
@@ -1779,7 +1805,7 @@ public class ToolCallProcessor {
         // that precedes a still-open frame in the same chunk; so do the other
         // Qwen XML formats, `.json` and Gemma (`ToolParserFixes`).
         let keepsLeadingText =
-            qwenStructuredFrames || flintFrames || streaming != nil
+            qwenStructuredFrames || flintFrames || format == .lfm2 || format == .dsml || streaming != nil
             || (ToolParserFixes.isEnabled && Self.keepsTextBeforeAnOpenFrame.contains(format))
 
         switch state {
@@ -1845,10 +1871,16 @@ public class ToolCallProcessor {
                 }
                 toolCallBuffer = String(toolCallBuffer[..<endRange.upperBound])
 
-                // Parse the tool call using the parser
+                // Parse every call in the completed frame (one for most
+                // formats; LFM2 lists all of a turn's calls in one frame).
                 let failedBuffer = toolCallBuffer
-                let parsedCall = frameParse(toolCallBuffer)
-                completeCall(parsedCall, failedBuffer: failedBuffer, into: &segments)
+                let parsedCalls = frameParseCalls(toolCallBuffer)
+                if parsedCalls.isEmpty {
+                    completeCall(nil, failedBuffer: failedBuffer, into: &segments)
+                }
+                for parsedCall in parsedCalls {
+                    completeCall(parsedCall, failedBuffer: failedBuffer, into: &segments)
+                }
 
                 state = .normal
                 activeEndTags = nil
@@ -2149,7 +2181,7 @@ public class ToolCallProcessor {
     /// dropped). The Qwen and Flint frames and every streamed format always
     /// keep it.
     private static let keepsTextBeforeAnOpenFrame: Set<ToolCallFormat> = [
-        .nemotron, .xmlFunction, .json, .gemma, .gemma4, .lfm2, .glm4, .minimaxM2, .atem, .gptOSS,
+        .nemotron, .xmlFunction, .json, .gemma, .gemma4, .lfm2, .dsml, .glm4, .minimaxM2, .atem, .gptOSS,
         .kimiK2,
     ]
 

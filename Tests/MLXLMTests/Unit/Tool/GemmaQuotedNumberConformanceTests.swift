@@ -86,7 +86,9 @@ extension UnitTests {
                 (#"{"anyOf":[{"type":"integer"},{"type":"boolean"}]}"#, "3", .string("3")),
                 (##"{"$ref":"#/$defs/count"}"##, "3", .string("3")),
                 (#"{}"#, "3", .string("3")),
-                (#"{"type":"boolean"}"#, "true", .string("true")),
+                // A quoted literal of the declared type is read as it under conversion.
+                (#"{"type":"boolean"}"#, "true", .bool(true)),
+                (#"{"type":"string"}"#, "true", .string("true")),
                 (
                     #"{"type":"integer","nullable":true,"anyOf":[{"type":"integer","anyOf":[{"type":"integer"},{"type":"string"}]},{"type":"null"}]}"#,
                     "003", .string("003")

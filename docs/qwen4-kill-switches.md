@@ -1,5 +1,7 @@
 # Qwen4 kill switches
 
+> Last updated: 2026-12-20
+
 Every behaviour change for Qwen4-35B-A3B (`qwen4_moe`, `qwen4_moe_text`)
 has a process environment switch, apart from the two listed under "Changes
 without a switch". This page lists the switches, together with the
@@ -123,6 +125,7 @@ Parked bytes remain allocator-active until reuse, idle expiry or the next pressu
 | `DARKBLOOM_QWEN4_MTP_PRIME_TOKENS` | 512 for qualified A3B, 4,096 for other MoE, whole history for Flash-Next | `n` ≥ 0 trusted pairs; `0` = the whole history | integer | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB` | a tiered head prefix for `qwen4_moe`, off for Flash-Next | `off`: the whole head; `n` ≥ 1024: one prefix (drafts only) | `off` or integer | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_DRAFT_VOCAB_ALL` | on for `qwen4_moe` | off: a round's first draft step scores the whole head | `tri` | set: every Qwen4 target |
+| `DARKBLOOM_QWEN4_MTP_LIST_IDS` | 4,096 (64 with `DARKBLOOM_QWEN4_MTP_LIST_PRUNE`) | `64`: the one-block list, so a request with more committed ids past the 49,152 leading rows drafts from the head-row prefix; `n`: that cap (drafts only) | multiple of 64, at least 64 | `qwen4_moe` |
 | `DARKBLOOM_QWEN_MTP_MAX_DRAFT` | 3 for `qwen4_moe`, 4 for Flash-Next | `1...5` draft tokens | integer | **also the Qwen 3.5/3.6 MTP** |
 | `DARKBLOOM_QWEN4_MTP_CB_OPS` | 400 dispatches per command buffer | `0` or less: MLX's defaults | integer | Qwen4 |
 | `DARKBLOOM_QWEN4_MTP_ROUND_LOG` | off | `1`: one stderr line per round with its token ids. **DEBUG-only**: a release build refuses it with one stderr line | `exact 1` | diagnostic |
@@ -174,7 +177,7 @@ it off restores those launches.
 | switch | default | flipping it | accepts | reach |
 |---|---|---|---|---|
 | `DARKBLOOM_QWEN4_HC_PREFILL` | on | off: canonical prefill mixer | `off` | Qwen4 |
-| `DARKBLOOM_QWEN4_HC_PREFILL_NAX` | on (GPUs with Neural Accelerators) | off: canonical up projection | `off` | Qwen4 |
+| `DARKBLOOM_QWEN4_HC_PREFILL_NAX` | off | `1` opts into the fused NAX up projection and tail on eligible GPUs and shapes. The affine tile retains priority. Unset or any other value keeps the canonical up projection. | `1` after trimming whitespace | Qwen4 |
 | `DARKBLOOM_QWEN4_QSA_PREFILL_STRIDED_KV` | on | off: each tile copies the packed KV | `off` | Qwen4 |
 | `DARKBLOOM_QWEN4_PREFILL_MIRROR` | auto (armed while one layer's mirror fits 1/80 of memory) | an `on` word: always; an `off` word: never | `on` / `off` | Qwen4 |
 | `DARKBLOOM_QWEN4_A3B_PREFILL_TILES` | **off** | **inverted polarity: `1` restores** the earlier expert tiles for A3B prefill | `exact 1` | A3B |
@@ -210,8 +213,9 @@ value does.
 
 | switch | default | setting it | accepts |
 |---|---|---|---|
-| `DARKBLOOM_QWEN4_EXACT_SHARED_GATE` | on | `0`: the shared-expert gate takes the stock projection and the decode MoE skips the shared-gate folds; A3B prefill keeps the shared block (`Qwen4ExpSparseMoePrefill`) | **`exact 0`** |
+| `DARKBLOOM_QWEN4_EXACT_SHARED_GATE` | on | Unset is on for every reader (`Qwen4ExpExactSharedGate`), as the A3B/Ultra profile sets it. `0`: the shared-expert gate takes the stock projection and the decode MoE skips the shared-gate folds; the expert front/tail and the MTP assistant route-once front are not prepared at load; B3 gate/up reuse declines; A3B prefill keeps the shared block (`Qwen4ExpSparseMoePrefill`) | **`exact 0`** |
 | `DARKBLOOM_QWEN4_HC_SPLIT` | the model's (32 for `qwen4_moe` one-token calls, 16 otherwise) | `16`: the 16-way wide launch for every call (the kill switch); `32`: 32-way for every call | `16`, `32` |
+| `DARKBLOOM_QWEN4_HC_RPT8` | on for `qwen4_moe*`, off for other Qwen4 models | The folded HC launch can use 8 down rows per threadgroup for windows of at least 3 tokens. It requires eligible 8-bit down geometry, enough staging space and a bit-exact `[qwen4-hc-rpt8]` load-time self-check for that kernel configuration. Split 32 and missing or failed checks keep the smaller launch. `0` disables RPT8; unset and unrecognized values use the model default. | `on`, `off` |
 | `DARKBLOOM_QWEN4_HC_WIDE_SPLIT` | on | `0`: the four-way split (8 rows a threadgroup) | **`exact 0`** |
 | `DARKBLOOM_QWEN4_HEAD_MULTIROW` | on | off: one-request verify windows `[1, W, H]` on the `qwen4_moe` head take the token-grouped QMV instead of the multi-token QMV | `off` |
 | `DARKBLOOM_QWEN4_MULTIROW_GDN_STEP` | on | off: multirow decode rows keep the separate conv, norm, gate, recurrence and gated-norm launches instead of the fused GDN step | `off` |
@@ -276,7 +280,6 @@ value does.
 |---|---|---|---|
 | `DARKBLOOM_QWEN4_BATCHED_QSA` | off | `1`: experimental multirow QSA for Flash-Next (A3B multirow does not need it) | `exact 1` |
 | `DARKBLOOM_QWEN4_HC_TOKEN_MINOR` | off | `1`: folded multirow windows take the token-minor dispatch order (the same bits) | `exact 1` |
-| `DARKBLOOM_QWEN4_HC_RPT8` | off | an `on` word: the folded wide HC launch (`qwen4_hc_norm_hybrid_fold`, `DARKBLOOM_QWEN4_HC_FOLD`) takes 8 down rows a threadgroup instead of 4 for windows of 3 or more tokens (MTP verify windows, folded multirow decode rows), so half as many threadgroups reload and re-normalize the window (`Qwen4ExpHCFoldRPT8`). Only kinds whose `[qwen4-hc-rpt8]` load-time self-check matched 4 rows bit for bit take it; one- and two-token windows keep 2 / 4 rows; split 32 does not fit the staging and keeps 4. Microbench (Mac A slot D6, A3B banks, split 16): -3.5 / -13.5 / -13.9 / -14.8 % a launch at T = 3 / 4 / 5 / 8, +4.0 % at T = 2. Default-on for `qwen4_moe` waits for an in-situ timing gate. BIT-IDENTICAL | `on` |
 | `DARKBLOOM_QWEN4_HC_WARM` | off | `1`: the sixteen-way launch touches its weight lines before the norm (the same values) | `exact 1` |
 | `DARKBLOOM_QWEN4_MOE_FRONT_PAIRED` | off | `1`: split fronts run gate and up rows paired (the same values) | `exact 1` |
 | `DARKBLOOM_QWEN4_MULTIROW_MOE_EXPERT_ORDER` | off | `on`: multirow fronts dispatch each routed tile's assignments in expert order | `on` |
@@ -284,9 +287,10 @@ value does.
 | `DARKBLOOM_QWEN4_GDN_VEC_STATE` | on (A3B; an `on` word also extends it to Flash-Next) | `off` | The fused GDN window step (`qwen4_gdn_window_step`, decode and verify windows; `_rows` for several rows' own states) goes back to reading each value row's FP32 recurrent state with four strided scalar loads per lane and writing the state stack with four scalar stores. On, the `_vec` kernels (`Qwen4ExpGDNVecState`, set per decoder layer as a task-local scope) read it as one `float4` per lane where the row is contiguous and 16-byte aligned (today's strided read otherwise), and write the stack as one `float4` per lane. The same four FP32 values move; the recurrence, its Kahan `kv_mem` and every `simd_sum` are unchanged: BIT-IDENTICAL (output, conv stack, state stack). Today's kernels and sources are unchanged |
 | `DARKBLOOM_QWEN4_MTP_EARLY_DRAFTS` | on for `qwen4_moe`, off for Flash-Next | `0`: only a round's first draft step is submitted early (the old timing: with the prefold the chained step waited for the target window's first commit while the GPU idled); `1`: every chained draft step is submitted as soon as it is built, for any target (outputs and drafts unchanged) | `tri` |
 | `DARKBLOOM_QWEN4_MTP_COHORT_MAX_DEPTH` | off | `D` > 0: exact multirow plans of three or more decode rows draft at most `D` tokens per row; the depth controller never offers, explores or probes deeper for them, a fixed depth is held to it, and the scheduler's speculation ceiling takes it (shared hook `cohortMaximumDraftDepth(decodeRows:)`, nil for every other drafter). `1` with `DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS=5` (the A3B default since the cohort prefold) is the A3B cohort policy waiting for its served gate. Applies to every Qwen4 target when set; policy only (tokens are the target's at any depth) | integer |
-| `DARKBLOOM_QWEN4_MTP_DRAFT_HEAD_BITS` | unset | `4`: drafts read a 4-bit copy of the head's first tier rows; the target verifies with its own head | `4` |
-| `DARKBLOOM_QWEN4_MTP_SKIP_PROMPT_REPLAY` | on for Qwen4-35B-A3B on M5 and Flash-Next; off for other Qwen4 MoE targets | an `on` word: skip assistant prompt replay for cold and restored prompts; `0` restores the prior replay policy including the configured prime-token limit | `on` / other |
+| `DARKBLOOM_QWEN4_MTP_DRAFT_HEAD_BITS` | unset (the 4-bit rows are built for `qwen4_moe` and read by the compact draft list only) | `4`: head-row prefix drafts also read the 4-bit rows instead of the head's own; the target verifies with its own head | `4` |
+| `DARKBLOOM_QWEN4_MTP_SKIP_PROMPT_REPLAY` | off for Qwen4 MoE targets including Qwen4-35B-A3B on M5 (full replay up to the configured prime-token limit); on for Flash-Next | an `on` word: skip assistant prompt replay for cold and restored prompts (carry-only head); any other value: full replay | `on` / other |
 | `DARKBLOOM_QWEN4_DECODE_TEXT_POSITIONS` | off | an `on` word: decode steps and MTP verify windows of requests that carry positions (image or video in the prompt, history included) pass them to the model in the canonical text form `[B, 1]` / `[B, length]` instead of broadcast to three planes `[3, B, 1]` / `[3, B, length]`. The values are the same (each row's cache offset plus its one decode delta), so attention computes the same bits. With the switch on, a positioned Qwen4 forward also classifies batch-one three-plane positions `[3, 1, length]` once at the engine scope (`CBv2Qwen4PositionTextScope`) so every full-attention layer reads the same text or multimodal verdict without repeated plane-equality readbacks; batched `[B, length]` and `[3, B, length]` tensors keep their per-row check. Off: the parent positions and per-layer check run unchanged. Qwen4 targets only (`EngineLoopV2.decodeStepPositionIds`, `EngineLoopV2.mtpVerifyPositionIds`, `EngineLoopV2.withQwen4PositionScope`) | `on` |
+| `DARKBLOOM_QWEN4_DETOK_BATCH` | off | An `on` word lets the provider use `CBv2TextDetokenizerFactory(batchPush: true)` for Qwen4-35B-A3B when incremental decoding is off and the provider verifies a byte-level vocabulary. Restarts can decode one extra context token. Native completion tracking and eligible incremental decoding keep their parent paths. | `on` |
 | `DARKBLOOM_QWEN4_MTP_SKIP_COLD_PROMPT_REPLAY` | as above | an `on` word: skip replay only for cold prompts; any other value: full replay. `_SKIP_PROMPT_REPLAY` wins when both are set | `on` / other |
 | `DARKBLOOM_QWEN4_SPARSE_SELECT_WIDE` | off | An `on` word opts into wide batched selection with V2 and stage B on M5 Ultra. Off or failed self-check keeps stage B's narrow kernels. | `on` |
 | `DARKBLOOM_QWEN4_QSA_STRIDED_KV` | off | an `on` word: contiguous capacity views read device strides instead of being packed | `on` |
@@ -387,6 +391,7 @@ launches back. **Accepts** codes as above.
 
 | switch | default | restoring value | what it restores |
 |---|---|---|---|
+| `DARKBLOOM_QWEN4_QSA_SKIP_BANK_ROOTS` | off | `0` | Include indexer banks in ordinary evaluation roots. Opting in leaves accounting and suspended prompt write fences unchanged. |
 | `DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS` | 0 on every chip | `0` | Whole prompt cells by default. Set `2` to opt Qwen4-35B-A3B into two-layer turns (valid range 1–39). On a 2,048 or 4,096 fixed grid, persistent-history MTP text prefill yields only while a decoder waits. First cells up to 320 tokens and history-bearing tails under 128 run whole. At `2`, strict admission prices up to 20 turns plus decode spacing at maximum verify width and cohort, even when idle. If needed it retries with whole cells for this request only (`usage.timing.deadlineWholePrefill`). With slicing off there is no slicing surcharge or fallback. |
 | `DARKBLOOM_QWEN3VL_FUSED_SDPA_72` | off | `on` | Opt in to direct fused SDPA at head dim 72 for Qwen3VL-family vision towers; unset or off keeps the parent zero-pad-to-80 path |
 | `DARKBLOOM_GLM5NEXT_ABSORBED_VALUE_BF16` | off | `on` | Opt in to the GLM5Next absorbed value GEMM in the projection input dtype when `q.dtype == projections.inputDType`; unset or off restores the parent FP32 value GEMM |
@@ -425,7 +430,7 @@ launches back. **Accepts** codes as above.
 | `DARKBLOOM_QWEN4_SPARSE_ROWS_BATCH` | on for A3B on M5 Ultra; `1` opts in A3B on M5 Max or Flash-Next on Ultra | `off` | An exact multirow decode step's rows past the 2,048-token QSA budget attend one by one again: each row gathers its selected K/V into arrays of its own and runs the parallel QK score kernel and the ordered PV kernel on a one-query grid. The default (`Qwen4ExpBatchedSparseQSA`, stage A) keeps each row's selection and gathers the same rows into its own slot of one shared destination (`PagedSelectedBlockBatch`; `PagedLayerCache` / `PagedSequenceKV` sibling methods with the same write, position advance and plan cache), then runs the same two kernels once over every deferred row: the one-row sources with each threadgroup's arrays offset to its row. BIT-IDENTICAL per row; taken only on GPUs it was measured on (`applegpu_g17d` Ultra, `applegpu_g17s` Max), and each kind (GQA, dtype, value partitions) checks itself against the one-row kernels at load (`[qwen4-sparse-rows]`; an unchecked or mismatched kind keeps per-row attention). Quantized or unsegmented pools, the pipelined decode core, and MTP verify windows (2 to 6 query rows) keep today's per-row path in stage A. Same tokens either way |
 | `DARKBLOOM_QWEN4_SPARSE_ROWS_SELECT_BATCH` | on (A3B on M5 Ultra (M5 Max requires explicit `1`) with sparse row batching and decode selector enabled) | `off` | Off restores per-row selection while retaining stage A attention. Stage B batches selection before writing and gathering rows in order. Unchecked or mismatched kinds keep per-row selection. |
 | `DARKBLOOM_QWEN4_DENSE_DECODE_READ` | on (A3B; an `on` word also extends it to Flash-Next) | `off` | A one-request QSA window below the budget (a decode token, or an MTP verify window on the causal vector call) attends through `updateAndAttend` again: its attended range is gathered into a zero-filled destination (`PagedSegmentTransfers.gatherCombined`), and its K and V halves are copied out (two takes). On, the Qwen4 attention calls `PagedLayerCache.qwen4AttendDense` (an additive method that declines, before any state change, outside one row of a segmented native pool on a Qwen4 QSA layer). It runs `updateAndAttend`'s own sequence for that case with one difference, the read (`PagedCoveringRangeGather`): the first segment pass writes every column (no zero fill), the K and V are views of the one gather, and the completion witness and fence publication are the same. Three fewer launches per QSA layer; the same rows into the same SDPA: BIT-IDENTICAL |
-| `DARKBLOOM_QWEN4_CPU_PRERAMP` | off (opt-in; any Qwen4 model) | `first`, `linger`, `linger:<ms>` | The first step after the engine idles >= 0.1 s runs its single-threaded graph build and encode on a CPU that has dropped its performance state (+8 to +21 ms at 0.2-2 s idle). `first`: a parked helper thread keeps one core busy from that forward's start until the next forward starts or 60 ms. `linger[:W]` (W ms, default 1000, 100-5000): also, once no forward has started for 50 ms, until W ms after the last forward ended or a forward starts. Scheduling only, no tensor touched: tokens are identical. Power: <= 60 ms of one core per post-idle request, plus <= W per idle period with `linger`; nothing while steps run back to back |
+| `DARKBLOOM_QWEN4_CPU_PRERAMP` | `first` for `qwen4_moe` (`0/off/false/no` disables); off for other Qwen4 models | `first`, `linger`, `linger:<ms>` | The first step after the engine idles >= 0.1 s runs its single-threaded graph build and encode on a CPU that has dropped its performance state (+8 to +21 ms at 0.2-2 s idle). `first`: a parked helper thread keeps one core busy from that forward's start until the next forward starts or 60 ms. `linger[:W]` (W ms, default 1000, 100-5000): also, once no forward has started for 50 ms, until W ms after the last forward ended or a forward starts. Scheduling only, no tensor touched: tokens are identical. Power: <= 60 ms of one core per post-idle request, plus <= W per idle period with `linger`; nothing while steps run back to back |
 | `DARKBLOOM_QWEN4_DENSE_ROWS_READ` | on (A3B; an `on` word also extends it to Flash-Next) | `off` | An exact multirow decode step's dense rows (two or more rows below the QSA budget, one token each) write and read their bank K/V through `updateAndAttend` again: one segment write per segment their new columns touch (each copying the transposed K/V first), a zero-filled gather destination, and one segment read per segment their ranges touch. On, `PagedLayerCache.qwen4AttendRowsDense` runs the same sequence with `PagedBoundRowsTransfer`: one strided write and one gather per segment binding batch (1/4/8/17 segments), the gather's first pass writing every column including the zero tail. Same slots, bytes, completion witness and fence publication, same rows SDPA: tokens are identical. About 25 fewer chained launches per QSA layer at c8 |
 | `DARKBLOOM_QWEN4_ASYNC_INDEXER_RELEASE` | on (A3B; an `on` word also extends it to Flash-Next) | `off` | Clearing a paged cache's QSA index side-state (the engine's idle branch unbinding a finished row, a batch scope ending) frees the arrays on the caller's queue again: after a long row that took ~13 ms on the engine queue, and the next request's enqueue waited behind it. On, the caches Qwen4 writes the side-state to are marked `qwen4AsyncIndexerRelease` and the arrays drop on `CBv2Qwen4IndexerRelease`'s serial utility queue; engine shutdown waits for pending releases before the memory owner closes. Frees only: tokens are identical. `CBv2RequestTiming.enqueueBacklogNanos` shows any engine-queue backlog at enqueue |
 | `DARKBLOOM_QWEN4_PREFILL_LAYER_SUBMIT` | on (A3B; an `on` word also extends it to Flash-Next) | `off` | Steps carrying prompt work build and submit their whole graph at once again. On, the Qwen4 model opts in (`CBv2PromptLayerSubmissionModel`) and, when neither the engine config nor `DARKBLOOM_CBV2_LAYER_SUBMIT` sets a stride, the engine submits those steps at every layer boundary (`CBv2LayerSubmission`, stride 1), so the GPU starts while the host builds the rest: the first prefill step after idle was 4-11 ms shorter in QUAL's A/B. Decode-only steps are unchanged. Evaluation order only: tokens are identical. Every other model family keeps the shared default |
@@ -443,6 +448,7 @@ launches back. **Accepts** codes as above.
 | `DARKBLOOM_QWEN4_PREFILL_GATHER_VIEWS` | on (A3B; an `on` word extends it to Flash-Next's bounded gather) | `off` | The bounded prompt-chunk gather's K and V as two copies: the paged gather returned them through integer subscripts (`take`s), each half the range, filled while the combined gather destination was still live, so a gathered QSA layer held two ranges' bytes during its attention (3.94 GiB at 1M; PROVIDER's census). On, K and V are views of the one combined gather. The same values, so every token is the same |
 | `DARKBLOOM_QWEN4_PREFILL_STATE_TIE` | on (A3B; an `on` word extends it to Flash-Next) | `off` | A prompt window's staged GDN and PLE recurrent states left lazy until the chunk's transaction evaluates them at its end: until then each GDN layer's staged conv state (`contiguous(qkv[.., S-3..., ..])`) keeps the layer's input projection (48 MiB a GDN layer for A3B at a 2,048-token chunk), and the PLE layer's keeps `normed` and concatenates the whole window at the chunk's end for its last rows (PROVIDER's census: +0.15 GiB per QSA interval, about 2 GiB by the last layer). On, each layer's output `depends` on its staged states, so they are computed with the layer (the same kernels in another order, no sync), and PLE takes its conv state from `normed`'s own last rows when the window has that many (always for A3B's 9-row state past the 16-row verification widths) and the dtypes match, else the concatenation. Prompt windows only; every bit is the same |
 | `DARKBLOOM_QWEN4_PREFILL_MIRROR_CHARGED` | on (A3B; an `on` word also charges Flash-Next's mirror, which otherwise keeps today's) | `off` | The uncharged prefill mirror: armed while one layer's mirror for the row's maximum length fits 1/80 of memory, grown with the prompt (2x the rows held), dropped when the bank rebinds without its row (so a row prefilling between other rows' decode steps reseeds it with a whole-history gather at every chunk). On, the mirror is allocated once for the row's admitted prompt (it is released at the row's first decode or verification window, so it never holds decode tokens), its K and V bytes are reserved through admission first (a refused reservation serves the chunk with the bounded gather, the same rows), and it stays while its row lives until that first window, the row's release (a cancelled or aborted prompt returns its reservation at once) or the cache goes. Every token is the same. A3B's tight backlog line relies on this charge: its `off` value also returns the backlog to the partitioned declaration (`DARKBLOOM_QWEN4_MTP_BACKLOG_MIRROR_COUPLED`) |
+| `DARKBLOOM_QWEN4_SKIP_FINAL_SUFFIX_MIRROR` | on (`1` or unset) | `0` | With the master prefill mirror switch unset, exact `0` restores ordinary mirror eligibility for the final suffix of a warm prefix. By default a row without a live mirror gathers its history directly. Cold multi-chunk prompts and live mirrors keep the usual path. Applies to charged and uncharged rows. |
 | `DARKBLOOM_QWEN4_PREFILL_MIRROR_NEEDS_ADMISSION` | on (A3B; an `on` word extends it to every Qwen4 family's charged mirror) | `off` | A charged prompt mirror on a paged pool with no admission bound (`PagedKVPool.memoryAdmission` nil) takes no reservation (`reserveQwen4Mirror` came back empty) and is made anyway: uncharged, and because a charged mirror skips the 1/80-of-memory arming rule, unbounded. On, that reservation is refused (`PagedLayerCache.qwen4MirrorRequiresAdmission`), so the chunk takes the bounded gather, the same rows. Production pools are segmented and bind the engine's admission, so this is insurance. Every token is the same |
 | `DARKBLOOM_QWEN4_PREFILL_MIRROR_KEEP` | on (wherever the mirror is charged: A3B, or Flash-Next with the charged mirror's `on` word) | `off` | A decode or MTP-verification call through `PagedLayerCache.updateAndAttend` (Qwen4's below-budget dense decode, the A3B multirow bank), and a one-token or compact selected-KV write (`updateKVAndAdvanceOffsets`, `qwen4UpdateAndGatherSelectedKV`; they drop mirrors since main's prompt-mirror fix, 5c306030), drops EVERY prefill mirror on the layer cache, including the charged mirror of another row still in its prompt: in a mixed step (a row decoding densely beside a long prompt) the long row's next chunk then makes a new mirror and seeds it with a whole-history gather per QSA layer, a per-chunk cost that grows with its context (about +106 ms a chunk at 441K, +20 at 128K). On, such a call drops its bound rows' mirrors and every uncharged one, and keeps a charged mirror of an unbound row that is not released. Every other family's mirrors are uncharged, so they drop as before. Every token is the same |
 | `DARKBLOOM_PREFIX_CHECKPOINT_GENERATED` | off | `1`, `true`, `yes` or `on` (trimmed, any case) | Terminal generated-token complete checkpoints for plain decode: a decode range ending on a 256-token boundary past the prompt stages that boundary beside the prompt-retained checkpoints (at most two rolling terminal positions), and a natural `stop`/`length` donation publishes the full confirmed token vector including the last sampled token, so the terminal position is below `tokens.count` and its block is in the provider's chain hash. Off publishes only prompt tokens and stages no terminal boundary. MTP decode steps stay excluded until assistant checkpoint continuity is qualified; Qwen4 decode-vs-prefill parity and verbatim-render adoption remain unqualified, so keep it off in serving |
@@ -480,7 +486,6 @@ Rows added with the prefill lane's merges:
 | `DARKBLOOM_QWEN4_MTP_GRAMMAR` | on (A3B, once the provider lists it for grammar-aware MTP) | `off` | Qwen4 grammar-constrained rows (tool-call frames, whole constrained requests) target-only, as before: the provider leaves `CBv2MTPConfig.constrainedSpeculation` off for Qwen4 builds, so a constrained row neither drafts nor verifies and a c2-c4 cohort holding one decodes plain. On, they draft and every verified column is sampled by the row's own constrained sampler (`mtpSampleAndConfirmConstrainedPrefixes`); by default only while such a row is the one decode row (`DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE`). Read by the provider (`SDKFeatureDefaults`), not in the SDK: Qwen4 grammar-aware MTP is on only while neither this switch nor the shared `DARKBLOOM_CBV2_MTP_GRAMMAR` is `0` (either at `0` turns it off; a `1` on the shared switch never overrides this one's `0`) |
 | `DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE` | on (A3B) | `off` | Under grammar-aware MTP (`DARKBLOOM_QWEN4_MTP_GRAMMAR`), a grammar-verified row (a token constraint outside an opted-in free span) drafts in cohorts too: a c2-c4 cohort holding one drafts with every row. On, such a row drafts only while it is the plan's one decode row (or one of two, under `DARKBLOOM_QWEN4_MTP_GRAMMAR_PAIR`); a larger plan that holds one cannot speculate (`constrainedRowsDraftOnlyAlone`, counted as controller fallback `grammar_cohort`), exactly as when grammar-aware MTP is off and that row is ineligible: the depth controller sees the same ineligible plan, with no offered or exploration depth and no cost or cadence sample, so the neighbours find it as a target-only cohort leaves it. Policy only: tokens are the target's either way |
 | `DARKBLOOM_QWEN4_MTP_GRAMMAR_PAIR` | on (A3B) | `off` | Under the alone rule (`DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE`), a grammar-verified row drafts only as the plan's one decode row: a c2 cohort holding one runs plain. On, it also drafts beside exactly one decoding neighbour (`constrainedRowsMaximumDraftRows` 2); three or more rows still run plain. Policy only: tokens are the target's either way |
-| `DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE` | on (A3B) | `off` | Under grammar-aware MTP (`DARKBLOOM_QWEN4_MTP_GRAMMAR`), a grammar-verified row (a token constraint outside an opted-in free span) drafts in cohorts too: a c2-c4 cohort holding one drafts with every row. On, such a row drafts only while it is the plan's one decode row; a plan of two or more decode rows that holds one cannot speculate (`constrainedRowsDraftOnlyAlone`, counted as controller fallback `grammar_cohort`), exactly as when grammar-aware MTP is off and that row is ineligible: the depth controller sees the same ineligible plan, with no offered or exploration depth and no cost or cadence sample, so the neighbours find it as a target-only cohort leaves it. Policy only: tokens are the target's either way |
 | `DARKBLOOM_QWEN4_MTP_DECLARE_NATIVE` | on (A3B) | `off` | The MTP head's declared QSA index side-state (`DARKBLOOM_QWEN4_MTP_STATE_SPECS`) priced at float32 raw keys, three int64 position planes and float32 pooled keys (`IndexPricing.envelope`). On, it is priced at the dtypes the head stores, as the target's is under `DARKBLOOM_QWEN4_QSA_DECLARE_NATIVE` (`headIndexPricing`): raw keys at the wider of the head's activations and each indexer projection's output dtype, the pooled bank also at the k-LayerNorm weights' dtype, positions at three int32 planes. A3B (bf16): the index families' 2,120 B a token become 1,060, and the head's declared rate 22,764 B a token becomes 21,704. The copies, growth step and padding are unchanged. Unset: on for `qwen4_moe`, off for Flash-Next; `1/on` sets it for every Qwen4 target. Admission only: tokens and allocations are unchanged |
 | `DARKBLOOM_QWEN4_MTP_STEP_COMPACT` | on (A3B) | `off` | The engine also compacts the queued history of the rows an MTP step observes outside a round (seeds, non-drafting decode neighbours, prompt chunks; `compactsStepObservedHistory`), at that step's finalize, as it compacts ordinary-decode history (`DARKBLOOM_QWEN4_MTP_HISTORY_COMPACT`, which it needs): every eight queued one-row views of the step's shared decode buffer are copied into one buffer. Off, a row that seeds step after step keeps one view, and with it that step's whole decode buffer, per token until its next round: every row of a cohort held at depth zero (cohort cap, a protected span with grammar-aware MTP off, the controller) once ordinary-decode history is off (`DARKBLOOM_TTFT_QWEN_MTP_CHAINED=0` or `DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY=0`); with it on (the default) only decode rows of mixed prefill steps held at depth zero seed, until the next ordinary step compacts them. Same rows in the same order; drafts and tokens unchanged. Unset: on for `qwen4_moe`, off for Flash-Next; `1/on` for every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_STEP_HISTORY_STORAGE` | on (A3B) | `off` | A decode row inside an MTP step feeds the head's history only when its KV takes speculative writes (`stepHistoryRequiresSpeculativeStorage`), as ordinary-decode history already requires; such a row can never draft, so its history would only queue. Off: such rows' history is still taken inside MTP steps. Tokens unchanged. Unset: on for `qwen4_moe`, off for Flash-Next; `1/on` for every Qwen4 target |
@@ -491,11 +496,11 @@ Rows added with the prefill lane's merges:
 | `DARKBLOOM_QWEN4_PAGED_SEGMENT_TAIL` | on (qualified M5 A3B 512 MiB pools, length ≥ 32,768, grant ≥ 512 MiB) | `off`: restores the parent power-of-two tail decomposition (`PagedKVSegmentTailPolicy.powerOfTwo`) instead of one bounded-quantum tail segment (`DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB=64` also restores it). Same tokens and exact math. | `off` | A3B |
 | `DARKBLOOM_CBV2_HYBRID_PREFIX_DEDUP` | on | `off`: restores duplicate resident hybrid prefix KV publication when a resident entry already covers the donor's prefix and checkpoints (`CBv2HybridPrefixPublicationDedup`). Same tokens and lookup results. | `off` | CBv2 hybrid prefix bank |
 | `DARKBLOOM_CBV2_IDLE_ALLOCATOR_CACHE_TRIM` | on | `off`: disables process-wide idle MLX freed-buffer cache trimming after 5 s of continuous whole-process CBv2 idle (`CBv2IdleAllocatorCacheTrimConfig`). Active weights and KV are untouched. | `off` | CBv2 engines |
-| `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` (`_CACHE_HIGH_MB`, `_RESOURCE_HIGH_PERCENT`, `_COOLDOWN_MS`) | off | `1`, `true`, `yes`, `on` | Busy-step allocator pressure trimming and finalized-step graph root release. When enabled: 2 GiB cache high-water, 80% resource high-water, 1,000 ms cooldown. | CBv2 engines |
+| `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` (`_CACHE_HIGH_MB`, `_RESOURCE_HIGH_PERCENT`, `_COOLDOWN_MS`) | off (pending B4/64K decode and TTFT A/B) | `1` | Release finalized graph roots. Sample every 50 ms; trim at 2 GiB cached under 80% memory pressure or 80% resource count, 1,000 ms cooldown. Explicit cache thresholds bypass byte pressure. | CBv2 engines |
 | `DARKBLOOM_CBV2_PAGED_ALLOCATOR_V2` | on (segmented pools) | `off`: restores the flat page-map and parent segmented free-page allocator (`CBv2PagedAllocatorV2`). Same KV contents and tokens. | `off` | segmented CBv2 paged pools |
 | `DARKBLOOM_CBV2_PAGED_SEGMENT_BINDING_CACHE` | on | `off`: builds fresh segment `bounds`/`value_offsets` metadata arrays per segmented gather/scatter pass (`PagedSegmentBindingCache`). Bit-identical. | `off` | segmented CBv2 paged pools |
 | `DARKBLOOM_PREFIX_CACHE_FAST_ROW_ENCODE` | on | `off`: restores the scalar quantized checkpoint row encoder (`CBv2CheckpointRowEncodeFastPath`). Byte-identical. | `off` | quantized checkpoint export |
-| `DARKBLOOM_MMAP_WEIGHTS` | off | `1`, `true`, `yes` or `on`: opt into lazy `MAP_PRIVATE` shard mappings with parked warm reuse (`MappedWeightResidency`). Leave off for Gemma 4 pending a correctness fix. | `on` | safetensors checkpoint load |
+| `DARKBLOOM_MMAP_WEIGHTS` | off (pending the Gemma 4 gate and decode A/B) | `1` | Lazy `MAP_PRIVATE` shard mappings with parked warm reuse (`MappedWeightResidency`) and owned storage for tiny Metal arguments. | safetensors checkpoint load |
 | `DARKBLOOM_GEMMA4_VISION_POS_GATHER` | on | `off`: restores the one-hot matmul for Gemma 4 vision 2D position embeddings (`Gemma4VisionPositionEmbeddingGather`). Bit-identical. | `off` | Gemma 4 VLM |
 | `DARKBLOOM_CBV2_CHAIN_PAST_DEFERRED_WAITERS` | on | `off`: breaks chained decode whenever any waiting row exists even if deferred (`CBv2SchedulerConfig.chainPastDeferredWaiters`). Identical step plans and tokens. | `off` | CBv2 scheduler |
 | `DARKBLOOM_CBV2_MTP_MIXED_CARRY_ROUNDS` | on | `off`: forces a synchronized seed whenever a positive-depth MTP plan mixes carry-ready and carry-missing rows (`CBv2MTPMixedCarryRounds`). Identical target tokens. | `off` | CBv2 MTP |
@@ -508,3 +513,592 @@ Rows added with the prefill lane's merges:
 | switch | default | setting it | accepts |
 |---|---|---|---|
 | `DARKBLOOM_CBV2_ENGINE_PROFILE` | off | `on`: per-engine phase profiler and fixed low-cardinality counters (`EngineProfilerV2`), with receipt schema `docs/engine-v2/engine-profile-receipt.schema.json`. An explicit `CBv2EngineLoopConfig.engineProfile` wins; `enabled == false` forces it off. Off hooks are one nil-optional check with no clock read, allocation, lock, or counter update; tokens and scheduling are unchanged. | `on` |
+
+## Additional Qwen4 controls
+
+These options describe builds that include the corresponding SDK changes.
+The tables give parser defaults. They do not imply that an installed service
+forwards a key or that a kernel passed its shape, hardware or load checks.
+An on word means `1`, `true`, `yes` or `on` unless a row specifies other values.
+Diagnostic shortcuts can change output and must be excluded from parity checks.
+
+The release threshold for `DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS` is `5`.
+The additional Ultra depth recipe requires an explicit `5` paired with
+`DARKBLOOM_QWEN4_MTP_COHORT_MAX_DEPTH=1`. The SDK default alone does not
+supply that explicit pair. The additional Ultra recipes use the exact
+`qwen4_moe` or `qwen4_moe_text` model type. They do not replace the release
+M5 Max rules for selector V2 and batched sparse verification. The wide path
+requires stage B and V2. The overlay requires both members of its pair.
+
+For plain long-context selection, check the effective selector and its
+fallback. A refresh stride of two reuses selections and requires separate
+quality checks. Where supported, `force` skips the timing comparison only.
+It cannot override eligibility or a failed numerical check. Load-time probes
+are distinct from serving dispatch.
+### Scheduling and verification
+
+| Switch | Default | Input and scope |
+|---|---|---|
+| `DARKBLOOM_QWEN4_MTP_COHORT_ROW_BUDGET` | off | trimmed positive decimal integer (surrounding whitespace ignored). unset, 0, negative, non-numeric or empty leaves it off |
+| `DARKBLOOM_QWEN4_MTP_PREWARM_ENVELOPE` | off | An on word requests additional warm-up shapes on M5 Ultra (`applegpu_g17d`). |
+| `DARKBLOOM_QWEN4_MTP_DEPTH_POLICY` | off | An on word caps one-row drafts at two and two- to four-row drafts at one each. Five or more rows decode directly. |
+| `DARKBLOOM_QWEN4_MTP_COHORT_SMALL_PLAN_CAP` | off | An on word caps eligible one- and two-row plans at two and one drafts respectively. |
+| `DARKBLOOM_CBV2_PREFILL_HOLD_WAITERS` | off | trimmed non-negative decimal integer 0...64, or trimmed case-insensitive `on`/`true`/`yes` for 0. unset, `off`, negative, >64 or malformed leaves it off |
+| `DARKBLOOM_CBV2_MULTI_DECODE_HOLD_CAP` | off | trimmed non-negative decimal integer 0...1,000,000. unset, negative, >1,000,000 or malformed leaves it off |
+| `DARKBLOOM_CBV2_DECODE_PRIORITY` | off | trimmed, case-insensitive `1`, `true`, `yes`, `on` enable. any other set value disables |
+| `DARKBLOOM_CBV2_PREFILL_DECODE_MAX_ROWS` | off | trimmed integer 1...8. unset, 0, negative, out of range or malformed leaves it off |
+| `DARKBLOOM_CBV2_PREFILL_DECODE_BUDGET` | off | trimmed integer 1...1,000,000 work units. unset, 0, negative or malformed leaves it off |
+| `DARKBLOOM_CBV2_DECODE_FIXED_COST` | 41 | trimmed integer 1...10,000. absent or malformed keeps 41 |
+| `DARKBLOOM_CBV2_DECODE_ROW_COST` | 16 | trimmed integer 1...10,000. absent or malformed keeps 16 |
+| `DARKBLOOM_CBV2_PREFILL_TOKEN_COST` | 1 | trimmed integer 1...10,000. absent or malformed keeps 1 |
+| `DARKBLOOM_QWEN4_PREFILL_SLICE_LAYERS` | off | trimmed positive integer `n` (clamped to 1024). unset, 0, negative or malformed leaves it off |
+| `DARKBLOOM_QWEN4_PREFILL_SLICE_PENDING_ROWS` | 1 | trimmed positive integer `n` (clamped to 8). absent or malformed keeps 1 |
+| `DARKBLOOM_QWEN4_PREFILL_TAIL_ALIGN` | on | Company-invariant grid, steps without decode rows, partial-prefill cap other than 1. A prompt whose short last cell would finish one plan before its peers waits one plan, so every prompt samples in the same step; each request waits at most once, the joint step holds at most one cell, and no cut moves. trimmed, case-insensitive `0`, `false`, `no`, `off` turn it off; unset or any other value leaves it on. Read once per process |
+| `DARKBLOOM_QWEN4_MTP_ALLOW_DEPTH7` | off | An on word requests draft depth seven and verify width eight. Requires independent parity checks. |
+| `DARKBLOOM_QWEN4_MTP_COHORT_NEXT_STATE` | off | An on word selects the target residual estimate for multirow prefold. |
+| `DARKBLOOM_QWEN4_MTP_LIST_PRUNE` | off | An on word enables pruning of the compact draft list. |
+### Attention diagnostics
+
+| Switch | Default | Input and scope |
+|---|---|---|
+| `DARKBLOOM_QWEN4_QSA_DIAG_SKIP_SELECTOR` | off | Debug builds only. Release builds ignore this setting. on word enables. unset/off disables |
+| `DARKBLOOM_QWEN4_QSA_DIAG_SKIP_SCORE` | off | Debug builds only. Release builds ignore this setting. on word enables. unset/off disables |
+| `DARKBLOOM_QWEN4_QSA_DIAG_SKIP_TOPK` | off | Debug builds only. Release builds ignore this setting. on word enables. unset/off disables |
+| `DARKBLOOM_QWEN4_QSA_DIAG_SKIP_ATTEND` | off | Debug builds only. Release builds ignore this setting. on word enables. unset/off disables |
+| `DARKBLOOM_QWEN4_QSA_DIAG_GATHER_PIN` | off | Debug builds only. Release builds ignore this setting. on word enables. unset/off disables |
+| `DARKBLOOM_QWEN4_QSA_DIAG_TOPK_PARTS` | off | Debug builds only. Release builds ignore this setting. positive decimal integer caps the two-stage top-k partition count. unset/malformed keeps the default |
+| `DARKBLOOM_QWEN4_QSA_DIAG_TOPK_SINGLE` | off | Debug builds only. Release builds ignore this setting. on word enables. unset/off disables |
+### Attention, projections and prefill
+
+| Switch | Default | Input and scope |
+|---|---|---|
+| `DARKBLOOM_QWEN4_QSA_POOLED_BANK_KEEP` | off | trimmed, case-insensitive `1`, `true`, `yes`, `on` enable. unset, `0`/off words or other values keep the original paths |
+| `DARKBLOOM_QWEN4_QSA_POOLED_BANK_TIGHT` | off | trimmed, case-insensitive `1`, `true`, `yes`, `on` enable. unset, `0`/off words or other values keep the original growth |
+| `DARKBLOOM_QWEN4_QSA_POOLED_APPEND_EVAL` | off | trimmed, case-insensitive `1`, `true`, `yes`, `on` enable. unset or other values keep the lazy append |
+| `DARKBLOOM_QWEN4_QSA_GATE_FUSED` | off | trimmed `1`, `true`, `yes`, `on` or `force` (lowercased). unset, empty, `0`, `false`, `no`, `off` or anything else leaves it off |
+| `DARKBLOOM_QWEN4_PLAIN_SINGLE_CB` | off | An on word requests one command buffer for eligible plain decode. |
+| `DARKBLOOM_QWEN4_LAYER_SUBMIT_BATCH` | off | trimmed, case-insensitive `1`, `true`, `yes`, `on` = two layers per submit. plain integer `2`–`8` = that many layers per submit. unset, `0`, malformed or out-of-range = off |
+| `DARKBLOOM_QWEN4_QSA_POOLED_INPLACE` | off | trimmed, case-insensitive `1`, `true`, `yes`, `on` enable. unset/off keeps the stock copy path |
+| `DARKBLOOM_QWEN4_QSA_TOPK_PARTITIONS` | `auto` | trimmed integer `1`...`32`. unset or anything else keeps the auto count |
+| `DARKBLOOM_QWEN4_PLAIN_LONGCTX_STACK` | off | trimmed, case-insensitive `1`, `true`, `yes`, `on` enable. unset or anything else disables |
+| `DARKBLOOM_QWEN4_QSA_HEADPACK_SCORE` | off | Ultra only. `32` or `64` selects the headpack variant. Only `32` pairs with pooled overlay. |
+| `DARKBLOOM_QWEN4_QSA_WIDE_BN` | `32` | trimmed integer `8`, `16` or `32`. unset or any other value keeps the default |
+| `DARKBLOOM_QWEN4_QSA_WIDE_GROUPS` | `2` | trimmed integer `1`, `2` or `4`. unset or any other value keeps the default |
+| `DARKBLOOM_QWEN4_QSA_PACKED_SCORE` | off | trimmed, case-insensitive `1`, `true`, `yes`, `on` enable. unset/other disables |
+| `DARKBLOOM_QWEN4_QSA_POOLED_OVERLAY` | off | `1` with headpack `32` for eligible single-row plain compact decode on Ultra. |
+| `DARKBLOOM_QWEN4_QSA_GQA8_DEPAD` | off | `1` for matching GQA8 geometry on M5 Ultra (`applegpu_g17d`). |
+| `DARKBLOOM_QWEN4_QSA_SELECT_REFRESH` | `1` (every step) | trimmed integer. only the exact value `2` enables stride-2 reuse. unset, `1` or any other value keeps the parent refresh-every-step exact selection |
+| `DARKBLOOM_QWEN4_HEAD_TILE_ROWS6` | off | trimmed, case-insensitive `1`, `true`, `yes` or `on` = on. unset or any other value = off |
+| `DARKBLOOM_QWEN4_DECODE_MOE_SB20` | off | `1` on M5 Ultra for two to four single-window decode rows. Excludes multirow verify. |
+| `DARKBLOOM_QWEN4_SPARSE_BATCH_OPT` | off | `0`, `false`, `no`, `off`, empty or unset = off. `1`, `true`, `yes`, `on` or `all` = every W15 part. a comma or `+` list of `pipe`, `wide`, `parts`, `gather`, `verify` = those W15 parts. `b3parts16` or `b3parts8` (outside `all`. both together = off) = the B=3 decode partition screening override. any unknown token = off |
+| `DARKBLOOM_QWEN4_PFMOE_REG_FAST_WIDE` | off | on word (`1`, `true`, `on`, `yes`, `force`, `auto`, `race`) with `DARKBLOOM_QWEN4_PFMOE` not off enables. absent/off/unknown disables |
+| `DARKBLOOM_QWEN4_MULTIROW_MOE_PER_ROW` | off | An on word routes multirow verification through one expert call per row. |
+| `DARKBLOOM_QWEN4_QSA_COMPACT_VERIFY_TILE78` | off | An on word tiles eligible seven- and eight-token verification windows. |
+| `DARKBLOOM_QWEN4_QSA_SCORE_HIST` | off | An on word collects a score histogram during prefill. |
+| `DARKBLOOM_QWEN4_QSA_TOPK_TWO_PASS` | off | An on word selects two-pass top-k during prefill. |
+| `DARKBLOOM_QWEN4_GDN_HALF_OUT_V2` | off | `0`, `false`, `no` or `off` disable. `race`/on word enables the race. `force` skips it |
+| `DARKBLOOM_QWEN4_GDN_HALF_OUT_JOIN` | off | on word (`1`, `true`, `on`, `yes`, `race`, `auto`, `force`) enables. unset/off-like disables |
+| `DARKBLOOM_QWEN4_GDN_PREFILL_FGATES` | off | `0`, `false`, `no` or `off` disable. `race`/on word races pair2 inline-gates. `pair2`/`force` forces after the bit check |
+| `DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_V2` | off | `0`, `false`, `no` or `off` disable. `race`/on word enables the race. `force` skips it |
+| `DARKBLOOM_QWEN4_PREFILL_DENSE_TALL` | off | `0`, `false`, `no` or `off` disable. `race`/on word enables the race. `force` skips it |
+| `DARKBLOOM_QWEN4_PREFILL_DENSE_V2` | off | `0`, `false`, `no` or `off` disable. `race`/on word enables the race. `force` skips it |
+| `DARKBLOOM_QWEN4_PREFILL_DENSE_GDN_IN_TILES` | off | `0`, `false`, `no` or `off` disable. `race`/on word races both checked tiles. `128x32` or `256x32` forces that checked tile |
+| `DARKBLOOM_QWEN4_QSA_MASKED_SOFTMAX` | on | `0`, `false`, `no` or `off` disable. an explicit on word (`1`, `true`, `on`, `yes`, `race`, `auto`, `force`) runs the base load check. unset keeps the base path dormant |
+| `DARKBLOOM_QWEN4_QSA_FUSED_GATED` | off | `0`, `false`, `no` or `off` disable. `race`/on word enables the race. `force` skips it |
+| `DARKBLOOM_QWEN4_MOE_COMBINE_VEC8` | off | `0`, `false`, `no` or `off` disable. `race`/on word enables the race. `force` skips it |
+| `DARKBLOOM_QWEN4_PFMOE_AHEAD` | off | on word (`1`, `true`, `on`, `yes`) enables. unset/off-like disables |
+| `DARKBLOOM_QWEN4_PFMOE_PANELS` | off | on word requires `DARKBLOOM_QWEN4_PFMOE_AHEAD`. unset/off-like disables |
+| `DARKBLOOM_QWEN4_MULTIROW_MOE_FRONT_BAND` | off | trimmed, case-insensitive `1`, `true`, `yes` or `on` = on (band 4), or a plain decimal in `2`, `4`, `8`, `16`, `32`, `64` = that band. unset or any other value = off |
+
+The allocator governor remains off unless explicitly enabled. Its pressure
+thresholds and cooldown do not enable it. For the optional prefill selectors,
+a qualifying shape and a successful numerical check are both required.
+`QSA_MASKED_SOFTMAX` retains its existing default. Its additional load check
+requires an explicit opt-in.
+
+### SDK reader index
+
+These additional names occur in SDK source. Follow the links for the exact
+parser and its model, shape and device checks. A name may only exclude another
+path or control a diagnostic. This index does not grant service forwarding.
+To remove a direct override, unset it and restart the process. An explicit
+`0` can still count as present in a conflict check. Provider defaults can
+reapply a value at launch.
+
+#### Three-row routing and attention
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_B3_EXPERT_REUSE` | `1` requests the compact front. Leave absent for gate/up reuse. | [BatchExpertFront](../Libraries/MLXLLM/Models/Qwen4ExpBatchExpertFront.swift) |
+| `DARKBLOOM_QWEN4_B3_EXPERT_DOWN` | `1` adds grouped down to the compact front after bit parity. Unset both keys for stock dispatch. | [ExpertTail](../Libraries/MLXLLM/Models/Qwen4ExpExpertTail.swift) |
+| `DARKBLOOM_QWEN4_B3_GATEUP_REUSE` | Reuse gate/up work across eligible experts on Ultra. Requires exact shared gating and excludes the front band. | [Qwen4ExpB3ExpertReuse](../Libraries/MLXLLM/Models/Qwen4ExpB3ExpertReuse.swift#L13), [Qwen4ExpLongTopK](../Libraries/MLXLLM/Models/Qwen4ExpLongTopK.swift#L28) |
+| `DARKBLOOM_QWEN4_B3_ADAPTIVE_TOPK` | `1` allows P4 with implicit wide selection only after both width probes pass. Unset for rollback. | [LongTopK](../Libraries/MLXLLM/Models/Qwen4ExpLongTopK.swift) |
+| `DARKBLOOM_QWEN4_B3_ADAPTIVE_TOPK_TRACE` | `1` reports load and planned bank coverage. Leave absent for timing. | [LongTopK](../Libraries/MLXLLM/Models/Qwen4ExpLongTopK.swift) |
+| `DARKBLOOM_QWEN4_B3_LONG_TOPK` | Select long-context blocks on Ultra. Explicit wide selection and bundled sparse selection have different eligibility. | [Qwen4ExpLongTopK](../Libraries/MLXLLM/Models/Qwen4ExpLongTopK.swift#L15) |
+| `DARKBLOOM_QWEN4_B3_SCORE3` | `1` requests packed narrow scoring for three Ultra rows after per-band parity and timing checks. Unset to restore parent. | [Score3](../Libraries/MLXLLM/Models/Qwen4ExpScore3.swift) |
+| `DARKBLOOM_QWEN4_B3_GDN3` | `1` requests prepared three-request GDN input projection with GDN_W23_VEC=1. Unset to restore parent. | [GDN3](../Libraries/MLXLLM/Models/Qwen4ExpGDN3.swift) |
+| `DARKBLOOM_QWEN4_B3_GDN3_TRACE` | `1` prints qualification and cursor counts for diagnostics. Unset for timing. | [GDN3](../Libraries/MLXLLM/Models/Qwen4ExpGDN3.swift) |
+| `DARKBLOOM_QWEN4_B3_RANK3` | `1` requests ordered top-512 on three narrow Ultra rows. Leave SCORE3 absent. Unset to restore parent. | [Rank3](../Libraries/MLXLLM/Models/Qwen4ExpRank3.swift) |
+| `DARKBLOOM_QWEN4_B3_ROUTE_PAIRS` | Presence excludes gate/up reuse. | [Qwen4ExpB3ExpertReuse](../Libraries/MLXLLM/Models/Qwen4ExpB3ExpertReuse.swift#L18) |
+| `DARKBLOOM_QWEN4_DENSE_INDEX_KEY_ONLY` | Compute only the index keys on eligible dense attention paths. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L1144) |
+| `DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT_VSTAGE` | Stage values for key-major GQA8 sparse prompt attention; leave W4 absent. Set `0` to disable. | P4 #649 |
+| `DARKBLOOM_QWEN4_DIRECT_PAGED_SDPA` | Direct paged attention defaults on for eligible unquantized pages. An off word restores the fallback. | [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L54) |
+
+#### Draft vocabulary and rescoring
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_DRAFT_LIST_FUSED` | Fuse draft list processing. | [Qwen4ExpDraftListQMV](../Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift#L20) |
+| `DARKBLOOM_QWEN4_DRAFT_LIST_QMV_OPT` | Choose the optimized list matrix-vector path. | [Qwen4ExpDraftListQMV](../Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift#L21), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L33) |
+| `DARKBLOOM_QWEN4_DRAFT_MOE_RESCORE_K16` | Rescore sixteen draft candidates for MoE. | [Qwen4ExpDraftDepthList](../Libraries/MLXLLM/Models/Qwen4ExpDraftDepthList.swift#L44), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L34) |
+| `DARKBLOOM_QWEN4_DRAFT_RESCORE_FAST` | Select fast rescoring. | [Qwen4ExpDraftListQMV](../Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift#L38) |
+| `DARKBLOOM_QWEN4_DRAFT_RESCORE_FUSED` | Fuse rescoring work. | [Qwen4ExpDraftListQMV](../Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift#L24) |
+| `DARKBLOOM_QWEN4_DRAFT_RESCORE_PANEL` | Organize rescore work into panels. | [Qwen4ExpDraftListQMV](../Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift#L37) |
+| `DARKBLOOM_QWEN4_DRAFT_RESCORE_TILES` | Set the rescore tiling. | [Qwen4ExpDraftListQMV](../Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift#L67) |
+
+#### Expert projections and reductions
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_EXPERT_FRONT_BAND` | Choose the front projection band. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L73) |
+| `DARKBLOOM_QWEN4_EXPERT_FRONT_BAND_FOLDED` | Choose the band for folded rows. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L82) |
+| `DARKBLOOM_QWEN4_EXPERT_FRONT_LANES` | Distribute the front projection across lanes. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L24) |
+| `DARKBLOOM_QWEN4_EXPERT_FRONT_LANE_SUMS` | Reduce front projection partial sums by lane. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L25) |
+| `DARKBLOOM_QWEN4_EXPERT_FRONT_ONE_GROUP` | Use a single group for the front projection. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L91) |
+| `DARKBLOOM_QWEN4_EXPERT_FRONT_PREP_X` | Prepare the input to the front projection. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L26) |
+
+#### Scheduling and output
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_FAIR_TAIL_TRIO` | Request three-prompt tail alignment. Requires independent scheduler eligibility. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5944) |
+| `DARKBLOOM_QWEN4_FINAL_HC_FUSED` | Fuse the final hyper-connection mixer. | [Qwen4ExpFinalHCFused](../Libraries/MLXLLM/Models/Qwen4ExpFinalHCFused.swift#L25) |
+| `DARKBLOOM_QWEN4_FIRST_USE` | First-use preparation flag. No serving caller established. | [Qwen4ExpFirstUse](../Libraries/MLXLLM/Models/Qwen4ExpFirstUse.swift#L26) |
+| `DARKBLOOM_QWEN4_GDN_PREWORK_SLIDING` | Compare sliding prework and row routing with PFMOE router disabled. Set `0` to disable. | P4 #640 |
+| `DARKBLOOM_QWEN4_MOE_PREFILL_ROW_ROUTER` | Compare sliding prework and row routing with PFMOE router disabled. Set `0` to disable. | P4 #640 |
+| `DARKBLOOM_QWEN4_FRONT_VEC` | Vectorize the expert front projection. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L97) |
+| `DARKBLOOM_QWEN4_FUSED_OUTPUT_SUMS` | Fuse output partial sums. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L349) |
+| `DARKBLOOM_QWEN4_FUSED_VERIFY_TOPTWO` | Combine verification and top-two selection. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L2987) |
+
+#### Gated delta network state and prefill
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_KERNEL_PROFILE` | `P3:gdn-off` forces both deferred GDN flags off, overriding explicit values. On native A3B M5 Ultra g17d only, `P3:gdn` and `P3:gdn-parent` request multirow and single-row replay respectively. No other profile defaults are selected here. |
+| `DARKBLOOM_QWEN4_KERNEL_DISABLE` | Omit requested GDN additions by comma-separated suffix. Disabling `GDN_DEFERRED_STATE` suppresses automatic multirow replay. |
+| `DARKBLOOM_QWEN4_GDN_DEFERRED_STATE` | Defer recurrent state materialization. | [Qwen4ExpGDNDeferred](../Libraries/MLXLLM/Models/Qwen4ExpGDNDeferred.swift#L29) |
+| `DARKBLOOM_QWEN4_GDN_FOLD_RPS` | Choose rows per fold. | [Qwen4ExpGDNDeferred](../Libraries/MLXLLM/Models/Qwen4ExpGDNDeferred.swift#L502) |
+| `DARKBLOOM_QWEN4_GDN_FOLD_VEC` | Vectorize the state fold. | [Qwen4ExpGDNDeferred](../Libraries/MLXLLM/Models/Qwen4ExpGDNDeferred.swift#L495) |
+| `DARKBLOOM_QWEN4_GDN_FUSED_REPLAY` | Fuse prefix replay. | [Qwen4ExpGDNDeferred](../Libraries/MLXLLM/Models/Qwen4ExpGDNDeferred.swift#L75) |
+| `DARKBLOOM_QWEN4_GDN_MULTIROW_DEFERRED` | Multirow state deferral. Leave unset pending replay and capture lifecycle qualification. | [Qwen4ExpGDNMultirowDeferred](../Libraries/MLXLLM/Models/Qwen4ExpGDNMultirowDeferred.swift#L32), [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L4533), [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5929), [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2816), [CBv2ParallelArgMax](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2ParallelArgMax.swift#L63) |
+| `DARKBLOOM_QWEN4_GDN_PACKED_PREFIX` | Pack prefix state. | [Qwen4ExpGDNPackedWindow](../Libraries/MLXLLM/Models/Qwen4ExpGDNPackedWindow.swift#L46) |
+| `DARKBLOOM_QWEN4_GDN_PACKED_WINDOW` | Pack the recurrent window. | [Qwen4ExpGDNPackedWindow](../Libraries/MLXLLM/Models/Qwen4ExpGDNPackedWindow.swift#L13) |
+| `DARKBLOOM_QWEN4_GDN_PREFILL_CS` | Fuse convolution state during prefill. | [Qwen4ExpGDNPrefill](../Libraries/MLXLLM/Models/Qwen4ExpGDNPrefill.swift#L457) |
+| `DARKBLOOM_QWEN4_GDN_PREFILL_PAIR` | Pair prefill steps. | [Qwen4ExpGDNPrefillSeq](../Libraries/MLXLLM/Models/Qwen4ExpGDNPrefillSeq.swift#L255) |
+| `DARKBLOOM_QWEN4_GDN_PREFILL_SEQ` | Use sequential prefill. | [Qwen4ExpGDNPrefillSeq](../Libraries/MLXLLM/Models/Qwen4ExpGDNPrefillSeq.swift#L35) |
+| `DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE` | Slide the prefill window. | [Qwen4ExpGDNPrefill](../Libraries/MLXLLM/Models/Qwen4ExpGDNPrefill.swift#L515) |
+| `DARKBLOOM_QWEN4_GDN_PREFILL_SLIDE_VEC` | Vectorize the sliding window. | [Qwen4ExpGDNPrefill](../Libraries/MLXLLM/Models/Qwen4ExpGDNPrefill.swift#L803) |
+| `DARKBLOOM_QWEN4_GDN_PROMPT_FUSED_NORM` | Fuse normalization during prompt processing. | [Qwen4ExpGDNDecodeFusions](../Libraries/MLXLLM/Models/Qwen4ExpGDNDecodeFusions.swift#L263) |
+| `DARKBLOOM_QWEN4_GDN_PROMPT_PLAN` | Select the prompt execution plan. | [Qwen4ExpGDNPromptPlan](../Libraries/MLXLLM/Models/Qwen4ExpGDNPromptPlan.swift#L20) |
+| `DARKBLOOM_QWEN4_GDN_PREFILL_WINDOW` | Single-request 2–16 token GDN prefill; excludes capture and decode. Set `0` to disable. | P4 #657 |
+| `DARKBLOOM_QWEN4_GDN_PROMPT_XOR` | Use XOR indexing for prompt work. | [Qwen4ExpGDNPrefill](../Libraries/MLXLLM/Models/Qwen4ExpGDNPrefill.swift#L1063) |
+| `DARKBLOOM_QWEN4_GDN_PROMPT_Z_STRIDED` | Read the prompt Z input with strides. | [Qwen4ExpGDNDecodeFusions](../Libraries/MLXLLM/Models/Qwen4ExpGDNDecodeFusions.swift#L276) |
+| `DARKBLOOM_QWEN4_GDN_SPLIT_FULL` | Split full prefill work. | [Qwen4ExpGDNPrefill](../Libraries/MLXLLM/Models/Qwen4ExpGDNPrefill.swift#L210) |
+| `DARKBLOOM_QWEN4_GDN_SPLIT_ROWS` | Choose the row split. | [Qwen4ExpGDNPrefill](../Libraries/MLXLLM/Models/Qwen4ExpGDNPrefill.swift#L200) |
+| `DARKBLOOM_QWEN4_GDN_STATE_LATE` | Delay state work for packed windows. | [Qwen4ExpGDNPackedWindow](../Libraries/MLXLLM/Models/Qwen4ExpGDNPackedWindow.swift#L27) |
+| `DARKBLOOM_QWEN4_GDN_W23_VEC` | Vectorize the W23 verification path. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L36) |
+
+#### Hyper-connection projections
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_HC_DOWN_16K` | Select the 16K down projection. | [Qwen4ExpHCPrefillDown](../Libraries/MLXLLM/Models/Qwen4ExpHCPrefillDown.swift#L40) |
+| `DARKBLOOM_QWEN4_HC_DOWN_INJECT` | Combine down projection and injection. | [Qwen4ExpHCPrefillDown](../Libraries/MLXLLM/Models/Qwen4ExpHCPrefillDown.swift#L32) |
+| `DARKBLOOM_QWEN4_HC_DOWN_TC2` | Pair tokens in folded down projection. Requires a passing load check for that geometry. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L4009) |
+| `DARKBLOOM_QWEN4_HC_FOLD3_PROBE` | Report folded upmix use per mixer. Diagnostic only. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L4525) |
+| `DARKBLOOM_QWEN4_HC_FOLD3_WIDTH` | Request folded upmix at width 3 or 6, subject to partner checks. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L4524) |
+| `DARKBLOOM_QWEN4_HC_FOLD_OPT` | Select the optimized fold. | [Qwen4ExpHCFold](../Libraries/MLXLLM/Models/Qwen4ExpHCFold.swift#L80) |
+| `DARKBLOOM_QWEN4_HC_INJECT_DIRECT` | Inject directly during prompt processing. | [Qwen4ExpPromptLaunches](../Libraries/MLXLLM/Models/Qwen4ExpPromptLaunches.swift#L50) |
+| `DARKBLOOM_QWEN4_HC_NORM_PROJ_PAIR8` | Pair normalization and projection work. | [Qwen4ExpHCPairFuse](../Libraries/MLXLLM/Models/Qwen4ExpHCPairFuse.swift#L22), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L30) |
+| `DARKBLOOM_QWEN4_HC_PAIR_FIXED` | Use fixed pairing. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L3551) |
+| `DARKBLOOM_QWEN4_HC_PREFILL_DOUBLE_INJECT` | Double injection during prefill. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L722) |
+| `DARKBLOOM_QWEN4_HC_PREFILL_NAX_RACE` | Compare NAX prefill implementations. | [Qwen4ExpHCPrefillNax](../Libraries/MLXLLM/Models/Qwen4ExpHCPrefillNax.swift#L124) |
+| `DARKBLOOM_QWEN4_ROUTER_PREFILL` | Fuse BF16 E256 single-prompt softmax and top eight; isolate from row routing. Set `0` to disable. | P4 #638 |
+| `DARKBLOOM_QWEN4_HC_PREFILL_SCALED_SILU` | Scale the prefill SiLU operation. | [Qwen4ExpHCPrefillNax](../Libraries/MLXLLM/Models/Qwen4ExpHCPrefillNax.swift#L87) |
+| `DARKBLOOM_QWEN4_HC_PREFILL_SHARED_BRANCH` | Share the prefill branch. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L888) |
+| `DARKBLOOM_QWEN4_HC_PREFILL_STAGED` | Stage NAX prefill work. | [Qwen4ExpHCPrefillNax](../Libraries/MLXLLM/Models/Qwen4ExpHCPrefillNax.swift#L133) |
+| `DARKBLOOM_QWEN4_HC_UPMIX_LANES` | Distribute upmix across lanes. | [Qwen4ExpHCUpmixLanes](../Libraries/MLXLLM/Models/Qwen4ExpHCUpmixLanes.swift#L34) |
+| `DARKBLOOM_QWEN4_HC_UPMIX_QUAD` | Group upmix work in fours. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L300) |
+| `DARKBLOOM_QWEN4_HC_UPMIX_READS_FIRST` | Schedule upmix reads first. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L306) |
+| `DARKBLOOM_QWEN4_HC_UPMIX_SUMS_PAIR8` | Pair upmix partial sums. | [Qwen4ExpHCPairFuse](../Libraries/MLXLLM/Models/Qwen4ExpHCPairFuse.swift#L23), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L31) |
+| `DARKBLOOM_QWEN4_HC_UPMIX_WIDTHS` | Restrict upmix widths. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L309) |
+| `DARKBLOOM_QWEN4_HC_UP_TAIL_LATE` | Defer up-projection tail work. | [Qwen4ExpHCPrefillNax](../Libraries/MLXLLM/Models/Qwen4ExpHCPrefillNax.swift#L184) |
+| `DARKBLOOM_QWEN4_HC_WINDOW_HOIST` | Hoist work out of the mixer window. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L3070) |
+
+#### Indexer and kernel choices
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_INDEX_QUERY_FAST` | Choose the fast index-query projection. | [Qwen4ExpRMSNormKernel](../Libraries/MLXLLM/Models/Qwen4ExpRMSNormKernel.swift#L356) |
+| `DARKBLOOM_QWEN4_INDEX_QUERY_NARROW_SG1` | Use one SIMD group for narrow index queries. | [Qwen4ExpRMSNormKernel](../Libraries/MLXLLM/Models/Qwen4ExpRMSNormKernel.swift#L379) |
+| `DARKBLOOM_QWEN4_JOIN_B3_PREFOLD` | Join submitted prefolds for three rows. Excludes competing draft paths. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5946), [EngineLoopV2+MTP](../Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/EngineLoopV2+MTP.swift#L37) |
+| `DARKBLOOM_QWEN4_K2_RESCUE_SPLIT` | Split the K2 rescue projection. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L1587) |
+| `DARKBLOOM_QWEN4_K2_SEED_WIDE` | Use a wide K2 seed. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L1591) |
+| `DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS` | Pin kernel choices. Presence also vetoes some automatic selections. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L4532), [Qwen4ExpKernelChoice](../Libraries/MLXLLM/Models/Qwen4ExpKernelChoice.swift#L24), [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5930), [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2817), [CBv2ParallelArgMax](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2ParallelArgMax.swift#L64) |
+| `DARKBLOOM_QWEN4_KERNEL_CHOICE_TRIALS` | Set the trial count for kernel selection. | [Qwen4ExpKernelChoice](../Libraries/MLXLLM/Models/Qwen4ExpKernelChoice.swift#L14) |
+| `DARKBLOOM_QWEN4_QSA_SELECTOR_FORWARD` | Exact `1` forwards selector choices to verify, canonical and crossover attention. Set `0` to disable. | P2 #624 |
+| `DARKBLOOM_QWEN4_QSA_SKIP_BANK_ROOTS` | Leave unset during selector qualification. `1` skips ordinary bank evaluation roots. | CBv2QsaBankRoots |
+| `DARKBLOOM_QWEN4_MOE_FLASHNEXT_FOLDS` | Forward selector choices; qualify Flash-Next decode folds separately. Set `0` to disable. | P2 #624 |
+| `DARKBLOOM_QWEN4_LANE_SUMS` | Reduce partial sums across lanes. | [Qwen4ExpLaneSums](../Libraries/MLXLLM/Models/Qwen4ExpLaneSums.swift#L37) |
+
+#### Final layer and decode
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_LAST_LAYER_ATTN_LAST_BLOCK` | Limit final attention to the last block. | [Qwen4ExpLastLayerTail](../Libraries/MLXLLM/Models/Qwen4ExpLastLayerTail.swift#L38) |
+| `DARKBLOOM_QWEN4_LAST_LAYER_ATTN_TAIL` | Select final attention tail rows. | [Qwen4ExpAttentionRows](../Libraries/MLXLLM/Models/Qwen4ExpAttentionRows.swift#L18) |
+| `DARKBLOOM_QWEN4_LAST_LAYER_MLP_TAIL` | Select final feed-forward tail rows. | [Qwen4ExpLastLayerTail](../Libraries/MLXLLM/Models/Qwen4ExpLastLayerTail.swift#L47) |
+| `DARKBLOOM_QWEN4_LAST_LAYER_MOE_ONE_ROW` | Use one expert row in the final layer. | [Qwen4ExpLastLayerTail](../Libraries/MLXLLM/Models/Qwen4ExpLastLayerTail.swift#L61) |
+| `DARKBLOOM_QWEN4_LAST_LAYER_TAIL` | Restrict final-layer work to the tail. | [Qwen4ExpLastLayerTail](../Libraries/MLXLLM/Models/Qwen4ExpLastLayerTail.swift#L29) |
+| `DARKBLOOM_QWEN4_LOCAL_TILE_FOLD` | Fold tiles locally. | [Qwen4ExpLocalTileFold](../Libraries/MLXLLM/Models/Qwen4ExpLocalTileFold.swift#L25) |
+| `DARKBLOOM_QWEN4_MAGIC_DECODE` | Select the specialized decode kernel. | [Qwen4ExpMagicDecode](../Libraries/MLXLLM/Models/Qwen4ExpMagicDecode.swift#L23) |
+| `DARKBLOOM_QWEN4_MAGIC_DRAFT_LIST` | Apply the decode specialization to draft lists. | [Qwen4ExpMagicDecodeExt](../Libraries/MLXLLM/Models/Qwen4ExpMagicDecodeExt.swift#L38) |
+| `DARKBLOOM_QWEN4_MAGIC_PROMPT_EXPERT` | Apply the specialization to prompt experts. | [Qwen4ExpMagicDecodeExt](../Libraries/MLXLLM/Models/Qwen4ExpMagicDecodeExt.swift#L41) |
+
+#### Expert routing and combination
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_MOE_COUNT_SORT` | Use counting sort for routed rows. | [Qwen4ExpSparseMoePrefill](../Libraries/MLXLLM/Models/Qwen4ExpSparseMoePrefill.swift#L572) |
+| `DARKBLOOM_QWEN4_MOE_DOWN_SB` | Select the down-projection scale and bias path. | [Qwen4ExpExpertTail](../Libraries/MLXLLM/Models/Qwen4ExpExpertTail.swift#L69) |
+| `DARKBLOOM_QWEN4_MOE_FRONT_DEDUP` | Deduplicate expert front work. | [Qwen4ExpMoEFrontDedup](../Libraries/MLXLLM/Models/Qwen4ExpMoEFrontDedup.swift#L15) |
+| `DARKBLOOM_QWEN4_MOE_FRONT_WORDS` | Select the word layout for expert input. | [Qwen4ExpExpertWords](../Libraries/MLXLLM/Models/Qwen4ExpExpertWords.swift#L12) |
+| `DARKBLOOM_QWEN4_MOE_FRONT_WORDS_COMPACT` | Compact the expert word layout. | [Qwen4ExpExpertWords](../Libraries/MLXLLM/Models/Qwen4ExpExpertWords.swift#L36) |
+| `DARKBLOOM_QWEN4_MOE_PACKED_TAIL` | Pack expert tail work. | [Qwen4ExpExpertTail](../Libraries/MLXLLM/Models/Qwen4ExpExpertTail.swift#L51) |
+| `DARKBLOOM_QWEN4_MOE_PREFILL_FUSED_COMBINE` | Fuse expert output combination in prefill. | [Qwen4ExpPrefillFusions](../Libraries/MLXLLM/Models/Qwen4ExpPrefillFusions.swift#L32) |
+| `DARKBLOOM_QWEN4_MOE_PREFILL_GROUPED` | Grouped Flash-Next expert tiles after sparse and tail handling. Set `0` to disable. | P4 #654 |
+| `DARKBLOOM_QWEN4_MOE_ROUTE_ONCE` | Share one routing decision. | [Qwen4ExpRouteOnce](../Libraries/MLXLLM/Models/Qwen4ExpRouteOnce.swift#L13) |
+| `DARKBLOOM_QWEN4_MOE_SORT_TAIL` | Sort the routed tail. | [Qwen4ExpSparseMoePrefill](../Libraries/MLXLLM/Models/Qwen4ExpSparseMoePrefill.swift#L487) |
+
+#### Three-row draft and verification
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_MTP_ACCEPT3` | Prefold acceptance for three proposals. Excludes the six-row head. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L4534), [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5932), [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2814), [CBv2ParallelArgMax](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2ParallelArgMax.swift#L61) |
+| `DARKBLOOM_QWEN4_MTP_B3_COLD_PREFOLD` | Prefold cold draft history. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5915) |
+| `DARKBLOOM_QWEN4_MTP_B3_DRAFT_ARGMAX` | Presence vetoes competing three-row expert and selector paths. | [Qwen4ExpB3ExpertReuse](../Libraries/MLXLLM/Models/Qwen4ExpB3ExpertReuse.swift#L20), [Qwen4ExpLongTopK](../Libraries/MLXLLM/Models/Qwen4ExpLongTopK.swift#L30) |
+| `DARKBLOOM_QWEN4_MTP_B3_DRAFT_TILE` | Presence vetoes competing three-row expert and selector paths. | [Qwen4ExpB3ExpertReuse](../Libraries/MLXLLM/Models/Qwen4ExpB3ExpertReuse.swift#L19), [Qwen4ExpLongTopK](../Libraries/MLXLLM/Models/Qwen4ExpLongTopK.swift#L29) |
+| `DARKBLOOM_QWEN4_MTP_B3_EARLY_MOE` | Start assistant expert work early for three rows. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5945), [EngineLoopV2+MTP](../Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/EngineLoopV2+MTP.swift#L19) |
+| `DARKBLOOM_QWEN4_MTP_B3_EARLY_PICK` | Presence conflicts with other three-row proposal paths. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5947) |
+| `DARKBLOOM_QWEN4_MTP_B3_EARLY_TRACE` | Trace early assistant work. Diagnostic only. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5168) |
+| `DARKBLOOM_QWEN4_MTP_B3_JOIN` | Presence conflicts with other three-row proposal paths. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5948) |
+| `DARKBLOOM_QWEN4_MTP_B3_PARALLEL_IDS` | Pick token IDs in parallel after scoring. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5916) |
+| `DARKBLOOM_QWEN4_MTP_B3_PLANE_HEAD` | Project three pairs through the plane head. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5969), [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2813), [CBv2ParallelArgMax](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2ParallelArgMax.swift#L40) |
+| `DARKBLOOM_QWEN4_MTP_B3_PLANE_TRACE` | Trace three-pair projection. Diagnostic only. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2762) |
+| `DARKBLOOM_QWEN4_MTP_B3_PREFOLD_PICK` | Presence conflicts with other three-row proposal paths. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5950) |
+| `DARKBLOOM_QWEN4_MTP_B3_PROJECT_ONE` | Project one draft position per row. Excludes cohort output selection. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5907) |
+| `DARKBLOOM_QWEN4_MTP_BLIND_ROUND_CAP` | Bound blind draft rounds. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5290) |
+
+#### Context copy and realignment
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_MTP_COPY_GENERAL_RESUME` | Resume a general copy. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L127) |
+| `DARKBLOOM_QWEN4_METAL_KERNEL_CACHE` | Cache qualified M5 launch plans and warmup; separate depadded PV identities. Set `0` to disable. | P4 #662 |
+| `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT` | Wait for the head before copying. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L3331) |
+| `DARKBLOOM_QWEN4_MTP_COPY_PACK` | Pack copy work. | [EngineLoopV2+MTPExecution](../Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/EngineLoopV2+MTPExecution.swift#L63) |
+| `DARKBLOOM_QWEN4_MTP_COPY_PREFIX` | Copy prefix state. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7242) |
+| `DARKBLOOM_QWEN4_MTP_COPY_PREFIX_AFTER` | Set the prefix-copy start. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7593) |
+| `DARKBLOOM_QWEN4_MTP_COPY_PREFIX_CHECK` | Check copied prefixes. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7643) |
+| `DARKBLOOM_QWEN4_MTP_COPY_PREFIX_EARLY_STATES` | Capture early prefix states. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7625) |
+| `DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LAYERS` | Limit copied layers. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7580) |
+| `DARKBLOOM_QWEN4_MTP_COPY_PREFIX_LOG` | Log prefix copies. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7661) |
+| `DARKBLOOM_QWEN4_MTP_COPY_PREFIX_STRIDE` | Set prefix-copy stride. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7611) |
+| `DARKBLOOM_QWEN4_MTP_COPY_PREFIX_TAIL` | Choose the prefix tail. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7603) |
+| `DARKBLOOM_QWEN4_MTP_COPY_REALIGN` | Realign copied context. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L100) |
+| `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_CONTIGUOUS` | Require contiguous alignment. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L154) |
+| `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG` | Handle long matches. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L139) |
+| `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_EVIDENCE` | Set evidence for long matches. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L148) |
+| `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_MIN` | Set the minimum long match. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L158) |
+| `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_PAIR` | Realign a pair. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L199) |
+| `DARKBLOOM_QWEN4_MTP_COPY_REALIGN_RESUME` | Resume after realignment. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L113) |
+| `DARKBLOOM_QWEN4_MTP_COPY_SHORT_AGREE` | Require agreement for short copies. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L75) |
+| `DARKBLOOM_QWEN4_MTP_COPY_SHORT_MATCH` | Set the short match threshold. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L59) |
+| `DARKBLOOM_QWEN4_MTP_COPY_STEP_DIRECT` | Take a direct copy step. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L3427) |
+| `DARKBLOOM_QWEN4_MTP_COPY_TINY_CONFIDENCE` | Set confidence for tiny copies. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L88) |
+| `DARKBLOOM_QWEN4_MTP_COPY_TINY_MATCH` | Set the tiny match threshold. | [Qwen4ExpMTPContextCopy](../Libraries/MLXLLM/Models/Qwen4ExpMTPContextCopy.swift#L82) |
+| `DARKBLOOM_QWEN4_MTP_COPY_VS_HEAD` | Choose between copy and head work. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L3303) |
+
+#### Draft selection and projections
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_MTP_DRAFT_LIST` | Select a draft list. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4254) |
+| `DARKBLOOM_QWEN4_MTP_DRAFT_LIST_HIGH` | Set the high draft-list threshold. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4235) |
+| `DARKBLOOM_QWEN4_MTP_DRAFT_PICK` | Pick the draft token. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4012) |
+| `DARKBLOOM_QWEN4_MTP_EARLY_OUTPUT_ROW` | Select an output row early. | [Qwen4ExpAttentionRows](../Libraries/MLXLLM/Models/Qwen4ExpAttentionRows.swift#L22) |
+| `DARKBLOOM_QWEN4_MTP_EARLY_WIDTH_GATE` | Gate width early. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4889) |
+| `DARKBLOOM_QWEN4_MTP_EMBED_ROWS` | Embed draft rows. | [Qwen4ExpEmbedRows](../Libraries/MLXLLM/Models/Qwen4ExpEmbedRows.swift#L18) |
+| `DARKBLOOM_QWEN4_MTP_FIRST_MISMATCH` | Handle the first mismatch. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4883) |
+| `DARKBLOOM_QWEN4_MTP_FIXED_DEPTH` | Set a fixed draft depth within policy caps. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L4540), [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L2059), [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2808) |
+| `DARKBLOOM_QWEN4_MTP_FULLSEQ_SDPA` | Use full-sequence attention. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5613), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L22) |
+| `DARKBLOOM_QWEN4_MTP_FUSE_EMBED_NORMS` | Fuse embedding normalization. | [Qwen4ExpMTPFuseInputs](../Libraries/MLXLLM/Models/Qwen4ExpMTPFuseInputs.swift#L39) |
+| `DARKBLOOM_QWEN4_MTP_FUSE_FC_LOWGPR` | Reduce register use for fused projection. | [Qwen4ExpMTPFuseInputs](../Libraries/MLXLLM/Models/Qwen4ExpMTPFuseInputs.swift#L38) |
+| `DARKBLOOM_QWEN4_MTP_FUSE_FINAL_HC_RESIDUAL` | Fuse the final mixer residual. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L96) |
+| `DARKBLOOM_QWEN4_MTP_FUSE_INPUTS` | Fuse draft inputs. | [Qwen4ExpMTPFuseInputs](../Libraries/MLXLLM/Models/Qwen4ExpMTPFuseInputs.swift#L18) |
+| `DARKBLOOM_QWEN4_MTP_HEAD6` | Use the six-row head in an idle adjacent scope, excluding three-proposal acceptance. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L4534), [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5932), [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2803), [CBv2ParallelArgMax](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2ParallelArgMax.swift#L60) |
+| `DARKBLOOM_QWEN4_MTP_LAZY_COPY_QUERY` | Delay copy queries. | [Qwen4ExpCopyCache](../Libraries/MLXLLM/Models/Qwen4ExpCopyCache.swift#L16) |
+| `DARKBLOOM_QWEN4_MTP_LIST_CAP_PER_DEPTH` | Cap each depth’s candidate list. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4240) |
+| `DARKBLOOM_QWEN4_MTP_LIST_IDS` | Cap the committed ids a compact draft list carries past its leading rows (default 4,096; 64 with list pruning). | [Qwen4ExpDraftDepthList](../Libraries/MLXLLM/Models/Qwen4ExpDraftDepthList.swift#L67) |
+| `DARKBLOOM_QWEN4_MTP_LIST_PICK` | Pick from a list. | [Qwen4ExpDraftListPick](../Libraries/MLXLLM/Models/Qwen4ExpDraftListPick.swift#L13) |
+| `DARKBLOOM_QWEN4_MTP_LIST_PICK_WIDE` | Use wide list selection. | [Qwen4ExpDraftListPick](../Libraries/MLXLLM/Models/Qwen4ExpDraftListPick.swift#L17) |
+| `DARKBLOOM_QWEN4_MTP_LIST_QMV` | Project listed rows. | [Qwen4ExpDraftListQMV](../Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift#L224) |
+| `DARKBLOOM_QWEN4_MTP_LIST_QMV_STAGED` | Stage list projection. | [Qwen4ExpDraftListQMV](../Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift#L330) |
+| `DARKBLOOM_QWEN4_MTP_LIST_ROWS` | Select list rows. | [Qwen4ExpDraftDepthList](../Libraries/MLXLLM/Models/Qwen4ExpDraftDepthList.swift#L21) |
+| `DARKBLOOM_QWEN4_MTP_NEXT_STATE` | Prepare the next draft state. | [Qwen4ExpMTPNextState](../Libraries/MLXLLM/Models/Qwen4ExpMTPNextState.swift#L24) |
+
+#### Paired rows and scheduling
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_MTP_PAIR_ATTENTION` | Pair attention rows. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L3203) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_DEDUP_FRONT` | Deduplicate paired front work. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L118) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_DEDUP_HEAVY_FIRST` | Schedule heavier duplicates first. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L130) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_EXPERTS` | Pair expert work. | [Qwen4ExpPairExperts](../Libraries/MLXLLM/Models/Qwen4ExpPairExperts.swift#L24) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_FILL` | Fill paired rows. | [MTPContractsV2](../Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/MTPContractsV2.swift#L1389) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_FILL_AFTER` | Set the fill start. | [MTPContractsV2](../Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/MTPContractsV2.swift#L1398) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_FILL_HOLDS` | Hold paired fills. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7859) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_FRONT_BAND` | Set the front band. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L383) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_FRONT_ROWS` | Set front rows. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L377) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_GATE` | Gate paired work. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4832) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_HC` | Pair mixer work. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L3543) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_HC_MLP` | Pair the feed-forward mixer. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L3556) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_HC_UPMIX` | Pair mixer upmix. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L3794) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LAST` | Handle the last pair. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7266) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LAYERS` | Limit paired layers. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7252) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD` | Schedule leading work. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7343) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_BESIDE` | Place lead work beside its partner. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7383) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_HELD` | Hold lead work. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7446) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE` | Delay lead work. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7359) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_MARK` | Mark lead work. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7420) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_MATCH` | Match leading rows. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7488) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_SHARE` | Share lead work. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7551) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_STATS` | Collect lead statistics. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7461) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE` | Interleave lead work. | [MTPContractsV2](../Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/MTPContractsV2.swift#L1410) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_EVERY` | Set the interleave period. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7404) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_START` | Set the interleave start. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7398) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_OUTPUT` | Pair output projections. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L342) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_RATE` | Set the pairing rate. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4841) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_ROUTER` | Pair routing. | [Qwen4ExpPairExperts](../Libraries/MLXLLM/Models/Qwen4ExpPairExperts.swift#L60) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_ROWS` | Select paired rows. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L1092) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT` | Split pairs. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L346) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_SPLIT_ROUTE` | Split paired routing. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L464) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_STEP` | Pair recurrent steps. | [Qwen4ExpGDNDeferred](../Libraries/MLXLLM/Models/Qwen4ExpGDNDeferred.swift#L614) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_SUMS` | Pair output sums. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L1266) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_SUMS_ROWS` | Select rows for paired sums. | [Qwen4ExpMagicDecodeExt](../Libraries/MLXLLM/Models/Qwen4ExpMagicDecodeExt.swift#L46) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_TAIL` | Pair tail work. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7293) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED` | Balance tail work. | [Qwen4ExpExpertTail](../Libraries/MLXLLM/Models/Qwen4ExpExpertTail.swift#L803) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_WARM` | Warm paired weights. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L128) |
+
+#### Prefold, priming and depth
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_MTP_PREFOLD_COPY_CACHE_ONLY` | Limit prefold copies to cached context. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4851) |
+| `DARKBLOOM_QWEN4_MTP_PREFOLD_COPY_HEAD_SKIP` | Skip the head for prefold copies. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4845) |
+| `DARKBLOOM_QWEN4_MTP_PREFOLD_SKIP_SHORT` | Skip short prefolds. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L4822) |
+| `DARKBLOOM_QWEN4_MTP_PRIME_AHEAD` | Prime ahead. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L3203) |
+| `DARKBLOOM_QWEN4_MTP_PRIME_QUERY_FREE` | Prime without queries. | [Qwen4ExpCopyCache](../Libraries/MLXLLM/Models/Qwen4ExpCopyCache.swift#L137) |
+| `DARKBLOOM_QWEN4_MTP_RESCORE_DEPTHS` | Select depths to rescore. | [Qwen4ExpDraftDepthList](../Libraries/MLXLLM/Models/Qwen4ExpDraftDepthList.swift#L54) |
+| `DARKBLOOM_QWEN4_MTP_RESCORE_K` | Set candidate count. | [Qwen4ExpDraftDepthList](../Libraries/MLXLLM/Models/Qwen4ExpDraftDepthList.swift#L33) |
+| `DARKBLOOM_QWEN4_MTP_REUSE_TARGET_MIXED` | Reuse mixed target state. | [Qwen4ExpMTPNextState](../Libraries/MLXLLM/Models/Qwen4ExpMTPNextState.swift#L49), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L32) |
+| `DARKBLOOM_QWEN4_MTP_ROUTE_ONCE` | Route once per draft. | [Qwen4ExpExpertFront](../Libraries/MLXLLM/Models/Qwen4ExpExpertFront.swift#L178) |
+| `DARKBLOOM_QWEN4_MTP_SELECT_ROW_BEFORE_MOE` | Select the row before expert processing. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L176) |
+| `DARKBLOOM_QWEN4_MTP_WIDTH_GATE` | Gate draft width. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5271) |
+| `DARKBLOOM_QWEN4_MTP_WIDTH_GATE_HI` | Set the upper threshold. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5277) |
+| `DARKBLOOM_QWEN4_MTP_WIDTH_GATE_HI_0P7` | Use 0.7 instead of 0.6 as the default **lower** width threshold. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5268), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L36) |
+| `DARKBLOOM_QWEN4_MTP_WIDTH_GATE_LO` | Set the lower threshold. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5274) |
+
+#### Paged attention, packed weights and paired queries
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_MULTI_ROW_PAGED_ATTENTION` | Use paged attention across rows. | [PagedLayerCache](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedLayerCache.swift#L1738) |
+| `DARKBLOOM_QWEN4_ONE_GROUP_R4` | Group four rows. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L102) |
+| `DARKBLOOM_QWEN4_PACKED_HEAD` | Use packed head weights. | [Qwen4ExpPackedHead](../Libraries/MLXLLM/Models/Qwen4ExpPackedHead.swift#L18) |
+| `DARKBLOOM_QWEN4_PACKED_HEAD_COMPACT` | Compact the packed head. | [Qwen4ExpPackedHead](../Libraries/MLXLLM/Models/Qwen4ExpPackedHead.swift#L35) |
+| `DARKBLOOM_QWEN4_PACKED_HEAD_PREP` | Prepare the packed head. | [Qwen4ExpPackedHead](../Libraries/MLXLLM/Models/Qwen4ExpPackedHead.swift#L24) |
+| `DARKBLOOM_QWEN4_PACKED_HEAD_R1` | Select the single-row packed head. | [Qwen4ExpPackedHead](../Libraries/MLXLLM/Models/Qwen4ExpPackedHead.swift#L36) |
+| `DARKBLOOM_QWEN4_PACKED_SCALES` | Pack scales. | [Qwen4ExpPackedScales](../Libraries/MLXLLM/Models/Qwen4ExpPackedScales.swift#L71) |
+| `DARKBLOOM_QWEN4_PACKED_SCALES_JOINT` | Pack scales jointly. | [Qwen4ExpPackedScales](../Libraries/MLXLLM/Models/Qwen4ExpPackedScales.swift#L72) |
+| `DARKBLOOM_QWEN4_PACKED_SCALES_PROMPT` | Pack prompt scales. | [Qwen4ExpPackedScales](../Libraries/MLXLLM/Models/Qwen4ExpPackedScales.swift#L73) |
+| `DARKBLOOM_QWEN4_PAGED_VERIFY_PLAN` | Plan paged verification. | [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L144) |
+| `DARKBLOOM_QWEN4_PAGES_TRACKED` | Track attention pages. | [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L600) |
+| `DARKBLOOM_QWEN4_PAIR` | Pair attention work. | [Qwen4ExpPairAttention](../Libraries/MLXLLM/Models/Qwen4ExpPairAttention.swift#L24) |
+| `DARKBLOOM_QWEN4_PAIR_Q8_STRIP` | Strip Q8 work across pairs. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L55), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L39) |
+| `DARKBLOOM_QWEN4_PAIR_QK` | Pair query and key work. | [Qwen4ExpRMSNormKernel](../Libraries/MLXLLM/Models/Qwen4ExpRMSNormKernel.swift#L743) |
+| `DARKBLOOM_QWEN4_PAIR_QK_LEAD` | Schedule query and key work ahead. | [Qwen4ExpRMSNormKernel](../Libraries/MLXLLM/Models/Qwen4ExpRMSNormKernel.swift#L749) |
+| `DARKBLOOM_QWEN4_PAIR_QSA` | Pair sparse attention. | [Qwen4ExpVerifyFold8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyFold8.swift#L36) |
+| `DARKBLOOM_QWEN4_PAIR_QSA_8X3X2` | Select the 8×3×2 layout. | [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L19) |
+| `DARKBLOOM_QWEN4_PAIR_QSA_SHAPE` | Choose the paired attention shape. | [Qwen4ExpPairAttention](../Libraries/MLXLLM/Models/Qwen4ExpPairAttention.swift#L55) |
+| `DARKBLOOM_QWEN4_PAIR_QSA_SUMS` | Sum paired attention results. | [Qwen4ExpPairAttention](../Libraries/MLXLLM/Models/Qwen4ExpPairAttention.swift#L63) |
+| `DARKBLOOM_QWEN4_PAIR_SCALAR_ROUTE` | Route paired scalars. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L371) |
+
+#### Prompt expert kernels
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_PFMOE_AHEAD_V2` | Select the second lookahead implementation. | [Qwen4ExpPrefillMoEAhead](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoEAhead.swift#L38) |
+| `DARKBLOOM_QWEN4_PFMOE_EARLY_X` | Prepare inputs early. | [Qwen4ExpPrefillMoERegFast](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERegFast.swift#L94) |
+| `DARKBLOOM_QWEN4_PFMOE_GEMM` | Allow NAX matrix multiplication under the master prefill gate. | [Qwen4ExpPrefillMoENax](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoENax.swift#L45) |
+| `DARKBLOOM_QWEN4_PFMOE_GRID8` | Choose the eight-way grid. | [Qwen4ExpPrefillMoERegFast](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERegFast.swift#L92) |
+| `DARKBLOOM_QWEN4_PFMOE_REGFAST_VEC` | Vectorize the register path. | [Qwen4ExpPrefillMoERegFast](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERegFast.swift#L97) |
+| `DARKBLOOM_QWEN4_PFMOE_REGISTERS` | Use register staging. | [Qwen4ExpPrefillMoENax](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoENax.swift#L59) |
+| `DARKBLOOM_QWEN4_PFMOE_REG_FAST` | Use the fast register schedule. | [Qwen4ExpPrefillMoERegFast](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERegFast.swift#L22) |
+| `DARKBLOOM_QWEN4_PFMOE_REG_FAST_TILE_MAJOR` | Order register work by tile. | [Qwen4ExpPrefillMoERegFast](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERegFast.swift#L39) |
+| `DARKBLOOM_QWEN4_PFMOE_ROUTER` | Route prompt experts. | [Qwen4ExpPrefillMoERoute](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERoute.swift#L40) |
+| `DARKBLOOM_QWEN4_PFMOE_ROUTER_SG` | Set router SIMD grouping. | [Qwen4ExpPrefillMoERoute](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERoute.swift#L108) |
+| `DARKBLOOM_QWEN4_PFMOE_SORT` | Sort expert assignments. | [Qwen4ExpPrefillMoERoute](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERoute.swift#L41) |
+| `DARKBLOOM_QWEN4_PFMOE_SPLIT_EARLY` | Split work early. | [Qwen4ExpPrefillMoERegFast](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERegFast.swift#L55) |
+| `DARKBLOOM_QWEN4_PFMOE_SPLIT_ROWS` | Set the row split. | [Qwen4ExpPrefillMoERegFast](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERegFast.swift#L43) |
+| `DARKBLOOM_QWEN4_PFMOE_STRIPES` | Stripe prompt work. | [Qwen4ExpPrefillMoENax](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoENax.swift#L60) |
+| `DARKBLOOM_QWEN4_PFMOE_WIDE` | Allow the wide schedule on short windows. | [Qwen4ExpPrefillMoENax](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoENax.swift#L47) |
+| `DARKBLOOM_QWEN4_PFMOE_WIDE_EARLY` | Start wide work early. | [Qwen4ExpPrefillMoERegFast](../Libraries/MLXLLM/Models/Qwen4ExpPrefillMoERegFast.swift#L87) |
+
+#### Vocabulary projection
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_PICK_VECTOR` | Vectorize token selection. | [CBv2ParallelArgMax](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2ParallelArgMax.swift#L240) |
+| `DARKBLOOM_QWEN4_PLANE_HEAD` | Use the plane head. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L106) |
+| `DARKBLOOM_QWEN4_PLANE_HEAD_BITS` | Choose plane precision. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L52) |
+| `DARKBLOOM_QWEN4_PLANE_HEAD_FP16` | Use half precision. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L69) |
+| `DARKBLOOM_QWEN4_PLANE_HEAD_LOG` | Log plane execution. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L110) |
+| `DARKBLOOM_QWEN4_PLANE_HEAD_PAIR8` | Pair plane work. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L78) |
+| `DARKBLOOM_QWEN4_PLANE_HEAD_ROW24_FAST` | Specialize for 24 rows. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L84), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L25) |
+| `DARKBLOOM_QWEN4_PLANE_HEAD_V3` | Select the third plane implementation. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L60) |
+| `DARKBLOOM_QWEN4_PLANE_NAX_L2OPT` | Tune NAX cache behavior. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2098), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L23) |
+| `DARKBLOOM_QWEN4_PLANE_RESCUE_TC8_NOSPILL` | Select the TC8 rescue kernel variant. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2099), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L24) |
+| `DARKBLOOM_QWEN4_PLANE_V3_F16` | Use half precision for version three. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L96) |
+
+#### PLE and prompt execution
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_PLE_FUSED_CHAINS` | Fuse PLE chains. | [Qwen4ExpPLEFusedChains](../Libraries/MLXLLM/Models/Qwen4ExpPLEFusedChains.swift#L27) |
+| `DARKBLOOM_QWEN4_PLE_FUSED_CONV` | Fuse convolution. | [Qwen4ExpPLEConvKernel](../Libraries/MLXLLM/Models/Qwen4ExpPLEConvKernel.swift#L32) |
+| `DARKBLOOM_QWEN4_PLE_FUSED_MIX` | Fuse mixing. | [Qwen4ExpPLEMixKernel](../Libraries/MLXLLM/Models/Qwen4ExpPLEMixKernel.swift#L34) |
+| `DARKBLOOM_QWEN4_PLE_GATHER_DEQUANT` | Dequantize during gather. | [Qwen4ExpPLEShardGather](../Libraries/MLXLLM/Models/Qwen4ExpPLEShardGather.swift#L274) |
+| `DARKBLOOM_QWEN4_PLE_GROUPED_GATHER` | Group gathers. | [Qwen4ExpPLEGroupedGather](../Libraries/MLXLLM/Models/Qwen4ExpPLEGroupedGather.swift#L27) |
+| `DARKBLOOM_QWEN4_PLE_GROUPED_PREFILL` | Group prompt work. | [Qwen4ExpPLEGroupedGather](../Libraries/MLXLLM/Models/Qwen4ExpPLEGroupedGather.swift#L28) |
+| `DARKBLOOM_QWEN4_PLE_ID_KERNEL_PROMPT` | Generate prompt n-gram IDs. | [Qwen4ExpNGramIDKernel](../Libraries/MLXLLM/Models/Qwen4ExpNGramIDKernel.swift#L52) |
+| `DARKBLOOM_QWEN4_PREFILL_DENSE_BAND` | Set the dense prefill band. | [Qwen4ExpPrefillDense](../Libraries/MLXLLM/Models/Qwen4ExpPrefillDense.swift#L36) |
+| `DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS` | Select dense banks. | [Qwen4ExpPrefillDense](../Libraries/MLXLLM/Models/Qwen4ExpPrefillDense.swift#L78) |
+| `DARKBLOOM_QWEN4_PREFILL_EARLY_LAYERS` | Submit early prompt layers. | [Qwen4ExpPrefillLayerSubmit](../Libraries/MLXLLM/Models/Qwen4ExpPrefillLayerSubmit.swift#L26) |
+| `DARKBLOOM_QWEN4_PREFILL_HEAD_START` | Start prompt work ahead. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7230) |
+| `DARKBLOOM_QWEN4_PREFILL_ROW_OWNED_ROUTE` | Assign routing to rows. | [Qwen4ExpSparseMoePrefill](../Libraries/MLXLLM/Models/Qwen4ExpSparseMoePrefill.swift#L556) |
+| `DARKBLOOM_QWEN4_PREFILL_SLICE_DEBUG` | Trace layer slicing. | [CBv2LayerSliceEngine](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2LayerSliceEngine.swift#L36) |
+| `DARKBLOOM_QWEN4_PREFILL_STRIDED_GATE` | Use strided gates. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L1151) |
+| `DARKBLOOM_QWEN4_PROMPT_LAST_MASK` | Mask the last prompt position. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L5673) |
+| `DARKBLOOM_QWEN4_PROMPT_Q_SCALE_ONCE` | Scale prompt queries once. | [CBv2Qwen4CausalSoftmax](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2Qwen4CausalSoftmax.swift#L44) |
+| `DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW` | Use a single tail row. | [Qwen4ExpPromptTailHead](../Libraries/MLXLLM/Models/Qwen4ExpPromptTailHead.swift#L32) |
+| `DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW_COALESCED` | Coalesce the single row. | [Qwen4ExpPromptTailHead](../Libraries/MLXLLM/Models/Qwen4ExpPromptTailHead.swift#L38) |
+| `DARKBLOOM_QWEN4_PROMPT_TAIL_1ROW_ROLL2` | Unroll the single row twice. | [Qwen4ExpPromptTailHead](../Libraries/MLXLLM/Models/Qwen4ExpPromptTailHead.swift#L43) |
+| `DARKBLOOM_QWEN4_PROMPT_TAIL_HEAD` | Project the prompt tail. | [Qwen4ExpPromptTailHead](../Libraries/MLXLLM/Models/Qwen4ExpPromptTailHead.swift#L21) |
+
+#### Sparse selection and attention
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_QSA_B3_K_FIRST` | Score keys first for eligible Ultra banks, unless bitmap selection owns the reduction. | [Qwen4ExpWideSelect](../Libraries/MLXLLM/Models/Qwen4ExpWideSelect.swift#L577) |
+| `DARKBLOOM_QWEN4_QSA_B3_K_FIRST_TRACE` | Trace key-first dispatch separately from loading. | [Qwen4ExpWideSelect](../Libraries/MLXLLM/Models/Qwen4ExpWideSelect.swift#L821) |
+| `DARKBLOOM_QWEN4_QSA_BLOCK_BITMAP` | Use the Ultra bitmap reduction after its parity check. | [Qwen4ExpBlockBitmap](../Libraries/MLXLLM/Models/Qwen4ExpBlockBitmap.swift#L10), [Qwen4ExpLongTopK](../Libraries/MLXLLM/Models/Qwen4ExpLongTopK.swift#L31) |
+| `DARKBLOOM_QWEN4_QSA_BLOCK_BITMAP_TRACE` | Trace bitmap selection. | [Qwen4ExpBlockBitmap](../Libraries/MLXLLM/Models/Qwen4ExpBlockBitmap.swift#L57) |
+| `DARKBLOOM_QWEN4_QSA_DROP_ROW_REFS` | Release gathered row references. | [CBv2Qwen4Gathered](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2Qwen4Gathered.swift#L389) |
+| `DARKBLOOM_QWEN4_QSA_INDEXER_NAX_BN` | Set the NAX block width. | [Qwen4ExpQSAIndexerNax](../Libraries/MLXLLM/Models/Qwen4ExpQSAIndexerNax.swift#L56) |
+| `DARKBLOOM_QWEN4_QSA_INDEX_INPLACE` | Update the index in place. | [Qwen4ExpQSA](../Libraries/MLXLLM/Models/Qwen4ExpQSA.swift#L2287), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L28) |
+| `DARKBLOOM_QWEN4_QSA_PAIR8_PIPE` | Pipeline paired attention. | [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L26), [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L935) |
+| `DARKBLOOM_QWEN4_QSA_PAIR8_SDPA` | Select the paired attention kernel after its dtype check. | [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L18), [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L85) |
+| `DARKBLOOM_QWEN4_QSA_PREFILL_ASC_TOPK` | Order selected prompt blocks ascending. | [Qwen4ExpQSA](../Libraries/MLXLLM/Models/Qwen4ExpQSA.swift#L656) |
+| `DARKBLOOM_QWEN4_QSA_PREFILL_TOPK` | Select prompt top-k blocks. | [Qwen4ExpQSA](../Libraries/MLXLLM/Models/Qwen4ExpQSA.swift#L637) |
+| `DARKBLOOM_QWEN4_QSA_PV_TUNE` | Tune probability-value multiplication. | [Qwen4ExpDecodePV](../Libraries/MLXLLM/Models/Qwen4ExpDecodePV.swift#L102) |
+| `DARKBLOOM_QWEN4_QSA_QK_FAST` | Use fast query and key work. | [Qwen4ExpQSAQKLanes](../Libraries/MLXLLM/Models/Qwen4ExpQSAQKLanes.swift#L37) |
+| `DARKBLOOM_QWEN4_QSA_QK_LANES` | Choose query and key lane layout. | [Qwen4ExpQSAQKLanes](../Libraries/MLXLLM/Models/Qwen4ExpQSAQKLanes.swift#L26) |
+| `DARKBLOOM_QWEN4_QSA_QK_PREFILL` | Prepare prompt queries and keys. | [Qwen4ExpRMSNormKernel](../Libraries/MLXLLM/Models/Qwen4ExpRMSNormKernel.swift#L757) |
+| `DARKBLOOM_QWEN4_QSA_QK_PREWORK` | Fuse query and key work for checked widths. | [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L103) |
+| `DARKBLOOM_QWEN4_QSA_QK_PREWORK_RACE` | Compare prework implementations. | [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L27), [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L98) |
+| `DARKBLOOM_QWEN4_QSA_SDPA_FAST` | Allow the fast path by default after a dtype check. | [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L68) |
+| `DARKBLOOM_QWEN4_QSA_SELECTOR_LOW_TG` | Reduce selector threadgroup usage. | [Qwen4ExpDecodeSelector](../Libraries/MLXLLM/Models/Qwen4ExpDecodeSelector.swift#L176) |
+| `DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT_W4` | Request four warps for GQA 8: `race`, `force`, `w4k1v1`, `w4k1v0` or `w4k0v0`. Other values disable this option. | [Qwen4ExpQSASparseSplit](../Libraries/MLXLLM/Models/Qwen4ExpQSASparseSplit.swift#L83) |
+| `DARKBLOOM_QWEN4_QSA_TILE3` | Allow the three-projection tile by default for eligible four-row inputs. | [CBv2Qwen4QSATile3](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2Qwen4QSATile3.swift#L10) |
+| `DARKBLOOM_QWEN4_QSA_TOPK_WIDE` | Use wide top-k reduction. | [Qwen4ExpQSAIndexer](../Libraries/MLXLLM/Models/Qwen4ExpQSAIndexer.swift#L1200) |
+
+#### Verification, routing and shared experts
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_RECURRENT_SPEC_CACHE` | Cache speculative recurrent state. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L5612) |
+| `DARKBLOOM_QWEN4_RESCORE_CONF` | Gate rescoring by confidence. | [Qwen4ExpDraftListQMV](../Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift#L60) |
+| `DARKBLOOM_QWEN4_RESCORE_CONF_FLIPP4` | Select the alternative P4 confidence rule. | [Qwen4ExpDraftListQMV](../Libraries/MLXLLM/Models/Qwen4ExpDraftListQMV.swift#L63), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L35) |
+| `DARKBLOOM_QWEN4_RMSNORM_WIDE` | Use wide RMS normalization. | [Qwen4ExpWideRMSNorm](../Libraries/MLXLLM/Models/Qwen4ExpWideRMSNorm.swift#L21) |
+| `DARKBLOOM_QWEN4_ROUTER_BF12` | Use BF12 routing. | [Qwen4ExpDecodeRouting](../Libraries/MLXLLM/Models/Qwen4ExpDecodeRouting.swift#L795), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L29) |
+| `DARKBLOOM_QWEN4_ROUTER_MT_UNROLL` | Unroll multi-token routing. | [Qwen4ExpDecodeRouting](../Libraries/MLXLLM/Models/Qwen4ExpDecodeRouting.swift#L586) |
+| `DARKBLOOM_QWEN4_ROUTER_PREFETCH` | Prefetch registered router banks after a successful load check. | [Qwen4ExpDecodeRouting](../Libraries/MLXLLM/Models/Qwen4ExpDecodeRouting.swift#L282) |
+| `DARKBLOOM_QWEN4_SDPA_GATE_LANES` | Distribute attention gating across lanes. | [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L2372) |
+| `DARKBLOOM_QWEN4_SDPA_TAIL` | Handle the attention tail. | [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L2382) |
+| `DARKBLOOM_QWEN4_SHARED_BESIDE_EXPERTS` | Launch shared work alongside routed experts. | [Qwen4ExpPromptLaunches](../Libraries/MLXLLM/Models/Qwen4ExpPromptLaunches.swift#L128) |
+| `DARKBLOOM_QWEN4_SHARED_EARLY` | Start shared work early. | [Qwen4ExpPromptLaunches](../Libraries/MLXLLM/Models/Qwen4ExpPromptLaunches.swift#L124) |
+| `DARKBLOOM_QWEN4_SHARED_GATE_UP_DIRECT` | Project shared gate and up directly. | [Qwen4ExpPromptLaunches](../Libraries/MLXLLM/Models/Qwen4ExpPromptLaunches.swift#L123) |
+| `DARKBLOOM_QWEN4_SINGLE_DEDUP_FRONT` | Deduplicate single-row front work. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L138) |
+| `DARKBLOOM_QWEN4_SINGLE_TAIL_TGP` | Set tail threadgroup geometry. | [Qwen4ExpExpertTail](../Libraries/MLXLLM/Models/Qwen4ExpExpertTail.swift#L68) |
+| `DARKBLOOM_QWEN4_SMALL` | Select small-row kernels. | [Qwen4ExpSmallRows](../Libraries/MLXLLM/Models/Qwen4ExpSmallRows.swift#L29) |
+| `DARKBLOOM_QWEN4_SMALL_MIXER` | Use the small-row mixer. | [Qwen4ExpSmallRows](../Libraries/MLXLLM/Models/Qwen4ExpSmallRows.swift#L59) |
+| `DARKBLOOM_QWEN4_TAIL_PICK` | Choose an expert tail path. | [Qwen4ExpExpertTail](../Libraries/MLXLLM/Models/Qwen4ExpExpertTail.swift#L131) |
+| `DARKBLOOM_QWEN4_TAIL_VEC` | Vectorize expert tail work. | [Qwen4ExpExpertTail](../Libraries/MLXLLM/Models/Qwen4ExpExpertTail.swift#L58) |
+| `DARKBLOOM_QWEN4_TARGET_EMBED_ROWS` | Embed target rows. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L3751) |
+
+#### Verification tiles and submission
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_TILE_R4` | Tile four rows. | [Qwen4ExpTileR4](../Libraries/MLXLLM/Models/Qwen4ExpTileR4.swift#L35) |
+| `DARKBLOOM_QWEN4_TILE_R4_HALF` | Use half precision for four-row tiles. | [Qwen4ExpTileR4](../Libraries/MLXLLM/Models/Qwen4ExpTileR4.swift#L77) |
+| `DARKBLOOM_QWEN4_VERIFY_COALESCE` | Coalesce verification submissions. | [Qwen4ExpLayerSubmission](../Libraries/MLXLLM/Models/Qwen4ExpLayerSubmission.swift#L128) |
+| `DARKBLOOM_QWEN4_VERIFY_FIRST_MIXER_SUBMIT` | Submit the first mixer early. | [EngineLoopV2+MTPExecution](../Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/EngineLoopV2+MTPExecution.swift#L68) |
+| `DARKBLOOM_QWEN4_VERIFY_FOLD8` | Fold verification into eight rows. | [Qwen4ExpVerifyFold8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyFold8.swift#L21) |
+| `DARKBLOOM_QWEN4_VERIFY_FOLD8_COMPACT` | Compact folded rows. | [Qwen4ExpVerifyFold8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyFold8.swift#L72), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L37) |
+| `DARKBLOOM_QWEN4_VERIFY_FOLD8_PAIR_ROWS` | Pair folded rows. | [Qwen4ExpVerifyFold8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyFold8.swift#L57) |
+| `DARKBLOOM_QWEN4_VERIFY_FOLD8_ROWS` | Set the fold row count. | [Qwen4ExpVerifyFold8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyFold8.swift#L22) |
+| `DARKBLOOM_QWEN4_VERIFY_INDEX_SHAPE` | Choose the verification index layout. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L1156) |
+| `DARKBLOOM_QWEN4_VERIFY_TILE8` | Tile eight verification rows. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L15) |
+| `DARKBLOOM_QWEN4_VERIFY_TILE8_RF` | Set register use for eight-row tiles. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L28) |
+| `DARKBLOOM_QWEN4_VERIFY_TILE8_SHUFFLE` | Shuffle tile inputs. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L21) |
+| `DARKBLOOM_QWEN4_VERIFY_TILE8_STRIP_VEC` | Vectorize tile strips. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L530), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L40) |
+| `DARKBLOOM_QWEN4_VERIFY_TILE8_W23_OUT` | Choose W23 output layout. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L43) |
+| `DARKBLOOM_QWEN4_VERIFY_TILE8_W4_VEC` | Vectorize width-four work. | [Qwen4ExpVerifyTile8](../Libraries/MLXLLM/Models/Qwen4ExpVerifyTile8.swift#L51), [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L38) |
+
+#### Warm-up and memory
+
+| Key | Purpose or restriction | SDK source |
+| --- | --- | --- |
+| `DARKBLOOM_QWEN4_WARM_ONCE` | Warm weights once. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L65) |
+| `DARKBLOOM_QWEN4_WAVE6_KERNEL_PINS` | Pin Wave 6 kernel choices. | [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L20) |
+| `DARKBLOOM_QWEN4_WAVE6_PREFOLD_HEAD_SKIP` | Skip head work during Wave 6 prefold. | [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L17) |
+| `DARKBLOOM_QWEN4_WEIGHT_WARM` | Warm weights. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L60) |
+| `DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR` | Choose warm-up windows for four-row work. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L62) |
+| `DARKBLOOM_QWEN4_WEIGHT_WARM_KB` | Set the warm-up size in KiB. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L71) |
+| `DARKBLOOM_QWEN4_WIRED_LIMIT` | Set the wired memory limit. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L20) |
+
+#### Sparse and projection experiments
+
+| Optional key | Activation and rollback |
+| --- | --- |
+| `DARKBLOOM_QWEN4_B3_BLOCK_GATHER` | `blocks` or `pair` requests grouped selected K/V on eligible Ultra banks. Width one uses blocks. Unset disables. |
+| `DARKBLOOM_QWEN4_B3_BLOCK_GATHER_TRACE` | Diagnostic only. Use `1` with the gather mode or leave absent. Other values veto gather. |
+| `DARKBLOOM_QWEN4_QSA_BATCHED_HEADPACK` | Request batched wide scoring with headpack 32 or 64 on Ultra. Off by default. |
+| `DARKBLOOM_QWEN4_QSA_POOLED_OVERLAY_BATCH` | Request batched overlays with batched headpack 32 and the pooled overlay partner. Off by default. |
+| `DARKBLOOM_QWEN4_QSA_COMPACT_LONG_SUFFIX` | `1` requests eligible sparse suffix tiles up to 64 tokens on Ultra. Leave the width 7/8 override absent. |
+| `DARKBLOOM_QWEN4_QSA_SCORE_STREAM` | Opt into streaming selector scores for checked kinds. Unset restores parent scoring. |
+| `DARKBLOOM_QWEN4_QSA_ROW_LISTS` | Opt into row lists for eligible prompt queries. Unset restores the parent attention path. |
+| `DARKBLOOM_QWEN4_QMV_SHARED_KSPLIT` | Opt into split-K for checked multirow shared projections. Unset restores the ordinary projection. |
+| `DARKBLOOM_QWEN4_OUT_TILE_ROWS6` | Opt into the six-row output tile. Unset keeps the previous layout. |

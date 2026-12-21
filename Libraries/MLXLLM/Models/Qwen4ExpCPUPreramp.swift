@@ -3,7 +3,7 @@
 import Foundation
 import MLXLMCommon
 
-/// Qwen4 CPU pre-ramp (`DARKBLOOM_QWEN4_CPU_PRERAMP`, off by default): the
+/// Qwen4 CPU pre-ramp (`DARKBLOOM_QWEN4_CPU_PRERAMP`, `first` by default for `qwen4_moe`): the
 /// first step after the engine idles >= 0.1 s runs its single-threaded graph
 /// build and encode on a CPU complex that has dropped its performance state
 /// (QUAL bhp: +8 / +14 / +21 ms at 0.2 / 0.5 / 2 s idle; one core kept busy in
@@ -33,7 +33,8 @@ final class Qwen4ExpCPUPreramp: @unchecked Sendable {
     /// Tests only: the mode for models built in this scope.
     @TaskLocal static var modeOverride: Mode?
 
-    /// `off` unless the switch names a mode; Qwen4 models only.
+    /// `first` by default for `qwen4_moe`, `off` for other Qwen4 models unless
+    /// the switch names a mode (`0/off/false/no` disables on any model).
     static func mode(
         modelType: String?, environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Mode {
@@ -43,13 +44,14 @@ final class Qwen4ExpCPUPreramp: @unchecked Sendable {
             environment[environmentKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
         switch raw {
+        case "0", "off", "false", "no": return .off
         case "first", "1", "on", "true", "yes": return .first
         case "linger": return .linger(milliseconds: 1000)
         default:
             if raw.hasPrefix("linger:"), let ms = Int(raw.dropFirst("linger:".count)) {
                 return .linger(milliseconds: min(5000, max(100, ms)))
             }
-            return .off
+            return modelType.hasPrefix("qwen4_moe") ? .first : .off
         }
     }
 

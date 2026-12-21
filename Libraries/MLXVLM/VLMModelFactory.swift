@@ -16,6 +16,9 @@ public enum VLMError: LocalizedError, Equatable {
     case processing(String)
     case noVideoTrackFound
     case videoNotDecodable
+    /// The prompt's media placeholders do not pair with the supplied media. The
+    /// request's own text or template causes it, so a retry fails the same way.
+    case mediaPlaceholderMismatch(String)
 
     public var errorDescription: String? {
         switch self {
@@ -39,6 +42,9 @@ public enum VLMError: LocalizedError, Equatable {
             return String(localized: "Video file has no video tracks.")
         case .videoNotDecodable:
             return String(localized: "Video file not decodable.")
+        case .mediaPlaceholderMismatch(let details):
+            return String(
+                localized: "The prompt's media placeholders do not match the media: \(details)")
         }
     }
 }
@@ -95,6 +101,7 @@ public enum VLMTypeRegistry {
         "qwen3_vl_moe": create(Qwen3VLConfiguration.self, Qwen3VL.init),
         "qwen3_5": create(Qwen35Configuration.self, Qwen35.init),
         "prism_hadamard_qwen35": { try PrismHadamardQwen35(configurationData: $0) },
+        "pplx_decider_qwen35": create(Qwen35Configuration.self, Qwen35.init),
         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
         "qwen4_exp": create(Qwen4ExpVLMConfiguration.self, Qwen4Exp.init),
         "qwen4_moe": create(Qwen4ExpVLMConfiguration.self, Qwen4Exp.init),
@@ -433,7 +440,7 @@ public final class VLMModelFactory: GenericModelFactory {
         let configurationURL = modelDirectory.appending(component: "config.json")
         let configData: Data
         do {
-            configData = try Data(contentsOf: configurationURL)
+            configData = try weightFileContents(of: configurationURL)
         } catch {
             throw ModelFactoryError.configurationFileError(
                 configurationURL.lastPathComponent, configuration.name, error)
@@ -469,7 +476,7 @@ public final class VLMModelFactory: GenericModelFactory {
             var eosTokenIds = baseConfig.effectiveEOSTokenIds
             let generationConfigURL = modelDirectory.appending(component: "generation_config.json")
             let generationConfig: GenerationConfigFile? =
-                if let generationData = try? Data(contentsOf: generationConfigURL) {
+                if let generationData = try? weightFileContents(of: generationConfigURL) {
                     try? JSONDecoder.json5().decode(GenerationConfigFile.self, from: generationData)
                 } else {
                     nil
@@ -621,6 +628,7 @@ extension VLMModelFactory {
         case "qwen4_exp", "qwen4_moe": "Qwen4ExpProcessor"
         case "prism_hadamard_qwen35":
             prismImageProfile == .checkpoint9B ? "PrismHadamardImageProcessor" : "Qwen3VLProcessor"
+        case "pplx_decider_qwen35": "Qwen3VLProcessor"
         default: declaredClass
         }
     }
@@ -737,14 +745,14 @@ private func readProcessorConfigData(in modelDirectory: URL) throws -> (Data, UR
     let url = hasPreprocessorConfig ? preprocessorConfigURL : processorConfigURL
     var data: Data
     do {
-        data = try Data(contentsOf: url)
+        data = try weightFileContents(of: url)
     } catch {
         throw ProcessorConfigError(filename: url.lastPathComponent, underlying: error)
     }
     if hasPreprocessorConfig && FileManager.default.fileExists(atPath: processorConfigURL.path) {
         do {
             data = try fillingMissingProcessorKeys(
-                of: data, from: Data(contentsOf: processorConfigURL))
+                of: data, from: weightFileContents(of: processorConfigURL))
         } catch let error as ProcessorConfigError {
             throw error
         } catch {

@@ -234,6 +234,20 @@ enum Qwen4ExpPrefillMirror {
         return chargedApplies(modelType: modelType, environment: environment)
     }
 
+    /// True when `chunkLength` completes the admitted prompt on a row that
+    /// already holds cached prefix history (`absoluteOffset > 0`) and has no
+    /// live mirror from an earlier prefill chunk: seeding a mirror now would
+    /// allocate and copy the whole prefix only to drop it at decode step 1.
+    static func isFinalWarmSuffixWithoutMirror(
+        _ paged: PagedLayerCache, row: PagedSequenceKV, chunkLength: Int
+    ) -> Bool {
+        guard let prompt = row.admittedPromptLength, prompt > 0,
+            row.absoluteOffset > 0,
+            chunkLength >= prompt - row.absoluteOffset
+        else { return false }
+        return !paged.hasLivePrefillMirror(for: row)
+    }
+
     static func admits(
         _ paged: PagedLayerCache, keys: MLXArray, charged: Bool = false,
         environment: [String: String], physicalMemory: UInt64
@@ -246,6 +260,11 @@ enum Qwen4ExpPrefillMirror {
         }
         guard paged.rows.count == 1, let row = paged.rows.first as? PagedSequenceKV
         else { return false }
+        if environment["DARKBLOOM_QWEN4_SKIP_FINAL_SUFFIX_MIRROR"] != "0",
+            isFinalWarmSuffixWithoutMirror(paged, row: row, chunkLength: keys.dim(2))
+        {
+            return false
+        }
         if charged { return true }
         let bytes =
             UInt64(2) * UInt64(keys.dim(1)) * UInt64(max(row.maxLength, 0))

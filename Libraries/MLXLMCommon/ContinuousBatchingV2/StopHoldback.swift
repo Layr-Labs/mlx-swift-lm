@@ -57,10 +57,16 @@ public struct CBv2StopStringScope: Sendable, Equatable {
     public struct Span: Sendable, Equatable {
         public var opener: String
         public var closers: [String]
+        /// Excluded spans only: the span opens only before any other output
+        /// (framing whitespace and its stray closers aside) or once such a
+        /// span has opened. An opener after other text is that text, and so
+        /// is every later marker of these spans.
+        public var opensOnlyBeforeText: Bool
 
-        public init(opener: String, closers: [String]) {
+        public init(opener: String, closers: [String], opensOnlyBeforeText: Bool = false) {
             self.opener = opener
             self.closers = closers
+            self.opensOnlyBeforeText = opensOnlyBeforeText
         }
     }
 
@@ -95,6 +101,12 @@ public final class StopHoldback {
         let openers: [[Unicode.Scalar]]
         /// Per span, parallel to `openers`.
         let closers: [[[Unicode.Scalar]]]
+        /// Per span, parallel to `openers` (`Span.opensOnlyBeforeText`).
+        let opensOnlyBeforeText: [Bool]
+        /// The closers of those spans, skipped before the output's text.
+        var leadingClosers: [[Unicode.Scalar]] {
+            closers.indices.filter { opensOnlyBeforeText[$0] }.flatMap { closers[$0] }
+        }
     }
 
     private enum ScopePhase {
@@ -111,6 +123,13 @@ public final class StopHoldback {
     private var excludedSpan: Int?
     /// The current run of matchable text has released a non-whitespace scalar.
     private var runHasText = false
+    /// An `opensOnlyBeforeText` span opened, or output began inside one.
+    private var leadingSpanOpened = false
+    /// Output other than framing whitespace and stray closers was released
+    /// before such a span opened.
+    private var releasedText = false
+    /// An opener of those spans came after that text: their markers are text.
+    private var leadingMarkersAreText = false
     /// Held-back tail: the longest suffix of everything ingested so far
     /// that is a prefix of at least one stop string (or, when scoped, of the
     /// marker the current phase is waiting for).
@@ -133,8 +152,10 @@ public final class StopHoldback {
             self.scope = nil
             self.excluded = ExcludedSpans(
                 openers: spans.map { Array($0.opener.unicodeScalars) },
-                closers: spans.map { markers($0.closers) })
+                closers: spans.map { markers($0.closers) },
+                opensOnlyBeforeText: spans.map(\.opensOnlyBeforeText))
             self.excludedSpan = startsInside ? 0 : nil
+            self.leadingSpanOpened = startsInside
         default:
             self.scope = nil
             self.excluded = nil
@@ -270,7 +291,9 @@ public final class StopHoldback {
                 }
                 release(pending.count - longestSuffixPrefixing(closers))
             } else {
-                let opener = firstOccurrence(of: excluded.openers)
+                let openers = liveOpeners(excluded)
+                let opener = firstOccurrence(of: openers.map { excluded.openers[$0] })
+                    .map { (start: $0.start, length: $0.length, index: openers[$0.index]) }
                 let end = opener?.start ?? pending.count
                 // Until the run's first non-whitespace scalar, a stop matching
                 // only whitespace (the separator before an answer) is ignored.
@@ -286,18 +309,66 @@ public final class StopHoldback {
                         text: String(String.UnicodeScalarView(released)), stopped: true)
                 }
                 if let opener {
+                    if excluded.opensOnlyBeforeText[opener.index], !leadingSpanOpened,
+                        releasedText || startsText(pending[..<opener.start], excluded)
+                    {
+                        // The answer writes the opener itself: match through it.
+                        leadingMarkersAreText = true
+                        continue
+                    }
+                    noteReleased(pending[..<opener.start], excluded)
+                    if excluded.opensOnlyBeforeText[opener.index] {
+                        leadingSpanOpened = true
+                    } else {
+                        let end = opener.start + opener.length
+                        noteReleased(pending[opener.start ..< end], excluded)
+                    }
                     release(opener.start + opener.length)
                     excludedSpan = opener.index
                     continue
                 }
-                let count = pending.count - longestSuffixPrefixing(stops + excluded.openers)
+                // Before the output's text, a stray closer is held whole.
+                let held =
+                    openers.map { excluded.openers[$0] }
+                    + (beforeText(excluded) ? excluded.leadingClosers : [])
+                let count = pending.count - longestSuffixPrefixing(stops + held)
                 if let textStart, textStart < count {
                     runHasText = true
                 }
+                noteReleased(pending[..<count], excluded)
                 release(count)
             }
             return CBv2StopScan(text: String(String.UnicodeScalarView(released)), stopped: false)
         }
+    }
+
+    /// The spans that may still open, by index.
+    private func liveOpeners(_ excluded: ExcludedSpans) -> [Int] {
+        excluded.openers.indices.filter {
+            !(leadingMarkersAreText && excluded.opensOnlyBeforeText[$0])
+        }
+    }
+
+    /// Whether `text`, released outside every span, is output other than
+    /// framing whitespace and stray closers of the `opensOnlyBeforeText` spans.
+    private func startsText(_ text: ArraySlice<Unicode.Scalar>, _ excluded: ExcludedSpans) -> Bool {
+        let closers = excluded.leadingClosers
+        var rest = text
+        while true {
+            rest = rest.drop { $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r" }
+            guard let closer = closers.first(where: { rest.starts(with: $0) }) else { break }
+            rest = rest.dropFirst(closer.count)
+        }
+        return !rest.isEmpty
+    }
+
+    /// No `opensOnlyBeforeText` span has opened, and no output text has left.
+    private func beforeText(_ excluded: ExcludedSpans) -> Bool {
+        !leadingSpanOpened && !releasedText && excluded.opensOnlyBeforeText.contains(true)
+    }
+
+    private func noteReleased(_ text: ArraySlice<Unicode.Scalar>, _ excluded: ExcludedSpans) {
+        if beforeText(excluded), startsText(text, excluded) { releasedText = true }
     }
 
     /// Earliest start (ties: longest) of any pattern that ends by `limit`,

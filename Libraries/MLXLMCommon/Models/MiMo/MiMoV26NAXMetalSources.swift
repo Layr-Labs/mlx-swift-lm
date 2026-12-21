@@ -29,6 +29,7 @@ SOFTWARE.
 /// Package-visible so other models' adaptations reuse the same pinned primitives.
 package enum MiMoV26NAXMetalSources {
     package static let scanHeader = #"""
+        \#(ThreadgroupScratch.metalSource)
         using namespace metal;
 
         // Cuts the sorted rows into (row_start, expert, rows, 0) tiles of at most
@@ -122,13 +123,16 @@ package enum MiMoV26NAXMetalSources {
         """#
 
     package static let scanSource = #"""
-            threadgroup uint32_t run_start[MAXE];
-            threadgroup uint32_t run_end[MAXE];
-            threadgroup uint32_t simd_tot[32];
+            alignas(16) threadgroup uint32_t run_start[MAXE];
+            alignas(16) threadgroup uint32_t run_end[MAXE];
+            alignas(16) threadgroup uint32_t simd_tot[32];
             omlx_gqmm_tile_scan<BM>(
                 idx, params, tiles, tile_count, run_start, run_end, simd_tot,
                 thread_index_in_threadgroup, threads_per_threadgroup.x,
                 simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            threadgroup_clear(
+                thread_index_in_threadgroup, threads_per_threadgroup.x,
+                run_start, run_end, simd_tot);
         """#
 
     package static let mlxHeader = #"""

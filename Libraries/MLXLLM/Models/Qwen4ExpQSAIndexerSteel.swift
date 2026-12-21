@@ -85,7 +85,7 @@ private let steelIndexerScoreKernel: MLXFast.MLXFastKernel? = {
         ensureRowContiguous: true)
 }()
 
-private let qwen4SteelIndexerScoreSource = """
+let qwen4SteelIndexerScoreSource = """
     using namespace mlx::steel;
     constexpr int H = 4;
     constexpr int D = 128;
@@ -106,8 +106,10 @@ private let qwen4SteelIndexerScoreSource = """
     const int N = int(pooled_shape[2]);
     const int tiles_n = (N + BN - 1) / BN;
     const int tiles_m = (M + BM - 1) / BM;
+    // The dispatch has exactly kThreads threads (`tile(queryTokens:)`).
     constexpr int kThreads = WM * WN * 32;
-    if (int(tile_n) >= tiles_n || int(tile_m) >= tiles_m || int(tid) >= kThreads) {
+    // The whole threadgroup returns here, before it uses threadgroup memory.
+    if (int(tile_n) >= tiles_n || int(tile_m) >= tiles_m) {
         return;
     }
 
@@ -121,8 +123,8 @@ private let qwen4SteelIndexerScoreSource = """
     const int ldd = N;
     constexpr int gemm_k_iterations = D / BK;
 
-    threadgroup T As[gemm_kernel::tgp_mem_size_a];
-    threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
+    alignas(16) threadgroup T As[gemm_kernel::tgp_mem_size_a];
+    alignas(16) threadgroup T Bs[gemm_kernel::tgp_mem_size_b];
     thread mma_t mma_op(simd_group_id, simd_lane_id);
 
     float accum[decltype(mma_op.Ctile)::kElemsPerTile];
@@ -195,8 +197,9 @@ private let qwen4SteelIndexerScoreSource = """
             }
         }
     }
+    threadgroup_clear(tid, uint(kThreads), As, Bs);
     """
 
 private func qwen4SteelIndexerHeader() -> String? {
-    Qwen4ExpMetalHeaders.gemm
+    ThreadgroupScratch.metalSource + Qwen4ExpMetalHeaders.gemm
 }

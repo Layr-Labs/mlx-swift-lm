@@ -1,7 +1,10 @@
 import Foundation
 import MLX
 import MLXFast
-import os
+
+#if canImport(os)
+    import os
+#endif
 
 /// Selected-row copies only: no attention math, selector readback, or backing
 /// slab concatenation. Segmented storage follows PagedSegmentTransfers' exact
@@ -12,17 +15,31 @@ import os
 enum PagedSelectedGather {
     static let boundEnvFlag = "DARKBLOOM_QWEN4_PAGED_SELECTED_GATHER_BOUND"
 
+    struct BindingDescriptor {
+        let segmentIDs: [Int]
+        let bindingCount: Int
+        let bounds: MLXArray
+        let valueOffsets: MLXArray
+        let expectedPages: [Range<Int>]
+        let expectedValueOffsets: [Int]
+    }
+
     struct Plan {
         let table: MLXArray
         let segmentIDs: [Int]
         let pageCount: Int
+        let bindingDescriptors: [BindingDescriptor]
 
-        init(table: MLXArray, segmentIDs: [Int], pageCount: Int? = nil) {
+        init(
+            table: MLXArray, segmentIDs: [Int], pageCount: Int? = nil,
+            bindingDescriptors: [BindingDescriptor] = []
+        ) {
             let count = pageCount ?? table.size
             precondition(count >= 0 && count <= table.size)
             self.table = table
             self.segmentIDs = segmentIDs
             self.pageCount = count
+            self.bindingDescriptors = bindingDescriptors
         }
     }
 
@@ -143,13 +160,65 @@ enum PagedSelectedGather {
     private static let complete = MLXFast.metalKernel(
         name: "cbv2_selected_gather_complete", inputNames: ["previous"], outputNames: ["witness"],
         source: "witness[0] = previous[0] + 1;", ensureRowContiguous: true)
+    private static let completeLaunch = complete.prepare(
+        grid: (1, 1, 1), threadGroup: (1, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])
 
     static func prepare(group: PagedKVGroup, pages: [Int32]) -> Plan {
         let segmentIDs =
             group.segmentLayout.map { layout in
                 Array(Set(pages.map { layout.segmentIndex(page: $0) })).sorted()
             } ?? []
-        return Plan(table: MLXArray(pages), segmentIDs: segmentIDs)
+        var descriptors: [BindingDescriptor] = []
+        if !segmentIDs.isEmpty {
+            let batches = bindingBatches(segmentIDs: segmentIDs)
+            descriptors.reserveCapacity(batches.count)
+            var valid = true
+            for pass in batches {
+                var segments: [PagedKVSegment] = []
+                segments.reserveCapacity(pass.count)
+                for index in pass {
+                    guard let segment = group.segments[index] else {
+                        valid = false
+                        break
+                    }
+                    segments.append(segment)
+                }
+                guard valid else { break }
+                let bindingCount = bindingClass(for: pass.count)
+                var bounds: [Int32] = []
+                bounds.reserveCapacity(2 * bindingCount)
+                var valueOffsets: [Int64] = []
+                valueOffsets.reserveCapacity(bindingCount)
+                var expectedPages: [Range<Int>] = []
+                expectedPages.reserveCapacity(segments.count)
+                var expectedValueOffsets: [Int] = []
+                expectedValueOffsets.reserveCapacity(segments.count)
+                for segment in segments {
+                    bounds.append(Int32(segment.pages.lowerBound))
+                    bounds.append(Int32(segment.pages.upperBound))
+                    valueOffsets.append(Int64(segment.valueOffset))
+                    expectedPages.append(segment.pages)
+                    expectedValueOffsets.append(segment.valueOffset)
+                }
+                bounds.append(
+                    contentsOf: repeatElement(
+                        Int32(0), count: 2 * (bindingCount - segments.count)))
+                valueOffsets.append(
+                    contentsOf: repeatElement(
+                        Int64(0), count: bindingCount - segments.count))
+                descriptors.append(
+                    BindingDescriptor(
+                        segmentIDs: pass,
+                        bindingCount: bindingCount,
+                        bounds: MLXArray(bounds),
+                        valueOffsets: MLXArray(valueOffsets),
+                        expectedPages: expectedPages,
+                        expectedValueOffsets: expectedValueOffsets))
+            }
+            if !valid { descriptors.removeAll(keepingCapacity: false) }
+        }
+        return Plan(
+            table: MLXArray(pages), segmentIDs: segmentIDs, bindingDescriptors: descriptors)
     }
 
     static func gather(group: PagedKVGroup, plan: Plan, indices: MLXArray, length: Int)
@@ -246,10 +315,7 @@ enum PagedSelectedGather {
                             outputShapes: [[1]], outputDTypes: [.int32])[0]
                 }
             }
-            fence =
-                complete(
-                    [fence], grid: (1, 1, 1), threadGroup: (1, 1, 1),
-                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+            fence = completeLaunch([fence])[0]
             group.writeFence = fence
             output = depends(input: destination, dependencies: [fence])
         }
@@ -280,11 +346,12 @@ extension PagedSelectedBlockGather {
     static func gather(
         group: PagedKVGroup, plan: PagedSelectedGather.Plan, selected: MLXArray,
         queryOffset: Int, keyTokens: Int, length: Int, into batch: PagedSelectedBlockBatch,
-        vectorized: Bool
+        vectorized: Bool, slotsPerThreadgroup: Int = 1
     ) -> Int {
         precondition(
             selected.ndim == 3 && selected.dim(0) == 1 && (1 ... 6).contains(selected.dim(1))
                 && selected.dim(2) == blockBudget && selected.dtype == .int32)
+        precondition([1, 2, 4].contains(slotsPerThreadgroup))
         let width = selected.dim(1)
         precondition(
             accepts(group: group, batch: batch, queries: width),
@@ -301,7 +368,22 @@ extension PagedSelectedBlockGather {
         precondition(vectorized || width == 1)
         let gridX = vectorized ? copyThreads(headDim: d) : d
         let tgX = min(256, gridX)
-        let kernelForPass = vectorized ? batchedKernel : Qwen4LegacyGather.batchedKernel
+        let slots = vectorized && slotsPerThreadgroup > 1 ? slotsPerThreadgroup : 1
+        let mode = batch.blockPlan?.dispatch(
+            slots: slots, width: width, capacity: batch.capacity, first: slot, h: h, d: d,
+            page: group.pageSize, dtype: group.dtype, offset: queryOffset, tokens: keyTokens,
+            length: length)
+        let kernelForPass: (Int, Bool, Bool) -> MLXFast.MLXFastKernel = { bindings, fresh, zeroElse in
+            if vectorized {
+                return slots > 1
+                    ? batchedMultiSlotKernel(
+                        bindings: bindings, fresh: fresh, zeroElse: zeroElse, slots: slots,
+                        mode: mode)
+                    : batchedKernel(bindings: bindings, fresh: fresh, zeroElse: zeroElse)
+            }
+            return Qwen4LegacyGather.batchedKernel(
+                bindings: bindings, fresh: fresh, zeroElse: zeroElse)
+        }
         let rowElements = h * slotsPerQuery * d
         let rowBase = MLXArray([Int64(slot * rowElements), Int64(batch.capacity * rowElements)])
         let rows = [
@@ -312,6 +394,12 @@ extension PagedSelectedBlockGather {
             ("T", group.dtype), ("H", h), ("D", d), ("S", group.pageSize),
         ]
         if !vectorized { common.append(("R", count)) }
+        if slots > 1 { common.append(("R", count)) }
+        let grid = mode != nil ? (256, 1, width * 513) :
+            slots > 1
+            ? (gridX * slots, h, (count + slots - 1) / slots)
+            : (gridX, h, count)
+        let threads = slots > 1 ? (tgX * slots, 1, 1) : (tgX, 1, 1)
         PagedSelectedGatherInvocation.record(
             pages: plan.pageCount, segments: plan.segmentIDs.count,
             passes: batches.count, selectedRows: count)
@@ -352,12 +440,12 @@ extension PagedSelectedBlockGather {
                 fence =
                     kernelForPass(bindingCount, false, first)(
                         storage + rows + [destination, fence] + tail, template: common,
-                        grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
+                        grid: grid, threadGroup: threads,
                         outputShapes: [[1]], outputDTypes: [.int32])[0]
             } else {
                 let results = kernelForPass(bindingCount, true, true)(
                     storage + rows + [fence] + tail, template: common,
-                    grid: (gridX, h, count), threadGroup: (tgX, 1, 1),
+                    grid: grid, threadGroup: threads,
                     outputShapes: [[2, batch.capacity, h, slotsPerQuery, d], [1]],
                     outputDTypes: [group.dtype, .int32])
                 batch.destination = results[0]
@@ -371,6 +459,7 @@ extension PagedSelectedBlockGather {
                 outputShapes: [[1]], outputDTypes: [.int32])[0]
         group.writeFence = fence
         batch.fences.append(fence)
+        if mode != nil { batch.blockRequests += 1 }
         return slot
     }
 }
@@ -421,80 +510,88 @@ enum PagedSelectedBlockGather {
             }
         """
 
+    static let monolithicSource = """
+        threadgroup int tg_page;
+        threadgroup int tg_slot;
+        const int tid = int(thread_position_in_threadgroup.x);
+        const int tgx = int(threads_per_threadgroup.x);
+        const int h = int(thread_position_in_grid.y);
+        const int r = int(thread_position_in_grid.z);
+        constexpr int kBudget = 512;
+        constexpr int kRatio = 4;
+        constexpr int kSlots = kBudget * kRatio + kRatio - 1;
+        const int q = r / kSlots;
+        const int slot = r - q * kSlots;
+        if (tid == 0) {
+            \(slotToken)
+            int page = -1;
+            int page_slot = 0;
+            if (token >= 0 && token < length[0]) {
+                page = table[token / S];
+                page_slot = token % S;
+            }
+            tg_page = page;
+            tg_slot = page_slot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int page = tg_page;
+        const size_t row_target = ((size_t)h * R + r) * D;
+        device T* dst_k = output + row_target;
+        device T* dst_v = dst_k + (size_t)H * R * D;
+        if (page >= 0) {
+            const size_t row_source = (((size_t)page * H + h) * S + tg_slot) * D;
+            const device T* src_k = keys + row_source;
+            const device T* src_v = values + row_source;
+            if (D % 4 == 0) {
+                device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
+                device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
+                const device vec<T, 4>* sk4 = reinterpret_cast<const device vec<T, 4>*>(src_k);
+                const device vec<T, 4>* sv4 = reinterpret_cast<const device vec<T, 4>*>(src_v);
+                for (int idx = tid; idx < D / 4; idx += tgx) {
+                    dk4[idx] = sk4[idx];
+                    dv4[idx] = sv4[idx];
+                }
+            } else {
+                for (int idx = tid; idx < D; idx += tgx) {
+                    dst_k[idx] = src_k[idx];
+                    dst_v[idx] = src_v[idx];
+                }
+            }
+        } else {
+            if (D % 4 == 0) {
+                device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
+                device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
+                const vec<T, 4> z4 = vec<T, 4>(T(0));
+                for (int idx = tid; idx < D / 4; idx += tgx) {
+                    dk4[idx] = z4;
+                    dv4[idx] = z4;
+                }
+            } else {
+                for (int idx = tid; idx < D; idx += tgx) {
+                    dst_k[idx] = T(0);
+                    dst_v[idx] = T(0);
+                }
+            }
+        }
+        if (h == 0 && tid == 0 && r == 0) fence[0] = previous[0] + 1;
+        // Every thread reaches this point: zero the broadcast row lookup.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_zero_span(&tg_page, 1u, uint(tid), uint(tgx));
+        threadgroup_zero_span(&tg_slot, 1u, uint(tid), uint(tgx));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        """
+
     private static let monolithic = MLXFast.metalKernel(
         name: "cbv2_paged_selected_block_gather_v2",
         inputNames: ["keys", "values", "table", "selected", "q_offset", "length", "previous"],
         outputNames: ["output", "fence"],
-        source: """
-            threadgroup int tg_page;
-            threadgroup int tg_slot;
-            const int tid = int(thread_position_in_threadgroup.x);
-            const int tgx = int(threads_per_threadgroup.x);
-            const int h = int(thread_position_in_grid.y);
-            const int r = int(thread_position_in_grid.z);
-            constexpr int kBudget = 512;
-            constexpr int kRatio = 4;
-            constexpr int kSlots = kBudget * kRatio + kRatio - 1;
-            const int q = r / kSlots;
-            const int slot = r - q * kSlots;
-            if (tid == 0) {
-                \(slotToken)
-                int page = -1;
-                int page_slot = 0;
-                if (token >= 0 && token < length[0]) {
-                    page = table[token / S];
-                    page_slot = token % S;
-                }
-                tg_page = page;
-                tg_slot = page_slot;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            const int page = tg_page;
-            const size_t row_target = ((size_t)h * R + r) * D;
-            device T* dst_k = output + row_target;
-            device T* dst_v = dst_k + (size_t)H * R * D;
-            if (page >= 0) {
-                const size_t row_source = (((size_t)page * H + h) * S + tg_slot) * D;
-                const device T* src_k = keys + row_source;
-                const device T* src_v = values + row_source;
-                if (D % 4 == 0) {
-                    device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
-                    device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
-                    const device vec<T, 4>* sk4 = reinterpret_cast<const device vec<T, 4>*>(src_k);
-                    const device vec<T, 4>* sv4 = reinterpret_cast<const device vec<T, 4>*>(src_v);
-                    for (int idx = tid; idx < D / 4; idx += tgx) {
-                        dk4[idx] = sk4[idx];
-                        dv4[idx] = sv4[idx];
-                    }
-                } else {
-                    for (int idx = tid; idx < D; idx += tgx) {
-                        dst_k[idx] = src_k[idx];
-                        dst_v[idx] = src_v[idx];
-                    }
-                }
-            } else {
-                if (D % 4 == 0) {
-                    device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
-                    device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
-                    const vec<T, 4> z4 = vec<T, 4>(T(0));
-                    for (int idx = tid; idx < D / 4; idx += tgx) {
-                        dk4[idx] = z4;
-                        dv4[idx] = z4;
-                    }
-                } else {
-                    for (int idx = tid; idx < D; idx += tgx) {
-                        dst_k[idx] = T(0);
-                        dst_v[idx] = T(0);
-                    }
-                }
-            }
-            if (h == 0 && tid == 0 && r == 0) fence[0] = previous[0] + 1;
-            """, ensureRowContiguous: true)
+        source: monolithicSource, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true)
 
     private static let kernelLock = NSLock()
     nonisolated(unsafe) private static var segmentedKernels: [String: MLXFast.MLXFastKernel] = [:]
 
-    private static func segmentCopies(bindings: Int, zeroElse: Bool, batched: Bool = false)
+    static func segmentCopies(bindings: Int, zeroElse: Bool, batched: Bool = false)
         -> String
     {
         let copies = (0 ..< bindings).map { index in
@@ -582,6 +679,12 @@ enum PagedSelectedBlockGather {
                 }
             }
             if (h == 0 && tid == 0 && r == 0) fence[0] = previous[0] + 1;
+            // Every thread reaches this point: zero the broadcast row lookup.
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_zero_span(&tg_seg, 1u, uint(tid), uint(tgx));
+            threadgroup_zero_span(&tg_local, 1u, uint(tid), uint(tgx));
+            threadgroup_zero_span(&tg_slot, 1u, uint(tid), uint(tgx));
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             """
     }
 
@@ -600,7 +703,7 @@ enum PagedSelectedBlockGather {
                     inputNames: segments + rows + ["previous", "bounds", "value_offsets"],
                     outputNames: ["output", "fence"],
                     source: segmentCopies(bindings: bindings, zeroElse: true),
-                    ensureRowContiguous: true)
+                    header: ThreadgroupScratch.metalSource, ensureRowContiguous: true)
                 : MLXFast.metalKernel(
                     name: "cbv2_segment_selected_block_gather_v2_rest\(bindings)",
                     inputNames: segments + rows + [
@@ -608,7 +711,8 @@ enum PagedSelectedBlockGather {
                     ],
                     outputNames: ["fence"],
                     source: segmentCopies(bindings: bindings, zeroElse: false),
-                    ensureRowContiguous: true, mutableInputs: ["output"])
+                    header: ThreadgroupScratch.metalSource, ensureRowContiguous: true,
+                    mutableInputs: ["output"])
             segmentedKernels[key] = kernel
             return kernel
         }
@@ -635,10 +739,291 @@ enum PagedSelectedBlockGather {
                     inputNames: segments + rows + [
                         "previous", "bounds", "value_offsets", "row_base",
                     ],
-                    outputNames: ["output", "fence"], source: source, ensureRowContiguous: true)
+                    outputNames: ["output", "fence"], source: source,
+                    header: ThreadgroupScratch.metalSource, ensureRowContiguous: true)
                 : MLXFast.metalKernel(
                     name:
                         "cbv2_segment_selected_block_gather_v2_batch_\(zeroElse ? "into" : "rest")\(bindings)",
+                    inputNames: segments + rows
+                        + ["output", "previous", "bounds", "value_offsets", "row_base"],
+                    outputNames: ["fence"], source: source,
+                    header: ThreadgroupScratch.metalSource, ensureRowContiguous: true,
+                    mutableInputs: ["output"])
+            segmentedKernels[key] = kernel
+            return kernel
+        }
+    }
+
+    /// Multi-slot selected-row copies for the batched gather: one threadgroup
+    /// per `(kvHead, slots)` group copies up to `slots` slot rows at once.
+    /// Lane 0 of each slot computes the same token, page and segment as the
+    /// one-slot kernel, then its threads copy the same bytes into the same
+    /// `row_base` positions. Every slot's bytes and fences are the one-slot
+    /// kernel's.
+    private static func multiSlotCopies(bindings: Int, zeroElse: Bool, slots: Int) -> String {
+        let copies = (0 ..< bindings).map { index in
+            "        case \(index): src = segment\(index); break;"
+        }.joined(separator: "\n")
+        return """
+            constexpr int kSlotsPerTG = \(slots);
+            alignas(16) threadgroup int tg_seg[kSlotsPerTG];
+            alignas(16) threadgroup int tg_local[kSlotsPerTG];
+            alignas(16) threadgroup int tg_slot[kSlotsPerTG];
+            const int tid = int(thread_position_in_threadgroup.x);
+            const int slot_threads = metal::min(256, (D % 4 == 0) ? D / 4 : D);
+            const int slot_in_group = tid / slot_threads;
+            const int lane = tid - slot_in_group * slot_threads;
+            const int h = int(thread_position_in_grid.y);
+            const int r = int(thread_position_in_grid.z) * kSlotsPerTG + slot_in_group;
+            constexpr int kBudget = 512;
+            constexpr int kRatio = 4;
+            constexpr int kSlots = kBudget * kRatio + kRatio - 1;
+            const bool active = r < R;
+            const int q = active ? r / kSlots : 0;
+            const int slot = active ? r - q * kSlots : 0;
+            if (lane == 0) {
+                \(slotToken)
+                int seg = -1;
+                int local = 0;
+                int page_slot = 0;
+                if (token >= 0 && token < length[0]) {
+                    const int page = table[token / S];
+                    page_slot = token % S;
+                    for (int i = 0; i < \(bindings); ++i) {
+                        const int lo = bounds[2 * i];
+                        const int hi = bounds[2 * i + 1];
+                        if (page > lo && page < hi) {
+                            seg = i;
+                            local = page - lo;
+                            break;
+                        }
+                    }
+                }
+                tg_seg[slot_in_group] = seg;
+                tg_local[slot_in_group] = local;
+                tg_slot[slot_in_group] = page_slot;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+                const int seg = tg_seg[slot_in_group];
+                const size_t row_target =
+                    size_t(row_base[0]) + (((size_t)q * H + h) * kSlots + slot) * D;
+                const size_t v_dst_stride = size_t(row_base[1]);
+                device T* dst_k = output + row_target;
+                device T* dst_v = dst_k + v_dst_stride;
+                if (seg >= 0) {
+                    const device T* src = segment0;
+                    switch (seg) {
+                \(copies)
+                    default: break;
+                    }
+                    const size_t row_source = (((size_t)tg_local[slot_in_group] * H + h) * S + tg_slot[slot_in_group]) * D;
+                    const device T* src_k = src + row_source;
+                    const device T* src_v = src + size_t(value_offsets[seg]) + row_source;
+                    if (D % 4 == 0) {
+                        device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
+                        device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
+                        const device vec<T, 4>* sk4 = reinterpret_cast<const device vec<T, 4>*>(src_k);
+                        const device vec<T, 4>* sv4 = reinterpret_cast<const device vec<T, 4>*>(src_v);
+                        for (int idx = lane; idx < D / 4; idx += slot_threads) {
+                            dk4[idx] = sk4[idx];
+                            dv4[idx] = sv4[idx];
+                        }
+                    } else {
+                        for (int idx = lane; idx < D; idx += slot_threads) {
+                            dst_k[idx] = src_k[idx];
+                            dst_v[idx] = src_v[idx];
+                        }
+                    }
+                } else if (\(zeroElse ? "true" : "false")) {
+                    if (D % 4 == 0) {
+                        device vec<T, 4>* dk4 = reinterpret_cast<device vec<T, 4>*>(dst_k);
+                        device vec<T, 4>* dv4 = reinterpret_cast<device vec<T, 4>*>(dst_v);
+                        const vec<T, 4> z4 = vec<T, 4>(T(0));
+                        for (int idx = lane; idx < D / 4; idx += slot_threads) {
+                            dk4[idx] = z4;
+                            dv4[idx] = z4;
+                        }
+                    } else {
+                        for (int idx = lane; idx < D; idx += slot_threads) {
+                            dst_k[idx] = T(0);
+                            dst_v[idx] = T(0);
+                        }
+                    }
+                }
+            }
+            if (h == 0 && tid == 0 && r == 0) fence[0] = previous[0] + 1;
+            \(KernelScratch.clear("tg_seg tg_local tg_slot"))
+            """
+    }
+
+    // One 256-thread group per (query, selected block). Eight SIMD groups
+    // cover two heads and four token positions. S=16 keeps a block on one page.
+    private static func blockCopies(bindings: Int, zeroElse: Bool, pair: Bool) -> String {
+        let copies = (0 ..< bindings).map { index in
+            "        case \(index): src = segment\(index); break;"
+        }.joined(separator: "\n")
+        return """
+            const int tid = int(thread_position_in_threadgroup.x);
+            const int z = int(thread_position_in_grid.z);
+            const int q = z / 513, b = z % 513;
+            const int h = tid / 128, j = (tid / 32) % 4, lane = tid % 32;
+            const int last = q_offset[0] + q;
+            const int id = b == 512 ? (last + 1) / 4 : selected[q * 512 + b];
+            const int base = (id >= 0 && id <= last / 4) ? id * 4 : -1;
+            alignas(16) threadgroup int seg;
+            alignas(16) threadgroup int pageBase;
+            alignas(16) threadgroup int ranks[2];
+            if (tid == 0) {
+                seg = -1;
+                pageBase = 0;
+                if (base >= 0 && base < length[0] && base < q_offset[1]) {
+                    const int page = table[base / S];
+                    for (int i = 0; i < \(bindings); ++i) {
+                        const int lo = bounds[2 * i], hi = bounds[2 * i + 1];
+                        if (page > lo && page < hi) {
+                            seg = i;
+                            pageBase = (page - lo) * H * S + base % S;
+                            break;
+                        }
+                    }
+                }
+                if (z == 0) fence[0] = previous[0] + 1;
+            }
+            // Only full blocks visible to both queries of this request.
+            // Select one canonical match in each list, even for duplicated
+            // or unordered IDs. A miss costs a copy, never an omitted writer.
+            const bool match = \(pair ? "true" : "false") && R == 4102 && b < 512
+                && id >= 0 && id < (q_offset[0] + 1) / 4;
+            if (match && tid < 64) {
+                const int a = tid / 32;
+                const int g = metal::simd_min(selected[a * 512 + lane * 16 + 15] >= id ? lane : 32);
+                const int i = metal::min(g, 31) * 16 + (lane & 15);
+                const int r = metal::simd_min(g < 32 && selected[a * 512 + i] == id ? i : 512);
+                if (lane == 0) ranks[a] = r;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool sharedRank = match && ranks[q] == b && ranks[1 - q] < 512;
+            if (!(b == 512 && j == 3) && !(q == 1 && sharedRank)) {
+                const bool hit = seg >= 0 && base + j <= last
+                    && base + j < length[0] && base + j < q_offset[1];
+                if (hit || \(zeroElse ? "true" : "false")) {
+                    const device T* src = segment0;
+                    switch (seg) {
+                    \(copies)
+                        default: break;
+                    }
+                    const size_t dst = size_t(row_base[0])
+                        + (size_t(q * H + h) * 2051 + 4 * b + j) * D;
+                    const size_t peer = sharedRank ? size_t(row_base[0])
+                        + (size_t(H + h) * 2051 + 4 * ranks[1] + j) * D : 0;
+                    const size_t strideV = size_t(row_base[1]);
+                    const size_t origin = (size_t(pageBase) + h * S + j) * D;
+                    for (int i = lane; i < 64; i += 32) {
+                        vec<T, 4> k = vec<T, 4>(T(0)), v = vec<T, 4>(T(0));
+                        if (hit) {
+                            k = reinterpret_cast<const device vec<T, 4>*>(src + origin)[i];
+                            v = reinterpret_cast<const device vec<T, 4>*>(
+                                src + size_t(value_offsets[seg]) + origin)[i];
+                        }
+                        reinterpret_cast<device vec<T, 4>*>(output + dst)[i] = k;
+                        reinterpret_cast<device vec<T, 4>*>(output + strideV + dst)[i] = v;
+                        if (sharedRank) {
+                            reinterpret_cast<device vec<T, 4>*>(output + peer)[i] = k;
+                            reinterpret_cast<device vec<T, 4>*>(output + strideV + peer)[i] = v;
+                        }
+                    }
+                }
+            }
+            \(KernelScratch.clear("seg pageBase ranks"))
+            """
+    }
+
+    // Exercise the same fresh, into and rest kernels, with a shifted overlap,
+    // a partially visible final block, two disjoint passes and both KV planes.
+    fileprivate static func probe(
+        width: Int, bindings: Int, mode: PagedSelectedBlockBatch.BlockMode?
+    ) -> [MLXArray] {
+        let storageSize = 3 * 2 * 16 * 256
+        let stride = 2 * 2051 * 256
+        let capacity = 3 * width
+        let args: [(String, any KernelTemplateArg)] = [
+            ("T", DType.bfloat16), ("H", 2), ("D", 256), ("S", 16), ("R", width * 2051),
+        ]
+        let grid = mode == nil ? (256, 2, (width * 2051 + 3) / 4) : (256, 1, width * 513)
+        let table = MLXArray((0 ..< 256).map { i -> Int32 in
+            let segment = i % (2 * bindings)
+            return Int32(3 * segment + 1 + (i / (2 * bindings)) % 2)
+        })
+        let pages = (0 ..< 2 * bindings).map { i in
+            MLXRandom.normal([2 * storageSize], key: MLXRandom.key(UInt64(5730 + i)))
+                .asType(.bfloat16)
+        }
+        let offsets = MLXArray(Array(repeating: Int64(storageSize), count: bindings))
+        let inputs = (0 ..< 512).map { Int32($0 * 2) }
+        var output: MLXArray?
+        var fence = MLXArray([Int32(0)])
+        for row in 0 ..< 3 {
+            let length = 4096 - row
+            let other = Array(inputs.dropFirst()) + [Int32(1023)]
+            let ids = row == 1 ? other : inputs
+            let selected = MLXArray(width == 1 ? ids : ids + (row == 0 ? other : inputs))
+                .reshaped([1, width, 512])
+            let rows = [table, selected, MLXArray([Int32(length - width), Int32(length)]),
+                MLXArray([Int32(length)])]
+            let base = MLXArray([Int64(row * width * stride), Int64(capacity * stride)])
+            for pass in 0 ..< 2 {
+                let range = (pass * bindings) ..< ((pass + 1) * bindings)
+                let bounds = MLXArray(range.flatMap { [Int32(3 * $0), Int32(3 * $0 + 3)] })
+                let head = Array(pages[range]) + rows
+                let tail = [fence, bounds, offsets, base]
+                let kernel = batchedMultiSlotKernel(
+                    bindings: bindings, fresh: output == nil, zeroElse: pass == 0,
+                    slots: 4, mode: mode)
+                if let destination = output {
+                    fence = kernel(
+                        head + [destination] + tail, template: args, grid: grid,
+                        threadGroup: (256, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])[0]
+                } else {
+                    let result = kernel(
+                        head + tail, template: args, grid: grid, threadGroup: (256, 1, 1),
+                        outputShapes: [[2, capacity, 2, 2051, 256], [1]],
+                        outputDTypes: [.bfloat16, .int32])
+                    output = result[0]
+                    fence = result[1]
+                }
+            }
+        }
+        return [depends(input: output!, dependencies: [fence]), fence]
+    }
+
+    private static func batchedMultiSlotKernel(
+        bindings: Int, fresh: Bool, zeroElse: Bool, slots: Int,
+        mode: PagedSelectedBlockBatch.BlockMode? = nil
+    ) -> MLXFast.MLXFastKernel {
+        precondition(slots > 1 && slots <= 4)
+        let suffix = mode.map { "_b3_v1_" + $0.rawValue } ?? ""
+        let key =
+            "batched-\(fresh ? "fresh" : (zeroElse ? "into" : "rest"))\(bindings)-slots\(slots)\(suffix)"
+        return kernelLock.withLock {
+            if let cached = segmentedKernels[key] { return cached }
+            let segments = (0 ..< bindings).map { "segment\($0)" }
+            let rows = ["table", "selected", "q_offset", "length"]
+            let source = mode.map {
+                blockCopies(bindings: bindings, zeroElse: zeroElse, pair: $0 == .pair)
+            } ?? multiSlotCopies(bindings: bindings, zeroElse: zeroElse, slots: slots)
+            let kernel =
+                fresh
+                ? MLXFast.metalKernel(
+                    name:
+                        "cbv2_segment_selected_block_gather_v2_batch_first\(bindings)_slots\(slots)\(suffix)",
+                    inputNames: segments + rows + [
+                        "previous", "bounds", "value_offsets", "row_base",
+                    ],
+                    outputNames: ["output", "fence"], source: source, ensureRowContiguous: true)
+                : MLXFast.metalKernel(
+                    name:
+                        "cbv2_segment_selected_block_gather_v2_batch_\(zeroElse ? "into" : "rest")\(bindings)_slots\(slots)\(suffix)",
                     inputNames: segments + rows
                         + ["output", "previous", "bounds", "value_offsets", "row_base"],
                     outputNames: ["fence"], source: source, ensureRowContiguous: true,
@@ -652,6 +1037,8 @@ enum PagedSelectedBlockGather {
         name: "cbv2_selected_block_gather_complete", inputNames: ["previous"],
         outputNames: ["witness"], source: "witness[0] = previous[0] + 1;",
         ensureRowContiguous: true)
+    private static let completeLaunch = complete.prepare(
+        grid: (1, 1, 1), threadGroup: (1, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])
 
     /// `selected` `[1, W, 512]` int32 (each row chronological), the window's
     /// first query at absolute position `queryOffset`, `keyTokens` the
@@ -748,10 +1135,7 @@ enum PagedSelectedBlockGather {
                     fence = results[1]
                 }
             }
-            fence =
-                complete(
-                    [fence], grid: (1, 1, 1), threadGroup: (1, 1, 1),
-                    outputShapes: [[1]], outputDTypes: [.int32])[0]
+            fence = completeLaunch([fence])[0]
             group.writeFence = fence
             output = depends(input: destination!, dependencies: [fence])
         }
@@ -771,6 +1155,57 @@ enum PagedSelectedBlockGather {
 /// steps, so MLX's buffer cache serves it); slots past `count` are never
 /// written and never read.
 public final class PagedSelectedBlockBatch {
+    package enum BlockMode: String, Sendable {
+        case blocks, pair
+    }
+
+    // A per-load capability, issued only after bitwise checks on this stream.
+    package struct BlockPlan {
+        package let mode: BlockMode
+        fileprivate let stream: StreamOrDevice
+
+        package static func checked(
+            _ mode: BlockMode, compare: ([MLXArray], [MLXArray]) throws -> Bool
+        ) -> BlockPlan? {
+            guard Device.defaultDevice().deviceType == .gpu,
+                GPU.deviceInfo().architecture == "applegpu_g17d"
+            else { return nil }
+            let stream = StreamOrDevice.default
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            let passed: Bool? = try? withError { fault -> Bool in
+                for width in 1 ... 2 {
+                    for bindings in PagedSegmentDispatchPlan.bindingClasses {
+                        let parent = PagedSelectedBlockGather.probe(
+                            width: width, bindings: bindings, mode: nil)
+                        let trial = PagedSelectedBlockGather.probe(
+                            width: width, bindings: bindings, mode: width == 1 ? .blocks : mode)
+                        try fault.check()
+                        guard try compare(parent, trial) else { return false }
+                        try fault.check()
+                    }
+                }
+                return true
+            }
+            guard passed == true, stream == .default else { return nil }
+            return BlockPlan(mode: mode, stream: stream)
+        }
+
+        fileprivate func dispatch(
+            slots: Int, width: Int, capacity: Int, first: Int, h: Int, d: Int,
+            page: Int, dtype: DType, offset: Int, tokens: Int, length: Int
+        ) -> BlockMode? {
+            guard slots == 4, width == 1 || width == 2, capacity == 3 * width,
+                first % width == 0, h == 2, d == 256, page == 16, dtype == .bfloat16,
+                offset >= 2048, tokens == offset + width, length == tokens, length <= 393_216,
+                stream == .default, Device.defaultDevice().deviceType == .gpu
+            else { return nil }
+            return width == 1 ? .blocks : mode
+        }
+    }
+
+    package var blockPlan: BlockPlan?
+    package fileprivate(set) var blockRequests = 0
+
     public let capacity: Int
     public private(set) var count = 0
     fileprivate var destination: MLXArray?
@@ -801,7 +1236,12 @@ public final class PagedSelectedBlockBatch {
 
 public enum PagedSelectedGatherInvocation: Sendable {
     private static let lock = NSLock()
-    private static let logger = Logger(subsystem: "darkbloom", category: "PagedSelectedGather")
+    #if canImport(os)
+        private static let logger = Logger(subsystem: "darkbloom", category: "PagedSelectedGather")
+    #else
+        private static let logger = LinuxLogger(
+            subsystem: "darkbloom", category: "PagedSelectedGather")
+    #endif
     private static let diagnoseFirstPlan =
         Qwen4ExpEnvironment.snapshot[
             "DARKBLOOM_QWEN4_PAGED_SELECTED_GATHER_DIAGNOSTICS"] == "1"

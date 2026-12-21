@@ -391,9 +391,10 @@ struct Inkling2DSparkCoupledDraftingTests {
         let afterGreedy = drafter.draftBlock(
             tokens: nextSeed, hidden: nextHidden, requestStates: [greedyState], depth: 5)
         #expect(Self.ints(afterCoupled) == Self.ints(afterGreedy))
-        let coupledContext = try #require((coupledState as? Inkling2DSparkDrafter.State)?.paged)
-        let greedyContext = try #require((greedyState as? Inkling2DSparkDrafter.State)?.paged)
-        #expect(coupledContext.written == greedyContext.written)
+        let coupledContext = try #require(coupledState as? Inkling2DSparkDrafter.State)
+        let greedyContext = try #require(greedyState as? Inkling2DSparkDrafter.State)
+        #expect(coupledContext.contextWritten > 0)
+        #expect(coupledContext.contextWritten == greedyContext.contextWritten)
 
         // And a discarded coupled round leaves it as a discarded greedy round.
         for state in [coupledState, greedyState] {

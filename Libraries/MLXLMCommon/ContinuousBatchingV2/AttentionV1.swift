@@ -78,10 +78,11 @@ enum CBv2AttentionV1 {
     /// everything else keeps today's blocked path, so Gemma 4 (head_dim 256
     /// sliding, 512 full) is unaffected.
     ///
-    /// Pure in (layer kind, L, head dims, dtype, device), so one chunk always
-    /// takes the same route. It is NOT chunk-partition invariant for head_dim
-    /// 256 on NAX, where a chunk below 1024 queries keeps the composed blocks:
-    /// the two routes differ within rounding.
+    /// Pure in (layer kind, L, head dims, dtype, device, prefill-row scope), so
+    /// one chunk always takes the same route. Outside a prefill-row scope it is
+    /// NOT chunk-partition invariant for head_dim 256 on NAX, where a chunk
+    /// below 1024 queries keeps the composed blocks: the two routes differ
+    /// within rounding. Inside the scope such chunks fuse from 16 queries.
     static func usesFusedCausalPrefill(
         kind: CBv2LayerKind, queries: MLXArray, values: MLXArray,
         softcap: Float?, hasSpanContext: Bool
@@ -107,9 +108,10 @@ enum CBv2AttentionV1 {
     /// fallback: unblocked, that would materialize the whole
     /// `[heads, L, kL]` score tensor. So it is deliberately narrower than
     /// MLX: head_dim 192 is fallback-only for `qL > 8` there; head_dim 256
-    /// takes the NAX head-dim-split kernel only from 1024 queries, and fp32
-    /// is excluded rather than mirroring `MLX_ENABLE_TF32`; `qL <= 8` (the
-    /// vector kernels) is not a prompt chunk worth routing.
+    /// takes the NAX head-dim-split kernel only from 1024 queries (16 in a
+    /// prefill-row scope), and fp32 is excluded rather than mirroring
+    /// `MLX_ENABLE_TF32`; `qL <= 8` (the vector kernels) is not a prompt
+    /// chunk worth routing.
     static func mlxFusesCausalAttention(
         queryLength: Int, queryHeadDim: Int, valueHeadDim: Int, dtype: DType,
         naxAvailable: Bool
@@ -117,9 +119,20 @@ enum CBv2AttentionV1 {
         guard queryLength > 8, queryHeadDim == valueHeadDim else { return false }
         switch queryHeadDim {
         case 64, 72, 80, 96, 128: return true
-        case 256: return naxAvailable && queryLength >= 1024 && dtype != .float32
+        case 256:
+            return naxAvailable && queryLength >= headDim256FusedMinimumQueries
+                && (dtype == .float16 || dtype == .bfloat16)
         default: return false
         }
+    }
+
+    /// MLX reads the building thread's prefill-row scope when it creates the SDPA op.
+    static var headDim256FusedMinimumQueries: Int {
+        #if MLX_PREFILL_ROW_INVARIANCE
+        GPU.prefillRowInvarianceRows > 0 ? 16 : 1024
+        #else
+        1024
+        #endif
     }
 
     /// The sink logits an `MLXFast.scaledDotProductAttention` call may be
@@ -311,6 +324,9 @@ enum CBv2AttentionV1 {
             var outputs: [MLXArray] = []
             outputs.reserveCapacity(B)
             for (index, row) in rows.enumerated() {
+                row.prepareSelectiveAttention(
+                    queries: queries[index ..< (index + 1)],
+                    scale: scale, sinks: effectiveSinks, softcap: softcap)
                 let (cachedKeys, cachedValues) = row.update(
                     keys: keys[index ..< (index + 1)],
                     values: values[index ..< (index + 1)])
@@ -423,6 +439,9 @@ enum CBv2AttentionV1 {
         var outputs: [MLXArray] = []
         outputs.reserveCapacity(batch)
         for (index, row) in rows.enumerated() {
+            row.prepareSelectiveAttention(
+                queries: queries[index ..< index + 1],
+                scale: scale, sinks: effectiveSinks, softcap: softcap)
             let (cachedKeys, cachedValues) = row.update(
                 keys: keys[index ..< index + 1],
                 values: values[index ..< index + 1])
@@ -449,6 +468,8 @@ enum CBv2AttentionV1 {
         mimoV26BlockBatchBudget: MiMoV26BlockBatchBudget? = nil
     ) -> MLXArray {
         let L = queries.dim(2)
+        row.prepareSelectiveAttention(
+            queries: queries, scale: scale, sinks: sinks, softcap: softcap)
         let (cachedKeys, cachedValues) = row.update(keys: keys, values: values)
         let useMiMoNAX =
             mimoV26NAXAttention && !kind.isBidirectional
@@ -473,7 +494,9 @@ enum CBv2AttentionV1 {
                 queries: queries, keys: cachedKeys, values: cachedValues,
                 newTokenCount: L, window: window(of: kind), scale: scale,
                 sinks: sinks, softcap: softcap, blockSize: queryBlockSize,
-                spanContext: spanContext, mimoV26NAXAttention: useMiMoNAX)
+                spanContext: spanContext, mimoV26NAXAttention: useMiMoNAX,
+                streamFullHistory: (row as? CBv2FullSequenceKV)?.streamsFullHistory == true
+                    && spanContext == nil && !useMiMoNAX && kind.attention == .full)
         }
         if let spanContext {
             return attendSpanChunk(
@@ -502,6 +525,8 @@ enum CBv2AttentionV1 {
         scale: Float, sinks: MLXArray?, softcap: Float?, mimoV26DecodeRows: Bool = false
     ) -> MLXArray {
         let L = queries.dim(2)
+        row.prepareSelectiveAttention(
+            queries: queries, scale: scale, sinks: sinks, softcap: softcap)
         let (cachedKeys, cachedValues) = row.update(keys: keys, values: values)
         if mimoV26DecodeRows, !kind.isBidirectional, window(of: kind) == nil, softcap == nil,
             let output = MiMoV26DecodeRows.tryAttention(
@@ -723,7 +748,8 @@ enum CBv2AttentionV1 {
         queries: MLXArray, keys: MLXArray, values: MLXArray,
         newTokenCount: Int, window: Int?, scale: Float,
         sinks: MLXArray?, softcap: Float?, blockSize: Int,
-        spanContext: CBv2SpanChunkContext? = nil, mimoV26NAXAttention: Bool = false
+        spanContext: CBv2SpanChunkContext? = nil, mimoV26NAXAttention: Bool = false,
+        streamFullHistory: Bool = false
     ) -> MLXArray {
         precondition(blockSize >= 1, "CBv2AttentionV1: query block size must be >= 1")
         let keyCount = keys.dim(2)
@@ -786,6 +812,13 @@ enum CBv2AttentionV1 {
                         queries: querySlice, keys: keySlice, values: valueSlice,
                         scale: scale, L: count, kL: visibleEnd - visibleStart,
                         window: window, sinks: sinks, softcap: softcap))
+            }
+            // Submit completed query blocks early, keeping the parent's exact block
+            // boundaries, causal masks, K/V from zero, kernel and reduction order.
+            if streamFullHistory, CBv2LongContextAttentionPlan.shouldSubmit(
+                completed: outputs.count, remainingQueries: newTokenCount - offset - count)
+            {
+                asyncEval(Array(outputs.suffix(2)))
             }
             offset += count
         }

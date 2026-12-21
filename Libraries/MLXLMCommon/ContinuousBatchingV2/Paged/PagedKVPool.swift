@@ -55,6 +55,8 @@ public enum CBv2RetainedKVSegments {
 
 /// Configuration for a `PagedKVPool`.
 public struct PagedKVPoolConfig: Sendable {
+    var stridedSegmentWrites = false
+
     /// Provider policy for retention-enabled pools. Pass the SDK-selected segment target.
     /// Explicit `retainedFreeSegmentBytes` limits are never silently increased.
     public static func retentionAllowance(
@@ -159,7 +161,7 @@ public struct PagedKVPoolConfig: Sendable {
         dtype: DType = .float16,
         maxPrefillChunk: Int = 512,
         nominalMaxSequenceLength: Int = 8192,
-        maxBufferLength: Int = MLX.GPU.deviceInfo().maxBufferSize,
+        maxBufferLength: Int = LMPlatformCompat.defaultMaxBufferSize,
         prefixSharingBlockSize: Int? = nil,
         segmentSizeBytes: Int? = nil,
         layerDTypes: [DType]? = nil,
@@ -283,6 +285,12 @@ public final class PagedKVPool {
     let groupDemandBytes: [PagedKVGroupKey: Int]
     let totalDemandBytes: Int
     private(set) var groups: [PagedKVGroupKey: PagedKVGroup] = [:]
+    private var hasDeferredFrees = false
+    /// Immutable group order and quantized-storage flag built once at pool
+    /// construction; `CBv2StepHotpath` reads them instead of re-sorting per step.
+    private(set) var orderedGroupKeys: [PagedKVGroupKey] = []
+    private(set) var orderedGroups: [PagedKVGroup] = []
+    private(set) var poolHasQuantizedStorage = false
     /// At most one page-native prefix index may observe a pool. Weak avoids a
     /// cache↔backend ownership cycle; the cache retains the backend/pool.
     weak var pageReuseObserver: (any PagedKVPageReuseObserver)?
@@ -317,7 +325,8 @@ public final class PagedKVPool {
 
     /// Groups in deterministic order (for tests/telemetry).
     public var groupKeys: [PagedKVGroupKey] {
-        groups.keys.sorted { $0.sortKey < $1.sortKey }
+        if CBv2StepHotpath.enabled { return orderedGroupKeys }
+        return groups.keys.sorted { $0.sortKey < $1.sortKey }
     }
 
     /// Summed v2 allocator counters; nil on the parent path.
@@ -570,6 +579,12 @@ public final class PagedKVPool {
             groups[key] = PagedKVGroup(
                 key: key, pageCount: pageCount, pageSize: config.pageSize, dtype: key.dtype,
                 writeValidation: writeValidation)
+        }
+        do {
+            let orderedKeys = groups.keys.sorted { $0.sortKey < $1.sortKey }
+            self.orderedGroupKeys = orderedKeys
+            self.orderedGroups = orderedKeys.compactMap { groups[$0] }
+            self.poolHasQuantizedStorage = orderedKeys.contains { $0.quantization != nil }
         }
     }
 
@@ -1117,6 +1132,7 @@ public final class PagedKVPool {
         let g = group(key)
         for page in pages {
             g.deferFree(page)
+            hasDeferredFrees = true
         }
     }
 
@@ -1134,7 +1150,12 @@ public final class PagedKVPool {
     /// would break this and must not be introduced without making the
     /// queue per-row.
     func drainDeferredFrees() {
-        for g in groups.values {
+        guard
+            hasDeferredFrees
+                || groups.values.contains(where: { !$0.deferredFrees.isEmpty })
+        else { return }
+        hasDeferredFrees = false
+        for g in groups.values where !g.deferredFrees.isEmpty {
             g.drainDeferredFrees { [unowned self] handle in
                 pageReuseObserver?.pagedKVPool(self, isCached: handle) ?? false
             }
@@ -1146,6 +1167,11 @@ public final class PagedKVPool {
     // All bulk writes go through the in-place write kernel and advance the
     // group's fence chain (see file header — slice updates on the slabs
     // are forbidden). Runtime K/V must match their observed native dtype.
+
+    /// Segmented, unquantized, symmetric groups only (`PagedSequenceKV.batchedPromotionEligible`).
+    func gatherSlots(group key: PagedKVGroupKey, slots: [Int32]) -> MLXArray {
+        PagedSegmentTransfers.gatherCombined(group: group(key), slots: slots)
+    }
 
     /// Scatter `slots.count` tokens into the group's slabs. `keys`/`values`
     /// are `[kvHeads, n, headDim]`; `slots[i]` is token `i`'s physical
@@ -1174,7 +1200,9 @@ public final class PagedKVPool {
             return
         }
         if g.segmentLayout != nil {
-            PagedSegmentTransfers.write(group: g, slots: slots, keys: keys, values: values)
+            PagedSegmentTransfers.write(
+                group: g, slots: slots, keys: keys, values: values,
+                strided: config.stridedSegmentWrites)
             return
         }
         if key.isAsymmetric {

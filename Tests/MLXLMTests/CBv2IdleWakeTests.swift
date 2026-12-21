@@ -230,17 +230,57 @@ final class CBv2IdleWakeTests: XCTestCase {
         XCTAssertEqual(results[0], results[1])
     }
 
-    /// The backoff: over ~1 s of true idle the live recheck fires ~100 times in
-    /// its first 100 ms (1 ms), then every 25 ms, instead of ~1,000 times.
-    func testIdleRechecksBackOff() async throws {
-        let engine = try engine(kicks: true, idleInterval: 0.001)
-        try await Task.sleep(nanoseconds: 300_000_000)
-        let before = engine.loopForTesting.idleRecheckFireCountForTesting
-        try await Task.sleep(nanoseconds: 1_000_000_000)
-        let fires = engine.loopForTesting.idleRecheckFireCountForTesting - before
-        XCTAssertGreaterThan(fires, 20)
-        XCTAssertLessThan(fires, 80, "\(fires) rechecks in 1 s of backed-off idle")
-        await engine.shutdown()
+    /// The 25 ms backoff stage: 100 ms of true idle moves the recheck from the
+    /// configured 1 ms interval to 25 ms, and the long-backoff switch keeps it
+    /// at 25 ms past 1 s.
+    func testIdleRechecksBackOff() {
+        func delay(_ idleNanos: UInt64, longBackoff: Bool = false) -> TimeInterval {
+            EngineLoopV2.idleRecheckDelay(
+                idleForNanos: idleNanos, hasWork: false, draining: false,
+                longBackoff: longBackoff, heartbeatDueNanos: nil, nowNanos: 2_000_000_000,
+                idleRecheckInterval: 0.001)
+        }
+        XCTAssertEqual(delay(0), 0.001)
+        XCTAssertEqual(delay(99_999_999), 0.001)
+        XCTAssertEqual(delay(100_000_000), 0.025)
+        XCTAssertEqual(delay(999_999_999), 0.025)
+        XCTAssertEqual(delay(1_000_000_000), 0.025)
+        XCTAssertEqual(delay(1_000_000_000, longBackoff: true), 0.2)
+        XCTAssertEqual(
+            EngineLoopV2.idleRecheckDelay(
+                idleForNanos: 5_000_000_000, hasWork: true, draining: false, longBackoff: true,
+                heartbeatDueNanos: nil, nowNanos: 2_000_000_000, idleRecheckInterval: 0.001),
+            0.001)
+        XCTAssertEqual(
+            EngineLoopV2.idleRecheckDelay(
+                idleForNanos: 5_000_000_000, hasWork: false, draining: true, longBackoff: true,
+                heartbeatDueNanos: nil, nowNanos: 2_000_000_000, idleRecheckInterval: 0.001),
+            0.001)
+    }
+
+    /// The stage thresholds in the default configuration: 100 ms of true idle
+    /// enters the 25 ms stage and 1 s enters the 200 ms long-backoff stage.
+    func testIdleRecheckBackoffThresholds() {
+        XCTAssertEqual(EngineLoopV2.idleWakeBackoffAfterNanos, 100_000_000)
+        XCTAssertEqual(EngineLoopV2.idleWakeBackoffSeconds, 0.025)
+        XCTAssertEqual(EngineLoopV2.idleWakeLongBackoffAfterNanos, 1_000_000_000)
+        XCTAssertEqual(EngineLoopV2.idleWakeLongBackoffSeconds, 0.2)
+    }
+
+    /// With the default long backoff, the 25 ms stage holds through the first
+    /// second of true idle and the 200 ms stage takes over from 1 s.
+    func testDefaultLongBackoffStartsAfterOneSecond() {
+        func delay(_ idleNanos: UInt64) -> TimeInterval {
+            EngineLoopV2.idleRecheckDelay(
+                idleForNanos: idleNanos, hasWork: false, draining: false, longBackoff: true,
+                heartbeatDueNanos: nil, nowNanos: 2_000_000_000,
+                idleRecheckInterval: 0.001)
+        }
+        XCTAssertEqual(delay(150_000_000), 0.025)
+        XCTAssertEqual(delay(950_000_000), 0.025)
+        XCTAssertEqual(delay(999_999_999), 0.025)
+        XCTAssertEqual(delay(1_000_000_000), 0.2)
+        XCTAssertEqual(delay(2_050_000_000), 0.2)
     }
 
     /// After a long (backed-off) idle, a request is admitted at once: the kick,

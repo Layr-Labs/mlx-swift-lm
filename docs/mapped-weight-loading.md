@@ -1,11 +1,10 @@
 # Memory-mapped weight loading
 
-> Last updated: 2026-12-19
+> Last updated: 2026-12-20
 
-`loadModelCheckpoint(urls:isRead:)` uses the stock concurrent loader by default.
-Only `DARKBLOOM_MMAP_WEIGHTS` set to `1`, `true`, `yes` or `on` (trimmed, any
-case) opts into mapping. Leave it off for Gemma 4: with mapped weights, the
-26B QAT 4-bit model produced the correct first token followed by zeros.
+`loadModelCheckpoint(urls:isRead:)` maps supported checkpoints when `DARKBLOOM_MMAP_WEIGHTS=1` (default off pending the Gemma 4 gate and decode A/B).
+Unset or `DARKBLOOM_MMAP_WEIGHTS` set to `1`, `true`, `yes` or `on` (trimmed,
+any case) enables mapping. `0`, empty or invalid values select the stock loader.
 
 ## Index and mapping
 
@@ -19,9 +18,11 @@ payloads).
 
 `MappedWeightLoading` maps each read range with `mmap` as clean, private,
 file-backed pages and wraps the range once in an `MLXArray` over the raw
-pointer. Each tensor becomes a zero-copy strided view of that array with its
-own dtype and shape; where an element offset is not naturally aligned for its
-dtype, the view falls back to a copy and the tensor stays correct. Data pages
+pointer. Tensors with fewer than eight elements get their own offset-zero
+storage because MLX custom Metal kernels bind them in the constant address
+space. This includes Gemma 4's BF16 `layer_scalar`. Larger tensors use strided
+views with their own dtype and shape; Metal copies when the byte offset is
+misaligned for the dtype. Data pages
 fault lazily on first use and remain reclaimable clean page cache instead of
 anonymous allocations. Checkpoint metadata mirrors the stock loader: file
 order, later-file-wins duplicate tensors, per-tensor file metadata and the
@@ -41,7 +42,8 @@ mtime). A later load of the same unchanged shard reuses the parked mapping
 without a new `open`/`mmap`; the OS may still evict its clean pages.
 `MappedWeightResidency.releaseParkedMappings()` drops only ownerless mappings,
 and `MappedWeightResidency.snapshot()` reports active/parked ranges and bytes,
-mapping creations, reuses and zero-copy versus copy-fallback bytes (range-relative offset alignment bound).
+mapping creations, reuses and zero-copy candidates versus fallback bytes
+(accounting for small arguments and range-relative offset alignment).
 
 ## Tests and qualification
 
@@ -50,6 +52,7 @@ sizes, offset and range validation, page-aligned merging and fingerprint
 semantics without MLX or a GPU. `Tests/MLXLMTests/Kernel/Common/MappedWeightLoadingTests.swift`
 compares stock and mapped loads (array bytes, shapes, dtypes and metadata),
 checks mapped range accounting and parked mapping reuse, and
-checks malformed/empty fallback. The package test suite has not run in this
-worktree; the standalone parser harness covers the index cases and full Metal
-qualification remains a separate gate.
+checks malformed/empty fallback, scalar binding and backing lifetime.
+Run `Gemma4MappedDecodeTests` alone with `DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST=1`
+and `DARKBLOOM_GEMMA4_MMAP_FIXTURE` pointing at the local 26B QAT checkpoint.
+Full paged MTP qualification remains a separate gate.

@@ -26,10 +26,12 @@ extension EngineLoopV2 {
         return CBv2MTPStepMeasurement(
             decision: mtp.planDecision,
             actualDepth: 0,
-            costEligible: pureDecode,
+            costEligible: pureDecode && pendingPrefillSlices.isEmpty,
             chained: false,
             seedOnly: false,
-            workloadGeneration: mtp.workloadGeneration)
+            workloadGeneration: mtp.workloadGeneration,
+            plannedVerifyWidth: mtp.verifyWidthPlannerEnabled
+                ? plan.assignments.reduce(0) { $0 + $1.numTokens } : 0)
     }
 
     func attachMTPMeasurement(
@@ -45,13 +47,21 @@ extension EngineLoopV2 {
             enabled: mixedCarryRounds,
             hasVerify: step.mtpRound?.verify != nil,
             hasSeedRows: step.mtpRound?.seedRows.isEmpty == false)
+        // Under executed-depth recording, a round narrowed by the width gate
+        // is measured at the depth it verified, so the controller samples that
+        // depth's cost instead of discarding the round.
+        let decision =
+            mtp?.decisionRecordingExecutedDepth(
+                planned: measurement.decision, actualDepth: actualDepth, seedOnly: seedOnly)
+            ?? measurement.decision
         let attached = CBv2MTPStepMeasurement(
-            decision: measurement.decision,
+            decision: decision,
             actualDepth: actualDepth,
             costEligible: costEligible,
             chained: chained,
             seedOnly: seedOnly,
-            workloadGeneration: measurement.workloadGeneration)
+            workloadGeneration: measurement.workloadGeneration,
+            plannedVerifyWidth: measurement.plannedVerifyWidth)
         step.mtpMeasurement = attached.excludingAssistantPrefill(
             step.mtpRound?.verify?.includesAssistantPrefill ?? false)
     }

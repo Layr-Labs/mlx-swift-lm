@@ -3,11 +3,11 @@
 import Foundation
 import MLX
 
-/// Process-wide, opt-in allocator pressure governor for ContinuousBatchingV2.
+/// Process-wide allocator pressure governor for ContinuousBatchingV2.
 ///
 /// SW-37's idle trim returns MLX's freed-buffer cache once every CBv2 engine has
 /// been idle. This governor covers the complementary regime: engines that stay
-/// busy. At each finalized step boundary it reads the allocator snapshot and,
+/// busy. At sampled finalized step boundaries it reads the allocator snapshot and,
 /// when a configurable high-water is crossed, clears the unowned freed-buffer
 /// cache under a cooldown and asks segmented KV pools to drop retained free
 /// backing. It also releases the finalized step's lazy graph roots
@@ -16,9 +16,8 @@ import MLX
 /// retains the step as an owner during finalization; non-paged paths did not
 /// clear the holders before finalize returned.
 ///
-/// Set `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` to `1`, `true`, `yes` or `on`
-/// (trimmed, any case) before process startup. Otherwise the step hook returns
-/// before releasing graph roots or sampling MLX.
+/// Opt in with `DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR` set to `1`, `true`, `yes`
+/// or `on` before startup. Default off until B4/64K decode and TTFT A/B.
 public enum CBv2AllocatorGovernorConfig {
     public static let environmentKey = "DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR"
     public static let cacheHighWaterEnvironmentKey =
@@ -28,7 +27,7 @@ public enum CBv2AllocatorGovernorConfig {
     public static let cooldownEnvironmentKey =
         "DARKBLOOM_CBV2_ALLOCATOR_GOVERNOR_COOLDOWN_MS"
 
-    /// Reclaim the freed-buffer cache when `Memory.cacheMemory` reaches 2 GiB.
+    /// Under allocator pressure reclaim at least 2 GiB of cached buffers.
     public static let defaultCacheHighWaterBytes = 2 * 1024 * 1024 * 1024
     /// Clear when live Metal resources reach 80% of `Memory.resourceLimit`.
     public static let defaultResourceHighWaterPercent = 80
@@ -50,16 +49,14 @@ public enum CBv2AllocatorGovernorConfig {
     }
 
     static func parse(environment: [String: String]) -> CBv2AllocatorGovernorLimits? {
-        guard
-            let value = environment[environmentKey]?
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-            ["1", "true", "yes", "on"].contains(value)
+        guard let raw = environment[environmentKey],
+            ["1", "true", "yes", "on"].contains(
+                raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         else { return nil }
         let highWaterMegabytes =
             unsignedInteger(
                 environment[cacheHighWaterEnvironmentKey],
                 in: minimumCacheHighWaterMegabytes ... maximumCacheHighWaterMegabytes)
-            ?? defaultCacheHighWaterBytes / (1024 * 1024)
         let resourcePercent =
             unsignedInteger(
                 environment[resourceHighWaterEnvironmentKey], in: 1 ... 100)
@@ -69,9 +66,11 @@ public enum CBv2AllocatorGovernorConfig {
                 environment[cooldownEnvironmentKey], in: 0 ... maximumCooldownMilliseconds)
             ?? Int(defaultCooldownNanoseconds / 1_000_000)
         return CBv2AllocatorGovernorLimits(
-            cacheHighWaterBytes: highWaterMegabytes * 1024 * 1024,
+            cacheHighWaterBytes: highWaterMegabytes.map { $0 * 1024 * 1024 }
+                ?? defaultCacheHighWaterBytes,
             resourceHighWaterPercent: resourcePercent,
-            cooldownNanoseconds: UInt64(cooldownMilliseconds) * 1_000_000)
+            cooldownNanoseconds: UInt64(cooldownMilliseconds) * 1_000_000,
+            requiresMemoryPressure: highWaterMegabytes == nil)
     }
 
     static let processConfiguration: CBv2AllocatorGovernorLimits? = parse(
@@ -84,6 +83,7 @@ struct CBv2AllocatorGovernorLimits: Equatable, Sendable {
     let cacheHighWaterBytes: Int
     let resourceHighWaterPercent: Int
     let cooldownNanoseconds: UInt64
+    var requiresMemoryPressure = false
 
     /// `floor(resourceLimit * percent / 100)` with checked arithmetic and at
     /// least 1. nil when either input disables the resource rule (non-Metal
@@ -113,6 +113,15 @@ struct CBv2AllocatorGovernorSnapshot: Equatable, Sendable {
     var resourceCount: Int = 0
     var resourceLimit: Int = 0
     var retainedKVBytes: Int = 0
+    var memoryLimitBytes: Int = 0
+
+    // Avoid overflow in active + cache and in limit * 4 / 5. A backend
+    // without a limit can still trip the independent resource-count rule.
+    var underPressure: Bool {
+        guard memoryLimitBytes > 0 else { return false }
+        let threshold = memoryLimitBytes - memoryLimitBytes / 5
+        return activeBytes >= threshold || cacheBytes >= threshold - max(0, activeBytes)
+    }
 }
 
 /// What the governor does after one finalized step. A pressure decision can
@@ -162,6 +171,7 @@ struct CBv2AllocatorGovernorPolicy {
         let cacheHighWater =
             limits.cacheHighWaterBytes > 0
             && snapshot.cacheBytes >= limits.cacheHighWaterBytes
+            && (!limits.requiresMemoryPressure || snapshot.underPressure)
 
         // Phase two of a pressure reclaim: the pools honored the previous
         // request and their backing entered the freed-buffer cache. Sweep it
@@ -191,7 +201,9 @@ struct CBv2AllocatorGovernorPolicy {
         // retained backing has nothing reclaimable; do not burn the cooldown.
         guard clearCache || releaseRetained else { return .none }
 
-        if let last = lastReclaimNanos, nowNanos &- last < limits.cooldownNanoseconds {
+        if let last = lastReclaimNanos,
+            nowNanos < last || nowNanos - last < limits.cooldownNanoseconds
+        {
             stats.cooldownSuppressedCount += 1
             return .none
         }
@@ -231,7 +243,8 @@ final class CBv2AllocatorGovernor: @unchecked Sendable {
                 activeBytes: snapshot.activeMemory, cacheBytes: snapshot.cacheMemory,
                 peakBytes: snapshot.peakMemory, resourceCount: Memory.numResources,
                 resourceLimit: Memory.resourceLimit,
-                retainedKVBytes: CBv2RetainedKVSegments.retainedBytes)
+                retainedKVBytes: CBv2RetainedKVSegments.retainedBytes,
+                memoryLimitBytes: Memory.memoryLimit)
         },
         clearCache: { Memory.clearCache() },
         requestRetainedRelease: { CBv2RetainedKVSegments.requestRelease() },
@@ -243,6 +256,7 @@ final class CBv2AllocatorGovernor: @unchecked Sendable {
     private let hooks: Hooks
     private let lock = NSLock()
     private var policy: CBv2AllocatorGovernorPolicy
+    private var lastSample: UInt64?
 
     init(limits: CBv2AllocatorGovernorLimits, hooks: Hooks) {
         self.hooks = hooks
@@ -255,6 +269,16 @@ final class CBv2AllocatorGovernor: @unchecked Sendable {
         // any buffers they release into the cache are visible to this sweep.
         step?.releaseRetainedGraphRoots()
         let now = hooks.nowNanos()
+        // Sample once per 50 ms across engines. Keep explicit cache targets
+        // and pending pool sweeps step-accurate. Never call MLX under lock.
+        let sample = lock.withLock {
+            if policy.limits.requiresMemoryPressure, !policy.stats.pendingRetainedSweep,
+                let lastSample, now < lastSample || now - lastSample < 50_000_000
+            { return false }
+            lastSample = now
+            return true
+        }
+        guard sample else { return .none }
         let snapshot = hooks.snapshot()
         lock.lock()
         let decision = policy.evaluate(nowNanos: now, snapshot: snapshot)

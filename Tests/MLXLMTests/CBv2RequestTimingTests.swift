@@ -15,6 +15,25 @@ import XCTest
 @testable import MLXLMCommon
 
 final class CBv2RequestTimingTests: XCTestCase {
+    func testPrefillStartIsOnceEvenAfterRestoreAndNeverAfterCancellation() {
+        let observed = expectation(description: "first launch")
+        observed.assertForOverFulfill = true
+        var request = CBv2SchedFixtures.request(prompt: [1, 2], maxTokens: 3)
+        request.onPrefillStarted = { timing in
+            XCTAssertEqual(timing.admittedNanos, 20)
+            XCTAssertEqual(timing.kvAllocatedNanos, 20)
+            XCTAssertEqual(timing.firstTokenNanos, 0)
+            observed.fulfill()
+        }
+        let row = CBv2ScheduledRequest(request: request, arrivalSeq: 1, submittedAt: Date())
+        row.stampKVAllocated(nowNanos: 10)
+        row.stampAdmission(launchNanos: 20)
+        row.stampAdmission(launchNanos: 30)
+        let cancelled = CBv2ScheduledRequest(request: request, arrivalSeq: 2, submittedAt: Date())
+        cancelled.cancelRequested = true
+        cancelled.stampAdmission(launchNanos: 40)
+        wait(for: [observed], timeout: 1)
+    }
 
     // Host-sync counting is gated off on the step path; this suite (serial
     // XCTest) switches it on per test and asserts one sync per step.
@@ -484,11 +503,12 @@ final class CBv2RequestTimingTests: XCTestCase {
         // The local deadline flag is not copied into the numeric wire profile.
         // Keep the unsigned-only guard for every other field.
         let children = Mirror(reflecting: CBv2RequestTiming()).children
-        XCTAssertEqual(children.count, 34, "field count pinned to the contract")
+        XCTAssertEqual(children.count, 35, "field count pinned to the contract")
         XCTAssertTrue(
             children.contains { $0.label == "prefillLayerSuspensions" && $0.value is UInt32 })
         XCTAssertTrue(children.contains { $0.label == "deadlineWholePrefill" && $0.value is Bool })
         XCTAssertTrue(children.contains { $0.label == "lastTokenNanos" })
+        XCTAssertTrue(children.contains { $0.label == "mtpIneligibilityBits" })
         XCTAssertTrue(children.contains { $0.label == "lastTokenUptimeNanos" })
         XCTAssertTrue(children.contains { $0.label == "enqueueBacklogNanos" })
         for child in children where child.label != "deadlineWholePrefill" {

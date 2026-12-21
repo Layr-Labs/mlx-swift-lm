@@ -4,7 +4,7 @@ import Testing
 @testable import MLXLMCommon
 
 extension UnitTests {
-    /// Pure header/range/fingerprint tests for the default-off
+    /// Pure header/range/fingerprint tests for the default-on
     /// DARKBLOOM_MMAP_WEIGHTS safetensors path. No MLX array or GPU is used.
     @Suite
     struct MappedSafetensorsIndexTests {
@@ -250,7 +250,7 @@ extension UnitTests {
             #expect(touched != grown)
         }
 
-        @Test func mappedWeightsRequireExplicitOptIn() {
+        @Test func mappedWeightsDefaultOffAndOptIn() {
             #expect(!MappedWeightResidency.isEnabled(environment: [:]))
             for value in ["", " ", "0", "false", "no", "off", " FALSE ", "Off\n", "2", "on-ish"] {
                 #expect(

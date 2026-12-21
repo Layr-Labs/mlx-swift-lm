@@ -154,10 +154,20 @@ public struct CBv2Request: Sendable {
     /// (`submitWithRetirement`, first-token deadline admission); plain
     /// `submit` and the native complete-prefix path ignore it.
     public var terminalPrecedesCheckpointPublication = false
+    /// Engine queue, once at first admission before token delivery. The observer
+    /// must not block. Set DARKBLOOM_CBV2_PREFILL_START=0 to suppress callbacks.
+    public var onPrefillStarted: (@Sendable (CBv2RequestTiming) -> Void)? = nil
     /// Numeric, once-only prompt-completion observation. Runs on the engine
     /// queue after actual prefix adoption and prompt computation; it must not block.
     /// Independent of terminal success, output delivery, and billable usage.
     public var onPrefillCompleted: (@Sendable (CBv2Usage) -> Void)? = nil
+    /// Exact Turn Continuation: a hidden, prefill-only request that re-prefills
+    /// the next turn's known prefix while the engine is idle, so the exact
+    /// resident bank holds that prefix's state on the canonical grid. Submit it
+    /// through `EngineV2.submitContinuation`, which admits it only when no
+    /// other request is live; any other submission cancels it. A cancelled
+    /// continuation still publishes the grid boundaries it finished.
+    public var isContinuation = false
 
     public init(
         id: CBv2RequestID, promptTokens: [Int], sampling: CBv2SamplingParams = .init(),
@@ -531,7 +541,7 @@ public protocol CBv2SequenceKV: AnyObject {
     /// mutated by other sequences joining/leaving.
     var absoluteOffset: Int { get }
     /// Number of KV entries physically retained (≤ absoluteOffset for
-    /// windowed caches; == absoluteOffset for full caches).
+    /// windowed/selective caches; == absoluteOffset for dense full caches).
     var retainedCount: Int { get }
     /// Append K/V for `n` new tokens and return (keys, values) views suitable
     /// for attention: K [1, kvHeads, retainedAfterUpdate, headDim] and V
@@ -540,11 +550,23 @@ public protocol CBv2SequenceKV: AnyObject {
     /// position and keep the RECENT end.
     func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray)
     /// Zero-copy-ish snapshot for prefix-cache donation / checkpointing.
-    /// Returns (keys, values, absoluteOffset) in temporal order.
+    /// Returns (keys, values, absoluteOffset) in temporal order. Selective
+    /// working sets are not complete prefixes; their backend forbids reuse.
     func snapshot() -> (keys: MLXArray, values: MLXArray, offset: Int)
     /// Rollback the last `n` tokens (speculative rejection). Must scrub
     /// un-confirmed tail state so it can never be attended to.
     func rollback(_ n: Int)
+    /// Promote the sibling (physical slot `offset - 1`, logical `pos + s`, `s` = sibling
+    /// slot) into `offset - 1 - span` and retreat the cursor by `span` (`span = k - s`:
+    /// 1 for W=3 `[carry, d0_top1, d0_top2]`, 2 for W=4 `[carry, d0_top1, d1, d0_top2]`,
+    /// 1 for the W=4 depth-1 fork `[carry, d0_top1, d1_top1, d1_top2]`),
+    /// preserving exact KV history when the sibling wins.
+    func promoteSiblingBranch(span: Int)
+    /// True when this row's backing storage can execute dynamic-tree sibling
+    /// verification for an upcoming `tokens`-token verification window and
+    /// compact the winning sibling branch via `promoteSiblingBranch(span:)`.
+    /// Default: `false` (fail-closed for quantized or unsupported storage).
+    func supportsSiblingVerification(appending tokens: Int) -> Bool
 
     // MARK: Speculative (MTP) writes
 
@@ -597,8 +619,16 @@ extension CBv2SequenceKV {
 
     /// Default: fail-safe — unknown row classes never speculate.
     public var supportsSpeculativeWrites: Bool { false }
+    /// Default: fail-closed — only storage rows whose attention pass and
+    /// in-place sibling compaction support dynamic tree verification return
+    /// true (e.g. unquantized, unbucketed `PagedSequenceKV`).
+    public func supportsSiblingVerification(appending tokens: Int) -> Bool { false }
     /// Default: no-op (rows whose plain rollback is already value-exact).
     public func beginSpeculativeWrite() {}
+    public func promoteSiblingBranch(span: Int) {
+        preconditionFailure(
+            "promoteSiblingBranch(span:) is not supported by \(type(of: self))")
+    }
     /// Default: no-op.
     public func commitSpeculativeWrite() {}
 }
@@ -858,6 +888,26 @@ public enum CBv2FinishReason: Sendable, Equatable {
     case terminal(cause: CBv2TerminalCause, message: String)
 }
 
+/// Per-request scheduling identity only. No prompt, token or cache data.
+struct CBv2PromptCursor: Sendable, Equatable {
+    let id: CBv2RequestID
+    let arrival: UInt64
+    let start: Int
+}
+
+enum CBv2PromptFinishState: Sendable, Equatable {
+    case fresh
+    case oneMore([CBv2PromptCursor])
+    case spent
+}
+
+struct CBv2PromptFinishUndo: Sendable {
+    let id: CBv2RequestID
+    let arrival: UInt64
+    let prior: CBv2PromptFinishState
+    let startedTwoStep: Bool
+}
+
 /// One step's work assignment: token counts per request under a single
 /// budget. Decode requests get 1 (or 1+k with speculation later); prefilling
 /// requests get a chunk. There is no prefill/decode phase distinction.
@@ -878,6 +928,53 @@ public struct CBv2StepPlan: Sendable {
     /// The scheduler's decode-only step debt before this plan; rollback
     /// restores it.
     internal var decodeOnlyStepsOwedBefore = 0
+    /// Final cells postponed by this plan. Rollback restores eligibility.
+    internal var promptFinishUndo: [CBv2PromptFinishUndo] = []
+    internal var deferredPromptFinishes: [CBv2RequestID] { promptFinishUndo.map(\.id) }
+    internal var beginsPromptPair: Bool { promptFinishUndo.contains { $0.startedTwoStep } }
+    internal var endsPromptPair: Bool {
+        promptFinishUndo.contains {
+            if case .oneMore = $0.prior { return true }
+            return false
+        }
+    }
+    /// A proposed hold is not evidence that the other rows advanced.
+    /// Match every scheduled grid cell before attaching a finalize receipt.
+    func promptFinishReceipt(
+        plannedEnds: [Int?], participants: Set<CBv2RequestID>,
+        computedRanges: [CBv2RequestID: Range<Int>], sampled: Bool
+    ) -> String? {
+        guard !sampled, (1 ... 2).contains(promptFinishUndo.count),
+            assignments.count + promptFinishUndo.count == 3,
+            assignments.count == plannedEnds.count, participants.count == assignments.count,
+            computedRanges.count == assignments.count,
+            Set(assignments.map(\.id)) == participants,
+            participants.isDisjoint(with: deferredPromptFinishes)
+        else { return nil }
+        for (i, assignment) in assignments.enumerated() {
+            let (id, n) = assignment
+            guard n == 2048, let end = plannedEnds[i], end >= n,
+                let range = computedRanges[id], range.lowerBound == end - n, range.upperBound == end
+            else { return nil }
+        }
+        let counts = " deferred=\(promptFinishUndo.count) advanced=\(assignments.count)\n"
+        if beginsPromptPair || endsPromptPair {
+            let phase = beginsPromptPair ? "first" : "second"
+            return "CBV2_B3_SKEW_FINALIZED_V1 phase=\(phase)" + counts
+        }
+        return "CBV2_B3_PREFILL_RETURN_V1" + counts
+    }
+
+    /// The scheduler's prefill/decode work-budget credit before this plan;
+    /// rollback restores it.
+    internal var prefillDecodeCreditBefore = 0
+    internal var fairShareBefore: CBv2FairShareState?
+    /// Only the latest unlaunched fair plan may return its charges. A
+    /// scratch refusal may shorten the assignment before rollback.
+    internal var gridPrefillFairShareServedArrival: UInt64?
+    internal var fairBatchUndo: CBv2FairBatchUndo?
+    internal var fairTurn: UInt64?
+    internal var fairRanges: [CBv2RequestID: (arrival: UInt64, preemptions: Int, start: Int)] = [:]
     public init(
         assignments: [(id: CBv2RequestID, numTokens: Int)] = [],
         preemptions: [CBv2RequestID] = [],
@@ -894,7 +991,181 @@ public enum CBv2SpeculationFallback: Sendable, Equatable {
     case kvHeadroom
 }
 
+/// Where the message-boundary canonical rule puts boundaries: right after an
+/// assistant message's opening sequence (`<|im_start|>assistant\n`,
+/// `<|start|>assistant`), and right after the closing sequence that ends that
+/// assistant message (`<|im_end|>\n`; `<|end|>`, `<|call|>`, `<|return|>`).
+/// A template that writes nothing after an assistant message closes it with
+/// the first token of the next message.
+///
+/// Each boundary is decided from the tokens before it alone, whatever the
+/// patterns are. Two prompts that share their first `p` tokens therefore have
+/// the same boundaries up to `p`, so a prefill that resumes from a state kept
+/// at one runs the same chunks as a cold prefill. A rule that does not fit
+/// the template loses reuse and nothing else.
+public struct CBv2CanonicalBoundaryRule: Sendable, Equatable {
+    public var open: [Int]
+    public var close: [[Int]]
+
+    public init(open: [Int], close: [[Int]]) {
+        self.open = open
+        self.close = close.filter { !$0.isEmpty }
+    }
+
+    /// Sorted, distinct boundary positions in `(0, tokens.count]`.
+    ///
+    /// A position is a boundary when `open` ends there or, inside an assistant
+    /// message, a `close` ends there, and the match starts at or after the
+    /// previous boundary. No decision reads a token at or after the position.
+    public func boundaries(in tokens: [Int]) -> [Int] {
+        guard !open.isEmpty, !tokens.isEmpty else { return [] }
+        var result: [Int] = []
+        var consumed = 0
+        var inAssistant = false
+        func ends(_ pattern: [Int], at end: Int) -> Bool {
+            let start = end - pattern.count
+            guard start >= consumed, tokens[end - 1] == pattern[pattern.count - 1] else {
+                return false
+            }
+            for offset in 0 ..< pattern.count - 1 where tokens[start + offset] != pattern[offset] {
+                return false
+            }
+            return true
+        }
+        for end in 1 ... tokens.count {
+            if ends(open, at: end) {
+                inAssistant = true
+            } else if inAssistant, close.contains(where: { ends($0, at: end) }) {
+                inAssistant = false
+            } else {
+                continue
+            }
+            result.append(end)
+            consumed = end
+        }
+        return result
+    }
+}
+
+/// A prompt's canonical partition: chunk ends at every grid multiple and at
+/// every message boundary. Prefix-stable: the partition below any canonical
+/// position is the same in every prompt that shares the tokens before it.
+struct CBv2CanonicalPartition: Sendable, Equatable {
+    let grid: Int
+    /// Sorted, distinct, positive.
+    let boundaries: [Int]
+
+    /// The first boundary strictly after `position`, if any.
+    private func nextBoundary(after position: Int) -> Int? {
+        var low = 0
+        var high = boundaries.count
+        while low < high {
+            let mid = (low + high) / 2
+            if boundaries[mid] <= position { low = mid + 1 } else { high = mid }
+        }
+        return low < boundaries.count ? boundaries[low] : nil
+    }
+
+    /// Tokens left in the cell that starts or contains `start`.
+    func cellTokens(start: Int) -> Int {
+        let toGrid = grid - start % grid
+        guard let next = nextBoundary(after: start) else { return toGrid }
+        return min(toGrid, next - start)
+    }
+
+    /// The end of the cell that starts at `start`, at most `limit`.
+    func cellEnd(from start: Int, limit: Int) -> Int {
+        min(start + cellTokens(start: start), limit)
+    }
+
+    /// A position some cold prefill's chunk also ends at: a grid multiple or a
+    /// message boundary.
+    func isCanonical(_ position: Int) -> Bool {
+        guard position > 0 else { return false }
+        if position % grid == 0 { return true }
+        return nextBoundary(after: position - 1) == position
+    }
+
+    /// The deepest canonical position in `(0, position]` that is also a
+    /// multiple of `alignment`, or nil.
+    func deepestCanonical(atOrBelow position: Int, multipleOf alignment: Int) -> Int? {
+        guard alignment > 0, position > 0 else { return nil }
+        var candidate = position - position % alignment
+        while candidate > 0 {
+            if isCanonical(candidate) { return candidate }
+            candidate -= alignment
+        }
+        return nil
+    }
+}
+
 public struct CBv2SchedulerConfig: Sendable {
+    /// Opt in at engine creation. Requires persistent A3B MTP, a fixed 2K/4K grid,
+    /// one-layer slicing, a round target and the one-token / D1 scheduling model.
+    public enum SchedulerPolicy: String, Sendable {
+        case current, mixed, grid, fairbatch
+
+        public static func resolved(environment: [String: String]) -> Self {
+            if let raw = environment["DARKBLOOM_CBV2_SCHEDULER_POLICY"] {
+                return Self(rawValue: raw) ?? .current
+            }
+            var arms: [Self] = []
+            if CBv2SchedulerConfig.mixedStepSinglePromptChunkOn(environment: environment) { arms.append(.mixed) }
+            if CBv2SchedulerConfig.gridPrefillFairShareOn(environment: environment) { arms.append(.grid) }
+            if CBv2FairBatchPolicy.resolved(environment: environment) != nil { arms.append(.fairbatch) }
+            return arms.count == 1 ? arms[0] : .current
+        }
+    }
+
+    private static let defaultSchedulerPolicy = SchedulerPolicy.resolved(environment: ProcessInfo.processInfo.environment)
+    public static let envMixedStepSinglePromptChunk = defaultSchedulerPolicy == .mixed
+    public static let envFixedGridPrefillFairShare = defaultSchedulerPolicy == .grid
+    public var schedulerPolicy = CBv2SchedulerConfig.defaultSchedulerPolicy
+    private var batchSettings = CBv2FairBatchPolicy()
+    public var fairBatchPolicy: CBv2FairBatchPolicy? {
+        get { schedulerPolicy == .fairbatch ? batchSettings : nil }
+        set {
+            if let newValue { batchSettings = newValue; schedulerPolicy = .fairbatch }
+            else if schedulerPolicy == .fairbatch { schedulerPolicy = .current }
+        }
+    }
+    public var mixedStepSinglePromptChunk: Bool {
+        get { schedulerPolicy == .mixed }
+        set {
+            if newValue { schedulerPolicy = .mixed }
+            else if schedulerPolicy == .mixed { schedulerPolicy = .current }
+        }
+    }
+    public var fixedGridPrefillFairShare: Bool {
+        get { schedulerPolicy == .grid }
+        set {
+            if newValue { schedulerPolicy = .grid }
+            else if schedulerPolicy == .grid { schedulerPolicy = .current }
+        }
+    }
+    static func mixedStepSinglePromptChunkOn(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_MIXED_STEP_SINGLE_PROMPT_CHUNK"] else {
+            return false
+        }
+        return ["1", "true", "yes", "on"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+
+    static func gridPrefillFairShareOn(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_GRID_PREFILL_FAIR_SHARE"] else {
+            return false
+        }
+        return ["1", "true", "yes", "on"].contains(
+            raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+
+    public var fairShareDecodePolicy: CBv2FairShareDecodePolicy? = nil
+    /// Direct, model-qualified opt-in to finish three cold 2048-grid prompts together.
+    public var joinFairShareTails = false
+    /// Also admit final cells on adjacent grid positions, without changing any cut.
+    public var fairTailProgress = false
     /// Hard cap on concurrently RUNNING requests, selected by qualified caller policy.
     public var maxConcurrentRequests: Int
     /// Token budget per step across decode + prefill chunks.
@@ -995,6 +1266,19 @@ public struct CBv2SchedulerConfig: Sendable {
     /// running set; from the first resumed step onward only `cap` of them
     /// make progress, restoring the serialization where it matters.
     public var maxConcurrentPartialPrefills: Int?
+
+    /// Cold, equal-priority text only. Allow a last prompt cell to follow its
+    /// peers by one plan when that gives all three a common decode start.
+    public var alignThreePromptFinishes = false
+    /// Only meaningful with alignment enabled. Allow two successful planning
+    /// steps for an already present, identical-length trio at most two cells apart.
+    public var allowSecondPromptDeferral = false
+    /// Company-invariant grid only: in a step without decode rows, hold a
+    /// prompt's last short cell for one plan when every other prompt row
+    /// finishes in the next plan, so all of them sample together. Cuts do not
+    /// move. `DARKBLOOM_QWEN4_PREFILL_TAIL_ALIGN=0` turns it off.
+    public var prefillTailAlign: Bool = CBv2SchedulerConfig.envPrefillTailAlign
+
     /// Per-engine mixed-step quota; nil preserves the legacy environment fallback.
     public var mixedStepPrefillTokenCap: Int?
     /// Opt-in (nil = unlimited): at most this many rows receive prompt work
@@ -1011,6 +1295,36 @@ public struct CBv2SchedulerConfig: Sendable {
     /// held back, nor is the one-shot deferred multimodal-block row. The
     /// first-token deadline projection charges every held step.
     public var decodeStepsBetweenPrefillChunks: Int = 0
+    /// OPT-IN multi-decode hold cap (nil = disabled, byte-identical to the
+    /// historical interleave). While a plan assigns prompt work beside two or
+    /// more schedulable decode-ready RUNNING rows, the decode-only hold burst
+    /// owed after it is capped at this value instead of
+    /// `decodeStepsBetweenPrefillChunks`, so a long prompt cannot serialize
+    /// every co-resident decoder behind its per-chunk hold quantum. Chunk
+    /// geometry and tokens are unchanged; the first-token projection keeps
+    /// charging the full configured holds (conservative upper bound).
+    /// `DARKBLOOM_CBV2_MULTI_DECODE_HOLD_CAP`: non-negative integer turns it
+    /// on; unset, negative or malformed leaves it disabled. Read once.
+    public var multiDecodeHoldCap: Int? = CBv2SchedulerConfig.envMultiDecodeHoldCap
+    /// OPT-IN decode priority in mixed prompt/decode plans (false = parent).
+    /// `DARKBLOOM_CBV2_DECODE_PRIORITY`: on word turns it on; unset/other off.
+    public var decodePriorityEnabled: Bool = CBv2SchedulerConfig.envDecodePriorityEnabled
+    /// OPT-IN mixed-step prompt-row ceiling while >=1 decode row is schedulable.
+    /// `DARKBLOOM_CBV2_PREFILL_DECODE_MAX_ROWS`: 1...8; unset/0/malformed nil.
+    public var prefillDecodeMaxRows: Int? = CBv2SchedulerConfig.envPrefillDecodeMaxRows
+    /// OPT-IN deterministic work-token-bucket prefill budget while decode rows
+    /// live. `DARKBLOOM_CBV2_PREFILL_DECODE_BUDGET`: 1...1_000_000 units;
+    /// unset/0/malformed nil.
+    public var prefillDecodeBudget: Int? = CBv2SchedulerConfig.envPrefillDecodeBudget
+    /// Cost calibration; defaults 41/16/1 when budget is enabled and keys are
+    /// absent or malformed.
+    public var decodeFixedCost: Int = CBv2SchedulerConfig.envDecodeFixedCost ?? 41
+    public var decodeRowCost: Int = CBv2SchedulerConfig.envDecodeRowCost ?? 16
+    public var prefillTokenCost: Int = CBv2SchedulerConfig.envPrefillTokenCost ?? 1
+    /// Set by the engine loop when layer-sliced prefill is ON and the budget is
+    /// ON, so prompt cost scales with the sliced layer fraction.
+    public var prefillSliceLayers: Int = 0
+    public var prefillModelLayerCount: Int = 0
     /// A waiting text prompt whose whole remainder fits this step's chunk
     /// never holds a partial-prefill slot, so it is admitted beside a full
     /// complement of partial prefills (`maxConcurrentPartialPrefills`)
@@ -1023,6 +1337,18 @@ public struct CBv2SchedulerConfig: Sendable {
     /// set it here.
     public var finishingPromptsPassPartialCap: Bool =
         CBv2SchedulerConfig.envFinishingPromptsPassPartialCap
+    /// OPT-IN waiter-aware prefill hold suppression (nil = disabled,
+    /// byte-identical to the historical interleave). While a plan assigns
+    /// prompt work and any schedulable prompt row is still waiting, the
+    /// decode-only hold burst owed after that step is capped at this value
+    /// instead of `decodeStepsBetweenPrefillChunks`, so a queued prompt is
+    /// not delayed behind co-resident decoders' hold quantum. Chunk geometry
+    /// and tokens are unchanged; the first-token projection keeps charging
+    /// the full configured holds (conservative upper bound).
+    /// `DARKBLOOM_CBV2_PREFILL_HOLD_WAITERS`: trimmed non-negative integer
+    /// 0...64, or `on`/`true`/`yes` for 0; unset, `off`, negative, above 64
+    /// or malformed leaves it disabled. Read once.
+    public var prefillHoldWaitersCap: Int? = CBv2SchedulerConfig.envPrefillHoldWaitersCap
     /// The finishing lane's counterpart under a COMPANY-INVARIANT fixed prefill
     /// chunk grid (`SchedulerV2.fixedPrefillChunkGrid` with `disarmsSoloStripe`,
     /// e.g. Qwen4-35B-A3B's), where a cell runs whole or waits and the lone
@@ -1077,6 +1403,22 @@ public struct CBv2SchedulerConfig: Sendable {
     /// finalized work). Off by default; requires a resident paged cache, a
     /// `CBv2PrefixCache` snapshot tier, or both.
     public var enablePrefixCache: Bool
+    /// Canonical prefill grid (opt-in; nil = today's partition). Every text
+    /// prefill chunk is exactly one grid cell `[kG, (k+1)G)`, the prompt's
+    /// last cell possibly shorter, whatever the load, the solo stripe or a
+    /// prefix adoption. The partition is prefix-stable: a prompt's chunks up
+    /// to any grid multiple are the chunks of every longer prompt sharing that
+    /// prefix, so a state kept at a grid multiple continues a cold prefill bit
+    /// for bit (Exact Turn Continuation). A row whose step budget cannot hold
+    /// its whole cell waits for the next step instead of splitting the cell.
+    /// Multimodal rows keep ordinary chunking.
+    public var canonicalPrefillGridTokens: Int? = nil
+    /// Message-boundary canonical rule (with the grid on; nil = the grid
+    /// alone). Every assistant message's opening and closing also end a
+    /// chunk, so a state kept where the model's turn starts or ends continues
+    /// a cold prefill bit for bit and the next turn prefills only its new
+    /// tokens. A boundary depends only on the tokens before it.
+    public var canonicalBoundaryRule: CBv2CanonicalBoundaryRule? = nil
     public init(
         maxConcurrentRequests: Int = 4, maxBatchedTokensPerStep: Int = 2048,
         prefillChunkSize: Int = 512, soloPrefillStripeTokens: Int? = nil,
@@ -1121,6 +1463,18 @@ public struct CBv2SchedulerConfig: Sendable {
         }
         return ["1", "true", "yes", "on"].contains(
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// `DARKBLOOM_QWEN4_PREFILL_TAIL_ALIGN`: on by default; `0`, `false`, `no`
+    /// or `off` (trimmed, any case) turns `prefillTailAlign` off. Read once
+    /// per process.
+    public static let envPrefillTailAlign = prefillTailAlign(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func prefillTailAlign(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_QWEN4_PREFILL_TAIL_ALIGN"] else { return true }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(normalized)
     }
 
     /// `DARKBLOOM_CBV2_WARM_FINISHING_CLAIM`: on by default; `0`, `false`,
@@ -1169,6 +1523,97 @@ public struct CBv2SchedulerConfig: Sendable {
             !raw.isEmpty
         else { return true }
         return !["0", "false", "no", "off"].contains(raw)
+    }
+
+    public static let envMultiDecodeHoldCap: Int? = multiDecodeHoldCap(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func multiDecodeHoldCap(environment: [String: String]) -> Int? {
+        guard
+            let raw = environment["DARKBLOOM_CBV2_MULTI_DECODE_HOLD_CAP"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            let value = Int(raw), value >= 0, value <= 1_000_000
+        else { return nil }
+        return value
+    }
+
+    /// `DARKBLOOM_CBV2_PREFILL_HOLD_WAITERS`: trimmed non-negative integer
+    /// 0...64, or `on`/`true`/`yes` for 0; unset, `off`, negative, above 64
+    /// or malformed leaves it off. Read once per process.
+    public static let envPrefillHoldWaitersCap = prefillHoldWaitersCap(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func prefillHoldWaitersCap(environment: [String: String]) -> Int? {
+        guard
+            let raw = environment["DARKBLOOM_CBV2_PREFILL_HOLD_WAITERS"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        else { return nil }
+        if ["on", "true", "yes"].contains(raw) { return 0 }
+        guard let value = Int(raw), value >= 0, value <= 64 else { return nil }
+        return value
+    }
+
+    /// Single resolved policy for the environment; cost keys are read only
+    /// when the budget key is on.
+    public static let envPrefillDecodePolicy = CBv2PrefillDecodePolicy(
+        environment: ProcessInfo.processInfo.environment)
+
+    public static func prefillDecodePolicy(
+        environment: [String: String]
+    ) -> CBv2PrefillDecodePolicy {
+        CBv2PrefillDecodePolicy(environment: environment)
+    }
+
+    public static let envDecodePriorityEnabled = envPrefillDecodePolicy.decodePriorityEnabled
+    public static let envPrefillDecodeMaxRows = envPrefillDecodePolicy.prefillDecodeMaxRows
+    public static let envPrefillDecodeBudget = envPrefillDecodePolicy.prefillDecodeBudget
+    public static let envDecodeFixedCost = envPrefillDecodePolicy.decodeFixedCost
+    public static let envDecodeRowCost = envPrefillDecodePolicy.decodeRowCost
+    public static let envPrefillTokenCost = envPrefillDecodePolicy.prefillTokenCost
+
+    static func decodePriorityEnabled(environment: [String: String]) -> Bool {
+        CBv2PrefillDecodePolicy.decodePriorityEnabled(environment: environment)
+    }
+
+    static func prefillDecodeMaxRows(environment: [String: String]) -> Int? {
+        CBv2PrefillDecodePolicy.prefillDecodeMaxRows(environment: environment)
+    }
+
+    static func prefillDecodeBudget(environment: [String: String]) -> Int? {
+        CBv2PrefillDecodePolicy.prefillDecodeBudget(environment: environment)
+    }
+
+    static func decodeFixedCost(environment: [String: String]) -> Int? {
+        CBv2PrefillDecodePolicy.decodeFixedCost(environment: environment)
+    }
+
+    static func decodeRowCost(environment: [String: String]) -> Int? {
+        CBv2PrefillDecodePolicy.decodeRowCost(environment: environment)
+    }
+
+    static func prefillTokenCost(environment: [String: String]) -> Int? {
+        CBv2PrefillDecodePolicy.prefillTokenCost(environment: environment)
+    }
+
+    /// Tokens left in the canonical cell that starts or contains `start`, or
+    /// nil when the grid is off or the row carries media blocks. A cell ends
+    /// at the next grid multiple or the next message boundary, whichever
+    /// comes first.
+    func canonicalCellTokens(
+        start: Int, hasMultimodalBlocks: Bool, boundaries: [Int] = []
+    ) -> Int? {
+        guard let grid = canonicalPrefillGridTokens, grid > 0, !hasMultimodalBlocks else {
+            return nil
+        }
+        return CBv2CanonicalPartition(grid: grid, boundaries: boundaries).cellTokens(start: start)
+    }
+
+    /// The canonical partition of a text prompt, or nil when the grid is off.
+    func canonicalPartition(for promptTokens: [Int]) -> CBv2CanonicalPartition? {
+        guard let grid = canonicalPrefillGridTokens, grid > 0 else { return nil }
+        return CBv2CanonicalPartition(
+            grid: grid, boundaries: canonicalBoundaryRule?.boundaries(in: promptTokens) ?? [])
     }
 
     /// A request's ordinary chunk cap. First-token projection prices a
@@ -1221,6 +1666,41 @@ public enum CBv2Event: Sendable {
     /// detokenize `tokens` to reconstruct content; use `text`.
     case delta(text: String, tokens: [Int], logprobs: [CBv2TokenLogprob]?)
     case finished(reason: CBv2FinishReason, usage: CBv2Usage)
+}
+
+/// Whole-request gates that keep a row from drafting, one bit per gate of the
+/// engine's MTP eligibility check. A request records every gate it fails,
+/// not only the first. The per-step free-span position of a constrained row
+/// and the storage gates are not whole-request gates and have no bit.
+public struct CBv2MTPIneligibility: OptionSet, Sendable, Hashable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    /// Native media on an engine whose media fallback keeps the request target-only.
+    public static let media = Self(rawValue: 1 << 0)
+    /// A reasoning budget.
+    public static let reasoningBudget = Self(rawValue: 1 << 1)
+    /// A token constraint without constrained speculation or a free-span constraint.
+    public static let grammar = Self(rawValue: 1 << 2)
+    /// Temperature above 0 without target-prefix acceptance.
+    public static let sampling = Self(rawValue: 1 << 3)
+    /// Top logprobs requested.
+    public static let logprobs = Self(rawValue: 1 << 4)
+    /// A logit bias.
+    public static let logitBias = Self(rawValue: 1 << 5)
+    /// A repetition penalty other than 1.
+    public static let repetitionPenalty = Self(rawValue: 1 << 6)
+    /// Presence/frequency penalties the engine does not verify: the penalty
+    /// opt-in off, no target-prefix verification, a token constraint or a
+    /// non-finite value.
+    public static let penalties = Self(rawValue: 1 << 7)
+    /// Stop strings without effective stop-string speculation.
+    public static let stopStrings = Self(rawValue: 1 << 8)
+    /// Multimodal spans with a drafter that keeps persistent history.
+    public static let multimodalHistory = Self(rawValue: 1 << 9)
+
+    /// Marks `CBv2RequestTiming.mtpIneligibilityBits` as evaluated; not a gate.
+    static let evaluatedBit: UInt32 = 1 << 31
 }
 
 /// Engine-side per-request timing and step-participation counters, exported
@@ -1307,7 +1787,26 @@ public struct CBv2RequestTiming: Sendable, Equatable {
     /// latter instant). Work queued ahead of the request on the engine queue
     /// shows here and nowhere else.
     public var enqueueBacklogNanos: UInt64 = 0
+    /// `CBv2MTPIneligibility` bits plus its evaluated bit, written once at the
+    /// first token and only on an engine whose MTP round driver was built (MTP
+    /// effectively enabled, a drafter for this target). `0` = not evaluated.
+    public var mtpIneligibilityBits: UInt32 = 0
     public init() {}
+
+    /// The whole-request MTP gates this request failed; empty when it failed
+    /// none, nil when they were not evaluated.
+    public var mtpIneligibility: CBv2MTPIneligibility? {
+        get {
+            mtpIneligibilityBits == 0
+                ? nil
+                : CBv2MTPIneligibility(
+                    rawValue: mtpIneligibilityBits & ~CBv2MTPIneligibility.evaluatedBit)
+        }
+        set {
+            mtpIneligibilityBits =
+                newValue.map { $0.rawValue | CBv2MTPIneligibility.evaluatedBit } ?? 0
+        }
+    }
 }
 
 /// Immutable heap box for `CBv2Usage.timing`. Keeps `CBv2Usage` — and every

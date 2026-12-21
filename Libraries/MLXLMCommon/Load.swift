@@ -60,17 +60,29 @@ struct SafetensorSpan {
 func safetensorSpansInFileOrder(url: URL) throws -> [SafetensorSpan] {
     struct Malformed: Error {}
 
-    let handle = try FileHandle(forReadingFrom: url)
-    defer { try? handle.close() }
+    // Read through the installed weight-file source, like the tensors themselves.
+    let source = try WeightFileSources.source(for: url)
+    let handle = source == nil ? try FileHandle(forReadingFrom: url) : nil
+    defer { try? handle?.close() }
+    func read(_ count: Int, at offset: Int) throws -> Data? {
+        guard let source else {
+            try handle!.seek(toOffset: UInt64(offset))
+            return try handle!.read(upToCount: count)
+        }
+        guard count <= source.byteCount - offset else { return nil }
+        var bytes = Data(count: count)
+        try bytes.withUnsafeMutableBytes { try source.read(into: $0, at: offset) }
+        return bytes
+    }
 
-    guard let lengthData = try handle.read(upToCount: 8), lengthData.count == 8 else {
+    guard let lengthData = try read(8, at: 0), lengthData.count == 8 else {
         throw Malformed()
     }
     let headerLength = lengthData.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
         .littleEndian
     // a header bigger than this is not a header
     guard headerLength > 0, headerLength <= 512 * 1024 * 1024 else { throw Malformed() }
-    guard let headerData = try handle.read(upToCount: Int(headerLength)),
+    guard let headerData = try read(Int(headerLength), at: 8),
         headerData.count == headerLength,
         let header = try JSONSerialization.jsonObject(with: headerData) as? [String: Any]
     else {
@@ -470,7 +482,7 @@ private func indexedWeightURLs(in modelDirectory: URL) throws -> [URL]? {
         return nil
     }
 
-    let data = try Data(contentsOf: indexURL)
+    let data = try weightFileContents(of: indexURL)
     let index = try JSONDecoder().decode(SafetensorsIndex.self, from: data)
     let urls = Set(index.weightMap.values)
         .sorted()
@@ -535,10 +547,10 @@ public func loadWeights(
 ) throws {
     // Set BENCH_VERBOSE to write the time of each load stage to standard error.
     let bench = ProcessInfo.processInfo.environment["BENCH_VERBOSE"] != nil
-    var t = CFAbsoluteTimeGetCurrent()
+    var t = lmWallTimeNow()
     func mark(_ label: String) {
         if bench {
-            let now = CFAbsoluteTimeGetCurrent()
+            let now = lmWallTimeNow()
             FileHandle.standardError.write(
                 Data(
                     "    [stage] \(label): \(String(format: "%.1f", (now - t) * 1000)) ms\n"
@@ -564,35 +576,66 @@ public func loadWeights(
     let filterOwner = model as? any CheckpointWeightLoadFiltering
     let checkpointFilter = filterOwner?.checkpointWeightLoadFilter
 
-    // Hand the kernel a head start on every file. F_RDADVISE is Darwin's
-    // async-prefetch primitive. It issues a non-blocking advisory read into
-    // the unified buffer cache, so the SSD can stream pages before the
-    // concurrent loader asks for them. The cost is one open/fcntl/close per file.
-    //
-    // Do NOT advise whole files for an externally-backed model. Qwen4's PLE
-    // tensors share safetensor files with compute weights; whole-file advice
-    // would explicitly pull the 30 GiB SSD table into the unified buffer
-    // cache even though the key filter below never evaluates those arrays.
-    if filterOwner?.skipWholeShardPrefetch != true {
-        prefetchShards(weightURLs)
-        mark("rdadvise")
-    } else {
-        mark("rdadvise skipped (checkpoint filter)")
+    let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
+    var packedCheckpoint: ModelCheckpoint?
+    let packedEnvironment = ProcessInfo.processInfo.environment
+    if !(model is any PrismHadamardLoading),
+        PackedWeightFormat.isEnabled(environment: packedEnvironment),
+        let packedModelType = PackedSourceIdentity.modelType(inDirectory: modelDirectory)
+    {
+        let decision = PackedWeightEligibility.decide(
+            environment: packedEnvironment, modelDirectory: modelDirectory,
+            configModelType: packedModelType, hasExcludedComponents: !excludedComponents.isEmpty,
+            usesDefaultComponentLoading: componentLoading == .onFirstUse)
+        if case .usePack(let packURL) = decision {
+            let modelParameters = model.parameters().flattened()
+            let requiredParameterKeys = Set(modelParameters.map(\.0))
+            let requiresNgramShards =
+                packedModelType.hasPrefix("qwen4")
+                && modelParameters.contains {
+                    $0.0.contains(".ngram_embedding.shards.")
+                }
+            packedCheckpoint = try PackedWeightLoader.loadCheckpoint(
+                packURL: packURL, modelDirectory: modelDirectory, modelType: packedModelType,
+                urls: weightURLs, requiredParameterKeys: requiredParameterKeys,
+                requiresNgramShards: requiresNgramShards, environment: packedEnvironment,
+                isRead: { name in
+                    exclusions.mapName(name) != nil && checkpointFilter?(name) != false
+                })
+        }
     }
 
-    // The model's checkpoint filter applies before any array is evaluated:
-    // excluded tensors are never read.
-    let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
-    var checkpoint = try loadModelCheckpoint(
-        urls: weightURLs,
-        isRead: { name in
-            exclusions.mapName(name) != nil && checkpointFilter?(name) != false
-        })
-    // Keep mapped-range base buffers alive through sanitize, parameter update,
-    // bf16 conversion, and inference materialization so every mapped tensor has
-    // `data.use_count() >= 2` and MLX never donates file-mapped pages in place.
+    var checkpoint: ModelCheckpoint
+    if let packedCheckpoint {
+        checkpoint = packedCheckpoint
+        mark("packed weights (mmap)")
+    } else {
+        // Hand the kernel a head start on every file. F_RDADVISE is Darwin's
+        // async-prefetch primitive. It issues a non-blocking advisory read into
+        // the unified buffer cache, so the SSD can stream pages before the
+        // concurrent loader asks for them. The cost is one open/fcntl/close per file.
+        //
+        // Do NOT advise whole files for an externally-backed model. Qwen4's PLE
+        // tensors share safetensor files with compute weights; whole-file advice
+        // would explicitly pull the 30 GiB SSD table into the unified buffer
+        // cache even though the key filter below never evaluates those arrays.
+        if filterOwner?.skipWholeShardPrefetch != true {
+            prefetchShards(weightURLs)
+            mark("rdadvise")
+        } else {
+            mark("rdadvise skipped (checkpoint filter)")
+        }
+
+        // The model's checkpoint filter applies before any array is evaluated:
+        // excluded tensors are never read.
+        checkpoint = try loadModelCheckpoint(
+            urls: weightURLs,
+            isRead: { name in
+                exclusions.mapName(name) != nil && checkpointFilter?(name) != false
+            })
+        mark("read shards (parallel)")
+    }
     let mappedRangeHolders = checkpoint.mappedRangeHolders
-    mark("read shards (parallel)")
 
     try withExtendedLifetime(mappedRangeHolders) {
         let prism = try (model as? any PrismHadamardLoading).map {
@@ -743,7 +786,7 @@ func withLoaderThreadError<R>(_ body: () throws -> R) throws -> R {
 /// tens of GB of scale/bias metadata; converting all arrays at once keeps both fp16 and
 /// bf16 copies alive until the final eval.
 private func convertToBFloat16(model: Module) {
-    let t0 = CFAbsoluteTimeGetCurrent()
+    let t0 = lmWallTimeNow()
 
     let convertibleParams: [(key: String, convertedBytes: Int)] = {
         let flat = model.parameters().flattened()
@@ -803,7 +846,7 @@ private func convertToBFloat16(model: Module) {
         MLX.Memory.clearCache()
     }
 
-    let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+    let elapsed = (lmWallTimeNow() - t0) * 1000
     let mb = Double(totalBytes) / (1024 * 1024)
     FileHandle.standardError.write(
         Data(

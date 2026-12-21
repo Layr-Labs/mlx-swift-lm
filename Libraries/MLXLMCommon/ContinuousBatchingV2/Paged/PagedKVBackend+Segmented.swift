@@ -1,6 +1,23 @@
 import MLX
 
 extension PagedKVBackend {
+    static let stridedSegmentWriteKey = "DARKBLOOM_CBV2_STRIDED_SEGMENT_WRITE"
+
+    static func usesStridedSegmentWrites(
+        modelType: String?, gpu: String, layers: [CBv2LayerKind], environment: [String: String]
+    ) -> Bool {
+        guard environment[stridedSegmentWriteKey] == "1", gpu == "Apple M5 Ultra",
+            let modelType, Qwen4ExpInexactOptIn.qualified(modelType: modelType, gpu: gpu),
+            layers.count == 10
+        else { return false }
+        return layers.enumerated().allSatisfy { index, layer in
+            layer.modelLayerIndex == 4 * index + 3 && layer.attention == .full
+                && layer.kvHeads == 2 && layer.queryHeads == 16 && layer.headDim == 256
+                && layer.valueHeadDim == 256 && layer.qwen4IndexerCompressRatio == 4
+                && layer.sharesKVWithLayer == nil && !layer.hasSinks && !layer.isBidirectional
+        }
+    }
+
     /// Backing grows in segments of this many bytes as admitted demand grows.
     public static let servingSegmentBytes = PagedKVSegmentLayout.defaultTargetBytes
 
@@ -60,6 +77,7 @@ extension PagedKVBackend {
         quantization: PagedKVQuantizationConfig? = nil,
         nativeLayerIndices: Set<Int> = [],
         residentPrefixCache: CBv2PagedPrefixCacheConfig? = nil,
+        sharedRadixPrefixCache: CBv2PagedSharedRadixConfig? = nil,
         modelType: String? = nil,
         environment: [String: String] = Qwen4ExpEnvironment.snapshot,
         gpuName: String? = nil
@@ -73,21 +91,25 @@ extension PagedKVBackend {
             modelType: effectiveModelType, maxLength: nominalMaxSequenceLength,
             grant: admittedGrantBytes, segmentSizeBytes: target, gpu: resolvedGPU,
             environment: environment)
+        var config = PagedKVPoolConfig(
+            capacityBytes: admittedGrantBytes,
+            dtype: layerDTypes.first ?? .float16,
+            maxPrefillChunk: maxPrefillChunk,
+            nominalMaxSequenceLength: nominalMaxSequenceLength,
+            maxBufferLength: maxBufferLength,
+            segmentSizeBytes: target,
+            layerDTypes: layerDTypes,
+            quantization: quantization,
+            nativeLayerIndices: nativeLayerIndices,
+            segmentTailPolicy: tailPolicy)
+        config.stridedSegmentWrites = usesStridedSegmentWrites(
+            modelType: effectiveModelType, gpu: resolvedGPU, layers: layerKinds,
+            environment: environment)
         return try PagedKVBackend(
-            layerKinds: layerKinds,
-            config: PagedKVPoolConfig(
-                capacityBytes: admittedGrantBytes,
-                dtype: layerDTypes.first ?? .float16,
-                maxPrefillChunk: maxPrefillChunk,
-                nominalMaxSequenceLength: nominalMaxSequenceLength,
-                maxBufferLength: maxBufferLength,
-                segmentSizeBytes: target,
-                layerDTypes: layerDTypes,
-                quantization: quantization,
-                nativeLayerIndices: nativeLayerIndices,
-                segmentTailPolicy: tailPolicy),
+            layerKinds: layerKinds, config: config,
             slabCommitment: .atFirstAdmission,
-            residentPrefixCache: residentPrefixCache)
+            residentPrefixCache: residentPrefixCache,
+            sharedRadixPrefixCache: sharedRadixPrefixCache, environment: environment)
     }
 
     /// The storage keys `segmented` derives for these layers, in storage order,

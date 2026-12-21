@@ -101,7 +101,8 @@ enum Qwen4ExpVideoSampler {
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
         guard reader.canAdd(output) else { throw Failure.decodeFailed }
         reader.add(output)
-        guard reader.startReading() else { throw Failure.decodeFailed }
+        // A reader that cannot start says why; its error decides whether a retry may succeed.
+        guard reader.startReading() else { throw VideoReaderFailure(reader: reader) }
         defer { reader.cancelReading() }
         var totalFrames = 0
         while let buffer = VideoReaderRetry.nextSample(output, of: reader) {
@@ -130,7 +131,7 @@ enum Qwen4ExpVideoSampler {
         decoded.alwaysCopiesSampleData = false
         guard decodedReader.canAdd(decoded) else { throw Failure.decodeFailed }
         decodedReader.add(decoded)
-        guard decodedReader.startReading() else { throw Failure.decodeFailed }
+        guard decodedReader.startReading() else { throw VideoReaderFailure(reader: decodedReader) }
         defer { decodedReader.cancelReading() }
         var frames: [MLXArray] = []
         frames.reserveCapacity(indices.count)

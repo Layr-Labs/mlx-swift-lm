@@ -51,6 +51,11 @@ public protocol ToolCallParser: Sendable {
     /// The default implementation splits on `startTag` (if present) and parses
     /// each segment individually.
     func parseEOS(_ toolCallBuffer: String, tools: [[String: any Sendable]]?) -> [ToolCall]
+
+    /// Parse one complete start/end frame into every call it carries.
+    /// Formats whose frame holds a single call use the default (`parse`);
+    /// LFM2 lists all calls of a turn inside one frame.
+    func parseFrame(content: String, tools: [[String: any Sendable]]?) -> [ToolCall]
 }
 
 extension ToolCallParser {
@@ -68,6 +73,10 @@ extension ToolCallParser {
 
     public var supportsBareJSON: Bool { false }
     public var supportsMarkerlessNamedJSON: Bool { false }
+
+    public func parseFrame(content: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
+        parse(content: content, tools: tools).map { [$0] } ?? []
+    }
 
     public func parseEOS(_ toolCallBuffer: String, tools: [[String: any Sendable]]?) -> [ToolCall] {
         let startTags = acceptedStartTags
@@ -105,9 +114,11 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
     /// Example: `<tool_call>{"name": "func", "arguments": {...}}</tool_call>`
     case json
 
-    /// LFM2/LFM2.5 Pythonic format with model-specific tags.
-    /// Example: `<|tool_call_start|>[func(arg='value')]<|tool_call_end|>`
+    /// LFM2/LFM2.5 Pythonic format with model-specific tags; one frame may
+    /// carry several calls (`LFM2ToolCallParser`).
+    /// Example: `<|tool_call_start|>[func(arg='value'), other()]<|tool_call_end|>`
     case lfm2
+    case dsml
 
     /// XML function format used by Nemotron, Qwen3 Coder, Qwen3 Next, and similar models.
     /// Example: `<tool_call><function=name><parameter=key>value</parameter></function></tool_call>`
@@ -193,9 +204,9 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
         case .json:
             return JSONToolCallParser(
                 startTag: "<tool_call>", endTag: "</tool_call>", supportsBareJSON: true)
+        case .dsml: return DSMLToolCallParser()
         case .lfm2:
-            return PythonicToolCallParser(
-                startTag: "<|tool_call_start|>", endTag: "<|tool_call_end|>")
+            return LFM2ToolCallParser()
         case .xmlFunction:
             return XMLFunctionParser(startTag: "<tool_call>", endTag: "</tool_call>")
         case .nemotron:
@@ -282,7 +293,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
                 tokenizer: tokenizer, tools: tools, stopStrings: stopStrings,
                 toolCallPolicy: toolCallPolicy)
 
-        case .json, .lfm2, .xmlFunction, .nemotron, .qwen35, .mimoV2, .glm4, .flint, .glm5,
+        case .json, .lfm2, .dsml, .xmlFunction, .nemotron, .qwen35, .mimoV2, .glm4, .flint, .glm5,
             .gemma, .gemma4, .kimiK2, .minimaxM2, .mistral, .llama3, .harmony:
             return nil
         }
@@ -304,7 +315,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
             return HarmonyToolRestartRule(tokenizer: tokenizer).map { [$0] } ?? []
         case .atem:
             return OnyxToolRestartRule(tokenizer: tokenizer).map { [$0] } ?? []
-        case .json, .lfm2, .xmlFunction, .nemotron, .qwen35, .mimoV2, .glm4, .flint, .glm5,
+        case .json, .lfm2, .dsml, .xmlFunction, .nemotron, .qwen35, .mimoV2, .glm4, .flint, .glm5,
             .gemma, .gemma4, .kimiK2, .minimaxM2, .mistral, .llama3, .harmony:
             return []
         }
@@ -325,7 +336,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
                     count += message.tool?.calls?.count ?? 0
                 }
             }
-        case .json, .lfm2, .xmlFunction, .nemotron, .qwen35, .mimoV2, .glm4, .flint, .glm5,
+        case .json, .lfm2, .dsml, .xmlFunction, .nemotron, .qwen35, .mimoV2, .glm4, .flint, .glm5,
             .gemma, .gemma4, .kimiK2, .minimaxM2, .mistral, .llama3, .harmony:
             0
         }
@@ -387,6 +398,9 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
             return nil
         }
 
+        if (type == "deepseek_v4" || type.hasPrefix("deepseek_v4_")),
+            ProcessInfo.processInfo.environment["DARKBLOOM_DEEPSEEK_V4_DSML"] != "0"
+        { return .dsml }
         // LFM2 family (lfm2, lfm2_moe, lfm2_5, lfm25, etc.)
         if type.hasPrefix("lfm2") {
             return .lfm2

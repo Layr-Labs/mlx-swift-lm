@@ -159,72 +159,79 @@ enum MiMoV26DecodeKernels {
                     * static_cast<T>(thread_x[i] * local_inv_mean[0]);
             }
         }
+        threadgroup_clear(lid, threads_per_threadgroup.x, local_inv_mean, local_sums);
         """
 
     private static let addKernel = MLXFast.metalKernel(
         name: "mimo_v26_decode_add_rms",
         inputNames: ["x", "y", "w", "eps_in"], outputNames: ["h_out", "n_out"],
-        source: """
-            constexpr int N_READS = 4;
-            threadgroup float local_inv_mean[1];
-            threadgroup float local_sums[32];
-            uint gid = threadgroup_position_in_grid.x;
-            uint lid = thread_position_in_threadgroup.x;
-            uint simd_lane_id = thread_index_in_simdgroup;
-            uint simd_group_id = simdgroup_index_in_threadgroup;
-            const uint axis_size = AXIS;
-            const float eps = eps_in[0];
-            size_t base = size_t(gid) * axis_size + lid * N_READS;
-            float acc = 0;
-            float thread_x[N_READS];
-            for (int i = 0; i < N_READS; i++) {
-                if (lid * N_READS + i < axis_size) {
-                    T hv = x[base + i] + y[base + i];
-                    h_out[base + i] = hv;
-                    thread_x[i] = hv;
-                } else {
-                    thread_x[i] = 0;
-                }
-                acc += thread_x[i] * thread_x[i];
+        source: addSource, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true)
+
+    static let addSource = """
+        constexpr int N_READS = 4;
+        alignas(16) threadgroup float local_inv_mean[1];
+        alignas(16) threadgroup float local_sums[32];
+        uint gid = threadgroup_position_in_grid.x;
+        uint lid = thread_position_in_threadgroup.x;
+        uint simd_lane_id = thread_index_in_simdgroup;
+        uint simd_group_id = simdgroup_index_in_threadgroup;
+        const uint axis_size = AXIS;
+        const float eps = eps_in[0];
+        size_t base = size_t(gid) * axis_size + lid * N_READS;
+        float acc = 0;
+        float thread_x[N_READS];
+        for (int i = 0; i < N_READS; i++) {
+            if (lid * N_READS + i < axis_size) {
+                T hv = x[base + i] + y[base + i];
+                h_out[base + i] = hv;
+                thread_x[i] = hv;
+            } else {
+                thread_x[i] = 0;
             }
-            """ + rmsTail, ensureRowContiguous: true)
+            acc += thread_x[i] * thread_x[i];
+        }
+        """ + rmsTail
 
     private static let combineKernel = MLXFast.metalKernel(
         name: "mimo_v26_decode_combine_residual_rms",
         inputNames: ["h", "y", "scores", "w", "eps_in"],
         outputNames: ["h_out", "n_out"],
-        source: """
-            constexpr int N_READS = 4;
-            threadgroup float local_inv_mean[1];
-            threadgroup float local_sums[32];
-            uint gid = threadgroup_position_in_grid.x;
-            uint lid = thread_position_in_threadgroup.x;
-            uint simd_lane_id = thread_index_in_simdgroup;
-            uint simd_group_id = simdgroup_index_in_threadgroup;
-            const uint axis_size = AXIS;
-            const float eps = eps_in[0];
-            size_t base = size_t(gid) * axis_size + lid * N_READS;
-            size_t ybase = size_t(gid) * TOPK * axis_size + lid * N_READS;
-            float acc = 0;
-            float thread_x[N_READS];
-            for (int i = 0; i < N_READS; i++) {
-                if (lid * N_READS + i < axis_size) {
-                    float total = 0;
-                    for (int k = 0; k < TOPK; k++) {
-                        // The materialized reference rounds each FP32 product
-                        // before the sum; volatile prohibits FMA contraction.
-                        volatile float product = static_cast<float>(
-                            y[ybase + size_t(k) * axis_size + i]) * scores[gid * TOPK + k];
-                        total = product + total;
-                    }
-                    T yv = static_cast<T>(total);
-                    T hv = h[base + i] + yv;
-                    h_out[base + i] = hv;
-                    thread_x[i] = hv;
-                } else {
-                    thread_x[i] = 0;
+        source: combineSource, header: ThreadgroupScratch.metalSource,
+        ensureRowContiguous: true)
+
+    static let combineSource = """
+        constexpr int N_READS = 4;
+        alignas(16) threadgroup float local_inv_mean[1];
+        alignas(16) threadgroup float local_sums[32];
+        uint gid = threadgroup_position_in_grid.x;
+        uint lid = thread_position_in_threadgroup.x;
+        uint simd_lane_id = thread_index_in_simdgroup;
+        uint simd_group_id = simdgroup_index_in_threadgroup;
+        const uint axis_size = AXIS;
+        const float eps = eps_in[0];
+        size_t base = size_t(gid) * axis_size + lid * N_READS;
+        size_t ybase = size_t(gid) * TOPK * axis_size + lid * N_READS;
+        float acc = 0;
+        float thread_x[N_READS];
+        for (int i = 0; i < N_READS; i++) {
+            if (lid * N_READS + i < axis_size) {
+                float total = 0;
+                for (int k = 0; k < TOPK; k++) {
+                    // The materialized reference rounds each FP32 product
+                    // before the sum; volatile prohibits FMA contraction.
+                    volatile float product = static_cast<float>(
+                        y[ybase + size_t(k) * axis_size + i]) * scores[gid * TOPK + k];
+                    total = product + total;
                 }
-                acc += thread_x[i] * thread_x[i];
+                T yv = static_cast<T>(total);
+                T hv = h[base + i] + yv;
+                h_out[base + i] = hv;
+                thread_x[i] = hv;
+            } else {
+                thread_x[i] = 0;
             }
-            """ + rmsTail, ensureRowContiguous: true)
+            acc += thread_x[i] * thread_x[i];
+        }
+        """ + rmsTail
 }
