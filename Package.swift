@@ -76,7 +76,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/Layr-Labs/mlx-swift.git",
-            revision: "4e4d63123dc273b098496608aa5f865b0af62078"),
+            revision: "41c3b31b7e19968a38d13b7ae8cc090ec508c4d4"),
         // 602.0.0 floor: swift.org publishes signed prebuilt swift-syntax artifacts only for
         // >= 602 tags on current toolchains; a 600.x/601.x resolution falls back to the full
         // source compile of swift-syntax.
@@ -89,8 +89,10 @@ let package = Package(
     targets: [
         .target(
             name: "MLXSpeculative",
-            dependencies: ["MLXLLM", "MLXLMCommon", .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift")],
+            dependencies: [
+                "MLXLLM", "MLXLMCommon", .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+            ],
             path: "Libraries/MLXSpeculative"
         ),
         .target(
@@ -423,7 +425,7 @@ let package = Package(
             ],
             path: "benchmarks/inkling2-mini",
             exclude: [
-                "README.md",
+                "README.md"
             ],
             sources: ["Inkling2ParityBench.swift"]
         ),
@@ -630,10 +632,12 @@ if Context.environment["MLX_SWIFT_BUILD_DOC"] == "1"
 }
 
 #if os(Linux)
-    package.dependencies.append(.package(url: "https://github.com/apple/swift-crypto.git", "3.9.0" ..< "5.0.0"))
-    for target in package.targets where ["MLXLLM", "MLXLMCommon", "BenchCBv2Core"].contains(target.name) {
-        target.dependencies.append(.product(name: "Crypto", package: "swift-crypto"))
-    }
+package.dependencies.append(
+    .package(url: "https://github.com/apple/swift-crypto.git", "3.9.0" ..< "5.0.0"))
+for target in package.targets
+where ["MLXLLM", "MLXLMCommon", "BenchCBv2Core"].contains(target.name) {
+    target.dependencies.append(.product(name: "Crypto", package: "swift-crypto"))
+}
 #endif
 
 // MLXShim builds custom kernels for the CUDA and ROCm backends of MLX. It is
