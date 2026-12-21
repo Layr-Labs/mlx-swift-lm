@@ -250,7 +250,11 @@ final class WeightFileSnapshotTests: XCTestCase {
     func testSharedBlobLinksLoadWithAndWithoutASnapshot() throws {
         let blobs = folders.root.appendingPathComponent("model/blobs")
         try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
-        try folders.writeLayer(verified, to: "0123abcd", in: blobs)
+        // A blob is named by its digest, without an extension.
+        try folders.writeLayer(verified, to: "blob.safetensors", in: blobs)
+        try FileManager.default.moveItem(
+            at: blobs.appendingPathComponent("blob.safetensors"),
+            to: blobs.appendingPathComponent("0123abcd"))
         try FileManager.default.createSymbolicLink(
             atPath: folders.directory.appendingPathComponent("model.safetensors").path,
             withDestinationPath: "../../blobs/0123abcd")
