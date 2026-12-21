@@ -260,6 +260,33 @@ final class ModelComponentTests: XCTestCase {
         }
     }
 
+    /// A component that loads on first use reads the verified bytes the model loaded from,
+    /// not the files on disk by then.
+    func testAComponentLoadedOnFirstUseReadsTheVerifiedSnapshotOfItsLoad() throws {
+        let checkpoint = try writeCheckpoint()
+        defer { try? FileManager.default.removeItem(at: checkpoint.directory) }
+        let snapshot = try MeasuredWeightFileSnapshot(measuring: checkpoint.directory)
+        snapshot.install()
+        defer { WeightFileSnapshots.setResolver(nil) }
+        let model = Captioner()
+        try loadWeights(
+            modelDirectory: checkpoint.directory, model: model, quantization: quantization)
+
+        // Other vision weights under the same name, and no snapshot for later loads.
+        let other = Captioner()
+        quantize(model: other, groupSize: 64, bits: 4) { path, _ in path == "connector.projection" }
+        let otherVisual = other.parameters().flattened().filter {
+            $0.0.hasPrefix("vision_tower") || $0.0.hasPrefix("connector.projection")
+        }
+        try save(
+            arrays: raw(Dictionary(uniqueKeysWithValues: otherVisual)), url: checkpoint.vision)
+        WeightFileSnapshots.setResolver(nil)
+
+        try assertParameters(of: try model.vision.load(), match: checkpoint.visual)
+        XCTAssertGreaterThan(
+            snapshot.sources[checkpoint.vision.lastPathComponent]!.reads, 0)
+    }
+
     func testExcludedOrImmediateComponentsDoNotLoadOnDemand() throws {
         let checkpoint = try writeCheckpoint()
         defer { try? FileManager.default.removeItem(at: checkpoint.directory) }
@@ -344,7 +371,7 @@ final class ModelComponentTests: XCTestCase {
     func testComponentDestinationMustBeAnOptionalModule() {
         XCTAssertThrowsError(
             try prepareComponents(
-                of: MisdeclaredCaptioner(), urls: [], excluded: [.vision], loading: .onFirstUse,
+                of: MisdeclaredCaptioner(), files: [], excluded: [.vision], loading: .onFirstUse,
                 perLayerQuantization: nil)
         ) { error in
             XCTAssertTrue(error is UpdateError, "\(error)")

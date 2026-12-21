@@ -1255,17 +1255,21 @@ public final class Gemma4AssistantDraftModel: Module, @unchecked Sendable {
         // Construct the drafter (random init).
         let drafter = try Gemma4AssistantDraftModel(config: config)
 
-        // Collect all safetensors files in the directory. `resolvingSymlinksInPath`
-        // ensures a symlinked directory (e.g. pointing into the HF cache) is
-        // followed — `contentsOfDirectory` over the resolved path lists the
-        // shards, and `loadArraysAndMetadata` follows the per-file blob symlinks.
+        // Collect all safetensors files in the directory: those a verified snapshot
+        // of it lists, read through their verified bytes, or else a listing.
+        // `resolvingSymlinksInPath` ensures a symlinked directory (e.g. pointing
+        // into the HF cache) is followed — `contentsOfDirectory` over the resolved
+        // path lists the shards, and `loadArraysAndMetadata` follows the per-file
+        // blob symlinks.
         var weights = [String: MLXArray]()
-        let scanDir = directory.resolvingSymlinksInPath()
-        let shardURLs =
-            (try? FileManager.default.contentsOfDirectory(
-                at: scanDir, includingPropertiesForKeys: nil)) ?? []
-        for url in shardURLs where url.pathExtension == "safetensors" {
-            let (shardWeights, _) = try loadArraysAndMetadata(url: url)
+        let shards =
+            try verifiedTopLevelSafetensorFiles(in: directory)
+            ?? ((try? FileManager.default.contentsOfDirectory(
+                at: directory.resolvingSymlinksInPath(), includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "safetensors" }
+            .map { CheckpointFile(url: $0) }
+        for shard in shards {
+            let (shardWeights, _) = try shard.loadArraysAndMetadata()
             for (k, v) in shardWeights {
                 weights[k] = v
             }

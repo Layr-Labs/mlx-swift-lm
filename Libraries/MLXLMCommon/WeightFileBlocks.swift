@@ -188,4 +188,30 @@ public final class WeightFileVerifiedBlock {
 /// verified the file.
 public protocol WeightFileDigestSource: WeightFileSource {
     var chunkDigests: WeightFileChunkDigests { get }
+
+    /// The file the verifying pass read, when the source reads one: a reader that maps
+    /// the file by path maps it only when the path still names that file.
+    var measuredFile: WeightFileIdentity? { get }
+}
+
+extension WeightFileDigestSource {
+    public var measuredFile: WeightFileIdentity? { nil }
+}
+
+/// The device and inode of an open regular file.
+public struct WeightFileIdentity: Sendable, Equatable {
+    public let device: UInt64
+    public let inode: UInt64
+
+    public init(device: UInt64, inode: UInt64) {
+        self.device = device
+        self.inode = inode
+    }
+
+    /// The identity of the file `status` describes.
+    public init(_ status: stat) {
+        self.init(
+            device: UInt64(truncatingIfNeeded: status.st_dev),
+            inode: UInt64(truncatingIfNeeded: status.st_ino))
+    }
 }

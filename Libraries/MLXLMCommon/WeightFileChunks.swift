@@ -208,6 +208,7 @@ public enum WeightFileReadError: Error, Equatable, CustomStringConvertible {
 final class WeightFileDescriptor: @unchecked Sendable {
     let path: String
     let byteCount: Int
+    let identity: WeightFileIdentity
     private let descriptor: Int32
 
     convenience init(url: URL) throws {
@@ -236,6 +237,7 @@ final class WeightFileDescriptor: @unchecked Sendable {
             throw WeightFileReadError.unreadable(path: path, errno: code)
         }
         byteCount = Int(status.st_size)
+        identity = WeightFileIdentity(status)
         #if canImport(Darwin)
         _ = fcntl(descriptor, F_NOCACHE, 1)
         #endif
@@ -334,10 +336,15 @@ public final class ChunkVerifiedWeightFile: WeightFileDigestSource, @unchecked S
         self.reopenURL = reopenURL
         self.openFile = file
         self.chunks = chunks
+        self.measured = file.identity
     }
+
+    /// The file this reader was opened on.
+    private let measured: WeightFileIdentity
 
     public var byteCount: Int { chunks.byteCount }
     public var chunkDigests: WeightFileChunkDigests { chunks }
+    public var measuredFile: WeightFileIdentity? { measured }
 
     /// Frees the verified chunk copies and, for a reader opened by path, its descriptor.
     /// The next read reopens the file and checks every chunk it uses again.
