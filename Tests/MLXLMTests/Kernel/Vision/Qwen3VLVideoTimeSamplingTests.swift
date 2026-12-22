@@ -210,6 +210,38 @@ extension KernelTests {
             }
         }
 
+        /// A clip with intact tables and zeroed samples: no frame decodes on any
+        /// Mac, so the failure is the media's, not one a retry clears.
+        @Test
+        func clipWhoseSamplesDoNotDecodeIsTheMediasFault() async throws {
+            let (folder, url) = try await Self.temporaryClip(frames: 20, fps: 10)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            var bytes = try Data(contentsOf: url)
+            func integer(_ at: Int, _ count: Int) -> Int {
+                bytes[at ..< at + count].reduce(0) { $0 << 8 | Int($1) }
+            }
+            var offset = 0
+            while offset + 16 <= bytes.count {
+                let short = integer(offset, 4)
+                let size = short == 1 ? integer(offset + 8, 8) : short
+                let header = short == 1 ? 16 : 8
+                guard size >= header, offset + size <= bytes.count else { break }
+                if bytes[offset + 4 ..< offset + 8].elementsEqual("mdat".utf8) {
+                    bytes.resetBytes(in: offset + header ..< offset + size)
+                }
+                offset += size
+            }
+            try bytes.write(to: url)
+            let input = UserInput(
+                chat: [.user("Watch.", videos: [.avAsset(AVURLAsset(url: url))])])
+            do {
+                _ = try await KernelTests.QwenVLProcessorTests.qwen3().prepare(input: input)
+                Issue.record("a clip without a decodable sample was accepted")
+            } catch let failure as VideoReaderFailure {
+                #expect(!failure.isTransient, "\(failure)")
+            }
+        }
+
         /// The first frame at 0.5 s leaves an empty edit before it; times count
         /// from the first shown frame (the generator has no image in the gap).
         @Test

@@ -53,6 +53,10 @@ public struct Qwen4ExpProcessor: UserInputProcessor {
         self.tokenizer = tokenizer
     }
 
+    /// Whether the checkpoint has video settings. Without them `prepare` refuses
+    /// every video.
+    public var takesVideo: Bool { videoConfig != nil }
+
     /// The language-model tokens one still image of `height` x `width` px
     /// renders between its vision delimiters, with the checkpoint's bounds or
     /// `processing.minPixels` / `maxPixels`: what a caller's memory estimate

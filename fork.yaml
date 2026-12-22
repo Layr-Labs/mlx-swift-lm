@@ -1405,8 +1405,12 @@ def:
         pair with the media (QwenVL, the Qwen timestamped video prompt, Inkling 2), and `videoNotDecodable` /
         `imageProcessingFailure` for a clip the Qwen video preparation cannot use, on both Qwen processors.
         `VideoMetadata.isSelfContained` says whether an in-memory video keeps its samples in its own bytes.
+        A still image above the checkpoint path's 200:1 limit is `imageProcessingFailure` too. Gemma 4 holds a
+        thin image's long side to the soft-token budget and counts each video frame's tokens from its own size.
+        A frame the presentation-time reader drops twice is a `VideoReaderFailure` with the generator's error.
       globs:
         - "Libraries/MLXVLM/**"
+        - "changelog.d/media-dimension-client-errors.md"
         - "changelog.d/media-input-client-errors.md"
         - "changelog.d/qwen3vl-video-reference-layout.md"
         - "scripts/qwen35_video_layout_golden.py"

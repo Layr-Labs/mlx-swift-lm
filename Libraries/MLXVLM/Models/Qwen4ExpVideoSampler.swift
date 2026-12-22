@@ -5,6 +5,7 @@ import CoreImage
 import Foundation
 import MLX
 import MLXLMCommon
+import VideoToolbox
 
 enum Qwen4ExpVideoSampler {
     enum Failure: Error {
@@ -204,8 +205,8 @@ enum Qwen4ExpVideoSampler {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw Failure.invalidMetadata
         }
-        let (range, rate, segments) = try await track.load(
-            .timeRange, .nominalFrameRate, .segments)
+        let (range, rate, segments, formats) = try await track.load(
+            .timeRange, .nominalFrameRate, .segments, .formatDescriptions)
         let shown = segments.filter { !$0.isEmpty }.map(\.timeMapping.target)
         let start = shown.first?.start ?? range.start
         let duration = CMTimeSubtract(shown.last?.end ?? range.end, start).seconds
@@ -235,14 +236,32 @@ enum Qwen4ExpVideoSampler {
             distinct.append(time)
             return distinct.count - 1
         }
-        var read = try await generatedFrames(asset, times: distinct, resize)
+        var (read, _) = try await generatedFrames(asset, times: distinct, resize)
         // One more read of a frame the generator dropped, as the readers retry.
         for index in read.indices where read[index] == nil {
-            read[index] = try await generatedFrames(asset, times: [distinct[index]], resize)[0]
+            let (again, error) = try await generatedFrames(asset, times: [distinct[index]], resize)
+            guard let frame = again[0] else {
+                try Task.checkCancellation()
+                throw droppedFrameFailure(
+                    error, codecs: formats.map { CMFormatDescriptionGetMediaSubType($0) })
+            }
+            read[index] = frame
         }
-        let frames = owner.compactMap { read[$0] }
-        guard frames.count == indices.count else { throw Failure.missingFrame }
-        return .init(frames: frames, indices: indices, sourceFPS: fps)
+        return .init(frames: owner.compactMap { read[$0] }, indices: indices, sourceFPS: fps)
+    }
+
+    /// What a frame the generator dropped twice says about the clip: the
+    /// generator's error, which tells a decoder fault from the media's own.
+    /// Without an error, or for an AV1 clip on a Mac that has no AV1 decoder, it
+    /// stays `missingFrame`, since another Mac may read the frame.
+    static func droppedFrameFailure(
+        _ error: (any Error)?, codecs: [CMVideoCodecType],
+        decodesAV1: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+    ) -> any Error {
+        guard let error, decodesAV1 || !codecs.contains(kCMVideoCodecType_AV1) else {
+            return Failure.missingFrame
+        }
+        return VideoReaderFailure(status: AVAssetReader.Status.failed.rawValue, error: error)
     }
 
     /// The frame count of a shown span (its duration times the nominal rate,
@@ -271,17 +290,20 @@ enum Qwen4ExpVideoSampler {
         return edges.min { abs(($0 - time).seconds) < abs(($1 - time).seconds) }!
     }
 
-    /// The processed frame at each time, nil where the generator has no image.
+    /// The processed frame at each time, nil where the generator has no image,
+    /// and the generator's last error.
     private static func generatedFrames(
         _ asset: AVAsset, times: [CMTime], _ process: (CIImage) throws -> CIImage
-    ) async throws -> [MLXArray?] {
+    ) async throws -> (frames: [MLXArray?], error: (any Error)?) {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
         var frames = [MLXArray?](repeating: nil, count: times.count)
+        var failure: (any Error)?
         for await result in generator.images(for: times) {
             try Task.checkCancellation()
+            if case .failure(requestedTime: _, let error) = result { failure = error }
             guard case .success(let requested, let image, actualTime: _) = result,
                 let slot = times.indices.first(where: {
                     times[$0] == requested && frames[$0] == nil
@@ -292,6 +314,6 @@ enum Qwen4ExpVideoSampler {
                 cgImage: image, options: [.colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
             frames[slot] = MediaProcessing.asMLXArray(try process(frame))
         }
-        return frames
+        return (frames, failure)
     }
 }

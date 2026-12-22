@@ -228,6 +228,28 @@ final class MiMoV26TinyMultimodalTests: XCTestCase {
         }
     }
 
+    /// A clip too short for the frontend, or past a plan limit, is the input's
+    /// typed refusal, not the native audio phase's error.
+    func testAudioPlanRefusalsAreInputErrors() throws {
+        let configuration = try MiMoV26AudioInputConfiguration.fixture()
+        func plan(frames: Int, clips: Int = 1) throws -> MiMoV26AudioInputPlan {
+            try MiMoV26MultimodalProcessor.audioPlan(
+                clips: Array(
+                    repeating: .init(
+                        sourceIdentity: "clip", channels: 1, frameCount: frames, sampleRate: 24000),
+                    count: clips),
+                configuration: configuration, limits: mimoAudioInputTestLimits())
+        }
+        XCTAssertThrowsError(try plan(frames: 480)) {
+            XCTAssertEqual(
+                $0 as? MiMoV26MultimodalError, .invalidInput("audio clip length or rate"))
+        }
+        XCTAssertThrowsError(try plan(frames: 960, clips: 65)) {
+            XCTAssertEqual($0 as? MiMoV26MultimodalError, .limit("audio plan"))
+        }
+        XCTAssertEqual(try plan(frames: 481).melFrameCounts, [3])
+    }
+
     func testMetadataControlsAndRequestLimitsBindThePlan() throws {
         let f = try Fixture.mediaModels()
         let a = try f.processor.plan(MiMoMediaFixture.request([.image(MiMoMediaFixture.image(50))]))
