@@ -77,6 +77,20 @@ extension UnitTests {
             #expect(shared["mtp fuse mlp_residual+final_hc T=1"] == nil)
         }
 
+        /// A complete table answers "original" for whatever it leaves out, so a
+        /// kernel that wins on the M5 Ultra must be decided for the M5 Max too:
+        /// `true` there, or listed here with the reason why not.
+        @Test func noWinnerOfTheUltraIsForgottenOnTheMax() {
+            let max = Table.resolve(gpu: "Apple M5 Max", environment: [:])
+            let ultra = Table.resolve(gpu: "Apple M5 Ultra", environment: [:]).choices
+            #expect(
+                Set(ultra.filter { $0.value && max.answer($0.key) != true }.keys) == [
+                    "6-bit head rows=1",  // level over 14 loads
+                    "draft Q4 tail=true confidence=false",  // slower, a shared entry
+                    "draft Q4 tail=true confidence=true",  // slower, a shared entry
+                ])
+        }
+
         @Test func aLoadSaysWhetherItTimesKernels() {
             for (gpu, off, times) in [
                 ("Apple M5 Ultra", nil, false), ("Apple M5 Ultra", "0", true),

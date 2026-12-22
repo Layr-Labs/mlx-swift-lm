@@ -172,8 +172,8 @@ package struct Qwen4ExpKernelTable: Equatable, Sendable {
         "prompt expert up split early vs registers": false,
     ]
 
-    /// M5 Max on top of the entries further down, measured on a 40-core GPU: 40
-    /// loads on Dec 21 and 22, 2026, 14 of them with the M5 Max settings on, 6 to
+    /// M5 Max on top of the entries further down, measured on a 40-core GPU: 42
+    /// loads on Dec 21 and 22, 2026, 15 of them with the M5 Max settings on, 6 to
     /// 24 pairs per choice and load. The 32-core model reports
     /// the same name and hasn't been measured. Choices without a clear winner stay
     /// out, so they keep the original kernel.
@@ -196,6 +196,11 @@ package struct Qwen4ExpKernelTable: Equatable, Sendable {
         "hc fold opt T=2 RPT=4 guard": true,
         "mtp fuse mlp_residual+final_hc T=1": true,
         "plane head v3 fp16+f16 rows=2": true,
+        // An exception from the rule: only 3 loads with the settings recorded these
+        // two cold trials (ratios 0.80 to 0.90 and 0.82). Every one had a clear
+        // winner, the same as on the M5 Ultra.
+        "hc up tail 16k vs late": true,
+        "qsa split w4k1v1 vs k0": true,
         // Slower.
         "6-bit head rows=2 compact vs incumbent": false,
         "6-bit head rows=2 compact_prep vs incumbent": false,
@@ -212,8 +217,6 @@ package struct Qwen4ExpKernelTable: Equatable, Sendable {
         "draft Q4 fused tail=false confidence=false vs stock": false,
         "draft Q4 fused tail=false confidence=true vs stock": false,
         "draft Q4 fused tail=true confidence=false vs stock": false,
-        "draft Q4 staged tail=false confidence=false vs stock": false,
-        "draft Q4 staged tail=false confidence=true vs stock": false,
         "expert front single-dedup vs folded-lanes rows=4": false,
         "expert tail cold tgpDedupU4R2 vs parallelR2 rows=2": false,
         "expert tail cold tgpDedupU4R2 vs parallelR2 rows=3": false,
