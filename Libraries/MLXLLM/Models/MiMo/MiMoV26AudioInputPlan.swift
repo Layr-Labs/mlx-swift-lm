@@ -171,6 +171,17 @@ public struct MiMoV26AudioInputPlan: Equatable, Sendable {
     public var totalCodeFrames: Int { codeFrameCounts.reduce(0, +) }
     public var totalPatches: Int { patchCounts.reduce(0, +) }
 
+    /// 512 GiB of Float32, the memory of the largest Mac.
+    static let largestMachineElements = 1 << 37
+
+    /// The refusal of a plan of `working` elements, over the caller's ceiling. A
+    /// larger machine may take it, unless no machine is that large.
+    static func overWorkingCeiling(_ working: Int) -> MiMoV26AudioInputError {
+        working > largestMachineElements
+            ? .limit("audio working elements over any machine's memory")
+            : .memory("audio working-element ceiling")
+    }
+
     public static func make(
         clips: [MiMoV26AudioPCMDescriptor], configuration: MiMoV26AudioInputConfiguration,
         limits: MiMoV26AudioInputLimits
@@ -364,7 +375,7 @@ public struct MiMoV26AudioInputPlan: Equatable, Sendable {
             working, MiMoV26AudioChecked.product([totalMel, c.melBands, 4], "retained mels"),
             "working elements")
         guard working <= limits.maximumWorkingElements else {
-            throw MiMoV26AudioInputError.memory("audio working-element ceiling")
+            throw overWorkingCeiling(working)
         }
         return .init(
             configuration: c, limits: limits, pcmDescriptors: pcm, sourceIdentities: identities,

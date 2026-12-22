@@ -257,6 +257,11 @@ final class MiMoV26TinyMultimodalTests: XCTestCase {
         XCTAssertThrowsError(try plan(frames: 481, working: whole.workingElementUpperBound - 1)) {
             XCTAssertEqual($0 as? MiMoV26MultimodalError, .reservationRejected)
         }
+        // Past the largest machine's memory it is.
+        let largest = MiMoV26AudioInputPlan.largestMachineElements
+        guard case .memory = MiMoV26AudioInputPlan.overWorkingCeiling(largest),
+            case .limit = MiMoV26AudioInputPlan.overWorkingCeiling(largest + 1)
+        else { return XCTFail("the refusal of a clip over any machine's memory") }
     }
 
     func testMetadataControlsAndRequestLimitsBindThePlan() throws {

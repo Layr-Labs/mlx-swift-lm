@@ -28,7 +28,8 @@
   from a reader pass. `isTransient` also covers failures of the Mac itself: memory
   allocation, too many open files, a full disk, a denied sandbox extension, a
   decoder that could not be created, needs Rosetta or stopped answering, and a
-  media extension that is off. A missing decoder is still the media's fault.
+  media extension that is off. A missing decoder is still the media's fault, also
+  for AV1, which only some Macs decode.
   A reader that cannot start (GLM 5.3, MiMo V2.6), a frame DiffusionGemma cannot
   read, and a clip whose every frame fails in
   `MediaProcessing.asProcessedSequence` now report a transient fault as one. The
@@ -37,7 +38,8 @@
 - MiMo V2.6 planning reports an audio clip that is too short for the frontend, or
   past a plan limit, as `MiMoV26MultimodalError.invalidInput` or `.limit`. A clip
   that needs more than the machine's memory ceiling is `.reservationRejected`, from
-  the new `MiMoV26AudioInputError.memory`.
+  the new `MiMoV26AudioInputError.memory`, or `.limit` when it needs more than the
+  largest Mac has (512 GiB).
 - `Qwen4ExpProcessor.takesVideo` says whether the checkpoint has video settings.
 - MiMo V2.6 refuses audio samples above 2^32 in magnitude (full scale is 1).
 - Inkling 2 reads a NaN pixel of a float image as 0.
