@@ -298,7 +298,98 @@ extension KernelTests {
             }
         }
 
+        /// One Mac's whole model: text, vision and NextN from the single read,
+        /// or NextN per tensor after it.
+        @Test(arguments: [false, true])
+        func preparedWholeModelIsBitwiseThePerTensorLoad(mtp: Bool) throws {
+            try Device.withDefaultDevice(.cpu) {
+                let fixture = try GLM5NextNVFP4ArtifactFixture()
+                let identity = try Self.identity(fixture)
+                func load(_ verification: GLM5NextArtifactVerification) throws -> [String: String] {
+                    let roots = GLM5NextArtifactLoadRoots()
+                    defer {
+                        StreamOrDevice.default.stream.synchronize()
+                        roots.releaseAfterConfirmedFence()
+                    }
+                    let loader = try Self.loader(fixture, identity, verification, roots: roots)
+                    if verification == .withPreparedPayload {
+                        try loader.prepareModel(includeMTP: mtp)
+                    }
+                    let text = try loader.loadTextModel()
+                    let vision = try loader.visionTensors()
+                    let head = try loader.loadMTP(target: text)
+                    for part in GLM5NextWeightInventory.Part.allCases {
+                        try loader.requireConsumed(part)
+                    }
+                    let stored = fixture.inventory.entries(in: .vision).map(\.tensor.name)
+                    #expect(!stored.isEmpty && Set(vision.keys) == Set(stored))
+                    var result = Self.digests([text, head], gpu: false)
+                    for (name, array) in vision {
+                        let digest = SHA256.hash(data: array.asData(access: .copy).data)
+                        result[name] = "\(array.shape) \(array.dtype) \(digest)"
+                    }
+                    return result
+                }
+                let legacy = try load(.beforeLoad)
+                #expect(!legacy.isEmpty)
+                #expect(try load(.withPreparedPayload) == legacy)
+            }
+        }
+
         // MARK: - Integrity
+
+        @Test func aCorruptedFileFailsTheWholeModelPassAndNothingLoads() throws {
+            try Device.withDefaultDevice(.cpu) {
+                // Every shard in turn, so each partition's bytes are covered.
+                for index in try GLM5NextNVFP4ArtifactFixture().shards.indices {
+                    let fixture = try GLM5NextNVFP4ArtifactFixture()
+                    let identity = try Self.identity(fixture)
+                    let shard = fixture.shards[index]
+                    var bytes = try Data(contentsOf: fixture.url(shard))
+                    bytes[bytes.count - 3] ^= 0x5a
+                    try bytes.write(to: fixture.url(shard))
+                    let roots = GLM5NextArtifactLoadRoots()
+                    defer { roots.releaseAfterConfirmedFence() }
+                    let loader = try Self.loader(
+                        fixture, identity, .withPreparedPayload, roots: roots)
+                    #expect(throws: GLM5NextArtifactError.invalid("SHA-256 \(shard)")) {
+                        try loader.prepareModel(includeMTP: true)
+                    }
+                    #expect(
+                        throws: GLM5NextArtifactError.invalid(
+                            "prepare has not verified this artifact")
+                    ) {
+                        _ = try loader.loadTextModel()
+                    }
+                    #expect(
+                        throws: GLM5NextArtifactError.invalid(
+                            "payload read before the artifact is verified")
+                    ) {
+                        _ = try loader.visionTensors()
+                    }
+                }
+            }
+        }
+
+        @Test func wholeModelAndStageBuffersAreNotInterchangeable() throws {
+            try Device.withDefaultDevice(.cpu) {
+                let fixture = try GLM5NextNVFP4ArtifactFixture()
+                let identity = try Self.identity(fixture)
+                let c = fixture.declared.textConfig
+                let whole = try GLM5NextTextStagePlan(
+                    configuration: c, layers: 0 ..< c.hiddenLayers)
+                let mismatch = GLM5NextArtifactError.invalid(
+                    "text stage differs from the prepared plan")
+                let roots = GLM5NextArtifactLoadRoots()
+                defer { roots.releaseAfterConfirmedFence() }
+                let model = try Self.loader(fixture, identity, .withPreparedPayload, roots: roots)
+                try model.prepareModel(includeMTP: false)
+                #expect(throws: mismatch) { _ = try model.loadTextStage(plan: whole) }
+                let stage = try Self.loader(fixture, identity, .withPreparedPayload, roots: roots)
+                try stage.prepare(plan: whole, includeMTP: false)
+                #expect(throws: mismatch) { _ = try stage.loadTextModel() }
+            }
+        }
 
         @Test func aCorruptedFileFailsThePassAndNothingLoads() throws {
             try Device.withDefaultDevice(.cpu) {

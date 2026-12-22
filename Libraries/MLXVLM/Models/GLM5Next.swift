@@ -27,12 +27,8 @@ public final class GLM5NextModel: Module, LanguageModel {
         super.init()
         artifact.constructionRoots?.retainOwner(visionTower)
         try MLX.withError { error in
-            var weights: [String: MLXArray] = [:]
-            for entry in artifact.inventory.entries(in: .vision) {
-                weights[entry.tensor.name] = try artifact.tensor(entry.tensor.name)
-            }
             try visionTower.loadNativeWeights(
-                weights, layout: .pytorch,
+                artifact.visionTensors(), layout: .pytorch,
                 dtype: artifact.inventory.storage == .float32 ? .float32 : .bfloat16)
             // Layout transposes must complete before their source arrays retire.
             eval(visionTower.parameters().flattened().map(\.1))

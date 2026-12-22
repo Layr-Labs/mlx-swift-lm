@@ -61,8 +61,9 @@ public struct GLM5NextArtifactLimits: Sendable {
 public enum GLM5NextArtifactVerification: Sendable, Equatable {
     /// In the initializer, before any metadata is parsed or payload read.
     case beforeLoad
-    /// In `prepare(plan:includeMTP:)`: the one read of every file that hashes
-    /// it also copies the plan's payload into its final buffers. The metadata
+    /// In `prepare(plan:includeMTP:)` or `prepareModel(includeMTP:)`: the one
+    /// read of every file that hashes it also copies the payload to load into
+    /// its final buffers. The metadata
     /// is parsed first and must equal the bytes the pass then verifies; no
     /// payload is read through `tensor(_:)` and nothing is constructed until
     /// every file has matched.
@@ -201,8 +202,10 @@ public final class GLM5NextArtifactLoader {
     /// The parsed bytes the prepared pass must find in each file it hashes:
     /// config.json and the index whole, each shard's length prefix and header.
     private let parsedPrefixes: [String: Data]
-    private var preparedText: (plan: PreparedPlan, parts: GLM5NextPreparedParts)?
+    /// A nil plan is the whole model's (`prepareModel`).
+    private var preparedText: (plan: PreparedPlan?, parts: GLM5NextPreparedParts)?
     private var preparedMTP: GLM5NextPreparedParts?
+    private var preparedVision: GLM5NextPreparedParts?
 
     private struct PreparedPlan: Equatable {
         let layers: Range<Int>
@@ -667,22 +670,44 @@ public final class GLM5NextArtifactLoader {
     }
 
     public func loadTextModel() throws -> GLM5NextTextModel {
+        let prepared = try takePrepared(nil, beforeTensorRead: false)
         try verifyUnchanged()
         let model = try MLX.withError { error in
             let model = try GLM5NextTextModel(
                 configuration: configuration.textConfig, inventory: inventory,
                 tensor: tensor, materializeExpertStack: materializeExpertStack,
                 releaseSourceTensors: releaseSourceTensors, executionPolicy: executionPolicy,
-                materializeFusedProjections: materializeFusedProjections)
+                materializeFusedProjections: materializeFusedProjections, prepared: prepared)
             constructionRoots?.retainOwner(model)
             try error.check()
             return model
         }
+        try consumePrepared(prepared)
         try requireConsumed(.text)
         try verifyUnchanged()
         loadedTextModel = model
         constructionRoots?.adoptStage(model)
         return model
+    }
+
+    /// The vision partition's arrays by stored name, from the prepared pass
+    /// when `prepareModel` ran and else read one by one. Once per owner.
+    public func visionTensors() throws -> [String: MLXArray] {
+        let prepared = preparedVision
+        preparedVision = nil
+        var tensors: [String: MLXArray] = [:]
+        for entry in inventory.entries(in: .vision) {
+            let name = entry.tensor.name
+            guard let prepared else {
+                tensors[name] = try tensor(name)
+                continue
+            }
+            let array = try prepared.take(name)
+            constructionRoots?.retainTensor(name, array)
+            tensors[name] = array
+        }
+        try consumePrepared(prepared)
+        return tensors
     }
 
     /// The final stage shares only its embedding/readout with NextN. Both must
@@ -731,17 +756,20 @@ public final class GLM5NextArtifactLoader {
         guard loadedTextModel === target, configuration.textConfig.numNextNPredictLayers == 1 else {
             throw GLM5NextArtifactError.invalid("MTP target must be loaded by this artifact owner")
         }
+        let prepared = preparedMTP
+        preparedMTP = nil
         try verifyUnchanged()
         let mtp = try MLX.withError { error in
             let mtp = try GLM5NextMTP(
                 target: target, tensor: tensor,
                 materializeExpertStack: materializeExpertStack,
                 releaseSourceTensors: releaseSourceTensors,
-                materializeFusedProjections: materializeFusedProjections)
+                materializeFusedProjections: materializeFusedProjections, prepared: prepared)
             constructionRoots?.retainOwner(mtp)
             try error.check()
             return mtp
         }
+        try consumePrepared(prepared)
         try requireConsumed(.mtp)
         try verifyUnchanged()
         constructionRoots?.adoptStage(mtp)
@@ -1149,21 +1177,45 @@ extension GLM5NextArtifactLoader {
     public func prepare(plan: GLM5NextTextStagePlan, includeMTP: Bool, keepFileCache: Bool = false)
         throws
     {
+        try preparePayload(
+            plan: plan, includeMTP: includeMTP, includeVision: false, keepFileCache: keepFileCache)
+    }
+
+    /// `prepare(plan:includeMTP:)` for the whole model on one Mac: the same
+    /// single verified read also fills the vision partition. `loadTextModel()`,
+    /// `visionTensors()` and `loadMTP(target:)` then take the buffers. Without
+    /// `includeMTP`, a later NextN load reads its tensors one by one, checked
+    /// against this pass's digests.
+    public func prepareModel(includeMTP: Bool, keepFileCache: Bool = false) throws {
+        try preparePayload(
+            plan: nil, includeMTP: includeMTP, includeVision: true, keepFileCache: keepFileCache)
+    }
+
+    private func preparePayload(
+        plan: GLM5NextTextStagePlan?, includeMTP: Bool, includeVision: Bool, keepFileCache: Bool
+    ) throws {
         guard unverified, preparedText == nil, consumed.isEmpty else {
             throw GLM5NextArtifactError.invalid("prepare needs a fresh .withPreparedPayload owner")
         }
-        guard !includeMTP || (plan.isFinal && configuration.textConfig.numNextNPredictLayers == 1)
+        guard
+            !includeMTP
+                || ((plan?.isFinal ?? true)
+                    && configuration.textConfig.numNextNPredictLayers == 1)
         else {
             throw GLM5NextArtifactError.invalid("MTP is prepared only with the final stage")
         }
         try Task.checkCancellation()
-        let text = try preparedUnits(plan.tensorNames(in: inventory), shard: plan.shard)
+        func whole(_ part: GLM5NextWeightInventory.Part) throws -> [PreparedUnit] {
+            try preparedUnits(Set(inventory.entries(in: part).map(\.tensor.name)), shard: nil)
+        }
+        let text =
+            try plan.map { try preparedUnits($0.tensorNames(in: inventory), shard: $0.shard) }
+            ?? whole(.text)
         // The NextN layer is held whole on every rank (its loader never shards).
-        let mtp =
-            try includeMTP
-            ? preparedUnits(Set(inventory.entries(in: .mtp).map(\.tensor.name)), shard: nil) : []
+        let mtp = try includeMTP ? whole(.mtp) : []
+        let vision = try includeVision ? whole(.vision) : []
         var segments: [String: [GLM5NextPreparedSegment]] = [:]
-        for unit in text + mtp {
+        for unit in text + mtp + vision {
             for (index, member) in unit.members.enumerated() {
                 guard let region = regions[member.name] else {
                     throw GLM5NextArtifactError.invalid("unknown tensor \(member.name)")
@@ -1193,8 +1245,9 @@ extension GLM5NextArtifactLoader {
                 return GLM5NextPreparedParts(tensors: tensors, banks: banks)
             }
         }
-        preparedText = (PreparedPlan(plan), try parts(text))
+        preparedText = (plan.map(PreparedPlan.init), try parts(text))
         preparedMTP = includeMTP ? try parts(mtp) : nil
+        preparedVision = includeVision ? try parts(vision) : nil
         verifiedChunks = chunks
         unverified = false
     }
@@ -1367,9 +1420,9 @@ extension GLM5NextArtifactLoader {
         return chunks
     }
 
-    /// The prepared parts of exactly this plan, once; nil for an owner that
-    /// verified before loading.
-    private func takePrepared(_ plan: GLM5NextTextStagePlan, beforeTensorRead: Bool) throws
+    /// The prepared parts of exactly this plan (nil: the whole model), once;
+    /// nil for an owner that verified before loading.
+    private func takePrepared(_ plan: GLM5NextTextStagePlan?, beforeTensorRead: Bool) throws
         -> GLM5NextPreparedParts?
     {
         guard let prepared = preparedText else {
@@ -1378,7 +1431,7 @@ extension GLM5NextArtifactLoader {
             }
             return nil
         }
-        guard prepared.plan == PreparedPlan(plan) else {
+        guard prepared.plan == plan.map(PreparedPlan.init) else {
             throw GLM5NextArtifactError.invalid("text stage differs from the prepared plan")
         }
         guard !beforeTensorRead else {

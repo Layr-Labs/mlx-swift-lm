@@ -8,7 +8,8 @@ import Glibc
 import Foundation
 import MLX
 
-/// Payloads `GLM5NextArtifactLoader.prepare(plan:includeMTP:)` read and
+/// Payloads `GLM5NextArtifactLoader.prepare(plan:includeMTP:)` or
+/// `prepareModel(includeMTP:)` read and
 /// verified in its single pass over the artifact, each already in the shape
 /// the loading rank keeps and in its final buffer. Construction takes each
 /// exactly once (`GLM5NextTensorLoader.prepared`): a tensor by its name, a
