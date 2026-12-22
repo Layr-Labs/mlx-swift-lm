@@ -16,11 +16,12 @@
   not match the tower's features.
 - `Gemma4Processor` refuses very wide and very tall media in one request
   (`VLMError.imageProcessingFailure`) when padding them to one size takes more
-  than 2 GiB.
+  than 2 GiB and more than four times their own size.
 - A video frame that the presentation-time reader of `Qwen3VLProcessor` drops
   twice throws `VideoReaderFailure` with the image generator's error, which says
   whether a retry may read it. The generator reports a damaged sample as a decoder
-  malfunction, so an asset reader's error over the same frame decides that case.
+  malfunction, so an asset reader's error over the same frame decides when the
+  generator does not blame the clip.
   It keeps `missingFrame` when no error explains it,
   and for an AV1 clip on a Mac without an AV1 decoder.
 - `VideoReaderFailure(explaining:)` reads an AVFoundation error that did not come

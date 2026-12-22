@@ -667,7 +667,11 @@ public enum MediaProcessing {
                 ciImages.append(try frame.image.asCIImage())
                 timestamps.append(frame.timeStamp)
             case .failure(requestedTime: let requested, let error):
-                if let failure = VideoReaderFailure(explaining: error), failure.isTransient {
+                // The first one: the last time is the clip's end, where a reader
+                // has no frame to read.
+                if decoderFault == nil, let failure = VideoReaderFailure(explaining: error),
+                    failure.isTransient
+                {
                     decoderFault = (failure, requested)
                 }
             }

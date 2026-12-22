@@ -1246,22 +1246,30 @@ public struct Gemma4Processor: UserInputProcessor {
         MediaProcessing.asMLXArray(try resizedSRGB(from: ci))
     }
 
-    /// Padded pixels one batch may hold: 2 GiB of RGB Float32. 24 images reach
-    /// it only when some are above about 11:1 in both orientations.
+    /// Pixels a padded batch may hold when padding makes it over four times its
+    /// frames' own size: 2 GiB of RGB Float32. At the default budget 24 images
+    /// reach it when the widest ratio times the tallest passes about 134.
     static let maximumPackedPixels = (2 << 30) / (3 * MemoryLayout<Float32>.stride)
+
+    /// Whether frames of these sizes may be padded to one size.
+    static func canPack(_ sizes: [THW]) -> Bool {
+        let padded = sizes.count * (sizes.map(\.h).max() ?? 0) * (sizes.map(\.w).max() ?? 0)
+        let own = sizes.reduce(0) { $0 + $1.h * $1.w }
+        return padded <= max(maximumPackedPixels, 4 * own)
+    }
 
     /// Pack per-image/per-frame `[1, C, H, W]` tensors into one flat batch and
     /// record each one's real (un-padded) size in `frames`, so the vision tower
     /// processes each at its original size. Shorter tensors are zero-padded up to
     /// the batch max so they can share a single storage tensor. Very wide and very
-    /// tall frames together pad to far more than their own pixels, so a batch
+    /// tall frames together pad to far more than their own pixels, so such a batch
     /// above `maximumPackedPixels` is refused.
     private func packFrames(_ arrays: [MLXArray]) throws -> (pixels: MLXArray, frames: [THW]) {
         let sizes = arrays.map { THW(1, $0.dim(2), $0.dim(3)) }
         if arrays.count == 1 { return (arrays[0], sizes) }
         let maxH = arrays.map { $0.dim(2) }.max()!
         let maxW = arrays.map { $0.dim(3) }.max()!
-        guard arrays.count * maxH * maxW <= Self.maximumPackedPixels else {
+        guard Self.canPack(sizes) else {
             throw VLMError.imageProcessingFailure(
                 "Gemma4 cannot take very wide and very tall media in one request")
         }

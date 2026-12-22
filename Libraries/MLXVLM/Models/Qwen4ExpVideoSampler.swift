@@ -242,9 +242,10 @@ enum Qwen4ExpVideoSampler {
             let (again, error) = try await generatedFrames(asset, times: [distinct[index]], resize)
             guard let frame = again[0] else {
                 try Task.checkCancellation()
-                let failure = droppedFrameFailure(
-                    error, codecs: formats.map { CMFormatDescriptionGetMediaSubType($0) })
-                if (failure as? VideoReaderFailure)?.isTransient == true,
+                let codecs = formats.map { CMFormatDescriptionGetMediaSubType($0) }
+                let failure = droppedFrameFailure(error, codecs: codecs)
+                // The generator does not blame the clip: a reader may.
+                if (failure as? VideoReaderFailure)?.isTransient ?? decodes(codecs),
                     let read = try VideoReaderFailure.readingFrame(
                         of: asset, track: track, at: distinct[index], fps: fps)
                 {
@@ -257,6 +258,14 @@ enum Qwen4ExpVideoSampler {
         return .init(frames: owner.compactMap { read[$0] }, indices: indices, sourceFPS: fps)
     }
 
+    /// False for an AV1 clip on a Mac that has no AV1 decoder.
+    private static func decodes(
+        _ codecs: [CMVideoCodecType],
+        decodesAV1: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+    ) -> Bool {
+        decodesAV1 || !codecs.contains(kCMVideoCodecType_AV1)
+    }
+
     /// What a frame the generator dropped twice says about the clip: the
     /// generator's error, which tells a decoder fault from the media's own.
     /// Without an error that explains it, or for an AV1 clip on a Mac that has no
@@ -265,9 +274,7 @@ enum Qwen4ExpVideoSampler {
         _ error: (any Error)?, codecs: [CMVideoCodecType],
         decodesAV1: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
     ) -> any Error {
-        guard decodesAV1 || !codecs.contains(kCMVideoCodecType_AV1) else {
-            return Failure.missingFrame
-        }
+        guard decodes(codecs, decodesAV1: decodesAV1) else { return Failure.missingFrame }
         return error.flatMap { VideoReaderFailure(explaining: $0) } ?? Failure.missingFrame
     }
 

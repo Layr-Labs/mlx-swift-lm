@@ -349,6 +349,20 @@ final class CBv2VideoSeamTests: XCTestCase {
         XCTAssertEqual(ordinary.image?.frames?.count, 2)
     }
 
+    /// The bound is on what padding adds: a large batch of one shape, or of wide
+    /// and tall clips at any budget, is not refused for its size.
+    func testOnlyPaddingIsBounded() {
+        func frames(_ height: Int, _ width: Int, _ count: Int) -> [THW] {
+            [THW](repeating: THW(1, height, width), count: count)
+        }
+        XCTAssertGreaterThan(256 * 960 * 1680, Gemma4Processor.maximumPackedPixels)
+        XCTAssertTrue(Gemma4Processor.canPack(frames(960, 1680, 256)))
+        XCTAssertTrue(Gemma4Processor.canPack(frames(960, 1680, 128) + frames(1680, 960, 128)))
+        XCTAssertTrue(Gemma4Processor.canPack(frames(768, 768, 23) + frames(240, 2640, 1)))
+        XCTAssertFalse(Gemma4Processor.canPack(frames(48, 13_440, 23) + frames(13_440, 48, 1)))
+        XCTAssertFalse(Gemma4Processor.canPack(frames(768, 768, 23) + frames(48, 13_440, 1)))
+    }
+
     /// A clip whose frame size changes gets each frame's own soft-token count.
     /// Every frame block used to take the first frame's, which did not match the
     /// tower's features.
