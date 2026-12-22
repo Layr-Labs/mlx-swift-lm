@@ -642,6 +642,7 @@ reapply a value at launch.
 | `DARKBLOOM_QWEN4_B3_GDN3_TRACE` | `1` prints qualification and cursor counts for diagnostics. Unset for timing. | [GDN3](../Libraries/MLXLLM/Models/Qwen4ExpGDN3.swift) |
 | `DARKBLOOM_QWEN4_B3_RANK3` | `1` requests ordered top-512 on three narrow Ultra rows. Leave SCORE3 absent. Unset to restore parent. | [Rank3](../Libraries/MLXLLM/Models/Qwen4ExpRank3.swift) |
 | `DARKBLOOM_QWEN4_B3_ROUTE_PAIRS` | Presence excludes gate/up reuse. | [Qwen4ExpB3ExpertReuse](../Libraries/MLXLLM/Models/Qwen4ExpB3ExpertReuse.swift#L18) |
+| `DARKBLOOM_QWEN4_CHECK_BATCH` | Probes per GPU wait in the plane head's load-time bit checks, `1` to `64`, default `16`. `1` waits after each probe. Every probe runs at any value. | [Qwen4ExpCheckBatch](../Libraries/MLXLLM/Models/Qwen4ExpCheckBatch.swift) |
 | `DARKBLOOM_QWEN4_DENSE_INDEX_KEY_ONLY` | Compute only the index keys on eligible dense attention paths. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L1144) |
 | `DARKBLOOM_QWEN4_QSA_SPARSE_SPLIT_VSTAGE` | Stage values for key-major GQA8 sparse prompt attention; leave W4 absent. Set `0` to disable. | P4 #649 |
 | `DARKBLOOM_QWEN4_DIRECT_PAGED_SDPA` | Direct paged attention defaults on for eligible unquantized pages. An off word restores the fallback. | [PagedDirectVectorSDPA](../Libraries/MLXLMCommon/ContinuousBatchingV2/Paged/PagedDirectVectorSDPA.swift#L54) |

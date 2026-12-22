@@ -360,6 +360,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         return ids
     }
 
+    /// The widths served after `prepare`, and whether the 8-row pair is.
+    var served: (widths: [Int], pair8: Bool) {
+        lock.withLock { (checked?.routes.keys.sorted() ?? [], checked?.pair8 != nil) }
+    }
+
     /// Greedy tokens and non-finite flags (`[W]` int32 each) of a verify
     /// window `x [1, W, 2048]`: the values of `CBv2ParallelArgMax.pick` on the full head's logits below
     /// `limit`. nil where the full head must run.
@@ -561,22 +566,17 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     let k2 = Self.routeV3(
                         rows: rows, limit: limit, k2: true, f16Factors: useF16Bank)
                     try error.check()
-                    var same = true
-                    for x in probes {
-                        let a = route.run(x, planes, sources)
-                        let b = k2.run(x, planes, sources)
-                        guard a.count == 3, b.count == 3 else {
-                            same = false
-                            break
-                        }
-                        let eq = zip(a, b).map { all($0.0 .== $0.1) }
-                        try error.check()
-                        try checkedEval(eq)
-                        if !eq.allSatisfy({ $0.item(Bool.self) }) {
-                            same = false
-                            break
+                    func matchesToday() throws -> Bool {
+                        try Qwen4ExpCheckBatch.allHold(
+                            probes.count, check: { try error.check() }
+                        ) { i in
+                            let a = route.run(probes[i], planes, sources)
+                            let b = k2.run(probes[i], planes, sources)
+                            guard a.count == 3, b.count == 3 else { return nil }
+                            return zip(a, b).map { all($0.0 .== $0.1) }
                         }
                     }
+                    let same = try matchesToday()
                     FileHandle.standardError.write(Data(
                         ("[qwen4-k2] plane head v3 rows=\(rows) "
                             + "seed_wide=\(Self.k2SeedWide && Self.seedV3WideKernel != nil) "
@@ -589,7 +589,10 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                 }
                 var refCache: [Int: (tokens: MLXArray, nonFinite: MLXArray)] = [:]
                 func verifyAgainstFull(_ candidate: Route) throws -> Bool {
-                    for (probeIndex, x) in probes.enumerated() {
+                    try Qwen4ExpCheckBatch.allHold(
+                        probes.count, check: { try error.check() }
+                    ) { probeIndex in
+                        let x = probes[probeIndex]
                         let out = candidate.run(x, planes, sources)
                         let reference: (tokens: MLXArray, nonFinite: MLXArray)
                         if let cached = refCache[probeIndex] {
@@ -597,13 +600,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                         } else {
                             guard let picked = CBv2ParallelArgMax.pick(
                                 full(x).reshaped([rows, Self.n]), validVocab: limit)
-                            else { return false }
-                            try error.check()
-                            try checkedEval(picked.tokens, picked.nonFinite)
+                            else { return nil }
                             refCache[probeIndex] = picked
                             reference = picked
                         }
-                        guard out.count == 3 else { return false }
+                        guard out.count == 3 else { return nil }
                         // A flagged position commits nothing, so its token is not read.
                         var checks = [
                             all(out[1] .== reference.nonFinite),
@@ -625,16 +626,13 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                                 })
                             }
                             let seededOut = candidate.run(x, planes, sources, seedTokens: seedHint)
-                            guard seededOut.count == 3 else { return false }
+                            guard seededOut.count == 3 else { return nil }
                             checks.append(all(seededOut[1] .== reference.nonFinite))
                             checks.append(
                                 all((seededOut[0] .== reference.tokens) .|| (reference.nonFinite .!= 0)))
                         }
-                        try error.check()
-                        try checkedEval(checks)
-                        guard checks.allSatisfy({ $0.item(Bool.self) }) else { return false }
+                        return checks
                     }
-                    return true
                 }
                 let tryFP16 = useFP16Bank && (useF16Bank || rows >= 3)
                 let forceFP16 = tryFP16 && useF16Bank && Self.v3F16Forced
@@ -2356,7 +2354,11 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
             let probes8 = Self.probes(rows: 8, limit: limit, sources: sources)
             var pairs: [(MLXArray, MLXArray)] = []
             pairs.reserveCapacity(probes8.count)
-            for (probeIndex, x) in probes8.enumerated() {
+            var launched = true
+            let exact = try Qwen4ExpCheckBatch.allHold(
+                probes8.count, check: { try error.check() }
+            ) { probeIndex in
+                let x = probes8[probeIndex]
                 let pa = contiguous(x[0..., 0 ..< 4, 0...])
                 let pb = contiguous(x[0..., 4 ..< 8, 0...])
                 let out = cand.run(pa, pb, sources)
@@ -2364,8 +2366,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                     let reference = CBv2ParallelArgMax.pick(
                         full(x).reshaped([8, Self.n]), validVocab: limit)
                 else {
-                    FileHandle.standardError.write(
-                        Data("[qwen4-plane-head-pair8] nax fp4: probe execution failed, disabled\n".utf8))
+                    launched = false
                     return nil
                 }
                 let gotTokens = concatenated([out[0], out[2]], axis: 0)
@@ -2388,20 +2389,23 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
                         })
                     }
                     let seeded = cand.run(pa, pb, sources, seedTokens: seedHint)
-                    guard seeded.count == 5 else { return nil }
+                    guard seeded.count == 5 else {
+                        launched = false
+                        return nil
+                    }
                     let sTokens = concatenated([seeded[0], seeded[2]], axis: 0)
                     let sFlags = concatenated([seeded[1], seeded[3]], axis: 0)
                     checks.append(all(sFlags .== reference.nonFinite))
                     checks.append(all((sTokens .== reference.tokens) .|| (reference.nonFinite .!= 0)))
                 }
-                try error.check()
-                try checkedEval(checks)
-                guard checks.allSatisfy({ $0.item(Bool.self) }) else {
-                    FileHandle.standardError.write(
-                        Data("[qwen4-plane-head-pair8] nax fp4: probe MISMATCH, disabled\n".utf8))
-                    return nil
-                }
                 pairs.append((pa, pb))
+                return checks
+            }
+            guard exact else {
+                let why = launched ? "probe MISMATCH" : "probe execution failed"
+                FileHandle.standardError.write(
+                    Data("[qwen4-plane-head-pair8] nax fp4: \(why), disabled\n".utf8))
+                return nil
             }
             let faster = try Self.mode == "force" || Qwen4ExpKernelChoice.preferAlternative(
                 "plane head pair8 nax vs 2x4", outputs: 4
