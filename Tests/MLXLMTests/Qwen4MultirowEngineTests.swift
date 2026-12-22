@@ -1524,7 +1524,8 @@ struct Qwen4MultirowEngineTests {
     /// Production attention geometry: a text row builds its index history
     /// beside image rows and then crosses the 2,048-token indexer budget,
     /// where that history first selects what it reads. Image rows below and
-    /// past the budget run beside it, join and leave.
+    /// past the budget run beside it, join and leave. Text rows only: the other
+    /// tests here compare image rows.
     @Test(arguments: [true, false])
     func testTextRowCrossesTheIndexerBudgetBesideImageRows(shared: Bool) async throws {
         let target = productionAttentionModel()
@@ -1545,7 +1546,7 @@ struct Qwen4MultirowEngineTests {
             ("passing", [[passing[0], long, past]] + passing.dropFirst().map { [$0] }),
         ]
         var expected: [CBv2RequestID: [Int]] = [:]
-        for request in [long, near, past] + below + passing {
+        for request in [long, near] {
             expected[request.id] =
                 try await imageRun(
                     target, groups: [[request]], rows: 1, drafts: false, maximumSequence: 2560
@@ -1557,8 +1558,8 @@ struct Qwen4MultirowEngineTests {
                 let run = try await imageRun(
                     target, groups: groups, rows: 4, drafts: drafts, maximumSequence: 2560)
                 for id in groups.flatMap({ $0 }).map(\.id) {
+                    guard let reference = expected[id] else { continue }
                     let tokens = run.outputs[id]?.tokens ?? []
-                    let reference = expected[id] ?? []
                     let part = zip(tokens, reference).enumerated().first { $1.0 != $1.1 }?.offset
                     #expect(
                         tokens == reference,
