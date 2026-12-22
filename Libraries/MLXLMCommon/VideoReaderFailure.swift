@@ -3,6 +3,7 @@
 #if canImport(AVFoundation)
 @preconcurrency import AVFoundation
 import CoreMedia
+import CoreVideo
 import Foundation
 import VideoToolbox
 
@@ -52,14 +53,32 @@ public struct VideoReaderFailure: Error, Equatable, Sendable, CustomStringConver
         self.init(status: reader.status.rawValue, error: reader.error, medium: medium)
     }
 
+    /// `error` as a reader failure when AVFoundation says why it could not read
+    /// the media, such as an image generator's or an asset property's error. Nil
+    /// for any other error, a cancelled operation, and an unknown error without a
+    /// cause: those say nothing about the media or the decoder.
+    public init?(explaining error: any Error, medium: Medium = .video) {
+        let native = error as NSError
+        guard native.domain == AVFoundationErrorDomain,
+            native.code != AVError.Code.operationCancelled.rawValue,
+            native.code != AVError.Code.unknown.rawValue
+                || native.userInfo[NSUnderlyingErrorKey] != nil
+        else { return nil }
+        self.init(
+            status: AVAssetReader.Status.failed.rawValue, error: native, medium: medium)
+    }
+
     /// `AVErrorMediaServicesWereReset` and `AVErrorOperationInterrupted`. `AVError.Code`
     /// declares them on iOS only; the codes mean the same in any SDK.
     static let mediaServicesWereReset = -11819
     static let operationInterrupted = -11847
+    /// `memFullErr`, which Core Services declares on macOS only.
+    static let memoryFull = -108
 
-    /// Decoder, hardware and interruption faults of the decoding machine. Another
-    /// provider can decode the same bytes, so these refuse as retryable. Audio
-    /// and video passes share the table; only video passes raise VideoToolbox codes.
+    /// Decoder, hardware, memory and interruption faults of the decoding machine.
+    /// Another provider can decode the same bytes, so these refuse as retryable.
+    /// Audio and video passes share the table; only video passes raise
+    /// VideoToolbox codes.
     static let transientCodes: [String: Set<Int>] = [
         AVFoundationErrorDomain: [
             AVError.Code.outOfMemory.rawValue,
@@ -73,6 +92,14 @@ public struct VideoReaderFailure: Error, Equatable, Sendable, CustomStringConver
             Int(kVTVideoDecoderMalfunctionErr),
             Int(kVTVideoDecoderNotAvailableNowErr),
             Int(kVTVideoDecoderRemovedErr),
+            Int(kVTCouldNotCreateInstanceErr),
+            memoryFull,
+            Int(kCMBlockBufferStructureAllocationFailedErr),
+            Int(kCMBlockBufferBlockAllocationFailedErr),
+            Int(kCMFormatDescriptionError_AllocationFailed),
+            Int(kCMSampleBufferError_AllocationFailed),
+            Int(kCVReturnAllocationFailed),
+            Int(kCVReturnPoolAllocationFailed),
         ],
     ]
 

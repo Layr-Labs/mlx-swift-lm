@@ -86,7 +86,11 @@ enum DiffusionGemmaVideoFrames {
                 // CGImages until the final resize would amplify decode memory.
                 frames.append(
                     (requested.seconds, try transform(.init(frame: pixels, timeStamp: actual))))
-            case .failure:
+            case .failure(requestedTime: _, let error):
+                // This Mac's decoder failed just now; another may read the clip.
+                if let failure = VideoReaderFailure(explaining: error), failure.isTransient {
+                    throw failure
+                }
                 throw DiffusionGemmaModelError.invalidInput("video frame extraction failed")
             }
         }

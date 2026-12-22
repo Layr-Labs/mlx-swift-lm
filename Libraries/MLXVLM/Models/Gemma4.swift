@@ -1246,15 +1246,25 @@ public struct Gemma4Processor: UserInputProcessor {
         MediaProcessing.asMLXArray(try resizedSRGB(from: ci))
     }
 
+    /// Padded pixels one batch may hold: 2 GiB of RGB Float32. 24 images reach
+    /// it only when some are above about 11:1 in both orientations.
+    static let maximumPackedPixels = (2 << 30) / (3 * MemoryLayout<Float32>.stride)
+
     /// Pack per-image/per-frame `[1, C, H, W]` tensors into one flat batch and
     /// record each one's real (un-padded) size in `frames`, so the vision tower
     /// processes each at its original size. Shorter tensors are zero-padded up to
-    /// the batch max so they can share a single storage tensor.
-    private func packFrames(_ arrays: [MLXArray]) -> (pixels: MLXArray, frames: [THW]) {
+    /// the batch max so they can share a single storage tensor. Very wide and very
+    /// tall frames together pad to far more than their own pixels, so a batch
+    /// above `maximumPackedPixels` is refused.
+    private func packFrames(_ arrays: [MLXArray]) throws -> (pixels: MLXArray, frames: [THW]) {
         let sizes = arrays.map { THW(1, $0.dim(2), $0.dim(3)) }
         if arrays.count == 1 { return (arrays[0], sizes) }
         let maxH = arrays.map { $0.dim(2) }.max()!
         let maxW = arrays.map { $0.dim(3) }.max()!
+        guard arrays.count * maxH * maxW <= Self.maximumPackedPixels else {
+            throw VLMError.imageProcessingFailure(
+                "Gemma4 cannot take very wide and very tall media in one request")
+        }
         let stored = arrays.map { arr -> MLXArray in
             let h = arr.dim(2)
             let w = arr.dim(3)
@@ -1275,7 +1285,7 @@ public struct Gemma4Processor: UserInputProcessor {
         var processedImage: LMInput.ProcessedImage?
         if !input.images.isEmpty {
             let arrays = try input.images.map { try resizedPixels(from: $0.asCIImage()) }
-            let packed = packFrames(arrays)
+            let packed = try packFrames(arrays)
             processedImage = LMInput.ProcessedImage(pixels: packed.pixels, frames: packed.frames)
         }
 
@@ -1316,7 +1326,7 @@ public struct Gemma4Processor: UserInputProcessor {
                 frames.append(contentsOf: sequence.frames)
             }
             if !frames.isEmpty {
-                let packed = packFrames(frames)
+                let packed = try packFrames(frames)
                 processedVideo = LMInput.ProcessedVideo(
                     pixels: packed.pixels, frames: packed.frames)
             }

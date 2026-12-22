@@ -320,6 +320,35 @@ final class CBv2VideoSeamTests: XCTestCase {
         }
     }
 
+    /// A very wide and a very tall image pad to one square of the longer side
+    /// (13,440 x 13,440 at the shipped budget), so they are refused together.
+    func testVeryWideAndVeryTallImagesAreRefusedTogether() async throws {
+        let processor = Gemma4Processor(
+            try JSONDecoder().decode(
+                Gemma4ProcessorConfiguration.self,
+                from: Data(#"{"processor_class": "Gemma4Processor"}"#.utf8)),
+            tokenizer: Gemma4VideoStubTokenizer())
+        func prepare(_ sizes: [(Int, Int)]) async throws -> LMInput {
+            let images = sizes.map { width, height in
+                UserInput.Image.ciImage(
+                    CIImage(color: CIColor(red: 0.2, green: 0.4, blue: 0.6))
+                        .cropped(to: CGRect(x: 0, y: 0, width: width, height: height)))
+            }
+            return try await processor.prepare(
+                input: UserInput(chat: [.user("look", images: images)]))
+        }
+        do {
+            _ = try await prepare([(1000, 1), (1, 1000)])
+            XCTFail("the pair was accepted")
+        } catch let error as VLMError {
+            guard case .imageProcessingFailure = error else { return XCTFail("\(error)") }
+        }
+        let wide = try await prepare([(1000, 1), (2000, 2)])
+        XCTAssertEqual(wide.image?.frames?.map { [$0.h, $0.w] }, [[48, 13_440], [48, 13_440]])
+        let ordinary = try await prepare([(1600, 100), (100, 1600)])
+        XCTAssertEqual(ordinary.image?.frames?.count, 2)
+    }
+
     /// A clip whose frame size changes gets each frame's own soft-token count.
     /// Every frame block used to take the first frame's, which did not match the
     /// tower's features.

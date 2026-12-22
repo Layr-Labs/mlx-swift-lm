@@ -14,10 +14,21 @@
 - `Gemma4Processor` counts the soft tokens of each video frame from that frame's
   own size. It used the first frame's, so a clip that changes its frame size did
   not match the tower's features.
+- `Gemma4Processor` refuses very wide and very tall media in one request
+  (`VLMError.imageProcessingFailure`) when padding them to one size takes more
+  than 2 GiB. Two such images could pad to 4 GiB, and 24 to more than 50 GiB.
 - A video frame that the presentation-time reader of `Qwen3VLProcessor` drops
   twice throws `VideoReaderFailure` with the image generator's error, which says
-  whether a retry may read it. It keeps `missingFrame` when there is no error, and
-  for an AV1 clip on a Mac without an AV1 decoder.
+  whether a retry may read it. It keeps `missingFrame` when no error explains it,
+  and for an AV1 clip on a Mac without an AV1 decoder.
+- `VideoReaderFailure(explaining:)` reads an AVFoundation error that did not come
+  from a reader pass. `isTransient` also covers memory allocation failures and a
+  decoder that could not be created. A reader that cannot start (GLM 5.3, MiMo
+  V2.6), a frame DiffusionGemma cannot read, and a clip whose every frame fails in
+  `MediaProcessing.asProcessedSequence` now report a transient fault as one.
 - MiMo V2.6 planning reports an audio clip that is too short for the frontend, or
   past a plan limit, as `MiMoV26MultimodalError.invalidInput` or `.limit`.
 - `Qwen4ExpProcessor.takesVideo` says whether the checkpoint has video settings.
+- MiMo V2.6 refuses audio samples above 2^32 in magnitude (full scale is 1). Their
+  spectrum overflowed, which the engine took for a native failure.
+- Inkling 2 reads a NaN pixel of a float image as 0. It ended the process.

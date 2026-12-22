@@ -369,7 +369,7 @@ public enum MiMoV26EncodedVisualDecoder {
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw Failure.invalidVideo }
         reader.add(output)
-        guard reader.startReading() else { throw Failure.invalidVideo }
+        guard reader.startReading() else { throw VideoReaderFailure(reader: reader) }
         // Apple's cancelReading contract stops background reads. This
         // codec cleanup is not a fabricated MLX/native-shutdown receipt.
         defer { reader.cancelReading() }
@@ -465,7 +465,7 @@ public enum MiMoV26EncodedVisualDecoder {
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw Failure.invalidVideo }
         reader.add(output)
-        guard reader.startReading() else { throw Failure.invalidVideo }
+        guard reader.startReading() else { throw VideoReaderFailure(reader: reader) }
         defer { reader.cancelReading() }
         var index = 0
         var selected = 0

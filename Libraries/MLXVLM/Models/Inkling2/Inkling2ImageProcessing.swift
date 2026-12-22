@@ -123,8 +123,10 @@ public struct Inkling2RGBImage: Sendable {
         }
         Self.context.clearCaches()
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        // A float image can hold NaN, which compares false and becomes 0.
         func byte(_ value: Float) -> UInt8 {
-            UInt8(min(max((value * 255).rounded(), 0), 255))
+            let scaled = (value * 255).rounded()
+            return scaled > 0 ? UInt8(min(scaled, 255)) : 0
         }
         for index in 0 ..< width * height {
             let alpha = min(max(floats[index * 4 + 3], 0), 1)
