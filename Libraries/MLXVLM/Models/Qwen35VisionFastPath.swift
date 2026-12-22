@@ -1,9 +1,10 @@
 // Copyright © 2026 Eigen Labs.
 //
-// Opt-in exact tables for the Qwen 3.5/3.6/3.8 vision tower
-// (`qwen3_5*` / `qwen3_6*` / `qwen3_8*` vision contracts):
-// `DARKBLOOM_QWEN35_VISION_FAST_PATH` (default off; an `on` word enables it
-// for the listed vision model types and M3/M4/M5 GPU families only).
+// Exact tables for the Qwen 3.5/3.6/3.8 and Qwen4 vision tower
+// (`qwen3_5*` / `qwen3_6*` / `qwen3_8*` / `qwen4_moe*` vision contracts):
+// `DARKBLOOM_QWEN35_VISION_FAST_PATH` (an `on` word enables it for the listed
+// vision model types and M3/M4/M5 GPU families only). Unset, it is on for
+// Qwen4-35B-A3B on an M5 Ultra (`defaultOn`) and off everywhere else.
 //
 // The parent tower builds the per-patch bilinear corners, the per-token rotary
 // coordinates and the per-frame attention segment bounds with MLX graph ops,
@@ -12,6 +13,7 @@
 // order are the parent's expressions, so every output bit is unchanged.
 
 import Foundation
+import MLXLMCommon
 
 enum Qwen35VisionFastPath {
     static let envFlag = "DARKBLOOM_QWEN35_VISION_FAST_PATH"
@@ -20,7 +22,19 @@ enum Qwen35VisionFastPath {
         "qwen3_5", "qwen3_5_vision", "qwen3_5_moe", "qwen3_5_moe_vision",
         "qwen3_6", "qwen3_6_vision", "qwen3_6_moe", "qwen3_6_moe_vision",
         "qwen3_8", "qwen3_8_vision", "qwen3_8_moe", "qwen3_8_moe_vision",
+        qwen4VisionModelType,
     ]
+
+    /// Qwen4-35B-A3B's vision contract, and the GPU on which its tower was
+    /// measured beside running text: M5 Ultra.
+    static let qwen4VisionModelType = "qwen4_moe_vision"
+    static let qwen4DefaultGPU = "applegpu_g17d"
+
+    /// Whether a vision switch that is unset is on for this tower. Shared with
+    /// `Qwen3VLVisionFusedSDPA`.
+    static func defaultOn(visionModelType: String, gpu: String) -> Bool {
+        visionModelType == qwen4VisionModelType && gpu == qwen4DefaultGPU
+    }
 
     /// GPU families measured for the serving fleet: M3 (15), M4 (16), M5 (17).
     /// Unknown families (`0`) and older families keep the parent path.
@@ -34,6 +48,17 @@ enum Qwen35VisionFastPath {
 
     /// `on` words (`1`, `true`, `yes`, `on`, trimmed, any case); unset or any
     /// other value leaves the parent tower unchanged.
+    /// The switch for one tower: its value where it is set, else `defaultOn`.
+    static func enabled(
+        environment: [String: String], visionModelType: String, gpu: String
+    ) -> Bool {
+        supports(
+            visionModelType: visionModelType, chipFamily: AffineQuantizedVectors.family(gpu),
+            enabled: environment[envFlag] == nil
+                ? defaultOn(visionModelType: visionModelType, gpu: gpu)
+                : enabled(environment: environment))
+    }
+
     static func enabled(environment: [String: String]) -> Bool {
         guard
             let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)

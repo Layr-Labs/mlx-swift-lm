@@ -103,6 +103,7 @@ final class Qwen35VisionFastPathTests: XCTestCase {
             "qwen3_5", "qwen3_5_vision", "qwen3_5_moe", "qwen3_5_moe_vision",
             "qwen3_6", "qwen3_6_vision", "qwen3_6_moe", "qwen3_6_moe_vision",
             "qwen3_8", "qwen3_8_vision", "qwen3_8_moe", "qwen3_8_moe_vision",
+            "qwen4_moe_vision",
         ] {
             for family in [15, 16, 17] {
                 XCTAssertTrue(
@@ -112,7 +113,7 @@ final class Qwen35VisionFastPathTests: XCTestCase {
             }
         }
         for modelType in [
-            "qwen3_vl", "qwen3_vl_moe", "qwen4_exp", "qwen4_moe_vision",
+            "qwen3_vl", "qwen3_vl_moe", "qwen4_exp", "qwen4_moe", "qwen4_moe_text",
             "prism_hadamard_qwen35", "qwen3_5_text", "gemma4", "", "unknown",
         ] {
             XCTAssertFalse(
@@ -129,6 +130,79 @@ final class Qwen35VisionFastPathTests: XCTestCase {
         XCTAssertFalse(
             Qwen35VisionFastPath.supports(
                 visionModelType: "qwen3_5", chipFamily: 17, enabled: false))
+    }
+
+    /// Unset, both vision switches are on for Qwen4-35B-A3B on an M5 Ultra only;
+    /// a set value decides everywhere the fast path is supported.
+    func testUnsetSwitchesAreOnForQwen4OnM5UltraOnly() {
+        func tables(_ type: String, _ gpu: String, _ value: String?) -> Bool {
+            Qwen35VisionFastPath.enabled(
+                environment: value.map { [Qwen35VisionFastPath.envFlag: $0] } ?? [:],
+                visionModelType: type, gpu: gpu)
+        }
+        func head72(_ type: String, _ gpu: String, _ value: String?) -> Bool {
+            Qwen3VLVisionFusedSDPA.enabled(
+                forVisionModelType: type,
+                environment: value.map { [Qwen3VLVisionFusedSDPA.flag: $0] } ?? [:],
+                gpu: gpu)
+        }
+        let (ultra, max) = ("applegpu_g17d", "applegpu_g17s")
+        for enabled in [tables, head72] {
+            XCTAssertTrue(enabled("qwen4_moe_vision", ultra, nil))
+            XCTAssertTrue(enabled("qwen4_moe_vision", ultra, "1"))
+            XCTAssertTrue(enabled("qwen4_moe_vision", max, "1"))
+            for off in ["0", "false", "no", " OFF ", ""] {
+                XCTAssertFalse(enabled("qwen4_moe_vision", ultra, off), off)
+            }
+            for gpu in [max, "applegpu_g17p", "applegpu_g16s", "applegpu_g15d", "applegpu_g18d", ""] {
+                XCTAssertFalse(enabled("qwen4_moe_vision", gpu, nil), gpu)
+            }
+            for type in ["qwen3_5", "qwen3_6_moe", "qwen3_8_moe_vision", "qwen3_vl", "qwen4_exp", ""] {
+                XCTAssertFalse(enabled(type, ultra, nil), type)
+            }
+            XCTAssertTrue(enabled("qwen3_5", ultra, "1"))
+        }
+    }
+
+    /// A Qwen4 tower as a checkpoint builds it (nothing overridden) against
+    /// the parent path, bit for bit, at the production head dim 72.
+    func testQwen4DefaultTowerMatchesParent() throws {
+        let object: [String: Any] = [
+            "model_type": "qwen4_moe_vision", "depth": 2, "hidden_size": 144,
+            "intermediate_size": 288, "out_hidden_size": 32, "num_heads": 2, "patch_size": 4,
+            "spatial_merge_size": 2, "temporal_patch_size": 2, "num_position_embeddings": 16,
+            "hidden_act": "gelu_pytorch_tanh", "deepstack_visual_indexes": [],
+        ]
+        let configuration = try JSONDecoder().decode(
+            Qwen3VLConfiguration.VisionConfiguration.self,
+            from: JSONSerialization.data(withJSONObject: object))
+        func tower() -> Qwen3VLVision.VisionModel {
+            let model = Qwen3VLVision.VisionModel(configuration)
+            SyntheticModel.randomize(model, seed: 31)
+            model.update(parameters: model.mapParameters { $0.asType(.bfloat16) })
+            return model
+        }
+        let onUltra = GPU.deviceInfo().architecture == "applegpu_g17d"
+        let model = tower()
+        XCTAssertEqual(model.fastPathEnabled, onUltra)
+        XCTAssertEqual(model.blocks.map(\.attention.fusedHead72), [onUltra, onUltra])
+        // Below and above the 512 patches from which MLX pads the head
+        // dimension for the neural accelerators, aligned to 64 or not.
+        for grid in [THW(1, 2, 2), THW(1, 14, 10), THW(1, 22, 24), THW(1, 30, 26), THW(1, 32, 32)] {
+            let input = pixels(rows: grid.product).asType(.bfloat16)
+            let parent = Qwen35VisionFastPathRuntime.$enabledOverride.withValue(false) {
+                Qwen3VLVisionFusedSDPA.$enabledOverride.withValue(false) {
+                    let output = tower()(input, gridTHW: [grid]).0
+                    eval(output)
+                    return output
+                }
+            }
+            let output = model(input, gridTHW: [grid]).0
+            XCTAssertEqual(output.shape, parent.shape)
+            XCTAssertEqual(
+                bits(output.asType(.float32).asArray(Float.self)),
+                bits(parent.asType(.float32).asArray(Float.self)), "\(grid)")
+        }
     }
 
     func testRuntimeScopeBypassesDisallowedModelTypeWithOverride() throws {
