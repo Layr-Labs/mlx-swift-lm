@@ -252,6 +252,52 @@ extension UnitTests {
                     == file.bytes[5000 ..< 6000])
         }
 
+        @Test func contentsWithoutASourceAreTheRegularFilesBytes() throws {
+            let file = try PatternFile(size: 5000)
+            let link = file.url.appendingPathExtension("link")
+            let empty = file.url.appendingPathExtension("empty")
+            defer {
+                try? FileManager.default.removeItem(at: link)
+                try? FileManager.default.removeItem(at: empty)
+            }
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file.url)
+            try Data().write(to: empty)
+            #expect(try weightFileContents(of: file.url) == file.bytes)
+            #expect(try weightFileContents(of: link) == file.bytes)
+            #expect(try weightFileContents(of: empty).isEmpty)
+            #expect(try regularFileContents(of: file.url, maximumBytes: 5000) == file.bytes)
+            #expect(throws: CocoaError.self) {
+                try regularFileContents(of: file.url, maximumBytes: 4999)
+            }
+        }
+
+        /// Model factories show this error to users.
+        @Test func aMissingFileThrowsTheErrorFoundationThrows() throws {
+            let missing = FileManager.default.temporaryDirectory.appendingPathComponent(
+                "missing-\(UUID())/config.json")
+            func error(_ read: (URL) throws -> Data) -> NSError? {
+                do { _ = try read(missing) } catch { return error as NSError }
+                return nil
+            }
+            let expected = try #require(error { try Data(contentsOf: $0) })
+            let actual = try #require(error(weightFileContents(of:)))
+            #expect(actual.domain == expected.domain && actual.code == expected.code)
+            #expect(actual.localizedDescription == expected.localizedDescription)
+        }
+
+        /// Opening a FIFO for reading waits for a writer.
+        @Test(.timeLimit(.minutes(1))) func aFIFOInAFilesPlaceIsRefusedWithoutWaiting() throws {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+                "weight-fifo-\(UUID())")
+            #expect(mkfifo(url.path, 0o600) == 0)
+            defer { try? FileManager.default.removeItem(at: url) }
+            // An earlier failure's errno must not become this one's reason.
+            #expect(open(url.path + "-missing", O_RDONLY) == -1)
+            #expect(throws: WeightFileReadError.unreadable(path: url.path, errno: EINVAL)) {
+                try weightFileContents(of: url)
+            }
+        }
+
         @Test func contentsAreReadThroughAnInstalledSource() throws {
             let file = try PatternFile(size: Self.size)
             let measured = try WeightFileChunkDigests.measure(

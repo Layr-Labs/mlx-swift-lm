@@ -237,6 +237,30 @@ final class Qwen4ExpSafeTensorMMapTests: XCTestCase {
                     UUID().uuidString)), [:])
     }
 
+    /// Opening a FIFO for reading waits for a writer, so an index replaced by one must be
+    /// refused at open.
+    func testAFIFOInTheIndexesPlaceIsRefusedWithoutWaiting() throws {
+        let (url, _, _) = try makeTable()
+        let folder = url.deletingLastPathComponent()
+        let index = folder.appendingPathComponent("model.safetensors.index.json")
+        try FileManager.default.removeItem(at: index)
+        XCTAssertEqual(mkfifo(index.path, 0o600), 0)
+
+        let refused = expectation(description: "the index is refused")
+        DispatchQueue.global().async {
+            if (try? Qwen4ExpPLETableRanges.byteRanges(inSnapshot: folder)) == nil {
+                refused.fulfill()
+            }
+        }
+        let result = XCTWaiter.wait(for: [refused], timeout: 10)
+        if result != .completed {
+            // Free a reader still waiting on the FIFO.
+            let writer = open(index.path, O_WRONLY | O_NONBLOCK)
+            if writer >= 0 { close(writer) }
+        }
+        XCTAssertEqual(result, .completed)
+    }
+
     func testRowsAreCheckedAgainstTheVerifiedBlocks() throws {
         let (url, rows, tableStart) = try makeTable()
         let ranges = try Qwen4ExpPLETableRanges.byteRanges(

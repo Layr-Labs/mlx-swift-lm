@@ -659,12 +659,16 @@ final class Qwen4ExpSafeTensorMMap {
 /// Where a snapshot's PLE n-gram tables lie in its files, so the pass that verifies
 /// the files can also take the block digests `Qwen4ExpSafeTensorMMap` checks rows against.
 public enum Qwen4ExpPLETableRanges {
+    /// Qwen4-35B-A3B's index is under 1 MiB.
+    static let maximumIndexBytes = 64 << 20
+
     /// The byte ranges of every n-gram table tensor, keyed by the file name the index
     /// gives. Empty for a snapshot without n-gram tables.
     public static func byteRanges(inSnapshot directory: URL) throws -> [String: [Range<Int>]] {
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
         guard FileManager.default.fileExists(atPath: indexURL.path) else { return [:] }
-        let index = try JSONSerialization.jsonObject(with: Data(contentsOf: indexURL))
+        let index = try JSONSerialization.jsonObject(
+            with: regularFileContents(of: indexURL, maximumBytes: maximumIndexBytes))
         guard let weightMap = (index as? [String: Any])?["weight_map"] as? [String: String]
         else { return [:] }
         var keysByFile: [String: [String]] = [:]

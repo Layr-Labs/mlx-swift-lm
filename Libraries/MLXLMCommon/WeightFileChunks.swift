@@ -235,10 +235,10 @@ final class WeightFileDescriptor: @unchecked Sendable {
         self.path = path
         self.descriptor = descriptor
         var status = stat()
-        guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
-            let code = errno == 0 ? EINVAL : errno
+        let failure = fstat(descriptor, &status) == 0 ? nil : errno
+        guard failure == nil, status.st_mode & S_IFMT == S_IFREG else {
             close(descriptor)
-            throw WeightFileReadError.unreadable(path: path, errno: code)
+            throw WeightFileReadError.unreadable(path: path, errno: failure ?? EINVAL)
         }
         byteCount = Int(status.st_size)
         identity = WeightFileIdentity(status)
@@ -474,9 +474,29 @@ public final class ChunkVerifiedWeightFile: WeightFileDigestSource, @unchecked S
 /// the installed `WeightFileSources` opener when it gives a source for `url`.
 public func weightFileContents(of url: URL) throws -> Data {
     guard let source = try WeightFileSources.source(for: url) else {
-        return try Data(contentsOf: url)
+        return url.isFileURL ? try regularFileContents(of: url) : try Data(contentsOf: url)
     }
     var bytes = Data(count: source.byteCount)
     try bytes.withUnsafeMutableBytes { try source.read(into: $0, at: 0) }
+    return bytes
+}
+
+/// The bytes of the regular file at `url`, refused above `maximumBytes`. Never waits on a
+/// FIFO or device in the file's place. A missing or protected file throws the error
+/// `Data(contentsOf:)` throws.
+package func regularFileContents(of url: URL, maximumBytes: Int = .max) throws -> Data {
+    let file: WeightFileDescriptor
+    do {
+        file = try WeightFileDescriptor(url: url)
+    } catch WeightFileReadError.unreadable(let path, let code) where [ENOENT, EACCES].contains(code) {
+        throw CocoaError(
+            code == ENOENT ? .fileReadNoSuchFile : .fileReadNoPermission,
+            userInfo: [NSFilePathErrorKey: path, NSURLErrorKey: url])
+    }
+    guard file.byteCount <= maximumBytes else {
+        throw CocoaError(.fileReadTooLarge, userInfo: [NSFilePathErrorKey: file.path])
+    }
+    var bytes = Data(count: file.byteCount)
+    try bytes.withUnsafeMutableBytes { try file.readFully(into: $0, at: 0) }
     return bytes
 }
