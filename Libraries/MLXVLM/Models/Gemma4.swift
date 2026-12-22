@@ -51,6 +51,9 @@ private class VisionRMSNorm: Module, UnaryLayer {
     }
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         if fused { return MLXFast.rmsNorm(x, weight: weight, eps: eps) }
+        if !usePower, Gemma4VisionFastPath.isEnabled {
+            return Gemma4VisionFastPath.rmsNorm(x, weight: weight, eps: eps)
+        }
         let xf = x.asType(.float32)
         let v = (usePower ? DiffusionGemmaVisionMath.square(xf) : xf * xf).mean(
             axis: -1, keepDims: true)
@@ -66,6 +69,9 @@ func rmsNormNoScale(_ x: MLXArray, eps: Float = 1e-6) -> MLXArray {
 private func visionRmsNormNoScale(_ x: MLXArray, eps: Float = 1e-6, usePower: Bool = false)
     -> MLXArray
 {
+    if !usePower, Gemma4VisionFastPath.isEnabled {
+        return Gemma4VisionFastPath.rmsNorm(x, weight: nil, eps: eps)
+    }
     let xf = x.asType(.float32)
     let v = (usePower ? DiffusionGemmaVisionMath.square(xf) : xf * xf).mean(
         axis: -1, keepDims: true)
@@ -318,6 +324,7 @@ private class VisionAttn: Module {
 
     func callAsFunction(
         _ x: MLXArray, positions: MLXArray, mask: MLXArray?,
+        rope: Gemma4VisionFastPath.RopeTables? = nil,
         trace: ((String, MLXArray) -> Void)? = nil
     ) -> MLXArray {
         let (B, L) = (x.dim(0), x.dim(1))
@@ -340,8 +347,15 @@ private class VisionAttn: Module {
         trace?("qNorm", q)
         trace?("kNorm", k)
         trace?("vNorm", v)
-        q = applyMultidimensionalRope(q, positions: positions, base: ropeBase, contract: contract)
-        k = applyMultidimensionalRope(k, positions: positions, base: ropeBase, contract: contract)
+        if let rope {
+            q = rope.rotate(q)
+            k = rope.rotate(k)
+        } else {
+            q = applyMultidimensionalRope(
+                q, positions: positions, base: ropeBase, contract: contract)
+            k = applyMultidimensionalRope(
+                k, positions: positions, base: ropeBase, contract: contract)
+        }
         trace?("qRope", q)
         trace?("kRope", k)
         q = q.transposed(0, 2, 1, 3)
@@ -434,11 +448,13 @@ private class VisionBlock: Module {
 
     func callAsFunction(
         _ x: MLXArray, positions: MLXArray, mask: MLXArray?,
+        rope: Gemma4VisionFastPath.RopeTables? = nil,
         trace: ((String, MLXArray) -> Void)? = nil
     ) -> MLXArray {
         let normalized = inputLN(x)
         trace?("inputNorm", normalized)
-        let post = postAttnLN(selfAttn(normalized, positions: positions, mask: mask, trace: trace))
+        let post = postAttnLN(
+            selfAttn(normalized, positions: positions, mask: mask, rope: rope, trace: trace))
         trace?("postAttention", post)
         var h = x + post
         trace?("residual", h)
@@ -532,6 +548,7 @@ private class VisionEncoder: Module {
     }
     func callAsFunction(
         _ x: MLXArray, pos: MLXArray, mask: MLXArray?,
+        rope: Gemma4VisionFastPath.RopeTables? = nil,
         trace: ((String, MLXArray) -> Void)? = nil
     ) -> MLXArray {
         var h = x
@@ -539,7 +556,7 @@ private class VisionEncoder: Module {
             let observe: ((String, MLXArray) -> Void)? = trace.map { callback in
                 { name, array in callback("block\(index)." + name, array) }
             }
-            h = layer(h, positions: pos, mask: mask, trace: observe)
+            h = layer(h, positions: pos, mask: mask, rope: rope, trace: observe)
         }
         return h
     }
@@ -640,7 +657,12 @@ class Gemma4VisionTower: Module {
         mask = MLX.where(mask .> MLXArray(Float(0), dtype: mask.dtype), zeroVal, negInfVal)
         mask = expandedDimensions(mask, axis: 1)
 
-        var h = encoder(emb, pos: patchPos, mask: mask)
+        let rope =
+            Gemma4VisionFastPath.isEnabled
+            ? Gemma4VisionFastPath.RopeTables(
+                positions: patchPos, headDim: cfg.headDim, base: cfg.ropeTheta, dtype: emb.dtype)
+            : nil
+        var h = encoder(emb, pos: patchPos, mask: mask, rope: rope)
         let (pooled, _) = pooler(h, patchPos: patchPos, padPos: padPos, outputLen: outLen)
         // Return all `outLen` features — the processor inserts exactly that many
         // image/video soft tokens, so maskedScatter needs them all to match.
