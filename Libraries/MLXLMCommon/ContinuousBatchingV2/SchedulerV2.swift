@@ -94,6 +94,9 @@ public final class CBv2ScheduledRequest {
     /// boundaries), set at enqueue; nil while the canonical grid is off.
     internal var canonicalPartition: CBv2CanonicalPartition?
     internal var recurrentChunkWaits = 0
+    /// The decode-only steps this long prompt may still pay for
+    /// (`takeArrivalOrderFirstTurns`); nil until it first does.
+    internal var firstTurnsLeft: Int?
     /// Spent deferrals survive pauses and peer replacement.
     internal var promptFinishState: CBv2PromptFinishState = .fresh
     /// A scratch refusal with two held peers must retry ordinary scheduling
@@ -882,6 +885,7 @@ public final class SchedulerV2 {
             prefillDecodeCreditBefore = prefillDecodeCredit
             decodeOnlyStepsOwed = 0
         }
+        decodeOnlyStepsOwed = decodeOnlyStepsStillOwed()
         let fair =
             config.fairShareDecodePolicy == nil
             ? nil : fairShareRound(allowWaiter: allowFairWaiter)
@@ -2126,6 +2130,13 @@ public final class SchedulerV2 {
         } else if promptWorkHeld {
             decodeOnlyStepsOwed -= 1
         }
+        var firstTurnsUndo: CBv2ArrivalOrderFirstTurnsUndo?
+        if prefillRowsAssigned > 0, fair == nil, preemptions.isEmpty, config.prefillDecodeBudget == nil,
+            let added = takeArrivalOrderFirstTurns(owed: decodeOnlyStepsOwed)
+        {
+            decodeOnlyStepsOwed += added.steps
+            firstTurnsUndo = added.undo
+        }
         // Opt-in only: a schedulable prompt row left waiting after this
         // plan's admission caps the hold burst. With the switch unset the
         // guard short-circuits; no waiting scan executes OFF.
@@ -2171,6 +2182,7 @@ public final class SchedulerV2 {
             speculationFallbacks: speculationFallbacks)
         result.promptFinishUndo = deferredFinishes
         result.decodeOnlyStepsOwedBefore = decodeOnlyStepsOwedBefore
+        result.arrivalOrderFirstTurnsUndo = firstTurnsUndo
         if config.prefillDecodeBudget != nil {
             result.prefillDecodeCreditBefore = prefillDecodeCreditBefore
         }
@@ -2752,6 +2764,7 @@ public final class SchedulerV2 {
         }
         if let before = plan.fairShareBefore { fairShareState = before }
         if let before = plan.arrivalOrderPassedTokensBefore { arrivalOrderPassedTokens = before }
+        if let undo = plan.arrivalOrderFirstTurnsUndo { byID[undo.id]?.firstTurnsLeft = undo.left }
         if let arrival = plan.gridPrefillFairShareServedArrival {
             let remaining = max(0, (gridPrefillFairShareServed[arrival] ?? 1) - 1)
             if remaining == 0 {
@@ -2975,7 +2988,7 @@ public final class SchedulerV2 {
         let hasDecodeRows = running.contains {
             !$0.isPaused && !$0.cancelRequested && $0.isDecodeReady
         }
-        if hasDecodeRows, decodeOnlyStepsOwed > 0 { return true }
+        if hasDecodeRows, decodeOnlyStepsStillOwed() > 0 { return true }
         if let cap = mixedStepPrefillTokenCap, max(0, cap) == 0 { return true }
         let fixedGrid: Int? =
             prefillChunkAlignment == nil

@@ -40,6 +40,8 @@ extension UnitTests {
             config.arrivalOrderShortPromptTokens = limit
             config.arrivalOrderAsksLedger = asksLedger
             config.decodeStepsBetweenPrefillChunks = spacing
+            // An answer's first turns are another rule (`CBv2ArrivalOrderFirstTurnsTests`).
+            config.arrivalOrderFirstTurns = 0
             let scheduler = SchedulerV2(config: config, capacity: capacity)
             // As EngineV2 installs it for a company-invariant model.
             scheduler.fixedPrefillChunkGrid = shape.grid

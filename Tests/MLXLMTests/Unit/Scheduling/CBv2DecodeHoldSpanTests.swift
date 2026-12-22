@@ -25,6 +25,8 @@ extension UnitTests {
                 CBv2SchedulerConfig.defaultArrivalOrderShortPromptTokens
             config.decodeStepsBetweenPrefillChunks = spacing
             config.decodeHoldSpanTokens = span
+            // The writers here have just begun; the steps they would get are another rule.
+            config.arrivalOrderFirstTurns = 0
             let scheduler = SchedulerV2(config: config)
             scheduler.fixedPrefillChunkGrid = grid
             scheduler.disarmsSoloStripe = true

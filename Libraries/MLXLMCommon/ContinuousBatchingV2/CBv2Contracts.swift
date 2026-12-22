@@ -980,6 +980,7 @@ public struct CBv2StepPlan: Sendable {
     internal var prefillDecodeCreditBefore = 0
     internal var fairShareBefore: CBv2FairShareState?
     internal var arrivalOrderPassedTokensBefore: Int?
+    internal var arrivalOrderFirstTurnsUndo: CBv2ArrivalOrderFirstTurnsUndo?
     /// Only the latest unlaunched fair plan may return its charges. A
     /// scratch refusal may shorten the assignment before rollback.
     internal var gridPrefillFairShareServedArrival: UInt64?
@@ -1414,6 +1415,14 @@ public struct CBv2SchedulerConfig: Sendable {
     /// prompts go ahead. On unless `DARKBLOOM_CBV2_ARRIVAL_ORDER_LEDGER_ROOM`
     /// is off; a host may also set it here.
     public var arrivalOrderAsksLedger: Bool = CBv2SchedulerConfig.envArrivalOrderAsksLedger
+    /// Under arrival order, how many decode-only steps follow a plan that read
+    /// prompt tokens while a long prompt is being read and an answer has fewer
+    /// than 64 tokens; zero keeps `decodeStepsBetweenPrefillChunks`. A long
+    /// prompt pays for at most one added step per 4,096 of its tokens, and the
+    /// added steps end as soon as another short prompt waits. Chunk geometry is
+    /// unchanged. The default is 8; `DARKBLOOM_CBV2_ARRIVAL_ORDER_FIRST_TURNS=0`
+    /// turns it off, and a host may also set it here.
+    public var arrivalOrderFirstTurns: Int = CBv2SchedulerConfig.envArrivalOrderFirstTurns
     /// Warm-hit short-suffix finishing-prompt claim: a waiting text prompt with
     /// an active prefix-reuse plan (`prefixReusePlan != nil`, `numComputedTokens > 0`)
     /// whose remaining uncached suffix is at most `finishingLaneMaxTokens`
