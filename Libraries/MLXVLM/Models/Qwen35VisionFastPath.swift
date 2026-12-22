@@ -46,8 +46,6 @@ enum Qwen35VisionFastPath {
         let w: Int
     }
 
-    /// `on` words (`1`, `true`, `yes`, `on`, trimmed, any case); unset or any
-    /// other value leaves the parent tower unchanged.
     /// The switch for one tower: its value where it is set, else `defaultOn`.
     static func enabled(
         environment: [String: String], visionModelType: String, gpu: String
@@ -59,6 +57,8 @@ enum Qwen35VisionFastPath {
                 : enabled(environment: environment))
     }
 
+    /// `on` words (`1`, `true`, `yes`, `on`, trimmed, any case); unset or any
+    /// other value is off.
     static func enabled(environment: [String: String]) -> Bool {
         guard
             let raw = environment[envFlag]?.trimmingCharacters(in: .whitespacesAndNewlines)
