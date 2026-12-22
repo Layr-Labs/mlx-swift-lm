@@ -210,7 +210,8 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
     func capture(
         requestID: CBv2RequestID, position: Int, chunkSize: Int,
         layers: [Int: CBv2RecurrentLayerState], assistantState: (any CBv2MTPRequestState)?,
-        rowStates: [CBv2SequenceKV?] = [],
+        assistantCheckpoint: (any CBv2MTPPrefixCheckpoint)? = nil,
+        rowStates: [CBv2SequenceKV?] = [], maximumPooledIndexBlocks: Int = .max,
         mediaIdentity: CBv2HybridPrefixIdentity? = nil, mediaTargetOnly: Bool = false,
         hintTokens: Int? = nil, resumedAt: Int = 0,
         nativeWork: CBv2NativeCompletePrefixWork? = nil,
@@ -226,7 +227,8 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
             !(staged[requestID]?.contains { $0.checkpoint?.position == position } ?? false)
         else { return [] }
         do {
-            let qwen4 = try codec.qwen4Snapshots(rows: rowStates, position: position)
+            let qwen4 = try codec.qwen4Snapshots(
+                rows: rowStates, position: position, maximumPooledBlocks: maximumPooledIndexBlocks)
             let logical = CBv2RecurrentCheckpoint(
                 position: position, chunkSize: chunkSize,
                 layers: [:], byteCount: 0, qwen4: qwen4)
@@ -270,8 +272,9 @@ final class CBv2CompleteCheckpointCapture: @unchecked Sendable {
                 var assistant: (any CBv2MTPPrefixCheckpoint)?
                 if let drafter = codec.assistant, !mediaTargetOnly {
                     guard let assistantState,
-                        let captured = drafter.capturePrefixCheckpoint(
-                            requestState: assistantState, targetInputCount: position)
+                        let captured = assistantCheckpoint
+                            ?? drafter.capturePrefixCheckpoint(
+                                requestState: assistantState, targetInputCount: position)
                     else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
                     assistant = captured
                 }

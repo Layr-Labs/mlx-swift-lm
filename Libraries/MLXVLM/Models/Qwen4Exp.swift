@@ -508,6 +508,20 @@ extension Qwen4Exp: CBv2RecurrentCaptureMTPForwardable, CBv2RecurrentPrefillHidd
     }
 }
 
+extension Qwen4Exp: CBv2PromptPiecesForwardable {
+    public var cbv2ReadsPromptPiecesTogether: Bool { languageModel.cbv2ReadsPromptPiecesTogether }
+
+    public func cbv2ForwardPromptPieces(
+        _ first: MLXArray, _ second: MLXArray, caches: [KVCache],
+        leading: CBv2RecurrentStateEvaluation, recurrentState: CBv2RecurrentStateEvaluation,
+        requirement: CBv2PrefillRequirement
+    ) -> CBv2PromptPiecesOutput {
+        languageModel.cbv2ForwardPromptPieces(
+            first, second, caches: caches, leading: leading, recurrentState: recurrentState,
+            requirement: requirement)
+    }
+}
+
 extension Qwen4Exp: CBv2MTPPolicyTopTwoProviding {
     public func cbv2MTPTopTwo(
         _ logits: MLXArray

@@ -48,7 +48,9 @@ extension CBv2CompleteCheckpointCodec {
         return qwen4Geometries.flatMap { checkpoint.qwen4[$0.layer]!.arrays }
     }
 
-    func qwen4Snapshots(rows: [CBv2SequenceKV?], position: Int) throws -> [Int: CBv2Qwen4IndexerSnapshot] {
+    func qwen4Snapshots(
+        rows: [CBv2SequenceKV?], position: Int, maximumPooledBlocks: Int = .max
+    ) throws -> [Int: CBv2Qwen4IndexerSnapshot] {
         if qwen4Geometries.isEmpty { return [:] }
         guard rows.count == layerKinds.count else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
         var snapshots: [Int: CBv2Qwen4IndexerSnapshot] = [:]
@@ -57,7 +59,8 @@ extension CBv2CompleteCheckpointCodec {
                 throw CBv2CompleteCheckpointError.incompatibleCheckpoint
             }
             snapshots[kind.modelLayerIndex ?? index] = try row.snapshotQwen4Indexer(
-                at: position, compressRatio: kind.qwen4IndexerCompressRatio!)
+                at: position, compressRatio: kind.qwen4IndexerCompressRatio!,
+                maximumPooledBlocks: maximumPooledBlocks)
         }
         return snapshots
     }

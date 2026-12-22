@@ -5,7 +5,7 @@ import MLX
 /// the cache reserves them. The live row remains owned until evaluation ends.
 enum CBv2HybridQwen4State {
     static func snapshot(model: any CBv2SteppableModel, layerKinds: [CBv2LayerKind],
-                         rows: [CBv2SequenceKV?], position: Int)
+                         rows: [CBv2SequenceKV?], position: Int, maximumPooledBlocks: Int = .max)
         throws -> [Int: CBv2Qwen4IndexerSnapshot] {
         guard let geometries = EngineV2.checkpointQwen4Geometries(model: model, layerKinds: layerKinds)
         else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
@@ -17,7 +17,8 @@ enum CBv2HybridQwen4State {
                   let row = rows[index] as? any CBv2Qwen4IndexerRow else {
                 throw CBv2CompleteCheckpointError.incompatibleCheckpoint
             }
-            let snapshot = try row.snapshotQwen4Indexer(at: position, compressRatio: geometry.compressRatio)
+            let snapshot = try row.snapshotQwen4Indexer(
+                at: position, compressRatio: geometry.compressRatio, maximumPooledBlocks: maximumPooledBlocks)
             _ = try CBv2Qwen4CheckpointTensorCodec.descriptors(snapshot, geometry: geometry)
             result[geometry.layer] = snapshot
         }

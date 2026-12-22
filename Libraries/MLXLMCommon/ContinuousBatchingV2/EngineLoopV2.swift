@@ -634,6 +634,8 @@ final class CBv2InFlightStep {
     var recurrentEvaluations: [CBv2RequestID: CBv2RecurrentStateEvaluation] = [:]
     var forwardShapes: CBv2ForwardShapeStep?
     var recurrentCheckpointChunkSizes: [CBv2RequestID: Int] = [:]
+    /// Rows that read two prompt pieces in this step.
+    var promptPieceBoundaries: [CBv2RequestID: CBv2PromptPieceBoundary] = [:]
     var historicalCheckpoints: [CBv2RequestID: [CBv2CapturedCompleteCheckpoint]] = [:]
     var nativeHistoricalCheckpointWork: [CBv2RequestID: CBv2NativeCompletePrefixWork] = [:]
     var permitsChainedSuccessor: Bool {
@@ -3957,7 +3959,15 @@ public final class EngineLoopV2: @unchecked Sendable {
         // running rows in markAdmitted below.
         let waitingBeforePlan =
             scheduler.waiting.isEmpty ? Set<CBv2RequestID>() : Set(scheduler.waiting.map(\.id))
-        let plan = scheduler.plan()
+        var plan = scheduler.plan()
+        // A lone request's last two prompt pieces in one step, where its model
+        // reads them so and the step takes the MTP prompt path.
+        if let mtp, mtp.tracksPersistentHistory,
+            (mtp.model as? any CBv2PromptPiecesSteppableModel)?.readsPromptPiecesTogether == true,
+            pendingPrefillSlices.isEmpty, mtpRoundNeeded(plan)
+        {
+            scheduler.joinLastPromptPiece(&plan)
+        }
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record("v2.plan", seconds: lmWallTimeNow() - planStart)
         }

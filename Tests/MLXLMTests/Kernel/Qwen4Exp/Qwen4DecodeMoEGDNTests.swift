@@ -1078,6 +1078,66 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// Two prompt windows with the routed experts read once
+    /// (`Qwen4ExpSparseMoePrefill.applyPair`) return each window's own bytes, on
+    /// the ordinary tiles and on the register kernel's; a last window too short
+    /// for the sorted route alone is declined.
+    func testQwen4MoEPrefillPairKeepsEachWindowsBytes() throws {
+        try skipUnlessNAXDeviceTests()
+        try skipUnlessExactSharedGate()
+        let block = try qwen4A3BMoE(seed: 197)
+        Qwen4ExpNAXGateUp.resetForTesting()
+        XCTAssertEqual(Qwen4ExpMoEPrefillCombine.preCheck().failed, 0)
+        func window(_ rows: Int, _ seed: UInt64, _ scale: Float) -> MLXArray {
+            let x = withRandomState(MLXRandom.RandomState(seed: seed)) {
+                // Half of the rows share a direction: a few crowded experts.
+                let common = MLXRandom.normal([1, 1, 2048])
+                let share = (MLXArray(0 ..< rows) .< rows / 2).asType(.float32)
+                    .reshaped([1, rows, 1])
+                return (MLXRandom.normal([1, rows, 2048]) * scale + common * share)
+                    .asType(.bfloat16)
+            }
+            eval(x)
+            return x
+        }
+        let first = window(2048, 9_801, 0.8)
+        try Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
+            XCTAssertNil(Qwen4ExpSparseMoePrefill.applyPair(block, first, window(127, 9_802, 0.8)))
+            for fast in [false, true] {
+                Qwen4ExpPrefillMoERegFast.$prepareOverride.withValue(fast) {
+                    Qwen4ExpPrefillMoENax.$wideRowsOverride.withValue(fast) {
+                        for tokens in [512, 1024, 128] {
+                            _ = Qwen4ExpPrefillMoENax.$preparing.withValue(true) {
+                                Qwen4ExpSparseMoePrefill.apply(block, window(tokens, 9_803, 1))
+                                    .map { eval($0) }
+                            }
+                        }
+                        if fast {
+                            XCTAssertTrue(Qwen4ExpPrefillMoERegFast.prepare(block: block))
+                        }
+                    }
+                }
+                try Qwen4ExpPrefillMoERegFast.$prepareOverride.withValue(fast) {
+                    try Qwen4ExpPrefillMoENax.$wideRowsOverride.withValue(fast) {
+                        XCTAssertEqual(Qwen4ExpPrefillMoERegFast.applies(tokens: 3000), fast)
+                        for (index, rows) in [128, 129, 407, 768, 769, 1500, 2047, 2048].enumerated()
+                        {
+                            let second = window(rows, UInt64(9_810 + index), 0.4)
+                            let pair = try XCTUnwrap(
+                                Qwen4ExpSparseMoePrefill.applyPair(block, first, second), "\(rows)")
+                            let alone = try [first, second].map {
+                                try XCTUnwrap(Qwen4ExpSparseMoePrefill.apply(block, $0))
+                            }
+                            eval([pair.first, pair.second] + alone)
+                            assertBitIdentical(pair.first, alone[0], "2048+\(rows) fast=\(fast)")
+                            assertBitIdentical(pair.second, alone[1], "2048+\(rows) fast=\(fast)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testQwen4CompiledMoEDecodeKeepsBytes() throws {
         XCTAssertTrue(
             Qwen4ExpCompiledMoE.enabled(environment: [:])

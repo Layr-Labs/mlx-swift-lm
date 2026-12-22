@@ -191,6 +191,9 @@ struct CBv2MTPRowWork {
     let historyCarry: CBv2MTPCarry?
     /// Synthetic continuation row for a layer-sliced prompt chunk (Q14).
     var isSliceContinuation: Bool = false
+    /// The row reads two prompt pieces, the first this long
+    /// (`CBv2StepPlan.firstPromptPieceTokens`).
+    var firstPieceTokens: Int? = nil
 }
 
 struct CBv2MTPGraphBuild {
@@ -208,6 +211,7 @@ struct CBv2MTPGraphBuild {
     let seedHidden: MLXArray?
     let seedPolicyTopTwoValues: MLXArray?
     let recurrentEvaluations: [CBv2RequestID: CBv2RecurrentStateEvaluation]
+    let promptPieceBoundaries: [CBv2RequestID: CBv2PromptPieceBoundary]
     /// Prompt chunks still mid-slice after this step (no computed-range
     /// publication yet).
     let unfinishedSliceIDs: Set<CBv2RequestID>
@@ -321,7 +325,8 @@ extension EngineLoopV2 {
                         isDecode && (mtp.isSeedMarked(id) || preserveHistorySeed),
                     carry: nil,
                     historyCarry: mtp.pendingHistoryCarry(for: id),
-                    isSliceContinuation: false))
+                    isSliceContinuation: false,
+                    firstPieceTokens: plan.firstPromptPieceTokens))
         }
         return work
     }
@@ -345,6 +350,7 @@ extension EngineLoopV2 {
         var seedHidden: MLXArray?
         var seedPolicyTopTwoValues: MLXArray?
         var recurrentEvaluations: [CBv2RequestID: CBv2RecurrentStateEvaluation] = [:]
+        var promptPieceBoundaries: [CBv2RequestID: CBv2PromptPieceBoundary] = [:]
         var committedObservationRows: [CBv2MTPRoundInFlight.CommittedObservationRow] = []
         var committedObservationEvalTargets: [MLXArray] = []
         var observationsTransferred = false
@@ -362,7 +368,8 @@ extension EngineLoopV2 {
 
         @discardableResult
         func observeCommittedTarget(
-            row: CBv2MTPRowWork, tokens: MLXArray, hidden: MLXArray
+            row: CBv2MTPRowWork, tokens: MLXArray, hidden: MLXArray,
+            firstPiece: (tokens: MLXArray, hidden: MLXArray)? = nil
         ) throws -> Bool {
             guard
                 let state = try mtpTakeHistoryState(
@@ -390,21 +397,37 @@ extension EngineLoopV2 {
                 retainObservationFence()
                 committedObservationEvalTargets.append(carry.hidden)
             }
-            mtp.observeCommittedTarget(
-                id: row.rec.id,
-                observation: CBv2MTPCommittedTargetObservation(
-                    tokens: tokens, hidden: hidden),
-                startingAt: row.start,
-                detachedState: state)
-            observationDrafter?.observeCommittedHostTokens(
-                row.rec.tokens[row.start ..< row.start + row.count], startingAt: row.start,
-                requestState: state)
-            retainObservationFence()
+            func observe(_ tokens: MLXArray, _ hidden: MLXArray, _ range: Range<Int>) {
+                mtp.observeCommittedTarget(
+                    id: row.rec.id,
+                    observation: CBv2MTPCommittedTargetObservation(
+                        tokens: tokens, hidden: hidden),
+                    startingAt: range.lowerBound,
+                    detachedState: state)
+                observationDrafter?.observeCommittedHostTokens(
+                    row.rec.tokens[range], startingAt: range.lowerBound,
+                    requestState: state)
+                retainObservationFence()
+                // Both arrays are evaluated with this step, so history's views of
+                // them drop the step's Metal event at finalize.
+                committedObservationEvalTargets.append(contentsOf: [tokens, hidden])
+            }
+            var start = row.start
+            if let firstPiece {
+                let end = start + firstPiece.tokens.dim(1)
+                observe(firstPiece.tokens, firstPiece.hidden, start ..< end)
+                // The second piece moves the history on, so the first one's
+                // checkpoint takes its (lazy) copy here.
+                if promptPieceBoundaries[row.rec.id] != nil {
+                    promptPieceBoundaries[row.rec.id]!.assistant =
+                        (observationDrafter as? any CBv2MTPPrefixCheckpointDrafter)?
+                        .capturePrefixCheckpoint(requestState: state, targetInputCount: end)
+                }
+                start = end
+            }
+            observe(tokens, hidden, start ..< row.start + row.count)
             committedObservationRows.append(
                 .init(id: row.rec.id, assistantState: state))
-            // Both arrays are evaluated with this step, so history's views of
-            // them drop the step's Metal event at finalize.
-            committedObservationEvalTargets.append(contentsOf: [tokens, hidden])
             return true
         }
         if !decodeRows.isEmpty {
@@ -618,6 +641,7 @@ extension EngineLoopV2 {
                 row.samples ? .lastPositionLogits : .evaluationOnly
             let output: MLXArray
             var observedHidden: MLXArray?
+            var pieces: (first: MLXArray, second: MLXArray, firstHidden: MLXArray)?
             // ONE `multimodalByID` lookup per prefill row; the span test
             // iterates spans without allocating and runs only for rows that
             // carry multimodal input. The row's prefill-chunk timing stamp
@@ -639,7 +663,46 @@ extension EngineLoopV2 {
                 ? prefillCertifiedTokenRequest(for: rec)
                 : nil
             var sliceFinished = true
-            if row.isSliceContinuation
+            if let firstTokens = row.firstPieceTokens {
+                flushDeferredRecurrentCommits()
+                guard let model = mtp.model as? any CBv2PromptPiecesSteppableModel,
+                    let evaluation = try? recurrentStates[rec.id]?.bind(),
+                    let leading = evaluation.makeLeadingWindow()
+                else { preconditionFailure("CBv2 prompt pieces planned for a row that has none") }
+                let split = row.start + firstTokens
+                func window(_ range: Range<Int>) -> MLXArray {
+                    MLXArray(rec.tokens[range].map(Int32.init)).reshaped([1, range.count])
+                }
+                let first = window(row.start ..< split)
+                let second = window(split ..< row.start + row.count)
+                let forward = try withQwen4PositionScope(ids: [rec.id], positionIds: nil) {
+                    try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                        try checkedModelForward(phase: .prefill) {
+                            model.forwardPromptPieces(
+                                first: first, second: second, caches: caches, leading: leading,
+                                recurrentState: evaluation, requirement: requirement)
+                        }
+                    }
+                }
+                output = narrowPrefillOutput(forward.logits, requirement: requirement)
+                observedHidden = forward.lastHidden
+                pieces = (first, second, forward.firstHidden)
+                do {
+                    cacheInnerState.append(contentsOf: try evaluation.evaluate())
+                } catch {
+                    preconditionFailure("CBv2 prompt pieces evaluation failed: \(error)")
+                }
+                recurrentEvaluations[rec.id] = evaluation
+                if hybridPrefixCache != nil || completeCheckpointCapture != nil,
+                    let layers = leading.leadingWindowStates
+                {
+                    promptPieceBoundaries[rec.id] = .init(
+                        position: split, layers: layers,
+                        pooledIndexBlocks: forward.firstPooledIndexBlocks)
+                    cacheInnerState.append(
+                        contentsOf: layers.values.flatMap { [$0.conv, $0.ssm].compactMap { $0 } })
+                }
+            } else if row.isSliceContinuation
                 || (rec.prefillSlice == nil
                     && layerSliceEligible(
                         rec: rec, hasMultimodal: visionChunk, hasPositions: positions != nil,
@@ -793,7 +856,9 @@ extension EngineLoopV2 {
             }
             let observedPrompt =
                 try observedHidden.map {
-                    try observeCommittedTarget(row: row, tokens: inputs, hidden: $0)
+                    try observeCommittedTarget(
+                        row: row, tokens: pieces?.second ?? inputs, hidden: $0,
+                        firstPiece: pieces.map { ($0.first, $0.firstHidden) })
                 } ?? false
             if observedPrompt, row.samples,
                 let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
@@ -946,6 +1011,7 @@ extension EngineLoopV2 {
             seedHidden: seedHidden,
             seedPolicyTopTwoValues: seedPolicyTopTwoValues,
             recurrentEvaluations: recurrentEvaluations,
+            promptPieceBoundaries: promptPieceBoundaries,
             unfinishedSliceIDs: unfinishedSliceIDs,
             committedObservationRows: committedObservationRows,
             committedObservationArrays: committedObservationEvalTargets,

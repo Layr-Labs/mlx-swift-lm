@@ -161,6 +161,7 @@ extension UnitTests {
             "Qwen4ExpNAXGateUp.swift": 2, "Qwen4ExpPLEGroupedGather.swift": 2,
             "Qwen4ExpPackedScales.swift": 2, "Qwen4ExpPairExperts.swift": 2,
             "Qwen4ExpPrefillDense.swift": 4, "Qwen4ExpPrefillMoERegFast.swift": 2,
+            "Qwen4ExpPromptPair.swift": 2,
             "Qwen4ExpQSASparseSplit.swift": 2, "Qwen4ExpWideSelect.swift": 1,
             "CBv2Qwen4CausalSoftmax.swift": 2, "PagedDirectVectorSDPA.swift": 0,
         ]

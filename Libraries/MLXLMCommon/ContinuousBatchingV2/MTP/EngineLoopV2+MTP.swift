@@ -197,6 +197,7 @@ extension EngineLoopV2 {
             step.logprobSegments = graph.logprobSegments
             step.logitDiagnostics = graph.diagnostics
             step.recurrentEvaluations = graph.recurrentEvaluations
+            step.promptPieceBoundaries = graph.promptPieceBoundaries
             if hybridPrefixCache != nil || completeCheckpointCapture != nil {
                 step.recurrentCheckpointChunkSizes = Dictionary(
                     uniqueKeysWithValues: work.map { ($0.rec.id, $0.rec.plannedPrefillChunkSize) })

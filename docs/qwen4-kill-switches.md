@@ -1,6 +1,6 @@
 # Qwen4 kill switches
 
-> Last updated: 2026-12-20
+> Last updated: 2026-12-22
 
 Every behaviour change for Qwen4-35B-A3B (`qwen4_moe`, `qwen4_moe_text`)
 has a process environment switch, apart from the two listed under "Changes
@@ -400,6 +400,7 @@ launches back. **Accepts** codes as above.
 | switch | default | restoring value | what it restores |
 |---|---|---|---|
 | `DARKBLOOM_QWEN4_QSA_SKIP_BANK_ROOTS` | off | `0` | Include indexer banks in ordinary evaluation roots. Opting in leaves accounting and suspended prompt write fences unchanged. |
+| `DARKBLOOM_QWEN4_PROMPT_PAIR` | off | `0` | `1` reads the last two pieces of a lone text request's prompt in one step: a whole 2,048-token cell and the 128 to 2,048 tokens after it, layer by layer, the routed experts' weights once for both. Same bits, compared at load on this checkpoint's weights; a miss keeps one piece a step. Needs the MTP prompt path and the 2,048 grid. The prefix checkpoint between the pieces stays. |
 | `DARKBLOOM_QWEN4_MIXED_PREFILL_LAYERS` | 0 on every chip | `0` | Whole prompt cells by default. Set `2` to opt Qwen4-35B-A3B into two-layer turns (valid range 1–39). On a 2,048 or 4,096 fixed grid, persistent-history MTP text prefill yields only while a decoder waits. First cells up to 320 tokens and history-bearing tails under 128 run whole. At `2`, strict admission prices up to 20 turns plus decode spacing at maximum verify width and cohort, even when idle. If needed it retries with whole cells for this request only (`usage.timing.deadlineWholePrefill`). With slicing off there is no slicing surcharge or fallback. |
 | `DARKBLOOM_QWEN3VL_FUSED_SDPA_72` | off | `on` | Opt in to direct fused SDPA at head dim 72 for Qwen3VL-family vision towers; unset or off keeps the parent zero-pad-to-80 path |
 | `DARKBLOOM_GLM5NEXT_ABSORBED_VALUE_BF16` | off | `on` | Opt in to the GLM5Next absorbed value GEMM in the projection input dtype when `q.dtype == projections.inputDType`; unset or off restores the parent FP32 value GEMM |

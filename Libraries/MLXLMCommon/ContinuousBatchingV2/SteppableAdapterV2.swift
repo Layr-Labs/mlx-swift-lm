@@ -528,6 +528,25 @@ extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentMTPSteppableModel {
     }
 }
 
+extension CBv2SteppableLanguageModelAdapter: CBv2PromptPiecesSteppableModel {
+    var readsPromptPiecesTogether: Bool {
+        (model as? any CBv2PromptPiecesForwardable)?.cbv2ReadsPromptPiecesTogether == true
+    }
+
+    func forwardPromptPieces(
+        first: MLXArray, second: MLXArray, caches: [CBv2AttendingLayerCache],
+        leading: CBv2RecurrentStateEvaluation, recurrentState: CBv2RecurrentStateEvaluation,
+        requirement: CBv2PrefillRequirement
+    ) -> CBv2PromptPiecesOutput {
+        guard let forwardable = model as? any CBv2PromptPiecesForwardable else {
+            preconditionFailure("CBv2: \(type(of: model)) does not read prompt pieces together")
+        }
+        return forwardable.cbv2ForwardPromptPieces(
+            first, second, caches: asKVCaches(caches), leading: leading,
+            recurrentState: recurrentState, requirement: requirement)
+    }
+}
+
 extension CBv2SteppableLanguageModelAdapter: CBv2RecurrentMTPRequestScopedMediaFallbackProviding {
     var supportsRecurrentRequestScopedMediaFallback: Bool {
         model is any CBv2RecurrentMTPRequestScopedMediaFallback

@@ -50,14 +50,17 @@ enum Qwen4ExpMoEPrefillCombine {
 
     /// `sortedOutputs [T*K, H]`, `inverseOrder [T*K]` uint32, `weights [T, K]`,
     /// `sharedGate` T values, `sharedY` T*H values, all BF16; nil where not covered.
+    /// `partial`: `inverseOrder` holds one prompt window's part of an order over
+    /// several (`Qwen4ExpSparseMoePrefill.applyPair`), so `sortedOutputs` has
+    /// more rows than this window reads.
     static func apply(
         sortedOutputs: MLXArray, inverseOrder: MLXArray, weights: MLXArray,
-        sharedGate: MLXArray, sharedY: MLXArray, outputShape: [Int]
+        sharedGate: MLXArray, sharedY: MLXArray, outputShape: [Int], partial: Bool = false
     ) -> MLXArray? {
         guard enabledByEnvironment, verified,
             covers(
                 sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights,
-                sharedGate: sharedGate, sharedY: sharedY)
+                sharedGate: sharedGate, sharedY: sharedY, partial: partial)
         else { return nil }
         return launch(
             sortedOutputs: sortedOutputs, inverseOrder: inverseOrder, weights: weights,
@@ -68,7 +71,7 @@ enum Qwen4ExpMoEPrefillCombine {
     /// `weightedExpertUnsort`'s preconditions, plus the shared inputs.
     private static func covers(
         sortedOutputs: MLXArray, inverseOrder: MLXArray, weights: MLXArray,
-        sharedGate: MLXArray, sharedY: MLXArray
+        sharedGate: MLXArray, sharedY: MLXArray, partial: Bool = false
     ) -> Bool {
         guard Device.defaultDevice().deviceType == .gpu,
             ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
@@ -77,7 +80,9 @@ enum Qwen4ExpMoEPrefillCombine {
             inverseOrder.ndim == 1, inverseOrder.dtype == .uint32,
             weights.ndim == 2, weights.dim(1) >= 1, weights.size >= 64,
             weights.dtype == .bfloat16,
-            sortedOutputs.dim(0) == weights.size, inverseOrder.size == weights.size,
+            partial
+                ? sortedOutputs.dim(0) > weights.size : sortedOutputs.dim(0) == weights.size,
+            inverseOrder.size == weights.size,
             sharedGate.dtype == .bfloat16, sharedGate.size == weights.dim(0),
             sharedY.dtype == .bfloat16, sharedY.size == weights.dim(0) * sortedOutputs.dim(1)
         else { return false }

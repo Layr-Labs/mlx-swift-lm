@@ -1039,6 +1039,33 @@ public final class CBv2RecurrentStateEvaluation {
     }
 
 
+    /// The first of two neighbouring prompt windows that one forward reads
+    /// layer by layer (`CBv2PromptPiecesForwardable`): a detached evaluation
+    /// over this one's input. This one then carries the second window, each
+    /// layer from the state the first staged for it (`takeInput`).
+    package func makeLeadingWindow() -> CBv2RecurrentStateEvaluation? {
+        guard !isDetached, !evaluated, !finalized, layerSlice == nil, !layerSliceMode,
+            staged.isEmpty, stagedPrefixReplay.isEmpty, stagedCapturedPositions == nil
+        else { return nil }
+        return CBv2RecurrentStateEvaluation(
+            detachedInput: input, requiredLayers: requiredLayers,
+            convolutionOnlyLayers: convolutionOnlyLayers)
+    }
+
+    package func takeInput(_ index: Int, from leading: CBv2RecurrentStateEvaluation) {
+        precondition(leading.isDetached && !evaluated && staged[index] == nil)
+        guard let state = leading.staged[index] else {
+            preconditionFailure("the leading prompt window staged no state for layer \(index)")
+        }
+        input[index] = state
+    }
+
+    /// What a leading prompt window staged: the request's state between the two
+    /// windows. Nil until every declared layer staged.
+    package var leadingWindowStates: [Int: CBv2RecurrentLayerState]? {
+        isDetached && staged.count == requiredLayers.count ? staged : nil
+    }
+
     /// A sibling of makeDetachedFullAcceptPrefixEvaluation for an interleaved
     /// forward. Each input is bound once, immediately after its source layer.
     package func makeAdjacentEvaluation(_ indices: [Int]) -> CBv2RecurrentStateEvaluation? {

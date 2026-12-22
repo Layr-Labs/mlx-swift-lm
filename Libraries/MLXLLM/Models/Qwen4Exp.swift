@@ -5800,6 +5800,7 @@ public class Qwen4ExpTextModel:
     private let score3 = Qwen4ExpScore3()
     private let verifyTile8 = Qwen4ExpVerifyTile8()
     private let hcWindow = Qwen4ExpHCWindow()
+    let promptPair = Qwen4ExpPromptPair.Qualification()
     /// Prompt steps submit their layers early (`Qwen4ExpPrefillLayerSubmit`).
     let submitsPromptLayersEarly: Bool
     /// The engine wakes for enqueues and backs off its idle recheck (`Qwen4ExpIdleWake`).
@@ -6273,6 +6274,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         prepareConcurrentMTPKernels()
         model.gdn3.prepare(model.layers, configuration, exact: model.exactMultirow)
+        Qwen4ExpPromptPair.preCheck(model.layers, into: promptPair)
         Qwen4PrefillSelectorActivation.beginServingIfEnabled()
     }
 
