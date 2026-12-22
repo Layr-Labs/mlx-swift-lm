@@ -23,19 +23,22 @@ extension UnitTests {
             Shape(grid: 4_096, budget: 12_288, partials: 3),
             Shape(grid: 4_096, budget: 4_096, partials: 1),
             Shape(grid: 2_048, budget: 6_208, partials: 1),
+            // Beside other models: one 4,096-token cell a step.
+            Shape(grid: 4_096, budget: 4_096, partials: 3),
         ]
         static let limit = CBv2SchedulerConfig.defaultArrivalOrderShortPromptTokens
         static let long = 131_188
 
         static func scheduler(
             _ shape: Shape, limit: Int? = limit, slots: Int = 8, spacing: Int = 2,
-            capacity: CBv2StepCapacity? = nil
+            capacity: CBv2StepCapacity? = nil, asksLedger: Bool = true
         ) -> SchedulerV2 {
             var config = CBv2SchedulerConfig(
                 maxConcurrentRequests: slots, maxBatchedTokensPerStep: shape.budget,
                 prefillChunkSize: 512, maxConcurrentPartialPrefills: shape.partials,
                 maxWaiting: 512)
             config.arrivalOrderShortPromptTokens = limit
+            config.arrivalOrderAsksLedger = asksLedger
             config.decodeStepsBetweenPrefillChunks = spacing
             let scheduler = SchedulerV2(config: config, capacity: capacity)
             // As EngineV2 installs it for a company-invariant model.

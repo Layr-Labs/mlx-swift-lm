@@ -1407,6 +1407,13 @@ public struct CBv2SchedulerConfig: Sendable {
     /// set it here.
     public var arrivalOrderShortPromptTokens: Int? =
         CBv2SchedulerConfig.envArrivalOrderShortPromptTokens
+    /// Whether arrival order asks the capacity what a short prompt needs
+    /// (`CBv2StepCapacity.canReserve`) before the prompt goes ahead of a long
+    /// one. False asks `hasHeadroom`, which prices the largest growth step for
+    /// every token: a model with large sequence state then lets only very small
+    /// prompts go ahead. On unless `DARKBLOOM_CBV2_ARRIVAL_ORDER_LEDGER_ROOM`
+    /// is off; a host may also set it here.
+    public var arrivalOrderAsksLedger: Bool = CBv2SchedulerConfig.envArrivalOrderAsksLedger
     /// Warm-hit short-suffix finishing-prompt claim: a waiting text prompt with
     /// an active prefix-reuse plan (`prefixReusePlan != nil`, `numComputedTokens > 0`)
     /// whose remaining uncached suffix is at most `finishingLaneMaxTokens`

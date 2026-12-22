@@ -26,6 +26,18 @@ extension CBv2SchedulerConfig {
         guard let value = Int(raw), (1_024 ... 131_072).contains(value) else { return nil }
         return value
     }
+
+    /// `DARKBLOOM_CBV2_ARRIVAL_ORDER_LEDGER_ROOM`: on by default; `0`, `false`,
+    /// `no` or `off` (trimmed, any case) turns `arrivalOrderAsksLedger` off.
+    /// Read once per process.
+    public static let envArrivalOrderAsksLedger = arrivalOrderAsksLedger(
+        environment: ProcessInfo.processInfo.environment)
+
+    static func arrivalOrderAsksLedger(environment: [String: String]) -> Bool {
+        guard let raw = environment["DARKBLOOM_CBV2_ARRIVAL_ORDER_LEDGER_ROOM"] else { return true }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(normalized)
+    }
 }
 
 /// What one plan reads while a long prompt shares the queue with others.
@@ -105,8 +117,10 @@ extension SchedulerV2 {
         guard let capacity, let grid = fixedPrefillChunkGrid else { return true }
         let start = row.numComputedTokens
         let cell = min(row.remainingTokens, grid - start % grid)
-        return capacity.hasHeadroom(
-            additionalTokens: row.capacityTokensForChunk(start: start, count: cell))
+        let tokens = row.capacityTokensForChunk(start: start, count: cell)
+        return config.arrivalOrderAsksLedger
+            ? capacity.canReserve(id: row.id, additionalTokens: tokens)
+            : capacity.hasHeadroom(additionalTokens: tokens)
     }
 
     /// Puts a waiting long prompt at the head for one admission pass. Returns
