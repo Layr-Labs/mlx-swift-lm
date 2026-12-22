@@ -174,7 +174,10 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
         }
     }
 
-    private func engine(_ store: CompleteCheckpointFixtureStore, together: Bool) throws -> EngineV2 {
+    private func engine(
+        _ store: CompleteCheckpointFixtureStore, together: Bool,
+        configure: (inout CBv2SchedulerConfig) -> Void = { _ in }
+    ) throws -> EngineV2 {
         let target = model()
         target.promptPair.set(together)
         let adapter = CBv2SteppableLanguageModelAdapter(target)
@@ -191,13 +194,15 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
             configuration: target.configuration, blockSize: 3, target: target,
             verificationMode: .rectangularExact)
         eval(assistant)
+        var config = CBv2SchedulerConfig(
+            maxConcurrentRequests: 2, maxBatchedTokensPerStep: 2048, prefillChunkSize: 2048,
+            maxWaiting: 4, enablePrefixCache: true)
+        configure(&config)
         let engine = EngineV2(
             model: adapter, layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),
             sampler: CBv2DefaultSampler(),
-            schedulerConfig: .init(
-                maxConcurrentRequests: 2, maxBatchedTokensPerStep: 2048, prefillChunkSize: 2048,
-                maxWaiting: 4, enablePrefixCache: true),
+            schedulerConfig: config,
             admissionConfig: .init(watermarkFraction: 0), completePrefixCache: store,
             mtpDrafter: assistant,
             mtpConfig: .init(
@@ -331,6 +336,49 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
         }
         XCTAssertEqual(reserved.0, 0)
         XCTAssertTrue(reserved.1)
+        await engine.shutdown()
+    }
+
+    /// A short text that reaches the engine while both pieces run is answered as
+    /// if it were alone, and so is the prompt it met, with arrival order and an
+    /// answer's first turns on.
+    func testAShortTextThatArrivesDuringTheJoinedStepIsAnswered() async throws {
+        let long = Self.tokens(2 * 2048 + 900)
+        var short = Self.tokens(300)
+        short[7] = 2 + short[7] % 59
+        func order(_ config: inout CBv2SchedulerConfig) {
+            config.arrivalOrderShortPromptTokens = 2048
+            config.arrivalOrderFirstTurns = 8
+        }
+        let alone = try engine(CompleteCheckpointFixtureStore(segmentBytes: 1 << 20), together: false)
+        var want: [[Int]] = []
+        for (id, prompt) in [long, short].enumerated() {
+            want.append(await Self.collect(try alone.submit(ask(UInt64(id + 1), prompt))).tokens)
+        }
+        await alone.shutdown()
+        let engine = try engine(
+            CompleteCheckpointFixtureStore(segmentBytes: 1 << 20), together: true, configure: order)
+        XCTAssertNotNil(engine.loopForTesting.scheduler.arrivalOrderShortLimit)
+        for round in 0 ..< 6 {
+            let before = Qwen4ExpPromptPair.snapshot().pairs
+            let first = try engine.submit(ask(UInt64(10 + round * 10), long))
+            let deadline = Date().addingTimeInterval(60)
+            // The model counts a pair while the step is being built.
+            while Qwen4ExpPromptPair.snapshot().pairs == before, Date() < deadline {
+                try await Task.sleep(nanoseconds: 50_000)
+            }
+            XCTAssertEqual(Qwen4ExpPromptPair.snapshot().pairs - before, 1, "round \(round)")
+            // From right then to when the step has just ended.
+            try await Task.sleep(nanoseconds: UInt64(round) * 2_000_000)
+            let second = try engine.submit(ask(UInt64(11 + round * 10), short))
+            let got = [await Self.collect(first).tokens, await Self.collect(second).tokens]
+            XCTAssertEqual(got, want, "round \(round)")
+        }
+        let left = engine.loopForTesting.onEngineQueueSync {
+            (engine.admissionForTesting.bytesReserved, engine.loopForTesting.recurrentStates.isEmpty)
+        }
+        XCTAssertEqual(left.0, 0)
+        XCTAssertTrue(left.1)
         await engine.shutdown()
     }
 }
