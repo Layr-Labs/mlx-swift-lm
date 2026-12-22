@@ -89,7 +89,7 @@ public struct JSONToolCallParser: ToolCallParser, Sendable {
         guard
             let name = jsonObject["name"] as? String,
             let object = jsonObject["arguments"] as? [String: Any],
-            let argumentsData = try? JSONSerialization.data(withJSONObject: object),
+            let argumentsData = WritableJSON.data(withJSONObject: object),
             let arguments = try? JSONDecoder().decode([String: JSONValue].self, from: argumentsData)
         else { return nil }
 
