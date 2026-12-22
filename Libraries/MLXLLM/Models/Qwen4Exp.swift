@@ -2327,7 +2327,7 @@ final class Qwen4ExpAttention: Module {
                     indexKeyNorm: { self.indexer.kLayerNorm($0) },
                     applyIndexRope: { states, positions in
                         self.applyIndexRope(states, positions: positions)
-                    },
+                    }, fusedKey: pooledKeySource,
                     decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
                     fusedGather: fusedGather,
                     decodeCore: Qwen4ExpDecodePV.coreApplies(decodeCore, batchedRow: batchedRow),
@@ -2343,7 +2343,7 @@ final class Qwen4ExpAttention: Module {
                     indexKeyNorm: { self.indexer.kLayerNorm($0) },
                     applyIndexRope: { states, positions in
                         self.applyIndexRope(states, positions: positions)
-                    },
+                    }, fusedKey: pooledKeySource,
                     decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
                     fusedGather: fusedGather,
                     decodeCore: Qwen4ExpDecodePV.coreApplies(decodeCore, batchedRow: batchedRow),
@@ -2893,6 +2893,15 @@ final class Qwen4ExpAttention: Module {
 
     private func applyIndexRope(_ states: MLXArray, positions: MLXArray) -> MLXArray {
         mrope.apply(queries: states, keys: states, positionIds: positions).0
+    }
+
+    /// The same norm and rotation for `Qwen4ExpPooledKeyKernel`; nil where the
+    /// rotation is not the default one.
+    var pooledKeySource: Qwen4ExpPooledKeyKernel.Source? {
+        guard let rotation = mrope.defaultRotation else { return nil }
+        return Qwen4ExpPooledKeyKernel.Source(
+            weight: indexer.kLayerNorm.weight, eps: indexer.kLayerNorm.eps,
+            invFreq: rotation.invFreq, rotaryDim: rotation.rotaryDim)
     }
 
     /// Fusion indexer `_apply_rope(x, position_ids)`: index queries and the
@@ -6177,6 +6186,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         Qwen4ExpQSAQKLanes.preCheck(firstAttention)
         Qwen4ExpQSAQKKernel.preCheckPair(firstAttention)
+        Qwen4ExpPooledKeyKernel.preCheck(firstAttention)
         if Qwen4ExpDecodePV.gateFusionEnabledInProcess,
             configuration.modelType.hasPrefix("qwen4_moe")
         {

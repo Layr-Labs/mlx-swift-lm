@@ -159,6 +159,7 @@ enum Qwen4ExpCompactQSA {
         offset: Int, indexerHeadDim: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        fusedKey: Qwen4ExpPooledKeyKernel.Source? = nil,
         decodeSelector: Bool = false,
         selectorV2: Bool = false,
         modelType: String = "",
@@ -178,6 +179,7 @@ enum Qwen4ExpCompactQSA {
             queries: queries, keys: keys, values: values, indexQueries: indexQueries,
             cache: cache, offset: offset, indexerHeadDim: indexerHeadDim,
             indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
+            fusedKey: fusedKey,
             decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
             fusedGather: fusedGather,
             decodeCore: decodeCore, decodeQK: decodeQK, incrementalDecode: incrementalDecode,
@@ -196,6 +198,7 @@ enum Qwen4ExpCompactQSA {
         offset: Int, indexerHeadDim: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        fusedKey: Qwen4ExpPooledKeyKernel.Source? = nil,
         decodeSelector: Bool = false,
         selectorV2: Bool = false,
         modelType: String = "",
@@ -216,6 +219,7 @@ enum Qwen4ExpCompactQSA {
             queries: queries, keys: keys, values: values, indexQueries: indexQueries,
             cache: cache, offset: offset, indexerHeadDim: indexerHeadDim,
             indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
+            fusedKey: fusedKey,
             decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
             fusedGather: fusedGather,
             decodeCore: decodeCore, decodeQK: decodeQK, incrementalDecode: incrementalDecode,
@@ -231,6 +235,7 @@ enum Qwen4ExpCompactQSA {
         offset: Int, indexerHeadDim: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        fusedKey: Qwen4ExpPooledKeyKernel.Source? = nil,
         decodeSelector: Bool = false,
         selectorV2: Bool = false,
         modelType: String = "",
@@ -297,7 +302,7 @@ enum Qwen4ExpCompactQSA {
         }
         let pooled = Qwen4ExpPooledIndex.reuseOrCompute(
             cache: cache, compressRatio: 4, logicalTokens: keyTokens,
-            indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
+            indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope, fusedKey: fusedKey,
             incrementalDecode: incrementalDecode, overlayEligible: overlayEligible,
             overlayActive: overlayActive, pooledInPlace: pooledInPlace)
         var rowOverlay: Qwen4ExpBatchedRowOverlay?

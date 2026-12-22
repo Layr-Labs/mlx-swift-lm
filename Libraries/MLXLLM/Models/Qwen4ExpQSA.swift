@@ -317,6 +317,7 @@ enum Qwen4ExpGatheredQSA {
         compressRatio: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        fused: Qwen4ExpPooledKeyKernel.Source? = nil,
         startBlock: Int = 0,
         stopBlock: Int? = nil
     ) -> MLXArray {
@@ -324,6 +325,13 @@ enum Qwen4ExpGatheredQSA {
         let stop = stopBlock ?? completeBlocks
         precondition(startBlock >= 0 && startBlock <= stop && stop <= completeBlocks)
         precondition(stop > startBlock, "QSA pooled keys require a complete block")
+        if let fused,
+            let pooled = Qwen4ExpPooledKeyKernel.apply(
+                indexKeys: indexKeys, positions: indexPositionIds, source: fused,
+                compressRatio: compressRatio, startBlock: startBlock, stopBlock: stop)
+        {
+            return pooled
+        }
         let blockCount = stop - startBlock
         let rawStart = startBlock * compressRatio
         let rawStop = stop * compressRatio
@@ -1862,6 +1870,7 @@ if (d == 0 && b == 0) {
         compressRatio: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        fusedKey: Qwen4ExpPooledKeyKernel.Source? = nil,
         pooledInPlace: Bool = false,
         cache: CBv2Qwen4GatheredCache? = nil
     ) -> (keys: MLXArray?, blocks: Int) {
@@ -1885,6 +1894,7 @@ if (d == 0 && b == 0) {
             compressRatio: compressRatio,
             indexKeyNorm: indexKeyNorm,
             applyIndexRope: applyIndexRope,
+            fused: fusedKey,
             startBlock: start,
             stopBlock: completeBlocks)
         var bank: MLXArray
@@ -1927,6 +1937,7 @@ if (d == 0 && b == 0) {
         logicalTokens: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        fusedKey: Qwen4ExpPooledKeyKernel.Source? = nil,
         promptRows: Int = 0,
         incrementalDecode: Bool = false,
         overlayEligible: Bool = false,
@@ -1964,6 +1975,7 @@ if (d == 0 && b == 0) {
             compressRatio: compressRatio,
             indexKeyNorm: indexKeyNorm,
             applyIndexRope: applyIndexRope,
+            fusedKey: window ? fusedKey : nil,
             pooledInPlace: pooledInPlace && window,
             cache: cache)
         cache.qwen4PooledIndexKeys = keys
@@ -2105,6 +2117,7 @@ if (d == 0 && b == 0) {
         logicalTokens: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        fusedKey: Qwen4ExpPooledKeyKernel.Source? = nil,
         promptRows: Int = 0,
         incrementalDecode: Bool = false,
         overlayEligible: Bool = false,
@@ -2117,6 +2130,7 @@ if (d == 0 && b == 0) {
             logicalTokens: logicalTokens,
             indexKeyNorm: indexKeyNorm,
             applyIndexRope: applyIndexRope,
+            fusedKey: fusedKey,
             promptRows: promptRows,
             incrementalDecode: incrementalDecode,
             overlayEligible: overlayEligible,

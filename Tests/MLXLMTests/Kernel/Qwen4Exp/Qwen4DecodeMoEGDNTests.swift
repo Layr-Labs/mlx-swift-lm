@@ -2739,6 +2739,126 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    func testQwen4PooledKeyKernelSwitch() {
+        let key = "DARKBLOOM_QWEN4_QSA_POOLED_KEY_KERNEL"
+        for value in [nil, "", "1", "on", "other"] {
+            XCTAssertTrue(
+                Qwen4ExpPooledKeyKernel.enabled(environment: value.map { [key: $0] } ?? [:]))
+        }
+        for value in ["0", " Off ", "false", "no"] {
+            XCTAssertFalse(Qwen4ExpPooledKeyKernel.enabled(environment: [key: value]))
+        }
+    }
+
+    /// The one-launch pooled index key against the mean, norm and rotation
+    /// ops: one to four blocks at positions up to 262K, keys whose magnitudes
+    /// spread over 24 powers of two (the order of the FP32 sum shows), and
+    /// keys and positions read through offsets and strides. Then the pooled
+    /// bank a decode window extends, and the shapes that keep the ops.
+    func testQwen4PooledKeyKernelMatchesModuleOps() throws {
+        var config = Qwen4ExpTextConfiguration()
+        config.modelType = "qwen4_moe_text"
+        config.hiddenSize = 2048
+        config.attentionHeads = 16
+        config.kvHeads = 2
+        config.headDim = 256
+        let attention = Qwen4ExpAttention(config)
+        let normWeight = withRandomState(MLXRandom.RandomState(seed: 4_401)) {
+            (MLXRandom.normal([128]) * 0.1).asType(.bfloat16)
+        }
+        attention.update(
+            parameters: ModuleParameters.unflattened([
+                ("indexer.k_layernorm.weight", normWeight)
+            ]))
+        eval(attention)
+        let source = try XCTUnwrap(attention.pooledKeySource)
+        let norm: (MLXArray) -> MLXArray = { attention.indexer.kLayerNorm($0) }
+        let rope: (MLXArray, MLXArray) -> MLXArray = { states, positions in
+            attention.mrope.apply(queries: states, keys: states, positionIds: positions).0
+        }
+        func pool(
+            _ keys: MLXArray, _ positions: MLXArray, _ start: Int, _ stop: Int, fused: Bool
+        ) -> MLXArray {
+            Qwen4ExpPooledKeyKernel.$enabledOverride.withValue(fused) {
+                Qwen4ExpGatheredQSA.poolCompletedIndexKeys(
+                    indexKeys: keys, indexPositionIds: positions, compressRatio: 4,
+                    indexKeyNorm: norm, applyIndexRope: rope, fused: source,
+                    startBlock: start, stopBlock: stop)
+            }
+        }
+        func applies(_ keys: MLXArray, _ positions: MLXArray, _ start: Int, _ stop: Int) -> Bool {
+            Qwen4ExpPooledKeyKernel.$enabledOverride.withValue(true) {
+                Qwen4ExpPooledKeyKernel.apply(
+                    indexKeys: keys, positions: positions, source: source, compressRatio: 4,
+                    startBlock: start, stopBlock: stop) != nil
+            }
+        }
+        for (index, first) in [0, 2_044, 4_096, 131_068, 262_100].enumerated() {
+            for dtype in [DType.bfloat16, .float16] {
+                let (wide, spread) = withRandomState(
+                    MLXRandom.RandomState(seed: UInt64(4_410 + index))
+                ) {
+                    (
+                        MLXRandom.normal([1, 80, 256]),
+                        pow(
+                            MLXArray(Float(2)),
+                            MLXRandom.uniform(low: Float(-12), high: Float(12), [1, 80, 256]))
+                    )
+                }
+                let ramp = MLXArray((0 ..< 80).map { Int32(first + $0) }, [1, 80])
+                let own = wide[0..., 0 ..< 40, 0 ..< 128].asType(dtype)
+                let far = (wide * spread).asType(dtype)
+                eval(own, far, ramp)
+                let positions = ramp[0..., 0 ..< 40]
+                for (name, keys) in [
+                    ("own", contiguous(own)), ("spread", far[0..., 0 ..< 40, 0 ..< 128]),
+                    ("offset", far[0..., 40 ..< 80, 128 ..< 256]),
+                    ("strided", far[0..., .stride(to: 80, by: 2), .stride(to: 256, by: 2)]),
+                ] {
+                    for (start, stop) in [(0, 1), (3, 4), (9, 10), (4, 6), (5, 8), (6, 10)] {
+                        XCTAssertTrue(applies(keys, positions, start, stop))
+                        let got = pool(keys, positions, start, stop, fused: true)
+                        let want = pool(keys, positions, start, stop, fused: false)
+                        eval(got, want)
+                        assertBitIdentical(
+                            got, want, "\(name) \(dtype) first=\(first) blocks=\(start)..<\(stop)")
+                    }
+                }
+            }
+        }
+        // A decode window's bank: a grown bank and one with room.
+        let keys = withRandomState(MLXRandom.RandomState(seed: 4_450)) {
+            MLXRandom.normal([1, 48, 128]).asType(.bfloat16)
+        }
+        let ramp = MLXArray((0 ..< 48).map { Int32(8_192 + $0) }, [1, 48])
+        for blocks in [10, 11] {
+            var banks: [MLXArray] = []
+            for fused in [true, false] {
+                let stored = pool(keys, ramp, 0, 10, fused: false)
+                let bank =
+                    blocks == 10
+                    ? stored
+                    : concatenated([stored, MLXArray.zeros([1, 6, 128], dtype: .bfloat16)], axis: 1)
+                let extended = Qwen4ExpPooledKeyKernel.$enabledOverride.withValue(fused) {
+                    Qwen4ExpPooledIndex.extend(
+                        stored: bank, storedBlocks: blocks, indexKeys: keys,
+                        indexPositionIds: ramp, compressRatio: 4, indexKeyNorm: norm,
+                        applyIndexRope: rope, fusedKey: source)
+                }
+                XCTAssertEqual(extended.blocks, 12)
+                banks.append(try XCTUnwrap(extended.keys)[0..., 0 ..< 12, 0...])
+            }
+            eval(banks)
+            assertBitIdentical(banks[0], banks[1], "bank from \(blocks) blocks")
+        }
+        let planes = broadcast(ramp[.newAxis, 0..., 0...], to: [3, 1, 48])
+        XCTAssertFalse(applies(keys, planes, 0, 1), "image positions keep the ops")
+        XCTAssertFalse(applies(keys, ramp, 0, 5), "prompts keep the ops")
+        XCTAssertFalse(applies(keys, ramp, 11, 13), "past the stored keys")
+        XCTAssertFalse(applies(keys[0..., 0 ..< 4, 0...], ramp[0..., 0 ..< 4], 0, 1))
+        XCTAssertFalse(applies(keys.asType(.float32), ramp, 0, 1))
+    }
+
     /// The one-launch QSA q/k prework (q/k norms + MLX fast RoPE on the
     /// first 64 values, array offsets) against `qNorm`/`kNorm` and the
     /// attention's `rope`: decode rows across the offset range, verify
