@@ -981,6 +981,7 @@ struct Qwen4MultirowEngineTests {
                 let engine = try engine(target: target, rows: 1, mtp: false, maximumSequence: 2560)
                 expected[request.id] =
                     await cbv2SchedCollect(try engine.submit(request), timeoutSeconds: 120).tokens
+                #expect(expected[request.id]?.count == request.maxTokens)
                 await engine.shutdown()
             }
             let engine = try engine(target: target, rows: 2, mtp: true, maximumSequence: 2560)
@@ -1044,8 +1045,11 @@ struct Qwen4MultirowEngineTests {
         let resumed = await rest.value
         await engine.shutdown()
         #expect(aloneTokens >= 60 && steady.promptTokens.count + 30 + aloneTokens < 2_048)
-        for (tokens, id) in [(written, steady.id), (resumed, paused.id)] {
+        for (tokens, id, count) in [
+            (written, steady.id, steady.maxTokens), (resumed, paused.id, paused.maxTokens),
+        ] {
             let reference = try #require(expected[id])
+            #expect(reference.count == count)
             let part = zip(tokens, reference).enumerated().first { $1.0 != $1.1 }?.offset
             #expect(
                 tokens == reference,
