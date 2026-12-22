@@ -93,6 +93,27 @@ extension UnitTests {
             #expect(run.steps(later) == [next, next + 1])
         }
 
+        /// Three prompts of one span arrive together beside a writing request:
+        /// how many steps it writes in, and the most prompt tokens in one of
+        /// them, until the last prompt is read and the step held for it ran.
+        @Test func threePromptsAtOnceBesideAWritingRequest() throws {
+            func meanwhile(_ scheduler: SchedulerV2) throws -> [Int] {
+                let run = try Self.writing(1, scheduler)
+                let ids = try (0 ..< 3).map { _ in try run.add(4_096) }
+                let plans = try Self.read(ids, writers: 1, run)
+                return [plans.count + scheduler.decodeOnlyStepsOwed, try #require(plans.max())]
+            }
+            // One prompt at a time in 4,096-token chunks, a hold after each.
+            let whole = CBv2ArrivalOrderTests.scheduler(
+                .init(grid: 4_096, budget: 4_160, partials: 1), limit: nil, spacing: 1)
+            #expect(try meanwhile(whole) == [6, 4_096])
+            #expect(try meanwhile(Self.scheduler(nil)) == [4, 6_144])
+            #expect(try meanwhile(Self.scheduler(Self.span)) == [3, 6_144])
+            // One prompt at a time in halves: the next one starts beside the
+            // last half of the one before.
+            #expect(try meanwhile(Self.scheduler(Self.span, partials: 1)) == [7, 4_096])
+        }
+
         /// However prompts arrive, those writing get a step of their own after
         /// a few prompt chunks at most, and nobody's prompt is cut differently.
         @Test(arguments: [1, 3])

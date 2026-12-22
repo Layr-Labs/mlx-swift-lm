@@ -241,8 +241,9 @@ extension UnitTests {
         }
 
         /// With one partial prefill, short prompts that arrive together are read
-        /// one after another, alone and ahead of a half-read long prompt. With
-        /// three, they share every step.
+        /// one after another, alone and ahead of a half-read long prompt: each
+        /// starts beside the last cell of the one before. With three, they
+        /// share every step.
         @Test func onePartialPrefillReadsShortPromptsOneAfterAnother() throws {
             let prompts = [2_375, 4_820, 9_276]
             let one = Self.shapes[3]
@@ -259,7 +260,7 @@ extension UnitTests {
                     let cells = Self.cuts(tokens, grid: one.grid)
                     #expect(run.sizes(id) == cells)
                     #expect(run.steps(id) == Array(next ..< next + cells.count))
-                    next += cells.count
+                    next += cells.count - 1
                 }
                 if let long {
                     #expect(run.sizes(long) == Self.cuts(Self.long, grid: one.grid))
