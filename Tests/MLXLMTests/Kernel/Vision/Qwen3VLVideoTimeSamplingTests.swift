@@ -4,6 +4,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import MLX
+import MLXLLM
 import MLXLMCommon
 import Testing
 
@@ -210,13 +211,10 @@ extension KernelTests {
             }
         }
 
-        /// A clip with intact tables and NAL lengths but inverted samples: no
-        /// frame decodes on any Mac, so the failure is the media's, not one a
-        /// retry clears.
-        @Test
-        func clipWhoseSamplesDoNotDecodeIsTheMediasFault() async throws {
-            let (folder, url) = try await Self.temporaryClip(frames: 20, fps: 10)
-            defer { try? FileManager.default.removeItem(at: folder) }
+        /// A clip with intact tables and NAL lengths but inverted samples: no frame
+        /// decodes on any Mac.
+        private static func damagedClip() async throws -> (URL, URL) {
+            let (folder, url) = try await temporaryClip(frames: 20, fps: 10)
             var bytes = try Data(contentsOf: url)
             func integer(_ at: Int, _ count: Int) -> Int {
                 bytes[at ..< at + count].reduce(0) { $0 << 8 | Int($1) }
@@ -239,13 +237,35 @@ extension KernelTests {
                 offset += size
             }
             try bytes.write(to: url)
-            let input = UserInput(
-                chat: [.user("Watch.", videos: [.avAsset(AVURLAsset(url: url))])])
+            return (folder, url)
+        }
+
+        /// The damage is the media's on every path that reads frames with an image
+        /// generator, which reports it as a decoder malfunction: not a fault that a
+        /// retry clears.
+        @Test
+        func clipWhoseSamplesDoNotDecodeIsTheMediasFault() async throws {
+            let (folder, url) = try await Self.damagedClip()
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let clip = UserInput.Video.avAsset(AVURLAsset(url: url))
             do {
-                _ = try await KernelTests.QwenVLProcessorTests.qwen3().prepare(input: input)
-                Issue.record("a clip without a decodable sample was accepted")
+                _ = try await KernelTests.QwenVLProcessorTests.qwen3().prepare(
+                    input: UserInput(chat: [.user("Watch.", videos: [clip])]))
+                Issue.record("the timestamped reader accepted the clip")
             } catch let failure as VideoReaderFailure {
-                #expect(!failure.isTransient, "\(failure)")
+                #expect(!failure.isTransient, "timestamped reader: \(failure)")
+            }
+            do {
+                _ = try await MediaProcessing.asProcessedSequence(clip, samplesPerSecond: 2)
+                Issue.record("asProcessedSequence accepted the clip")
+            } catch let failure as VideoReaderFailure {
+                #expect(!failure.isTransient, "asProcessedSequence: \(failure)")
+            }
+            do {
+                _ = try await DiffusionGemmaVideoFrames.sample(clip) { $0.timeStamp.seconds }
+                Issue.record("DiffusionGemma accepted the clip")
+            } catch {
+                #expect(error is DiffusionGemmaModelError, "DiffusionGemma: \(error)")
             }
         }
 

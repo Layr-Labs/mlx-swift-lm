@@ -27,7 +27,9 @@
   from a reader pass. `isTransient` also covers memory allocation failures and a
   decoder that could not be created. A reader that cannot start (GLM 5.3, MiMo
   V2.6), a frame DiffusionGemma cannot read, and a clip whose every frame fails in
-  `MediaProcessing.asProcessedSequence` now report a transient fault as one.
+  `MediaProcessing.asProcessedSequence` now report a transient fault as one. The
+  last two also let an asset reader's error decide, so a damaged clip stays the
+  media's fault.
 - MiMo V2.6 planning reports an audio clip that is too short for the frontend, or
   past a plan limit, as `MiMoV26MultimodalError.invalidInput` or `.limit`.
 - `Qwen4ExpProcessor.takesVideo` says whether the checkpoint has video settings.
