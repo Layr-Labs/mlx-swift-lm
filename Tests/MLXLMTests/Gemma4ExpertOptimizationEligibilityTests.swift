@@ -148,6 +148,16 @@ struct Gemma4ExpertOptimizationEligibilityTests {
         #expect(!gemma4ReducesExpertsInOneLaunch(other, requested: true, naxAvailable: true))
     }
 
+    @Test func oneLaunchReductionIsOnByDefaultOnlyOnM5Ultra() {
+        #expect(gemma4FusedExpertReductionFlag(nil, gpu: "Apple M5 Ultra"))
+        #expect(!gemma4FusedExpertReductionFlag("0", gpu: "Apple M5 Ultra"))
+        for gpu in ["Apple M5 Max", "Apple M5 Pro", "Apple M5", "Apple M3 Ultra", ""] {
+            #expect(!gemma4FusedExpertReductionFlag(nil, gpu: gpu), "\(gpu)")
+            #expect(!gemma4FusedExpertReductionFlag("0", gpu: gpu), "\(gpu)")
+            #expect(gemma4FusedExpertReductionFlag("1", gpu: gpu), "\(gpu)")
+        }
+    }
+
     /// Unquantized and half-declared checkpoints cannot satisfy the selector,
     /// so neither half of the pair may engage on them.
     @Test func unquantizedOrPartialQuantizationMetadataIsIneligibleForBoth() throws {

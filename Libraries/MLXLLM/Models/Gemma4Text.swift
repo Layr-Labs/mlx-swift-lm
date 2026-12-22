@@ -144,10 +144,18 @@ func gemma4ShouldFuseWeightedUnsort(
     requested && gemma4SupportsCoupledExpertOptimizations(config)
 }
 
-/// `DARKBLOOM_GEMMA4_FUSED_EXPERT_REDUCTION=0` keeps unsort, multiply and sum.
-private let gemma4FusedExpertReductionRequested =
-    ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_FUSED_EXPERT_REDUCTION"]?
-    .trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+private let gemma4FusedExpertReductionRequested = gemma4FusedExpertReductionFlag(
+    ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_FUSED_EXPERT_REDUCTION"])
+
+/// `DARKBLOOM_GEMMA4_FUSED_EXPERT_REDUCTION`: on by default on an M5 Ultra, the
+/// only chip it was timed on, where `0` keeps unsort, multiply and sum. Any
+/// other chip needs `1`, `true`, `yes` or `on`.
+func gemma4FusedExpertReductionFlag(
+    _ raw: String?, gpu: String = Qwen4ExpInexactOptIn.gpuName
+) -> Bool {
+    let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    return gpu == "Apple M5 Ultra" ? value != "0" : ["1", "true", "yes", "on"].contains(value)
+}
 
 private let gemma4NAXAvailable: Bool = {
     #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)

@@ -66,7 +66,7 @@ struct CBv2ComposedBlockGroupTests {
     @Test(arguments: [(1024, 16, 8), (513, 16, 8), (1024, 8, 8)])
     func groupsMatchSingleBlocks(window: Int, queryHeads: Int, kvHeads: Int) throws {
         try #require(CBv2AttentionV1.queryBlockSize == blockSize)
-        try #require(CBv2AttentionV1.composedBlockGroup == 4)
+        let groupsBlocks = CBv2AttentionV1.composedBlockGroup > 1 && MiMoV26NAXGatherQMM.naxAvailable
         for (history, chunks) in [
             (0, [2048, 2048]), (0, [2048, 1152]), (1543, [641, 2048]), (2048, [2031]),
             (0, [1031, 777]), (1024, [512, 513]),
@@ -78,12 +78,22 @@ struct CBv2ComposedBlockGroupTests {
                 window: window, queryHeads: queryHeads, kvHeads: kvHeads, history: history,
                 chunks: chunks, dtype: .bfloat16, grouped: true)
             #expect(single.calls == 0)
-            #expect((groups.calls > 0) == MiMoV26NAXGatherQMM.naxAvailable)
+            #expect((groups.calls > 0) == groupsBlocks)
             for (a, b) in zip(single.outputs, groups.outputs) {
                 #expect(a.shape == b.shape)
                 let same = a.asData(access: .copy).data == b.asData(access: .copy).data
                 #expect(same, "history \(history), chunks \(chunks), \(a.dim(2)) queries")
             }
+        }
+    }
+
+    @Test func groupsAreOnByDefaultOnlyOnM5Ultra() {
+        #expect(CBv2AttentionV1.blockGroup(nil, gpu: "Apple M5 Ultra") == 4)
+        #expect(CBv2AttentionV1.blockGroup("0", gpu: "Apple M5 Ultra") == 0)
+        for gpu in ["Apple M5 Max", "Apple M5 Pro", "Apple M5", "Apple M3 Ultra", ""] {
+            #expect(CBv2AttentionV1.blockGroup(nil, gpu: gpu) == 1, "\(gpu)")
+            #expect(CBv2AttentionV1.blockGroup("17", gpu: gpu) == 1, "\(gpu)")
+            #expect(CBv2AttentionV1.blockGroup("4", gpu: gpu) == 4, "\(gpu)")
         }
     }
 
