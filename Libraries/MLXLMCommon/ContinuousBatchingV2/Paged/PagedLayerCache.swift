@@ -2582,10 +2582,11 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             // count and one-block key stride is the same per-block work; it
             // goes to MLX as ONE batched call (`attendUniformQueryBlocks`).
             if let mask = preparedMask, count == blockSize,
-                usesBatchedQueryBlocks(queries: queries, keys: k, values: v)
+                let mostBlocks = batchedQueryBlockLimit(
+                    queries: queries, keys: k, values: v, sinks: sinks)
             {
                 var blocks = 1
-                while offset + (blocks + 1) * blockSize <= l {
+                while blocks < mostBlocks, offset + (blocks + 1) * blockSize <= l {
                     let next = CBv2AttentionV1.queryBlockBounds(
                         historyCount: historyCount, offset: offset + blocks * blockSize,
                         count: blockSize, window: window)
@@ -2617,23 +2618,38 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
     }
 
-    /// Whether uniform query blocks may share one SDPA call: one source row,
-    /// the GPU stream, and a head geometry MLX serves with its fused
-    /// full-attention kernel for an array mask (both the NAX and the legacy
-    /// steel kernel). Those kernels compute every (block, head, query tile)
-    /// in its own threadgroup from per-batch strides, so a block's bytes do
-    /// not depend on how many blocks share the launch. The composed fallback
-    /// (head_dim 192/256/512) would route through batched GEMMs whose tiling
-    /// MLX picks from the batch size, so it keeps one call per block.
-    private func usesBatchedQueryBlocks(queries: MLXArray, keys: MLXArray, values: MLXArray)
-        -> Bool
-    {
+    /// How many uniform query blocks may share one SDPA call, nil for one call
+    /// per block: one source row, the GPU stream, and one of
+    /// - a head geometry MLX serves with its fused full-attention kernel for an
+    ///   array mask (both the NAX and the legacy steel kernel). Those kernels
+    ///   compute every (block, head, query tile) in its own threadgroup from
+    ///   per-batch strides, so a block's bytes do not depend on how many blocks
+    ///   share the launch;
+    /// - head_dim 256 on NAX (Gemma 4's sliding layers), which MLX composes from
+    ///   two GEMMs and a softmax. `steel_matmul_regular_axpby_nax` picks its
+    ///   tiles from M, N and K alone and gives every (batch, tile) its own
+    ///   threadgroup, so the bytes are the same again. More than one head keeps
+    ///   a single block on that batched kernel too. The legacy GEMM picks its
+    ///   tiles from the batch size, so without NAX it keeps one call per block.
+    private func batchedQueryBlockLimit(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, sinks: MLXArray?
+    ) -> Int? {
         guard batchesUniformQueryBlocks, queries.ndim == 4, keys.ndim == 4, values.ndim == 4,
             queries.dim(0) == 1, keys.dim(0) == 1, values.dim(0) == 1,
-            queries.dim(3) == values.dim(3), keys.dim(3) == queries.dim(3),
-            [64, 72, 80, 96, 128].contains(queries.dim(3))
-        else { return false }
-        return MiMoV26NAXGatherQMM.gpuStream(.default)
+            queries.dim(3) == values.dim(3), keys.dim(3) == queries.dim(3)
+        else { return nil }
+        switch queries.dim(3) {
+        case 64, 72, 80, 96, 128:
+            return MiMoV26NAXGatherQMM.gpuStream(.default) ? Int.max : nil
+        case 256:
+            guard CBv2AttentionV1.composedBlockGroup > 1, sinks == nil, keys.dim(1) > 1,
+                queries.dtype == .bfloat16 || queries.dtype == .float16,
+                MiMoV26NAXGatherQMM.naxAvailable, MiMoV26NAXGatherQMM.gpuStream(.default)
+            else { return nil }
+            return CBv2AttentionV1.composedBlockGroup
+        default:
+            return nil
+        }
     }
 
     /// `blocks` consecutive full query blocks starting at `queryOffset`, whose

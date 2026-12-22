@@ -44,6 +44,20 @@ enum CBv2AttentionV1 {
         return value
     }()
 
+    /// Query blocks of equal shape that one composed SDPA call may cover
+    /// (`PagedLayerCache.batchedQueryBlockLimit`, head_dim 256 on NAX). Four
+    /// reach nearly the speed of sixteen and hold a quarter of their scores.
+    /// `DARKBLOOM_GEMMA4_PREFILL_BLOCK_GROUP` takes 1 through 16; `0` or `1`
+    /// restores one call per block. Read once per process.
+    static let composedBlockGroup: Int = {
+        guard
+            let raw = ProcessInfo.processInfo.environment[
+                "DARKBLOOM_GEMMA4_PREFILL_BLOCK_GROUP"],
+            let value = Int(raw.trimmingCharacters(in: .whitespaces)), (0 ... 16).contains(value)
+        else { return 4 }
+        return value
+    }()
+
     /// Whether a chunk of `L` queries should be split into blocks. Single
     /// queries (decode) and chunks already at or below the block width take
     /// the unchanged single-call path, so decode is provably untouched.
