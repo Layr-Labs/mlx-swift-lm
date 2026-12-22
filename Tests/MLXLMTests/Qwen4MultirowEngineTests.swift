@@ -1493,6 +1493,54 @@ struct Qwen4MultirowEngineTests {
         }
     }
 
+    /// Production attention geometry: a text row builds its index history
+    /// beside image rows and then crosses the 2,048-token indexer budget,
+    /// where that history first selects what it reads. Image rows below and
+    /// past the budget run beside it, join and leave.
+    @Test(arguments: [true, false])
+    func testTextRowCrossesTheIndexerBudgetBesideImageRows(shared: Bool) async throws {
+        let target = productionAttentionModel()
+        defer { Qwen4ExpMultirow.rowPositionsForTesting = nil }
+        func image(_ id: UInt64, _ length: Int, _ maxTokens: Int) -> CBv2Request {
+            imageRequest(
+                id, length: length, spans: [4 ..< length - 6], delta: -Int32(length / 2),
+                maxTokens: maxTokens, target: target)
+        }
+        let long = textRequest(870, length: 45, maxTokens: 2_300)
+        let near = textRequest(871, length: 1_960, maxTokens: 200)
+        let below = [image(872, 40, 260), image(873, 700, 220)]
+        let past = image(874, 2_300, 240)
+        let passing = (0 ..< 7).map { image(880 + UInt64($0), 60 + 90 * Int($0), 330) }
+        let mixes: [(String, [[CBv2Request]])] = [
+            ("one below", [[near, below[0]]]), ("two below", [[near] + below]),
+            ("one past", [[near, past]]), ("below and past", [[near, below[0], past]]),
+            ("passing", [[passing[0], long, past]] + passing.dropFirst().map { [$0] }),
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [long, near, past] + below + passing {
+            expected[request.id] =
+                try await imageRun(
+                    target, groups: [[request]], rows: 1, drafts: false, maximumSequence: 2560
+                ).outputs[request.id]?.tokens
+        }
+        Qwen4ExpMultirow.rowPositionsForTesting = shared
+        for (name, groups) in mixes {
+            for drafts in [true, false] {
+                let run = try await imageRun(
+                    target, groups: groups, rows: 4, drafts: drafts, maximumSequence: 2560)
+                for id in groups.flatMap({ $0 }).map(\.id) {
+                    let tokens = run.outputs[id]?.tokens ?? []
+                    let reference = expected[id] ?? []
+                    let part = zip(tokens, reference).enumerated().first { $1.0 != $1.1 }?.offset
+                    #expect(
+                        tokens == reference,
+                        "\(name) drafts=\(drafts) shared=\(shared) \(id): parts at \(part ?? -1) of \(reference.count)"
+                    )
+                }
+            }
+        }
+    }
+
     /// Production attention geometry: image rows cross the 2,048-token indexer
     /// budget while they draft, alone and beside a short text row.
     @Test func testImageRequestsCrossTheIndexerBudgetWhileDrafting() async throws {
