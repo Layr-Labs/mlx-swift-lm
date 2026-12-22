@@ -7211,7 +7211,9 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             recurrentState: recurrentState, positionIds: positionIds,
             captureRecurrentWindow: false, historyTailRows: historyTail)
         if recurrentState.first?.layerSlice?.pending != nil { return (residual, residual) }
-        if historyTail > 0 { Qwen4ExpHistoryTail.record() }
+        if historyTail > 0 {
+            Qwen4ExpHistoryTail.record(width: tokens.dim(1), kept: historyTail)
+        }
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
             // Only the last row is read below.
             historyTail > 0 && Qwen4ExpLastLayerTail.mixVerified

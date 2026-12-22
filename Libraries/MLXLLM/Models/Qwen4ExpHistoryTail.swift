@@ -37,7 +37,17 @@ enum Qwen4ExpHistoryTail {
     static var isVerified: Bool { verifiedOverride ?? lock.withLock { verified } }
     /// Prompt chunks whose last layer ran over its tail only.
     static func snapshot() -> Int { lock.withLock { calls } }
-    static func record() { lock.withLock { calls += 1 } }
+    /// Logs the 1st, 2nd, 4th, 8th ... chunk, so a server log shows it at work.
+    static func record(width: Int, kept: Int) {
+        let count = lock.withLock { () -> Int in
+            calls += 1
+            return calls
+        }
+        guard count & (count - 1) == 0 else { return }
+        let message =
+            "[qwen4-last-layer-history-tail] \(count) prompt chunks, last kept \(kept) of \(width) rows\n"
+        FileHandle.standardError.write(Data(message.utf8))
+    }
 
     /// Residual rows a drafter reads before a chunk end: its newest `limit`
     /// pairs and the frontier. Nil where it may read every row.
