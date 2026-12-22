@@ -256,7 +256,7 @@ enum Qwen4ExpGDNGatedNorm {
 
     // MARK: Prompt windows
 
-    /// Prompt windows (more than 16 rows) take the same launch where the
+    /// Qualified prompt windows take the same launch where the
     /// load-time check matched the two launches at prompt widths. MLX picks
     /// `rms_single_row` with one SIMD group for a 128-value axis at any row
     /// count. `DARKBLOOM_QWEN4_GDN_PROMPT_FUSED_NORM=0` keeps two launches.
@@ -286,7 +286,8 @@ enum Qwen4ExpGDNGatedNorm {
         guard promptEnabled, promptLock.withLock({ promptVerified }), Qwen4ExpFusions.isEnabled,
             Device.defaultDevice().deviceType == .gpu,
             ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
-            out.ndim == 4, out.dim(1) > 16, out.dim(-1) == 128, out.dtype == .bfloat16,
+            out.ndim == 4, out.dim(0) == 1, (481 ... 2048).contains(out.dim(1)),
+            out.dim(2) == 32, out.dim(-1) == 128, out.dtype == .bfloat16,
             gate.shape == out.shape, gate.dtype == .bfloat16,
             weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16
         else { return nil }
@@ -317,30 +318,34 @@ enum Qwen4ExpGDNGatedNorm {
         promptLock.withLock { promptVerified = false }
         guard promptEnabled, Qwen4ExpFusions.isEnabled, Device.defaultDevice().deviceType == .gpu,
             ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
-            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16, valueHeads > 0
+            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16, valueHeads == 32
         else { return false }
         prepare(eps: eps)
         var failed = 0
-        let widths = [17, 77, 512]
+        let widths = [17, 77, 512, 2048]
         let ok: Bool? = try? withError { error -> Bool in
             for (index, width) in widths.enumerated() {
                 for (trial, magnitude) in [Float(0.02), 1, 40].enumerated() {
                     let key = MLXRandom.split(
                         key: MLXRandom.key(UInt64(0x4E4F_0000 + index * 8 + trial)), into: 2)
-                    let out = (MLXRandom.normal([1, width, valueHeads, 128], key: key[0])
-                        * magnitude).asType(.bfloat16)
                     let zDim = valueHeads * 128
+                    let special = width >= 512 && trial != 0
+                    let out = Qwen4ExpPromptProbe.rows(
+                        width, columns: zDim, key: key[0], scale: magnitude, special: special
+                    ).reshaped(1, width, valueHeads, 128)
+                    let z = Qwen4ExpPromptProbe.rows(
+                        width, columns: zDim, key: key[1], scale: 3, special: special, atEnd: true)
                     let gate: MLXArray
                     if promptZStridedEnabled, trial % 2 == 1 {
                         // Strided view matching Qwen35 fused in-projection (`stride = 12352`).
-                        let fusedWidth = max(12_352, 8192 + zDim)
-                        let fused = (MLXRandom.normal([1, width, fusedWidth], key: key[1]) * 3)
-                            .asType(.bfloat16)
+                        let fused = concatenated([
+                            MLXArray.zeros([1, width, 8192], dtype: .bfloat16), z,
+                            MLXArray.zeros([1, width, 64], dtype: .bfloat16),
+                        ], axis: 2)
                         gate = fused[0..., 0..., 8192 ..< (8192 + zDim)]
                             .reshaped(1, width, valueHeads, 128)
                     } else {
-                        gate = (MLXRandom.normal([1, width, valueHeads, 128], key: key[1]) * 3)
-                            .asType(.bfloat16)
+                        gate = z.reshaped(1, width, valueHeads, 128)
                     }
                     let got = launchPrompt(out: out, gate: gate, weight: weight, eps: eps)
                     let want = Qwen4ExpFusions.gatedNormFinish(
@@ -356,6 +361,7 @@ enum Qwen4ExpGDNGatedNorm {
                     if !same.item(Bool.self) { failed += 1 }
                 }
             }
+            try error.check()
             return failed == 0
         }
         let passed = ok == true

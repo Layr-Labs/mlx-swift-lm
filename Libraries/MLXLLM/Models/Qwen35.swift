@@ -296,6 +296,8 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     /// every other model.
     let qwen4NarrowTile: Bool
     let inexactPrefill: Bool
+    /// Set only on the model whose prompt norm passed preparation.
+    var qwen4PromptNormStream: StreamOrDevice?
 
     init(
         _ args: Qwen35TextConfiguration,

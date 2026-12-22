@@ -171,7 +171,8 @@ enum Qwen4ExpGDNPrefill {
         gdn.qwen4ClearRowBatch()
 
         let normedOut = P.substage("gdn.norm") { () -> MLXArray in
-            if case .sigmoid = gdn.norm.gateActivation,
+            if gdn.qwen4PromptNormStream == StreamOrDevice.default,
+                case .sigmoid = gdn.norm.gateActivation,
                 let fused = Qwen4ExpGDNGatedNorm.applyPrompt(
                     out: out, gate: z, weight: gdn.norm.weight, eps: gdn.norm.eps)
             {
@@ -245,7 +246,8 @@ enum Qwen4ExpGDNPrefill {
         }
         // The whole-window path's own choice, per half (row-wise).
         func norm(_ out: MLXArray, _ z: MLXArray) -> MLXArray? {
-            if case .sigmoid = gdn.norm.gateActivation,
+            if gdn.qwen4PromptNormStream == StreamOrDevice.default,
+                case .sigmoid = gdn.norm.gateActivation,
                 let fused = Qwen4ExpGDNGatedNorm.applyPrompt(
                     out: out, gate: z, weight: gdn.norm.weight, eps: gdn.norm.eps)
             {

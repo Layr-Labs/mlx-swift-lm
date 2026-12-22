@@ -647,6 +647,7 @@ final class Qwen4ExpGatedResidual: Module {
     let exactMultirow: Bool
     // One model-owned, prequalified folded launch. Written at load only.
     var foldedUpmix: Qwen4ExpHCFused.FoldedUpmix?
+    var wideDown = false
     /// The wide HC launch's default split for this model (`Qwen4ExpHCFused.Plan`).
     let wideSplit: Int
     /// `qwen4_moe`: mixer calls of two or more token rows compute the up-mix
@@ -983,9 +984,9 @@ final class Qwen4ExpGatedResidual: Module {
         let projected: (mix: MLXArray, injectRaw: MLXArray?)
         if let inject = blockInjectWeight,
             let joint = Qwen4ExpHCPrefillDown.project(
-                normed, down: inputMixWeightDown, inject: inject)
+                normed, down: inputMixWeightDown, inject: inject, wide: wideDown)
         {
-            // silu(down / hc) and the raw inject rows in two launches, same bits.
+            // The unsplit down also computes silu(down / hc) in the joint launch.
             mix = joint.0
             projected = (joint.0, joint.1)
         } else {
@@ -6160,6 +6161,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if let expert = model.layers.first?.mlp.sharedExpert {
             Qwen4ExpPrefillShared.preCheck(expert)
         }
+        Qwen4ExpPrefillShared.preCheckWide(
+            model.layers.map(\.mlp.sharedExpert), modelType: configuration.modelType)
         Qwen4ExpPromptTailHead.prepare(lmHead)
         let firstAttention = model.layers.lazy.compactMap { $0.selfAttn }.first
         if CBv2Qwen4CausalSoftmax.precheckRequested {
@@ -6221,6 +6224,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
+        Qwen4ExpHCPrefillDown.prepareWide(
+            modelType: configuration.modelType,
+            mixers: model.layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
         Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)

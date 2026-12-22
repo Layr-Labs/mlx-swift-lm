@@ -684,6 +684,19 @@ extension Qwen4ExpTextModel {
             keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, keyDim: gdn.headKDim,
             valueDim: gdn.headVDim)
         Qwen4ExpGDNPrefillPrework.prepareSliding(gdn)
+        for layer in gdnLayers { layer.qwen4PromptNormStream = nil }
+        if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpGDNPrefill.isEnabled,
+            Qwen4ExpInexactOptIn.onM5Ultra(
+                "DARKBLOOM_QWEN4_GDN_WIDE_GATED_NORM", modelType: configuration.modelType,
+                environment: Qwen4ExpEnvironment.snapshot),
+            case .sigmoid = gdn.norm.gateActivation, gdn.headVDim == 128,
+            Qwen4ExpGDNGatedNorm.preCheckPrompt(
+                weight: gdn.norm.weight, eps: gdn.norm.eps, valueHeads: gdn.numVHeads)
+        {
+            for layer in gdnLayers where layer.norm.eps == gdn.norm.eps {
+                layer.qwen4PromptNormStream = StreamOrDevice.default
+            }
+        }
         Qwen4ExpGDNPrefill.preCheckSplit(gdnLayers)
     }
 }

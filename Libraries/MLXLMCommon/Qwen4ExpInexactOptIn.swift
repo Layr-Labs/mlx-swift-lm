@@ -35,4 +35,15 @@ package enum Qwen4ExpInexactOptIn: Sendable {
         let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }
+
+    /// A launch timed on an M5 Ultra only: on there unless `flag` is an off
+    /// word, on another M5 only when `flag` is `1`, `true`, `yes` or `on`.
+    package static func onM5Ultra(
+        _ flag: String, modelType: String, gpu: String = gpuName, environment: [String: String]
+    ) -> Bool {
+        guard qualified(modelType: modelType, gpu: gpu) else { return false }
+        if gpu == "Apple M5 Ultra" { return isEnabled(flag, environment: environment) }
+        let raw = environment[flag]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
+    }
 }

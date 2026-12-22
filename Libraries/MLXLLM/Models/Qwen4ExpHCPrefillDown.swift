@@ -20,7 +20,10 @@
 //
 // Both outputs are compared bit for bit with MLX and `scaledSilu` at load
 // on the checkpoint's banks; a difference keeps the original launches.
-// Kill: DARKBLOOM_QWEN4_HC_DOWN_INJECT=0.
+// Every other width of a prompt block (257 to 2,048 rows) takes the streamed
+// injection loop with MLX's partitions at that width. Kill:
+// DARKBLOOM_QWEN4_HC_PREFILL_DOWN_WIDE=0 (those widths),
+// DARKBLOOM_QWEN4_HC_DOWN_INJECT=0 (all widths).
 
 import Foundation
 import MLX
@@ -80,11 +83,118 @@ enum Qwen4ExpHCPrefillDown {
 
     /// `(act, raw)`: silu(down(normed) / 4) `[1, T, 256]` and the raw inject
     /// rows `[1, T, 4]`, or nil when the launch does not serve this window.
-    static func project(_ normed: MLXArray, down: Linear, inject: Linear) -> (MLXArray, MLXArray)? {
+    static func project(
+        _ normed: MLXArray, down: Linear, inject: Linear, wide: Bool = false
+    ) -> (MLXArray, MLXArray)? {
         guard enabled else { return nil }
+        if normed.ndim == 3, !(481 ... 512).contains(normed.dim(1)) {
+            return wide ? launchWide(normed, down: down, inject: inject) : nil
+        }
         let state = lock.withLock { (verified, jointMode, useVecSilu) }
         guard state.0 else { return nil }
         return launch(normed, down: down, inject: inject, mode: state.1, vecSilu: state.2)
+    }
+
+    static let wideFlag = "DARKBLOOM_QWEN4_HC_PREFILL_DOWN_WIDE"
+
+    static func wideEnabled(modelType: String, gpu: String, environment: [String: String]) -> Bool {
+        Qwen4ExpInexactOptIn.onM5Ultra(
+            wideFlag, modelType: modelType, gpu: gpu, environment: environment)
+    }
+
+    /// The K partitions MLX gives the two banks at `rows`: 4 and 32 to 512
+    /// rows, 4 and 16 to 1,024, 2 and 8 to a whole 2,048-row block.
+    static func widePlan(rows: Int) -> (down: Int, inject: Int)? {
+        guard (257 ... 2048).contains(rows) else { return nil }
+        return (
+            partitions(rows: rows), CBv2Qwen4HCInjectDirect.partitions(rows: rows, inputs: 8192)
+        )
+    }
+
+    private static func availablePlan(rows: Int) -> (down: Int, inject: Int)? {
+        guard Qwen4ExpHCPrefillNax.available,
+            !Qwen4ExpAffineQMM.isEnabled() || rows < Qwen4ExpAffineQMM.q8Floor()
+        else { return nil }
+        return widePlan(rows: rows)
+    }
+
+    private static func launchWide(_ x: MLXArray, down: Linear, inject: Linear)
+        -> (MLXArray, MLXArray)?
+    {
+        guard x.ndim == 3, x.dim(0) == 1, x.dim(2) == 8192, x.dtype == .bfloat16,
+            let plan = availablePlan(rows: x.dim(1)),
+            let d = bank(down, outputs: 256), let i = bank(inject, outputs: 4)
+        else { return nil }
+        let rows = x.dim(1)
+        let tiles = ((rows + 63) / 64) * 4 * plan.down
+        // Stream the injection operands in groups of 64 even for deeper partitions.
+        let out = jointBCF(
+            [x.reshaped([rows, 8192]), d.weight, d.scales, d.biases, i.weight, i.scales, i.biases],
+            template: [
+                ("T", x.dtype), ("P", plan.down), ("IP", plan.inject), ("S", 4), ("KI", 8192),
+                ("DB", true), ("PREF_A", true),
+            ],
+            grid: ((tiles + (rows + 7) / 8) * 128, 1, 1), threadGroup: (128, 1, 1),
+            outputShapes: [[plan.down, rows, 256], [rows, 4]],
+            outputDTypes: [.float32, .bfloat16])
+        guard out.count == 2,
+            let act = runSumSilu(out[0], rows: rows, vecSilu: true).first
+        else { return nil }
+        return (act.reshaped([1, rows, 256]), out[1].reshaped([1, rows, 4]))
+    }
+
+    static func wideProbe(rows: Int, seed: UInt64) -> MLXArray {
+        // Keep exceptional values on separate rows and preserve their BF16 encodings.
+        let bits: [UInt16] = [0x7fc1, 0x7f80, 0xff80, 1, 0x8001, 0, 0x8000]
+        var values = [UInt16](repeating: 0, count: bits.count * 8192)
+        for (row, pattern) in bits.enumerated() {
+            let count = row < 3 ? 1 : 8192
+            for k in 0 ..< count { values[row * 8192 + k] = pattern }
+        }
+        let special = MLXArray(values).reshaped([1, bits.count, 8192])
+        let random = MLXRandom.normal([1, rows - bits.count, 8192], key: MLXRandom.key(seed))
+        return concatenated([special.view(dtype: .bfloat16), random.asType(.bfloat16)], axis: 1)
+    }
+
+    private static func reference(_ x: MLXArray, down: Linear, inject: Linear) -> [MLXArray] {
+        let mix = Qwen4ExpAffineQMM.apply(down, x)
+        let raw = Qwen4ExpAffineQMM.apply(inject, x)
+        return [Qwen4ExpHCPrefillNax.scaledSilu(mix, hcCount: 4), raw]
+    }
+
+    /// Both ends of every partition plan, and widths between them.
+    static let wideChecks = [257, 480, 513, 700, 1024, 1025, 1601, 2048]
+
+    /// Compares the launch with MLX's two at `wideChecks`, on the first and
+    /// last mixers' banks in turn. One difference keeps the two launches.
+    static func prepareWide(modelType: String, mixers: [Qwen4ExpGatedResidual]) {
+        for mixer in mixers { mixer.wideDown = false }
+        guard enabled, wideEnabled(
+            modelType: modelType, gpu: Qwen4ExpInexactOptIn.gpuName,
+            environment: Qwen4ExpEnvironment.snapshot),
+            Qwen4ExpHCPrefillNax.available, Device.defaultDevice().deviceType == .gpu,
+            mixers.count >= 4
+        else { return }
+        let ends = Array(mixers.prefix(2)) + Array(mixers.suffix(2))
+        let same = (try? withError { fault -> Bool in
+            for (index, rows) in wideChecks.enumerated() {
+                let mixer = ends[index % ends.count]
+                let probe = wideProbe(rows: rows, seed: UInt64(8800 + rows))
+                guard let inject = mixer.blockInjectWeight,
+                    let got = launchWide(probe, down: mixer.inputMixWeightDown, inject: inject)
+                else { return false }
+                let want = reference(probe, down: mixer.inputMixWeightDown, inject: inject)
+                try fault.check()
+                try checkedEval(got.0, got.1, want[0], want[1])
+                guard Qwen4ExpPrefillMoE.sameBits(got.0, want[0]),
+                    Qwen4ExpPrefillMoE.sameBits(got.1, want[1])
+                else { return false }
+            }
+            return true
+        }) ?? false
+        for mixer in mixers { mixer.wideDown = same }
+        FileHandle.standardError.write(Data(
+            "[qwen4-hc-down-wide] load-time comparison \(same ? "passed" : "declined")\n".utf8))
     }
 
     private static func runJoint(
