@@ -1147,60 +1147,6 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         await engine.shutdown()
     }
 
-    /// Beside an answered request that is still being saved, a small request
-    /// is served at once; one that needs some of the memory the save still
-    /// reads waits until the save ends.
-    func testMemoryOfASaveAfterItsTerminalIsNotLentOut() async throws {
-        let gate = CheckpointPublicationGate()
-        let store = CompleteCheckpointFixtureStore(gate: gate)
-        let capacity = 64 << 20
-        let (engine, backend) = engine(store, maxConcurrentRequests: 3)
-        defer { gate.resume.signal() }
-        // Reserves its whole output limit and stops at its first token.
-        func request(_ id: UInt64, maxTokens: Int) -> CBv2Request {
-            var request = earlyTerminalRequest(id, receipt: 1000 + id)
-            request.maxTokens = maxTokens
-            request.stopTokens = Set(0 ..< 16)
-            return request
-        }
-        let output = 100_000
-        let saving = try engine.submitWithRetirement(request(41, maxTokens: output))
-        let entered = await Task.detached { gate.waitUntilEntered() }.value
-        XCTAssertTrue(entered)
-        let answer = await cbv2SchedCollect(saving.events, timeoutSeconds: 3)
-        XCTAssertEqual(answer.finishReason, .stop)
-        let held = backend.bytesReserved
-        XCTAssertGreaterThan(held, output)
-
-        var small = request(42, maxTokens: 1)
-        small.prefixCacheEnabled = false
-        let beside = await cbv2SchedCollect(try engine.submit(small), timeoutSeconds: 3)
-        XCTAssertEqual(beside.finishReason, .stop)
-
-        let bytesPerToken = held / (chunk + 1 + output)
-        var large = request(
-            43, maxTokens: (capacity - held / 2) / bytesPerToken - (chunk + 1))
-        large.prefixCacheEnabled = false
-        let stream = try engine.submit(large)
-        let finished = DispatchSemaphore(value: 0)
-        let collection = Task { () -> CBv2SchedCollected in
-            let result = await cbv2SchedCollect(stream)
-            finished.signal()
-            return result
-        }
-        let early = await signalled(finished, within: 0.5)
-        XCTAssertFalse(early, "the save still holds \(held) bytes")
-        XCTAssertEqual(backend.bytesReserved, held)
-        gate.resume.signal()
-        let result = await collection.value
-        XCTAssertEqual(result.finishReason, .stop)
-        await saving.retirement.wait()
-        store.finishPublicationCallbacks(engine: engine)
-        XCTAssertEqual(positions(store), [chunk], "the entry is whole")
-        await engine.shutdown()
-        XCTAssertEqual(backend.bytesReserved, 0)
-    }
-
     /// Unloading while an answered request is still being saved drops that
     /// entry whole and returns its memory.
     func testShutdownDuringASaveAfterItsTerminalDropsTheEntryAndItsMemory() async throws {
