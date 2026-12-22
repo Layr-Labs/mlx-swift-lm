@@ -6,6 +6,10 @@ public enum MiMoV26AudioInputError: Error, Equatable, Sendable {
     case configuration(String)
     case input(String)
     case limit(String)
+    /// The plan needs more than the caller's memory ceilings
+    /// (`maximumWorkingElements`, `maximumResampleCoefficients`), which are the
+    /// machine's: a larger one may take the same clips.
+    case memory(String)
     case weights(String)
     case weightsNotLoaded, cancelled, nonfiniteResult
 }

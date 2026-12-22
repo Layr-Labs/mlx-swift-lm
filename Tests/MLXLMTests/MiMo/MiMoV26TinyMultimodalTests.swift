@@ -232,13 +232,15 @@ final class MiMoV26TinyMultimodalTests: XCTestCase {
     /// typed refusal, not the native audio phase's error.
     func testAudioPlanRefusalsAreInputErrors() throws {
         let configuration = try MiMoV26AudioInputConfiguration.fixture()
-        func plan(frames: Int, clips: Int = 1) throws -> MiMoV26AudioInputPlan {
+        func plan(frames: Int, clips: Int = 1, working: Int = 1 << 40) throws
+            -> MiMoV26AudioInputPlan
+        {
             try MiMoV26MultimodalProcessor.audioPlan(
                 clips: Array(
                     repeating: .init(
                         sourceIdentity: "clip", channels: 1, frameCount: frames, sampleRate: 24000),
                     count: clips),
-                configuration: configuration, limits: mimoAudioInputTestLimits())
+                configuration: configuration, limits: mimoAudioInputTestLimits(working: working))
         }
         XCTAssertThrowsError(try plan(frames: 480)) {
             XCTAssertEqual(
@@ -247,7 +249,14 @@ final class MiMoV26TinyMultimodalTests: XCTestCase {
         XCTAssertThrowsError(try plan(frames: 960, clips: 65)) {
             XCTAssertEqual($0 as? MiMoV26MultimodalError, .limit("audio plan"))
         }
-        XCTAssertEqual(try plan(frames: 481).melFrameCounts, [3])
+        let whole = try plan(frames: 481)
+        XCTAssertEqual(whole.melFrameCounts, [3])
+        // The machine's memory ceiling is not the input's: a larger machine may
+        // take the clip.
+        XCTAssertNoThrow(try plan(frames: 481, working: whole.workingElementUpperBound))
+        XCTAssertThrowsError(try plan(frames: 481, working: whole.workingElementUpperBound - 1)) {
+            XCTAssertEqual($0 as? MiMoV26MultimodalError, .reservationRejected)
+        }
     }
 
     func testMetadataControlsAndRequestLimitsBindThePlan() throws {

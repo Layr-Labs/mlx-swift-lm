@@ -1408,7 +1408,7 @@ def:
         A still image above the checkpoint path's 200:1 limit is `imageProcessingFailure` too. Gemma 4 holds a
         thin image's long side to the soft-token budget and counts each video frame's tokens from its own size.
         A frame the presentation-time reader drops twice is a `VideoReaderFailure` with the generator's error.
-        Gemma 4 refuses media that padding to one size takes past 2 GiB.
+        Gemma 4 refuses media that padding to one size takes past 2 GiB and past four times its own size.
       globs:
         - "Libraries/MLXVLM/**"
         - "changelog.d/media-dimension-client-errors.md"

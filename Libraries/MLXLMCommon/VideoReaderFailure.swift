@@ -100,19 +100,31 @@ public struct VideoReaderFailure: Error, Equatable, Sendable, CustomStringConver
     /// declares them on iOS only; the codes mean the same in any SDK.
     static let mediaServicesWereReset = -11819
     static let operationInterrupted = -11847
+    /// `AVErrorSandboxExtensionDenied`, `AVErrorMediaExtensionDisabled` and
+    /// `AVErrorMediaExtensionConflict`, the last two declared for macOS 15.
+    static let sandboxExtensionDenied = -11884
+    static let mediaExtensionDisabled = -11886
+    static let mediaExtensionConflict = -11887
     /// `memFullErr`, which Core Services declares on macOS only.
     static let memoryFull = -108
 
-    /// Decoder, hardware, memory and interruption faults of the decoding machine.
-    /// Another provider can decode the same bytes, so these refuse as retryable.
+    /// Decoder, hardware, memory, permission and interruption faults of the
+    /// decoding machine. Another provider can decode the same bytes, so these
+    /// refuse as retryable. A missing decoder is not one: it is usually a codec
+    /// that no machine decodes.
     /// Audio and video passes share the table; only video passes raise
     /// VideoToolbox codes.
     static let transientCodes: [String: Set<Int>] = [
         AVFoundationErrorDomain: [
             AVError.Code.outOfMemory.rawValue,
             AVError.Code.decoderTemporarilyUnavailable.rawValue,
+            AVError.Code.diskFull.rawValue,
+            AVError.Code.rosettaNotInstalled.rawValue,
             mediaServicesWereReset,
             operationInterrupted,
+            sandboxExtensionDenied,
+            mediaExtensionDisabled,
+            mediaExtensionConflict,
         ],
         NSOSStatusErrorDomain: [
             Int(kVTInvalidSessionErr),
@@ -121,13 +133,32 @@ public struct VideoReaderFailure: Error, Equatable, Sendable, CustomStringConver
             Int(kVTVideoDecoderNotAvailableNowErr),
             Int(kVTVideoDecoderRemovedErr),
             Int(kVTCouldNotCreateInstanceErr),
+            Int(kVTSessionMalfunctionErr),
+            Int(kVTVideoDecoderNeedsRosettaErr),
+            Int(kVTVideoDecoderCallbackMessagingErr),
+            Int(kVTVideoDecoderUnknownErr),
+            Int(kVTExtensionDisabledErr),
             memoryFull,
             Int(kCMBlockBufferStructureAllocationFailedErr),
             Int(kCMBlockBufferBlockAllocationFailedErr),
             Int(kCMFormatDescriptionError_AllocationFailed),
             Int(kCMSampleBufferError_AllocationFailed),
+            Int(kCMSimpleQueueError_AllocationFailed),
+            Int(kCMBufferQueueError_AllocationFailed),
+            Int(kCMClockError_AllocationFailed),
+            Int(kCMTimebaseError_AllocationFailed),
+            Int(kCMSyncError_AllocationFailed),
             Int(kCVReturnAllocationFailed),
             Int(kCVReturnPoolAllocationFailed),
+            Int(kCVReturnWouldExceedAllocationThreshold),
+            Int(kCVReturnRetry),
+        ],
+        NSPOSIXErrorDomain: [
+            Int(ENOMEM), Int(ENFILE), Int(EMFILE), Int(ENOSPC),
+        ],
+        NSCocoaErrorDomain: [
+            CocoaError.Code.xpcConnectionInterrupted.rawValue,
+            CocoaError.Code.xpcConnectionInvalid.rawValue,
         ],
     ]
 
