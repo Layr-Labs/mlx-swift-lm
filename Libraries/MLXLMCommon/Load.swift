@@ -321,8 +321,11 @@ func loadModelCheckpoint(files: [CheckpointFile], isRead: @escaping @Sendable (S
 /// materialize (for example Qwen4's SSD-backed learned PLE table).
 public typealias CheckpointWeightLoadFilter = @Sendable (String) -> Bool
 
-/// Lets a caller of a model load follow it. Both closures run on the loading thread.
+/// Lets a caller of a model load follow it. The closures run on the loading thread.
 public struct WeightLoadObserver: Sendable {
+    /// Called once when `loadWeights` starts, with the model built from its configuration. Its
+    /// parameters are placeholders until the weights are installed: only its shape is final.
+    public var willReadWeights: @Sendable (_ model: BaseLanguageModel) -> Void
     /// Called once when `loadWeights` has every weight in memory and will not read its files
     /// again, with the files whose every loaded byte came from a verified source
     /// (``WeightFileSnapshot``): the source checked the bytes in the buffer they were loaded
@@ -335,9 +338,11 @@ public struct WeightLoadObserver: Sendable {
     public var willTimeKernels: @Sendable () -> Void
 
     public init(
+        willReadWeights: @escaping @Sendable (_ model: BaseLanguageModel) -> Void = { _ in },
         didReadWeights: @escaping @Sendable (_ verified: [URL]) -> Void = { _ in },
         willTimeKernels: @escaping @Sendable () -> Void = {}
     ) {
+        self.willReadWeights = willReadWeights
         self.didReadWeights = didReadWeights
         self.willTimeKernels = willTimeKernels
     }
@@ -680,6 +685,7 @@ public func loadWeights(
         }
     }
 
+    WeightLoadObserver.current?.willReadWeights(model)
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
     let weightFiles = try checkpointFiles(
         in: modelDirectory,

@@ -520,6 +520,10 @@ final class LoadWeightsTests: XCTestCase {
 
             let log = OSAllocatedUnfairLock(initialState: [String]())
             let observer = WeightLoadObserver(
+                willReadWeights: { model in
+                    let name = "\(type(of: model))"
+                    log.withLock { $0.append("will read \(name)") }
+                },
                 didReadWeights: { verified in
                     log.withLock { $0.append("read, \(verified.count) verified") }
                     try? FileManager.default.removeItem(at: directory)
@@ -539,7 +543,8 @@ final class LoadWeightsTests: XCTestCase {
 
             XCTAssertEqual(
                 log.withLock { $0 },
-                ["read, 0 verified"] + (timing ? ["will time"] : []) + ["prepared"])
+                ["will read \(type(of: model))", "read, 0 verified"]
+                    + (timing ? ["will time"] : []) + ["prepared"])
             XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
             XCTAssertEqual(model.projectorValuesAtPreparation, [1, 2, 3, 4])
         }
