@@ -1997,13 +1997,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// so its history needs no prompt row, and the target checks every draft.
     /// Exact multirow targets only: image rows then verify beside text rows
     /// with their own bits. Flash-Next never takes it.
-    /// `DARKBLOOM_QWEN4_MTP_IMAGE_REQUESTS=0` keeps requests with images, and
-    /// every row decoding beside one, without drafts.
+    /// Off unless `DARKBLOOM_QWEN4_MTP_IMAGE_REQUESTS=1`: several requests with
+    /// images at once decode more slowly with it. Off, requests with images, and
+    /// every row decoding beside one, run without drafts.
     public var mediaHistoryStartsAtAnswer: Bool {
         target.model.exactMultirow && Self.imageRequests
     }
     static let imageRequestsKey = "DARKBLOOM_QWEN4_MTP_IMAGE_REQUESTS"
-    static let imageRequestsByEnvironment = enabledUnlessOff(imageRequestsKey)
+    static let imageRequestsByEnvironment = imageRequestsAsked(environment: ProcessInfo.processInfo.environment)
+    /// `1`, `true`, `yes` or `on`, trimmed and in any case.
+    static func imageRequestsAsked(environment: [String: String]) -> Bool {
+        let raw = environment[imageRequestsKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["1", "true", "yes", "on"].contains(raw?.lowercased() ?? "")
+    }
     /// Tests only (nil: the environment's choice). Read when an engine is built.
     @TaskLocal static var imageRequestsOverride: Bool?
     static var imageRequests: Bool { imageRequestsOverride ?? imageRequestsByEnvironment }

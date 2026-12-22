@@ -1008,16 +1008,13 @@ struct Qwen4MultirowEngineTests {
     /// Only an exact multirow target takes it, and only with the switch on.
     @Test func testImageRequestsNeedAnExactMultirowTarget() throws {
         typealias Assistant = Qwen4ExpInlineMTPAssistant
-        for value in [nil, "", "1", "on", "other"] {
-            #expect(
-                Assistant.enabledUnlessOff(
-                    Assistant.imageRequestsKey,
-                    environment: value.map { [Assistant.imageRequestsKey: $0] } ?? [:]))
+        for value in ["1", " On ", "true", "yes"] {
+            #expect(Assistant.imageRequestsAsked(environment: [Assistant.imageRequestsKey: value]))
         }
-        for value in ["0", " Off ", "false", "no"] {
+        for value in [nil, "", "0", "off", "other"] {
             #expect(
-                !Assistant.enabledUnlessOff(
-                    Assistant.imageRequestsKey, environment: [Assistant.imageRequestsKey: value]))
+                !Assistant.imageRequestsAsked(
+                    environment: value.map { [Assistant.imageRequestsKey: $0] } ?? [:]))
         }
         for (modelType, exact) in [("qwen4_moe_text", true), ("qwen4_exp", false)] {
             var configuration = model().configuration
