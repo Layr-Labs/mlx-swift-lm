@@ -965,6 +965,53 @@ struct Qwen4MultirowEngineTests {
         }
     }
 
+    /// Two text rows share an index bank. One is paused (a client that reads
+    /// slowly) while the other goes on alone, whose appends go into the arrays
+    /// the bank handed out; then both go on together and cross the 2,048-token
+    /// indexer budget, where the index is first read. The bank they return to
+    /// must hold the rows appended without it.
+    @Test(arguments: [true, false])
+    func testTextRowsKeepTheirIndexAcrossAPause(drafts: Bool) async throws {
+        let target = productionAttentionModel()
+        let steady = textRequest(895, length: 1_820, maxTokens: 420)
+        let paused = textRequest(896, length: 1_760, maxTokens: 460)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [steady, paused] {
+            let engine = try engine(target: target, rows: 1, mtp: false, maximumSequence: 2560)
+            expected[request.id] =
+                await cbv2SchedCollect(try engine.submit(request), timeoutSeconds: 120).tokens
+            await engine.shutdown()
+        }
+        let engine = try engine(target: target, rows: 2, mtp: drafts, maximumSequence: 2560)
+        let loop = engine.loopForTesting
+        let other = try engine.submit(paused)
+        let rest = Task { await cbv2SchedCollect(other, timeoutSeconds: 120).tokens }
+        var written: [Int] = []
+        var pausedAt: Int?
+        var aloneTokens = 0
+        for await event in try engine.submit(steady) {
+            if case .delta(_, let tokens, _) = event { written.append(contentsOf: tokens) }
+            if pausedAt == nil, written.count >= 30 {
+                loop.setPaused(paused.id, true)
+                pausedAt = written.count
+            } else if let at = pausedAt, aloneTokens == 0, written.count >= at + 60 {
+                aloneTokens = written.count - at
+                loop.setPaused(paused.id, false)
+            }
+            if case .finished = event { break }
+        }
+        let resumed = await rest.value
+        await engine.shutdown()
+        #expect(aloneTokens >= 60 && steady.promptTokens.count + 30 + aloneTokens < 2_048)
+        for (tokens, id) in [(written, steady.id), (resumed, paused.id)] {
+            let reference = try #require(expected[id])
+            let part = zip(tokens, reference).enumerated().first { $1.0 != $1.1 }?.offset
+            #expect(
+                tokens == reference,
+                "\(id) drafts=\(drafts): parts at \(part ?? -1) of \(reference.count)")
+        }
+    }
+
     /// The switch off: an image request never carries or drafts and holds the
     /// text request beside it plain while it decodes, as before; same tokens.
     @Test func testImageRequestsSwitchOffKeepsTheEarlierPlans() async throws {
