@@ -1524,10 +1524,11 @@ struct Qwen4MultirowEngineTests {
     /// Production attention geometry: a text row builds its index history
     /// beside image rows and then crosses the 2,048-token indexer budget,
     /// where that history first selects what it reads. Image rows below and
-    /// past the budget run beside it, join and leave. Text rows only: the other
-    /// tests here compare image rows.
+    /// past the budget run beside it, join and leave. Text rows keep the tokens
+    /// of their solo run; image rows keep those of the same mix with every row
+    /// attending alone (`DARKBLOOM_QWEN4_MULTIROW_POSITIONS=0`).
     @Test(arguments: [true, false])
-    func testTextRowCrossesTheIndexerBudgetBesideImageRows(shared: Bool) async throws {
+    func testTextRowCrossesTheIndexerBudgetBesideImageRows(drafts: Bool) async throws {
         let target = productionAttentionModel()
         defer { Qwen4ExpMultirow.rowPositionsForTesting = nil }
         func image(_ id: UInt64, _ length: Int, _ maxTokens: Int) -> CBv2Request {
@@ -1552,19 +1553,23 @@ struct Qwen4MultirowEngineTests {
                     target, groups: [[request]], rows: 1, drafts: false, maximumSequence: 2560
                 ).outputs[request.id]?.tokens
         }
-        Qwen4ExpMultirow.rowPositionsForTesting = shared
         for (name, groups) in mixes {
-            for drafts in [true, false] {
+            var rowByRow: [CBv2RequestID: [Int]] = [:]
+            for shared in [false, true] {
+                Qwen4ExpMultirow.rowPositionsForTesting = shared
                 let run = try await imageRun(
                     target, groups: groups, rows: 4, drafts: drafts, maximumSequence: 2560)
-                for id in groups.flatMap({ $0 }).map(\.id) {
-                    guard let reference = expected[id] else { continue }
-                    let tokens = run.outputs[id]?.tokens ?? []
-                    let part = zip(tokens, reference).enumerated().first { $1.0 != $1.1 }?.offset
-                    #expect(
-                        tokens == reference,
-                        "\(name) drafts=\(drafts) shared=\(shared) \(id): parts at \(part ?? -1) of \(reference.count)"
-                    )
+                for request in groups.flatMap({ $0 }) {
+                    let label = "\(name) drafts=\(drafts) shared=\(shared) \(request.id)"
+                    let output = try #require(run.outputs[request.id], "\(label)")
+                    #expect(output.finishReason == .length, "\(label)")
+                    #expect(output.tokens.count == request.maxTokens, "\(label)")
+                    if !shared { rowByRow[request.id] = output.tokens }
+                    let reference = try #require(
+                        expected[request.id] ?? rowByRow[request.id], "\(label)")
+                    let part = zip(output.tokens, reference).enumerated()
+                        .first { $1.0 != $1.1 }?.offset
+                    #expect(output.tokens == reference, "\(label): parts at \(part ?? -1)")
                 }
             }
         }
