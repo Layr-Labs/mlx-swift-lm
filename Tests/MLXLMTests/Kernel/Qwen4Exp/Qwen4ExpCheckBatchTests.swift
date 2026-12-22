@@ -100,14 +100,19 @@ extension KernelTests {
             let many = prepare(batch: 16)
             print("plane head checks: one per wait \(one.ms) ms, sixteen \(many.ms) ms, full-head calls \(one.calls)")
             #expect(one.head.served.widths == [2, 3, 4])
+            #expect(one.head.served.pair8)
             #expect(one.head.served == many.head.served)
             #expect(one.calls == many.calls)
-            #expect(one.calls >= 3 * 104)
+            #expect(one.calls == 4 * 104)
             for (width, first) in [(2, 0), (3, 104), (4, 208)] {
                 for probe in [0, 15, 16, 77, 98] {
                     let got = prepare(batch: 16, wrong: first + probe).head.served.widths
                     #expect(got == [2, 3, 4].filter { $0 != width }, "\(width) rows, probe \(probe)")
                 }
+            }
+            for probe in [0, 15, 16, 77, 98] {
+                let got = prepare(batch: 16, wrong: 312 + probe).head.served
+                #expect(got.widths == [2, 3, 4] && !got.pair8, "pair, probe \(probe)")
             }
         }
         #endif
