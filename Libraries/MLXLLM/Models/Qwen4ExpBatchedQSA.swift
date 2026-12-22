@@ -175,6 +175,26 @@ public enum Qwen4ExpMultirow {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// Rows that carry their own positions (a request with images) share the
+    /// exact multirow path of text rows: one rotary launch over the batch
+    /// (`Qwen4ExpAttention.rotatedRows`), the dense rows' one bank attention,
+    /// and layers submitted while the step is still being built. Each row
+    /// keeps the bits of its one-request call.
+    /// `DARKBLOOM_QWEN4_MULTIROW_POSITIONS=0` attends every row of a batch that
+    /// holds one alone and submits the step once, as before.
+    static let rowPositionsKey = "DARKBLOOM_QWEN4_MULTIROW_POSITIONS"
+    static let rowPositionsByEnvironment = rowPositionsEnabled(
+        environment: Qwen4ExpEnvironment.snapshot)
+    static func rowPositionsEnabled(environment: [String: String]) -> Bool {
+        let raw = environment[rowPositionsKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+    /// Tests only (nil: the environment's choice). A static, not a task
+    /// local: the engine runs the forward on its own queue.
+    nonisolated(unsafe) static var rowPositionsForTesting: Bool?
+    static var rowPositions: Bool { rowPositionsForTesting ?? rowPositionsByEnvironment }
+
     static let denseRows: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_DENSE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -384,6 +404,24 @@ enum Qwen4ExpBatchedQSA {
         environment[environmentKey] == "1"
     }
 
+    /// The `[B, L]` text form of a multirow window's positions, and which rows
+    /// carry their own; every other row's values are its cache-offset ramp
+    /// (`CBv2PositionState.decodeTextPositionIds`). Nil for one row, for
+    /// broadcast planes and with `Qwen4ExpMultirow.rowPositions` off.
+    static func rowPositions(
+        _ positions: MLXArray?, batch: Int, length: Int
+    ) -> (positions: MLXArray, explicit: [Bool])? {
+        guard Qwen4ExpMultirow.rowPositions, batch > 1, let positions,
+            positions.ndim == 2, positions.shape == [batch, length], positions.dtype == .int32
+        else { return nil }
+        return (
+            positions,
+            (0 ..< batch).map {
+                CBv2Qwen4PositionScope.explicitPosition(row: $0, batch: batch) ?? true
+            }
+        )
+    }
+
     /// Text positions are [B,L]; M-RoPE positions are [3,B,L]. Preserve the
     /// request's complete three-plane slice, including non-text history.
     static func positions(_ positions: MLXArray?, row: Int, batch: Int, length: Int) -> MLXArray? {
@@ -405,6 +443,23 @@ enum Qwen4ExpBatchedQSA {
             positions.ndim == 3 && positions.shape == [3, batch, length],
             "Qwen4 batched positions must retain a distinct request axis")
         return positions[0..., row ..< row + 1, 0...]
+    }
+}
+
+/// Attention calls whose rows with their own positions took the shared
+/// multirow path: rotated together, and attended by one bank call.
+public enum Qwen4ExpRowPositionsInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var rotated = 0
+    nonisolated(unsafe) private static var attended = 0
+    static func record(rotated: Int = 0, attended: Int = 0) {
+        lock.withLock {
+            self.rotated += rotated
+            self.attended += attended
+        }
+    }
+    public static func snapshot() -> (rotated: Int, attended: Int) {
+        lock.withLock { (rotated, attended) }
     }
 }
 

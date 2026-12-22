@@ -94,6 +94,7 @@ Parked bytes remain allocator-active until reuse, idle expiry or the next pressu
 | `DARKBLOOM_QWEN4_MULTIROW_BANK` | on | dense rows attend row by row through their views | `off` | A3B multirow |
 | `DARKBLOOM_QWEN4_MULTIROW_DENSE` | on | per-row rotary and index-query math | `off` | A3B multirow |
 | `DARKBLOOM_QWEN4_MULTIROW_LAYER_ASYNC` | on | multirow steps evaluated once at the end | **`exact 0`** | A3B multirow |
+| `DARKBLOOM_QWEN4_MULTIROW_POSITIONS` | on | rows with their own positions (requests with images) attend alone, and a step that holds one is submitted once at the end | `off` | A3B multirow |
 | `DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL` | on | the earlier prompt partition (a lone request's 2,048-token solo stripe, plain chunks beside others) | `off` | A3B multirow |
 | `DARKBLOOM_QWEN4_ROUTER_WIDE` | on | one router projection per row vector | `off` | multirow (A3B; Flash-Next only with `DARKBLOOM_QWEN4_BATCHED_QSA=1`) |
 | `DARKBLOOM_QWEN4_QMV_INTERLEAVE` | on | multirow QMV on the row-major grid | `off` | multirow |

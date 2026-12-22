@@ -113,6 +113,15 @@ final class Qwen4LayerSubmissionTests: XCTestCase {
                 hasEmbeddings: false, hasPositions: false, caches: caches,
                 maximumRows: Qwen4ExpMultirow.maximumRows,
                 environment: [Qwen4ExpLayerSubmission.multirowFlag: "0"]))
+        // Rows with their own positions submit layers only in the readback-free form.
+        for canonical in [true, false] {
+            let plan = Qwen4ExpLayerSubmission.plan(
+                batchSize: 2, sequenceWidth: 2,
+                hasEmbeddings: false, hasPositions: true, positionsAreCanonicalText: !canonical,
+                rowPositionsAreCanonicalText: canonical, caches: caches,
+                maximumRows: Qwen4ExpMultirow.maximumRows, environment: [:])
+            XCTAssertEqual(plan != nil, canonical)
+        }
         // The bound row count must equal the step's rows.
         XCTAssertNil(
             Qwen4ExpLayerSubmission.plan(

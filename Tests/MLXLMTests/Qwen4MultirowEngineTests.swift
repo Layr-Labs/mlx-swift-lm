@@ -1299,6 +1299,108 @@ struct Qwen4MultirowEngineTests {
         }
     }
 
+    /// The shared rotary launch gives every row the bits of its one-request
+    /// call: `mrope`'s for rows with their own positions, the offset rotary for
+    /// text rows, in any mix.
+    @Test func testRowsWithTheirOwnPositionsRotateAsAlone() throws {
+        let target = productionAttentionModel()
+        let attention = try #require(target.model.layers.compactMap(\.selfAttn).first)
+        let starts: [Int32] = [17, 2_047, 131_003, 260_011]
+        let offsets: [Int32] = [29, 2_300, 90_001, 131_500]
+        func bits(_ x: MLXArray) -> MLXArray { x.view(dtype: .uint16) }
+        for batch in 2 ... 4 {
+            for length in 1 ... 4 {
+                let key = UInt64(batch * 10 + length)
+                let q = MLXRandom.normal([batch, length, 16, 512], key: MLXRandom.key(key))
+                    .asType(.bfloat16).split(parts: 2, axis: -1)[0]
+                let k = MLXRandom.normal([batch, length, 2, 256], key: MLXRandom.key(key + 50))
+                    .asType(.bfloat16)
+                let mixes = [
+                    Array(repeating: true, count: batch), (0 ..< batch).map { $0 % 2 == 0 },
+                    (0 ..< batch).map { $0 == batch - 1 },
+                ]
+                for explicit in mixes {
+                    let from = (0 ..< batch).map { explicit[$0] ? starts[$0] : offsets[$0] }
+                    let positions = MLXArray(
+                        from.flatMap { start in (0 ..< length).map { start + Int32($0) } },
+                        [batch, length])
+                    let shared = try #require(
+                        attention.rotatedRows(
+                            q: q, k: k, positions: positions, explicit: explicit,
+                            offsets: MLXArray(Array(offsets.prefix(batch)))))
+                    for row in 0 ..< batch {
+                        let slice = row ..< row + 1
+                        let queries = attention.qNorm(q[slice]).transposed(0, 2, 1, 3)
+                        let keys = attention.kNorm(k[slice]).transposed(0, 2, 1, 3)
+                        let offset = MLXArray([offsets[row]])
+                        let alone =
+                            explicit[row]
+                            ? attention.mrope.apply(
+                                queries: queries, keys: keys, positionIds: positions[slice])
+                            : (
+                                attention.rope(queries, offset: offset),
+                                attention.rope(keys, offset: offset)
+                            )
+                        let same =
+                            all(bits(shared.queries[slice]) .== bits(alone.0)).item(Bool.self)
+                            && all(bits(shared.keys[slice]) .== bits(alone.1)).item(Bool.self)
+                        #expect(same, "batch \(batch) length \(length) \(explicit) row \(row)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Production attention geometry below the indexer budget: image rows, and
+    /// text rows beside them, share one attention call while they draft, and
+    /// every request keeps its own tokens. With the switch off no call is
+    /// shared and the tokens are the same.
+    @Test func testImageRowsShareTheGroupsAttention() async throws {
+        let target = productionAttentionModel()
+        let images = [
+            imageRequest(
+                851, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 60, target: target),
+            imageRequest(
+                852, length: 70, spans: [2 ..< 14, 18 ..< 34, 40 ..< 60], delta: -23,
+                maxTokens: 70, target: target),
+            imageRequest(
+                853, length: 33, spans: [1 ..< 32], delta: 6, maxTokens: 50,
+                sampling: .init(temperature: 0.8, topP: 0.95, topK: 20, seed: 4242),
+                target: target),
+        ]
+        let texts = [
+            textRequest(861, length: 23, maxTokens: 80), textRequest(862, length: 50, maxTokens: 30),
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in images + texts {
+            expected[request.id] =
+                try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+                .outputs[request.id]?.tokens
+        }
+        let batches: [(String, [[CBv2Request]])] = [
+            ("three images", [images]), ("image and text", [[images[0], texts[0]]]),
+            ("texts and an image", [[texts[0], images[1], texts[1]]]),
+            ("joining and leaving", [[texts[1], images[2]], [images[0], texts[0]], [images[1]]]),
+        ]
+        defer { Qwen4ExpMultirow.rowPositionsForTesting = nil }
+        for drafts in [true, false] {
+            for shared in [true, false] {
+                Qwen4ExpMultirow.rowPositionsForTesting = shared
+                for (name, groups) in batches {
+                    let label = "\(name) drafts=\(drafts) shared=\(shared)"
+                    let before = Qwen4ExpRowPositionsInvocation.snapshot()
+                    let run = try await imageRun(target, groups: groups, rows: 4, drafts: drafts)
+                    let after = Qwen4ExpRowPositionsInvocation.snapshot()
+                    let ids = Set(groups.flatMap { $0 }.map(\.id))
+                    expectTokens(run, expected.filter { ids.contains($0.key) }, label)
+                    #expect((run.drafted > 0) == drafts, "\(label)")
+                    #expect((after.rotated > before.rotated) == shared, "\(label)")
+                    #expect((after.attended > before.attended) == shared, "\(label)")
+                }
+            }
+        }
+    }
+
     /// Production attention geometry: image rows cross the 2,048-token indexer
     /// budget while they draft, alone and beside a short text row.
     @Test func testImageRequestsCrossTheIndexerBudgetWhileDrafting() async throws {
