@@ -252,16 +252,16 @@ enum Qwen4ExpVideoSampler {
 
     /// What a frame the generator dropped twice says about the clip: the
     /// generator's error, which tells a decoder fault from the media's own.
-    /// Without an error, or for an AV1 clip on a Mac that has no AV1 decoder, it
-    /// stays `missingFrame`, since another Mac may read the frame.
+    /// Without an error that explains it, or for an AV1 clip on a Mac that has no
+    /// AV1 decoder, it stays `missingFrame`, since another Mac may read the frame.
     static func droppedFrameFailure(
         _ error: (any Error)?, codecs: [CMVideoCodecType],
         decodesAV1: Bool = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
     ) -> any Error {
-        guard let error, decodesAV1 || !codecs.contains(kCMVideoCodecType_AV1) else {
+        guard decodesAV1 || !codecs.contains(kCMVideoCodecType_AV1) else {
             return Failure.missingFrame
         }
-        return VideoReaderFailure(status: AVAssetReader.Status.failed.rawValue, error: error)
+        return error.flatMap { VideoReaderFailure(explaining: $0) } ?? Failure.missingFrame
     }
 
     /// The frame count of a shown span (its duration times the nominal rate,

@@ -103,7 +103,9 @@ enum MiMoV26EncodedAACAudio {
             ])
         guard reader.canAdd(output) else { throw Failure.invalidAudio }
         reader.add(output)
-        guard reader.startReading() else { throw Failure.invalidAudio }
+        guard reader.startReading() else {
+            throw VideoReaderFailure(reader: reader, medium: .audio)
+        }
         defer { reader.cancelReading() }
         var values = [Float](repeating: 0, count: plan.sampleCount)
         var frames = 0
@@ -177,7 +179,9 @@ enum MiMoV26EncodedAACAudio {
                             UInt32(raw[at]) | UInt32(raw[at + 1]) << 8 | UInt32(raw[at + 2])
                             << 16 | UInt32(raw[at + 3]) << 24
                         let value = Float(bitPattern: bits)
-                        guard value.isFinite else { throw Failure.nonfiniteSamples }
+                        guard value.magnitude <= MiMoV26DecodedPCM.maximumMagnitude else {
+                            throw Failure.nonfiniteSamples
+                        }
                         values[channel * plan.maximumFrames + frames + frame] = value
                     }
                 }
