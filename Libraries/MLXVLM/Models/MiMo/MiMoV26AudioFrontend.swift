@@ -7,8 +7,8 @@ import MLXLLM
 
 public struct MiMoV26DecodedPCM: Sendable {
     /// The largest sample a clip may hold. Full scale is 1; this also takes
-    /// samples left on a 32-bit integer scale. The frontend squares its spectrum,
-    /// which overflows a Float32 near 1e16.
+    /// samples left on a 32-bit integer scale, and keeps the frontend's squared
+    /// spectrum inside Float32.
     public static let maximumMagnitude: Float = 0x1p32
     /// Channel-major planar samples. Swift value ownership prevents a caller
     /// mutation of its original array from changing this captured PCM value.

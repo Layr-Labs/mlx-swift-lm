@@ -208,8 +208,7 @@ extension KernelTests {
 
         /// A request with exactly the cap of images is prepared: one
         /// placeholder run and one grid per image.
-        /// A float image can hold NaN and values outside 0...1. Neither traps:
-        /// NaN reads as 0, and the rest are clamped.
+        /// NaN pixels of a float image read as 0; values outside 0...1 are clamped.
         @Test func nonFinitePixelsAreRead() throws {
             let pixels: [Float] = [
                 .nan, .nan, .nan, 1, .infinity, 2, -1, 1, 0.5, 0.5, 0.5, .nan, 1, 0, 1, 1,
