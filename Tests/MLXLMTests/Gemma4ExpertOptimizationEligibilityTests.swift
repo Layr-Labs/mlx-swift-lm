@@ -136,6 +136,18 @@ struct Gemma4ExpertOptimizationEligibilityTests {
         }
     }
 
+    /// The served checkpoint quantizes its experts in groups of 32: the coupled
+    /// pair stays off, and accelerator GPUs still reduce in one launch.
+    @Test func acceleratorsReduceExpertsInOneLaunchForAnyQuantization() throws {
+        for c in [try config(groupSize: 32), try config(), try config(bits: 8)] {
+            #expect(gemma4ReducesExpertsInOneLaunch(c, requested: true, naxAvailable: true))
+            #expect(!gemma4ReducesExpertsInOneLaunch(c, requested: true, naxAvailable: false))
+            #expect(!gemma4ReducesExpertsInOneLaunch(c, requested: false, naxAvailable: true))
+        }
+        let other = try config(productionTopology: false)
+        #expect(!gemma4ReducesExpertsInOneLaunch(other, requested: true, naxAvailable: true))
+    }
+
     /// Unquantized and half-declared checkpoints cannot satisfy the selector,
     /// so neither half of the pair may engage on them.
     @Test func unquantizedOrPartialQuantizationMetadataIsIneligibleForBoth() throws {

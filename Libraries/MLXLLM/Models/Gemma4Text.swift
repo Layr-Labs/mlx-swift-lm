@@ -119,13 +119,13 @@ func gemma4SupportsSafeExpertQMMQuantization(_ config: Gemma4TextConfiguration) 
         && !config.hasExpertQuantizationOverrides
 }
 
-/// Direct weighted unsort and the safe expert-QMM (R1) kernel are one measured
-/// unit. Weighted unsort on its own is materially slower than the retained
-/// baseline, so it must never engage on a checkpoint where safe R1
-/// categorically cannot — which is any checkpoint outside the exact production
-/// topology *and* the selector's 4-bit / group-size-64 quantization contract.
-/// Both features gate on this single predicate, so reported eligibility
-/// matches real dispatch and no weighted-only state is reachable.
+/// Without accelerators, direct weighted unsort and the safe expert-QMM (R1)
+/// kernel are one measured unit. Weighted unsort on its own is materially
+/// slower there than the retained baseline, so it must never engage on a
+/// checkpoint where safe R1 categorically cannot, which is any checkpoint
+/// outside the exact production topology *and* the selector's 4-bit /
+/// group-size-64 quantization contract. Accelerator GPUs never run safe R1 and
+/// use weighted unsort alone: see `gemma4ReducesExpertsInOneLaunch`.
 func gemma4SupportsCoupledExpertOptimizations(_ config: Gemma4TextConfiguration) -> Bool {
     gemma4SupportsProductionExpertTopology(config)
         && gemma4SupportsSafeExpertQMMQuantization(config)
@@ -142,6 +142,34 @@ func gemma4ShouldFuseWeightedUnsort(
     requested: Bool = gemma4FusedWeightedUnsortRequested
 ) -> Bool {
     requested && gemma4SupportsCoupledExpertOptimizations(config)
+}
+
+/// `DARKBLOOM_GEMMA4_FUSED_EXPERT_REDUCTION=0` keeps unsort, multiply and sum.
+private let gemma4FusedExpertReductionRequested =
+    ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_FUSED_EXPERT_REDUCTION"]?
+    .trimmingCharacters(in: .whitespacesAndNewlines) != "0"
+
+private let gemma4NAXAvailable: Bool = {
+    #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+    return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
+    #else
+    return false
+    #endif
+}()
+
+/// Whether a scheduled prompt reduces its sorted expert rows with
+/// `weightedExpertUnsort` although the coupled pair above does not apply, as
+/// for the served checkpoint, whose experts are quantized in groups of 32. The
+/// kernel reads the rows' values only, so the experts' quantization is no
+/// condition. "Slower on its own" was measured without accelerators: there the
+/// safe-R1 kernel never runs, and on an M5 Ultra one launch replaces three
+/// passes over the expanded rows in a third of their time, with the same bytes.
+func gemma4ReducesExpertsInOneLaunch(
+    _ config: Gemma4TextConfiguration,
+    requested: Bool = gemma4FusedExpertReductionRequested,
+    naxAvailable: Bool = gemma4NAXAvailable
+) -> Bool {
+    requested && naxAvailable && gemma4SupportsProductionExpertTopology(config)
 }
 
 /// Chunks shorter than this keep the unnarrowed final layer: the saving
@@ -2728,7 +2756,8 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
     let certifiedTokenStats = Gemma4ModelCertifiedTokenStats()
 
     public init(_ config: Gemma4TextConfiguration) {
-        let fuseWeightedUnsort = gemma4ShouldFuseWeightedUnsort(config)
+        let fuseWeightedUnsort =
+            gemma4ShouldFuseWeightedUnsort(config) || gemma4ReducesExpertsInOneLaunch(config)
         self.config = config
         self.vocabularySize = config.vocabSize
         // Per-layer KV head counts must agree with `Gemma4Attention.init`:
