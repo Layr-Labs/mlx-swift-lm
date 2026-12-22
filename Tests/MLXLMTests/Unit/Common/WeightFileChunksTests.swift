@@ -285,6 +285,24 @@ extension UnitTests {
             #expect(actual.localizedDescription == expected.localizedDescription)
         }
 
+        @Test func aProtectedFileThrowsTheErrorFoundationThrows() throws {
+            let file = try PatternFile(size: 10)
+            #expect(chmod(file.url.path, 0) == 0)
+            defer { chmod(file.url.path, 0o600) }
+            func error(_ read: (URL) throws -> Data) -> NSError? {
+                do { _ = try read(file.url) } catch { return error as NSError }
+                return nil
+            }
+            let expected = try #require(error { try Data(contentsOf: $0) })
+            // A privacy denial (EPERM) cannot be made in a test; Foundation reports it like EACCES.
+            let denied = try #require(foundationReadError(for: file.url, errno: EPERM)) as NSError
+            for actual in [try #require(error(weightFileContents(of:))), denied] {
+                #expect(actual.domain == expected.domain && actual.code == expected.code)
+                #expect(actual.localizedDescription == expected.localizedDescription)
+            }
+            #expect(foundationReadError(for: file.url, errno: EIO) == nil)
+        }
+
         /// Opening a FIFO for reading waits for a writer.
         @Test(.timeLimit(.minutes(1))) func aFIFOInAFilesPlaceIsRefusedWithoutWaiting() throws {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(

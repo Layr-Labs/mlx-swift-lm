@@ -488,10 +488,9 @@ package func regularFileContents(of url: URL, maximumBytes: Int = .max) throws -
     let file: WeightFileDescriptor
     do {
         file = try WeightFileDescriptor(url: url)
-    } catch WeightFileReadError.unreadable(let path, let code) where [ENOENT, EACCES].contains(code) {
-        throw CocoaError(
-            code == ENOENT ? .fileReadNoSuchFile : .fileReadNoPermission,
-            userInfo: [NSFilePathErrorKey: path, NSURLErrorKey: url])
+    } catch WeightFileReadError.unreadable(let path, let code) {
+        throw foundationReadError(for: url, errno: code)
+            ?? WeightFileReadError.unreadable(path: path, errno: code)
     }
     guard file.byteCount <= maximumBytes else {
         throw CocoaError(.fileReadTooLarge, userInfo: [NSFilePathErrorKey: file.path])
@@ -499,4 +498,17 @@ package func regularFileContents(of url: URL, maximumBytes: Int = .max) throws -
     var bytes = Data(count: file.byteCount)
     try bytes.withUnsafeMutableBytes { try file.readFully(into: $0, at: 0) }
     return bytes
+}
+
+/// The error `Data(contentsOf:)` throws when a missing or protected file fails to open with
+/// `code`; nil for any other failure. macOS privacy denials are `EPERM`.
+func foundationReadError(for url: URL, errno code: Int32) -> CocoaError? {
+    let reason: CocoaError.Code
+    switch code {
+    case ENOENT: reason = .fileReadNoSuchFile
+    case EACCES, EPERM: reason = .fileReadNoPermission
+    default: return nil
+    }
+    return CocoaError(
+        reason, userInfo: [NSFilePathErrorKey: url.path(percentEncoded: false), NSURLErrorKey: url])
 }
