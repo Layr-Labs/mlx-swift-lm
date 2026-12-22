@@ -2012,14 +2012,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// Keep a request with images from drafting while another request runs. Off:
     /// with the shared path for rows with their own positions
     /// (`Qwen4ExpBatchedQSA.rowPositionsKey`), such groups write faster with
-    /// drafts than without. `DARKBLOOM_QWEN4_MTP_IMAGE_ALONE=1` turns it on.
+    /// drafts than without. `DARKBLOOM_QWEN4_MTP_IMAGE_ALONE=1` turns it on, and
+    /// so does switching that path off: such groups are slower with drafts then.
     public var mediaRowsDraftOnlyAlone: Bool { Self.imageAlone }
     static let imageAloneKey = "DARKBLOOM_QWEN4_MTP_IMAGE_ALONE"
-    static let imageAloneByEnvironment = Qwen4ExpImageRowDefault.isAsked(
-        ProcessInfo.processInfo.environment[imageAloneKey])
+    static let imageAloneSetting = ProcessInfo.processInfo.environment[imageAloneKey]
+    static func draftsImagesOnlyAlone(_ setting: String?, sharedPath: Bool) -> Bool {
+        Qwen4ExpImageRowDefault.isAsked(setting) || !sharedPath
+    }
     /// Tests only (nil: the environment's choice). Read when an engine is built.
     @TaskLocal static var imageAloneOverride: Bool?
-    static var imageAlone: Bool { imageAloneOverride ?? imageAloneByEnvironment }
+    static var imageAlone: Bool {
+        imageAloneOverride
+            ?? draftsImagesOnlyAlone(imageAloneSetting, sharedPath: Qwen4ExpMultirow.rowPositions)
+    }
     public var supportsDepthZeroChaining: Bool { supportsOrdinaryDecodeHistory }
     static let ordinaryHistory = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY")
     /// A cohort's plain step is priced at its chained commit cadence for the

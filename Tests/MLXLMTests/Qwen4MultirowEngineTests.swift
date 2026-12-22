@@ -847,8 +847,8 @@ struct Qwen4MultirowEngineTests {
     }
 
     private func imageEngine(
-        _ target: Qwen4ExpTextModel, rows: Int, drafts: Bool, imageDrafts: Bool = true,
-        onlyAlone: Bool, adaptive: Bool = false, maximumSequence: Int = 512,
+        _ target: Qwen4ExpTextModel, rows: Int, drafts: Bool, imageDrafts: Bool? = true,
+        onlyAlone: Bool?, adaptive: Bool = false, maximumSequence: Int = 512,
         store: CompleteCheckpointFixtureStore? = nil
     ) throws -> EngineV2 {
         try Qwen4ExpInlineMTPAssistant.$imageRequestsOverride.withValue(imageDrafts) {
@@ -865,7 +865,7 @@ struct Qwen4MultirowEngineTests {
     /// request finished, so rows join and leave a running batch.
     private func imageRun(
         _ target: Qwen4ExpTextModel, groups: [[CBv2Request]], rows: Int, drafts: Bool,
-        imageDrafts: Bool = true, onlyAlone: Bool = false, textPositions: Bool = true,
+        imageDrafts: Bool? = true, onlyAlone: Bool? = false, textPositions: Bool = true,
         adaptive: Bool = false, maximumSequence: Int = 512
     ) async throws -> ImageRun {
         let engine = try imageEngine(
@@ -1524,7 +1524,7 @@ struct Qwen4MultirowEngineTests {
     }
 
     /// Only an exact multirow target takes it, and only with the switch on.
-    /// Drafting alone only is the default, until its own switch is off.
+    /// Drafting alone only is asked for, or follows from the shared path being off.
     @Test func testImageRequestsNeedAnExactMultirowTarget() throws {
         typealias Assistant = Qwen4ExpInlineMTPAssistant
         typealias Default = Qwen4ExpImageRowDefault
@@ -1542,6 +1542,12 @@ struct Qwen4MultirowEngineTests {
         }
         for value in ["1", " On ", "true", "yes"] { #expect(Default.isAsked(value)) }
         for value in [nil, "", "0", "off", "other"] { #expect(!Default.isAsked(value)) }
+        for (setting, sharedPath, alone) in [
+            (nil, true, false), ("0", true, false), ("1", true, true),
+            (nil, false, true), ("0", false, true), ("1", false, true),
+        ] as [(String?, Bool, Bool)] {
+            #expect(Assistant.draftsImagesOnlyAlone(setting, sharedPath: sharedPath) == alone)
+        }
         for (modelType, exact) in [("qwen4_moe_text", true), ("qwen4_exp", false)] {
             var configuration = model().configuration
             configuration.modelType = modelType
@@ -1554,6 +1560,51 @@ struct Qwen4MultirowEngineTests {
                     #expect(assistant.mediaHistoryStartsAtAnswer == (exact && on), "\(modelType)")
                 }
             }
+        }
+    }
+
+    /// Nothing set: on an M5 Ultra a group with images drafts together, on any
+    /// other chip it doesn't. `DARKBLOOM_QWEN4_MULTIROW_POSITIONS=0` alone goes
+    /// back to groups without drafts, and a lone request keeps its own.
+    @Test func testImageGroupsDraftByDefaultOnAnM5UltraOnly() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard
+            [
+                Qwen4ExpInlineMTPAssistant.imageRequestsKey,
+                Qwen4ExpInlineMTPAssistant.imageAloneKey, Qwen4ExpMultirow.rowPositionsKey,
+            ].allSatisfy({ environment[$0] == nil })
+        else { return }
+        let ultra = Qwen4ExpImageRowDefault.gpu == Qwen4ExpImageRowDefault.measuredGPU
+        let target = model(budget: 256)
+        let requests = [
+            imageRequest(
+                881, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 60, target: target),
+            imageRequest(
+                882, length: 33, spans: [1 ..< 32], delta: 6, maxTokens: 60, target: target),
+            textRequest(883, length: 30, maxTokens: 60),
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in requests {
+            expected[request.id] =
+                try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+                .outputs[request.id]?.tokens
+        }
+        defer { Qwen4ExpMultirow.rowPositionsForTesting = nil }
+        for sharedPath in [nil, false] as [Bool?] {
+            Qwen4ExpMultirow.rowPositionsForTesting = sharedPath
+            let label = sharedPath == nil ? "nothing set" : "shared path off"
+            let before = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+            let group = try await imageRun(
+                target, groups: [requests], rows: 3, drafts: true, imageDrafts: nil, onlyAlone: nil)
+            let after = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+            expectTokens(group, expected, label)
+            let together = (after.rows - before.rows) - (after.calls - before.calls)
+            #expect((together > 0) == (ultra && sharedPath == nil), "\(label) \(together)")
+            let alone = try await imageRun(
+                target, groups: [[requests[0]]], rows: 1, drafts: true, imageDrafts: nil,
+                onlyAlone: nil)
+            #expect((alone.drafted > 0) == ultra, "\(label) \(alone.drafted)")
+            #expect(alone.outputs[requests[0].id]?.tokens == expected[requests[0].id], "\(label)")
         }
     }
 
