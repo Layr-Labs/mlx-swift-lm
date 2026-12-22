@@ -1267,7 +1267,7 @@ extension EngineLoopV2 {
                             let keepPos =
                                 (outcome.siblingBranch2 && confirmed == siblingAt + 1)
                                 ? k + 1 : confirmed
-                            if deferRecurrentCommitsForTesting ?? Self.defersRecurrentCommits,
+                            if defersRecurrentCommits,
                                 nativeShutdownState == nil, hybridPrefixCache == nil,
                                 completeCheckpointCapture == nil
                             {

@@ -522,6 +522,28 @@ struct CBv2QwenMTPIntegrationTests {
         #expect(driver.metricsSnapshot().costInputs.first { $0.depth == 0 }?.samples == 2)
     }
 
+    @Test("plain-token accounting follows the engine's own setting, else the process switch")
+    func plainTokenAccountingIsPerEngine() throws {
+        func plainTokens(_ setting: Bool?) throws -> Int {
+            let model = QwenMTPFixtureModel()
+            let drafter = QwenMTPFixtureDrafter(
+                target: model, correctionOffset: 0, targetPrefix: true, maxDraft: 4)
+            var config = CBv2MTPConfig(enabled: true, maxDraftTokens: 4, maxSpeculativeBatch: 1)
+            config.countsPlainEmissions = setting
+            let driver = try #require(
+                CBv2MTPRoundDriver.build(model: model, drafter: drafter, config: config))
+            driver.recordPlainEmittedToken()
+            let metrics = driver.metricsSnapshot()
+            #expect(metrics.countsPlainEmissions == (metrics.plainEmittedTokens == 1))
+            return metrics.plainEmittedTokens
+        }
+        #expect(CBv2MTPConfig().countsPlainEmissions == nil)
+        #expect(CBv2MTPConfig().defersRecurrentCommits == nil)
+        #expect(try plainTokens(true) == 1)
+        #expect(try plainTokens(false) == 0)
+        #expect(try plainTokens(nil) == (CBv2MTPRoundDriver.envEmittedAccounting ? 1 : 0))
+    }
+
     @Test("a cold positive-depth cost is re-measured instead of parking the policy at zero")
     func coldRoundCostIsRemeasured() throws {
         let model = QwenMTPFixtureModel()

@@ -1120,6 +1120,13 @@ public struct CBv2MTPConfig: Sendable {
     /// requests), or ordinary decode, re-probing on a backed-off interval
     /// (`CBv2MTPDepthController`). nil keeps the incremental controller.
     public var requestProbeDepth: Int?
+    /// This engine's plain-token accounting (`CBv2MTPMetrics.plainEmittedTokens`).
+    /// nil follows the process switch `DARKBLOOM_CBV2_MTP_ACCOUNTING`.
+    public var countsPlainEmissions: Bool?
+    /// Whether this engine queues captured recurrent commits until just before
+    /// the next verify. nil follows the process switch
+    /// `DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT`. Tokens are unaffected.
+    public var defersRecurrentCommits: Bool?
     public static let envRequestProbeDepth: Int? = envSwitch("DARKBLOOM_CBV2_MTP_REQUEST_PROBE") ? 2 : nil
     /// Process-level kill switch: `DARKBLOOM_CBV2_MTP=0/false/no/off`
     /// disables MTP even when the provider enables it (same convention as
@@ -1161,9 +1168,13 @@ public struct CBv2MTPConfig: Sendable {
         maxDraftPromptTokens: Int? = nil,
         coupledProposals: Bool = false,
         logitBiasSpeculation: Bool = false,
-        requestProbeDepth: Int? = Self.envRequestProbeDepth
+        requestProbeDepth: Int? = Self.envRequestProbeDepth,
+        countsPlainEmissions: Bool? = nil,
+        defersRecurrentCommits: Bool? = nil
     ) {
         self.enabled = enabled
+        self.countsPlainEmissions = countsPlainEmissions
+        self.defersRecurrentCommits = defersRecurrentCommits
         self.logitBiasSpeculation = logitBiasSpeculation
         self.coupledProposals = coupledProposals
         self.allowsAdaptiveSerialRounds = allowsAdaptiveSerialRounds
@@ -1296,6 +1307,8 @@ public struct CBv2MTPMetrics: Sendable {
     /// steps) while this driver is attached. Counted only when the opt-in
     /// `DARKBLOOM_CBV2_MTP_ACCOUNTING=1` is set; zero otherwise.
     public var plainEmittedTokens: Int = 0
+    /// Whether this engine counts `plainEmittedTokens` at all.
+    public var countsPlainEmissions = false
     /// perPositionAccepted[i] = rounds in which draft position i (0-based)
     /// was accepted. Monotonically non-increasing over i within a run.
     public var perPositionAccepted: [Int] = []

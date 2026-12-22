@@ -1485,10 +1485,14 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// any new transaction is bound, any recurrent release, any preemption and
     /// at the end of the engine step.
     var deferredRecurrentCommits: [() -> Void] = []
-    var deferRecurrentCommitsForTesting: Bool?
     var pendingBeforeHiddenBindForTesting: ((Int) -> Void)?
-    static let defersRecurrentCommits =
+    static let envDefersRecurrentCommits =
         ProcessInfo.processInfo.environment["DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT"] == "1"
+    /// The engine's own setting (`CBv2MTPConfig.defersRecurrentCommits`), else
+    /// the process switch.
+    var defersRecurrentCommits: Bool {
+        mtp?.config.defersRecurrentCommits ?? Self.envDefersRecurrentCommits
+    }
 
     func flushDeferredRecurrentCommits() {
         guard !deferredRecurrentCommits.isEmpty else { return }

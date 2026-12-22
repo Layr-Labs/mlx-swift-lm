@@ -135,7 +135,8 @@ struct Qwen4MultirowEngineTests {
         target: Qwen4ExpTextModel, rows: Int, mtp: Bool, adaptive: Bool = false,
         maximumSequence: Int = 512, prefold: Bool? = nil, grammar: Bool = false,
         grammarMTP: Bool? = nil, freeSpans: Bool = false, stepCompact: Bool? = nil,
-        batchedGrammarVerification: Bool = false, ordinaryHistory: Bool = true
+        batchedGrammarVerification: Bool = false, ordinaryHistory: Bool = true,
+        defersRecurrentCommits: Bool? = nil
     ) throws -> EngineV2 {
         let adapter = CBv2SteppableLanguageModelAdapter(target)
         let kinds = target.cbv2LayerKinds
@@ -177,7 +178,8 @@ struct Qwen4MultirowEngineTests {
                 verificationMode: .rectangular, ordinaryDecodeHistory: ordinaryHistory,
                 constrainedSpeculation: grammarMTP ?? grammar,
                 batchedGrammarVerification: batchedGrammarVerification,
-                freeSpanSpeculation: freeSpans))
+                freeSpanSpeculation: freeSpans,
+                defersRecurrentCommits: defersRecurrentCommits))
     }
 
     /// A free-span constraint whose whole output is one protected span: with
@@ -1027,6 +1029,20 @@ struct Qwen4MultirowEngineTests {
         #expect(chained.chained > seeded.chained)
     }
 
+    /// Two engines in one process each follow their own setting, and an engine
+    /// without one follows the process switch.
+    @Test func testEnginesInOneProcessKeepTheirOwnMTPSettings() async throws {
+        let target = model(budget: 256)
+        let on = try engine(target: target, rows: 1, mtp: true, defersRecurrentCommits: true)
+        let off = try engine(target: target, rows: 1, mtp: true, defersRecurrentCommits: false)
+        let unset = try engine(target: target, rows: 1, mtp: true)
+        #expect(on.loopForTesting.defersRecurrentCommits)
+        #expect(!off.loopForTesting.defersRecurrentCommits)
+        #expect(
+            unset.loopForTesting.defersRecurrentCommits == EngineLoopV2.envDefersRecurrentCommits)
+        for engine in [on, off, unset] { await engine.shutdown() }
+    }
+
     /// Force a verified row back through ordinary history before step exit.
     @Test func testDeferredVerifyToOrdinaryHistoryTrio() async throws {
         let limit = chunk * 7 + 32
@@ -1047,10 +1063,10 @@ struct Qwen4MultirowEngineTests {
         }
         await alone.shutdown()
 
-        let trio = try engine(target: target, rows: 3, mtp: true, maximumSequence: limit)
+        let trio = try engine(
+            target: target, rows: 3, mtp: true, maximumSequence: limit, defersRecurrentCommits: true)
         let pending = NSLock()
         var largestQueue = 0
-        trio.loopForTesting.deferRecurrentCommitsForTesting = true
         trio.loopForTesting.pendingBeforeHiddenBindForTesting = { count in
             pending.withLock { largestQueue = max(largestQueue, count) }
         }

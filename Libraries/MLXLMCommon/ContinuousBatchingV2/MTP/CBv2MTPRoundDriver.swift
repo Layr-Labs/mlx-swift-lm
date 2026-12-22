@@ -542,8 +542,8 @@ final class CBv2MTPRoundDriver {
         else { return false }
         return ["1", "true", "yes", "on"].contains(raw)
     }()
-    /// Tests may set it before the driver counts plain tokens.
-    var emittedAccountingEnabled = CBv2MTPRoundDriver.envEmittedAccounting
+    /// The engine's own setting, else the process switch.
+    let emittedAccountingEnabled: Bool
 
     /// `DARKBLOOM_CBV2_MTP_COST_TRACE=1/true/yes/on` writes one stderr line per
     /// isolated raw cost sample (diagnostics). Read once.
@@ -701,6 +701,7 @@ final class CBv2MTPRoundDriver {
         self.depthZeroChaining =
             Self.envDepthZeroChaining && stateful?.supportsDepthZeroChaining == true
         self.config = config
+        self.emittedAccountingEnabled = config.countsPlainEmissions ?? Self.envEmittedAccounting
         self.drafter = drafter
         self.model = model
         self.captureLayers = captureLayers
@@ -723,6 +724,7 @@ final class CBv2MTPRoundDriver {
             requestProbeDepth: self.config.requestProbeDepth)
         self.metrics.verificationMode = self.config.verificationMode
         self.metrics.acceptance = self.config.acceptance
+        self.metrics.countsPlainEmissions = emittedAccountingEnabled
         self.metrics.maxAutomaticRectangularTokens = self.config.maxAutomaticRectangularTokens
     }
 
