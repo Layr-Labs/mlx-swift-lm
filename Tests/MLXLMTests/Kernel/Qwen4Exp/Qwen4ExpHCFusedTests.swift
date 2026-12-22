@@ -755,7 +755,7 @@ extension KernelTests {
             for rows in 1 ... 2100 {
                 let plan = Down.widePlan(rows: rows)
                 let want =
-                    rows < 257 || rows > 2048
+                    rows < 449 || rows > 2048
                     ? nil : rows <= 512 ? (4, 32) : rows <= 1024 ? (4, 16) : (2, 8)
                 #expect(plan?.down == want?.0 && plan?.inject == want?.1, "\(rows)")
             }
@@ -784,7 +784,7 @@ extension KernelTests {
             let mixer = Self.mixer(Self.cases[0], seed: 9821, modelType: "qwen4_moe_text")
             let down = mixer.inputMixWeightDown
             let inject = try #require(mixer.blockInjectWeight)
-            for rows in [480, 512, 1024, 2047, 2048] + Array(stride(from: 257, to: 2048, by: 7)) {
+            for rows in [480, 512, 1024, 2047, 2048] + Array(stride(from: 449, to: 2048, by: 7)) {
                 let x = Down.wideProbe(rows: rows, seed: UInt64(rows))
                 guard !(481 ... 512).contains(rows) else { continue }
                 #expect(Down.project(x, down: down, inject: inject) == nil)

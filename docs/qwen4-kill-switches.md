@@ -193,7 +193,7 @@ it off restores those launches.
 | `DARKBLOOM_QWEN4_QSA_INDEXER_NAX` | on (M5 NAX, ≥32 rows, ratio 4) | off: legacy MMA indexer | `off` | A3B |
 | `DARKBLOOM_QWEN4_GDN_PIPELINED` | on (M5, unmasked T ≥64) | off: packed/blocked Kahan GDN | `off` | A3B |
 | `DARKBLOOM_QWEN4_PAGED_SEGMENT_MIB` | 512 only for unquantized M5 A3B pools passing `modelType` to `segmented`, nominal length ≥32,768 and grant ≥512 MiB; otherwise 64 | 64 restores smaller segments; 512 cannot bypass eligibility. Larger segments can retain more memory after turnover. | 64 or 512 | A3B |
-| `DARKBLOOM_QWEN4_HC_PREFILL_DOWN_WIDE` | on on an M5 Ultra; other M5 chips: `1` | off: the mixer's down and injection run as two launches outside 481 to 512 rows (the same bits) | `off` | A3B |
+| `DARKBLOOM_QWEN4_HC_PREFILL_DOWN_WIDE` | on on an M5 Ultra; other M5 chips: `1` | off: the mixer's down and injection run as two launches at 449 to 480 and 513 to 2,048 rows (the same bits) | `off` | A3B |
 | `DARKBLOOM_QWEN4_SHARED_GATE_UP_WIDE` | on on an M5 Ultra; other M5 chips: `1` | off: the shared expert's gate, up and SwiGLU run separately at 513 to 1,024 rows (the same bits) | `off` | A3B |
 | `DARKBLOOM_QWEN4_GDN_WIDE_GATED_NORM` | on on an M5 Ultra; other M5 chips: `1` | off: the GDN's output norm and its gate run as two launches at 481 to 2,048 rows (the same bits) | `off` | A3B |
 | `DARKBLOOM_QWEN4_PREFILL_PROFILE` | off | `1`: synchronized per-stage samples | `exact 1` | diagnostic |

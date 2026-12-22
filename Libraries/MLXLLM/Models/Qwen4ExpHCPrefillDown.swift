@@ -20,8 +20,8 @@
 //
 // Both outputs are compared bit for bit with MLX and `scaledSilu` at load
 // on the checkpoint's banks; a difference keeps the original launches.
-// Every other width of a prompt block (257 to 2,048 rows) takes the streamed
-// injection loop with MLX's partitions at that width. Kill:
+// The other widths from 449 to 2,048 rows take the streamed injection loop
+// with MLX's partitions at that width. Kill:
 // DARKBLOOM_QWEN4_HC_PREFILL_DOWN_WIDE=0 (those widths),
 // DARKBLOOM_QWEN4_HC_DOWN_INJECT=0 (all widths).
 
@@ -103,9 +103,11 @@ enum Qwen4ExpHCPrefillDown {
     }
 
     /// The K partitions MLX gives the two banks at `rows`: 4 and 32 to 512
-    /// rows, 4 and 16 to 1,024, 2 and 8 to a whole 2,048-row block.
+    /// rows, 4 and 16 to 1,024, 2 and 8 to a whole 2,048-row block. Narrower
+    /// windows keep two launches: at 290 to 384 rows they are as fast or
+    /// faster on an M5 Ultra.
     static func widePlan(rows: Int) -> (down: Int, inject: Int)? {
-        guard (257 ... 2048).contains(rows) else { return nil }
+        guard (449 ... 2048).contains(rows) else { return nil }
         return (
             partitions(rows: rows), CBv2Qwen4HCInjectDirect.partitions(rows: rows, inputs: 8192)
         )
@@ -163,7 +165,7 @@ enum Qwen4ExpHCPrefillDown {
     }
 
     /// Both ends of every partition plan, and widths between them.
-    static let wideChecks = [257, 480, 513, 700, 1024, 1025, 1601, 2048]
+    static let wideChecks = [449, 480, 513, 700, 1024, 1025, 1601, 2048]
 
     /// Compares the launch with MLX's two at `wideChecks`, on the first and
     /// last mixers' banks in turn. One difference keeps the two launches.
