@@ -136,7 +136,7 @@ struct Qwen4MultirowEngineTests {
         maximumSequence: Int = 512, prefold: Bool? = nil, grammar: Bool = false,
         grammarMTP: Bool? = nil, freeSpans: Bool = false, stepCompact: Bool? = nil,
         batchedGrammarVerification: Bool = false, ordinaryHistory: Bool = true,
-        defersRecurrentCommits: Bool? = nil
+        defersRecurrentCommits: Bool? = nil, store: CompleteCheckpointFixtureStore? = nil
     ) throws -> EngineV2 {
         let adapter = CBv2SteppableLanguageModelAdapter(target)
         let kinds = target.cbv2LayerKinds
@@ -170,8 +170,8 @@ struct Qwen4MultirowEngineTests {
             sampler: grammar ? CBv2DefaultSampler() : CBv2GreedySampler(),
             schedulerConfig: .init(
                 maxConcurrentRequests: rows, maxBatchedTokensPerStep: chunk,
-                prefillChunkSize: chunk, maxWaiting: 8, enablePrefixCache: false),
-            admissionConfig: .init(watermarkFraction: 0),
+                prefillChunkSize: chunk, maxWaiting: 8, enablePrefixCache: store != nil),
+            admissionConfig: .init(watermarkFraction: 0), completePrefixCache: store,
             mtpDrafter: assistant,
             mtpConfig: .init(
                 enabled: mtp, maxDraftTokens: 2, fixedDraftTokens: mtp && !adaptive ? 2 : nil,
@@ -848,13 +848,15 @@ struct Qwen4MultirowEngineTests {
 
     private func imageEngine(
         _ target: Qwen4ExpTextModel, rows: Int, drafts: Bool, imageDrafts: Bool = true,
-        onlyAlone: Bool, adaptive: Bool = false, maximumSequence: Int = 512
+        onlyAlone: Bool, adaptive: Bool = false, maximumSequence: Int = 512,
+        store: CompleteCheckpointFixtureStore? = nil
     ) throws -> EngineV2 {
         try Qwen4ExpInlineMTPAssistant.$imageRequestsOverride.withValue(imageDrafts) {
             try Qwen4ExpInlineMTPAssistant.$imageAloneOverride.withValue(onlyAlone) {
                 try engine(
                     target: target, rows: rows, mtp: drafts, adaptive: adaptive,
-                    maximumSequence: maximumSequence, grammar: true, grammarMTP: false)
+                    maximumSequence: maximumSequence, grammar: true, grammarMTP: false,
+                    store: store)
             }
         }
     }
@@ -984,6 +986,217 @@ struct Qwen4MultirowEngineTests {
             target, groups: [[image]], rows: 1, drafts: true, imageDrafts: false)
         #expect(alone.drafted == 0)
         expectTokens(alone, [image.id: expected[image.id]!], "off, alone")
+    }
+
+    /// The same picture and prompt under every `id`, saved and restored.
+    private func savedImageRequest(
+        _ id: UInt64, maxTokens: Int, target: Qwen4ExpTextModel
+    ) throws -> CBv2Request {
+        var request = imageRequest(
+            851, length: 3 * chunk + 5, spans: [4 ..< 28], delta: -11, maxTokens: maxTokens,
+            target: target)
+        request.id = .init(id)
+        request.prefixCacheEnabled = true
+        request.cacheSalt = "tenant"
+        request.prefixCacheReceiptID = .init(1000 + id)
+        request.hybridPrefixIdentity = try .init(digest: Data(repeating: 0x71, count: 32))
+        return request
+    }
+
+    private struct GroupSteps {
+        /// Per engine step from the one that finds `second` admitted to its
+        /// last: tokens `first` gained in that step, tokens `second` has.
+        var together: [[Int]] = []
+        /// Tokens `first` gained in each step after `second` left.
+        var after: [Int] = []
+        /// Drafted tokens before `second` joined, from the step after that to
+        /// its last, and in the steps after.
+        var drafted: [Int] = []
+        var outputs: [CBv2RequestID: [Int]] = [:]
+        var reused = 0
+        var saved: [[Int]] = []
+    }
+
+    /// `second` joins once `first` has ten tokens and leaves long before it
+    /// ends. The engine runs one step at a time.
+    private func groupSteps(
+        _ target: Qwen4ExpTextModel, first: CBv2Request, second: CBv2Request, imageDrafts: Bool,
+        archives: [CompleteCheckpointFixtureStore.Archive] = []
+    ) async throws -> GroupSteps {
+        let store = CompleteCheckpointFixtureStore(archives: archives, segmentBytes: 1 << 20)
+        let engine = try imageEngine(
+            target, rows: 2, drafts: true, imageDrafts: imageDrafts, onlyAlone: true, store: store)
+        let loop = engine.loopForTesting
+        func has(_ request: CBv2Request) -> Int? {
+            loop.onEngineQueueSync { loop.scheduler.record(for: request.id)?.generatedTokenCount }
+        }
+        func wait(_ what: String, until done: () -> Bool) async throws {
+            for _ in 0 ..< 20_000 {
+                if done() { return }
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+            Issue.record("timed out: \(what)")
+            throw CancellationError()
+        }
+        func step() async throws {
+            let next = loop.onEngineQueueSync {
+                let next = loop.stepCount + 1
+                loop.suspendStepExecutionAtCountForTesting = next
+                return next
+            }
+            try await wait("step \(next)") { loop.onEngineQueueSync { loop.stepCount >= next } }
+        }
+        func drafted() -> Int { engine.mtpMetricsSnapshot()?.draftedTokens ?? 0 }
+        var steps = GroupSteps()
+        loop.onEngineQueueSync { loop.suspendStepExecutionAtCountForTesting = 0 }
+        let firstStream = try engine.submit(first)
+        let firstRun = Task { await cbv2SchedCollect(firstStream, timeoutSeconds: 300) }
+        try await wait("first admitted") { has(first) != nil }
+        while (has(first) ?? 0) < 10 { try await step() }
+        if !archives.isEmpty { #expect(try store.stage(engine: engine, request: second)) }
+        let secondStream = try engine.submit(second)
+        let secondRun = Task { await cbv2SchedCollect(secondStream, timeoutSeconds: 300) }
+        try await wait("second admitted") { has(second) != nil }
+        var tokens = has(first) ?? 0
+        let alone = drafted()
+        var joined = alone
+        var left = alone
+        while true {
+            try await step()
+            let now = has(first) ?? 0
+            guard let guest = has(second) else {
+                tokens = now
+                break
+            }
+            left = drafted()
+            if steps.together.isEmpty { joined = left }
+            steps.together.append([now - tokens, guest])
+            tokens = now
+        }
+        for _ in 0 ..< 16 {
+            try await step()
+            guard let now = has(first) else { break }
+            steps.after.append(now - tokens)
+            tokens = now
+        }
+        steps.drafted = [alone, left - joined, drafted() - left]
+        loop.onEngineQueueSync { loop.suspendStepExecutionAtCountForTesting = nil }
+        steps.outputs[first.id] = await firstRun.value.tokens
+        let guest = await secondRun.value
+        steps.outputs[second.id] = guest.tokens
+        steps.reused = guest.usage?.prefixCachePrefillTokensSaved ?? 0
+        await engine.shutdown()
+        steps.saved = store.saved.map {
+            [$0.manifest.position, $0.chunks.reduce(0) { $0 + $1.bytes.count }]
+        }.sorted { $0.lexicographicallyPrecedes($1) }
+        return steps
+    }
+
+    /// A request that joins or leaves costs the others no step: with drafts
+    /// for requests with images on, a group takes the steps it takes with them
+    /// off, whether the request that joins computes its prompt or restores it.
+    @Test func testJoiningAndLeavingAnImageRequestCostsNoStep() async throws {
+        let target = model(budget: 256)
+        let image = imageRequest(
+            861, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 130, target: target)
+        let text = textRequest(862, length: 30, maxTokens: 130)
+        let guest = try savedImageRequest(863, maxTokens: 24, target: target)
+        let textGuest = textRequest(864, length: chunk + 23, maxTokens: 24)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [image, text, guest, textGuest] {
+            var cold = request
+            cold.prefixCacheEnabled = false
+            expected[request.id] =
+                try await imageRun(target, groups: [[cold]], rows: 1, drafts: false)
+                .outputs[request.id]?.tokens
+        }
+        let donorStore = CompleteCheckpointFixtureStore(segmentBytes: 1 << 20)
+        let donor = try imageEngine(
+            target, rows: 1, drafts: false, onlyAlone: true, store: donorStore)
+        _ = await cbv2SchedCollect(
+            try donor.submit(try savedImageRequest(865, maxTokens: 4, target: target)))
+        await donor.shutdown()
+        #expect(!donorStore.saved.isEmpty, "\(donorStore.donationErrors)")
+
+        let cases: [(CBv2Request, CBv2Request, [CompleteCheckpointFixtureStore.Archive])] = [
+            (image, textGuest, []), (image, guest, []), (image, guest, donorStore.saved),
+            (text, guest, []), (text, guest, donorStore.saved),
+        ]
+        for (first, second, archives) in cases {
+            let label = "\(first.id) \(second.id) saved=\(!archives.isEmpty)"
+            let off = try await groupSteps(
+                target, first: first, second: second, imageDrafts: false, archives: archives)
+            let on = try await groupSteps(
+                target, first: first, second: second, imageDrafts: true, archives: archives)
+            for run in [off, on] {
+                #expect(run.outputs[first.id] == expected[first.id], "\(label)")
+                #expect(run.outputs[second.id] == expected[second.id], "\(label)")
+                #expect((run.reused > 0) == !archives.isEmpty, "\(label) \(run.reused)")
+                #expect(run.together.dropFirst().allSatisfy { $0[0] == 1 }, "\(label) \(run.together)")
+                #expect(run.after.allSatisfy { $0 >= 1 }, "\(label) \(run.after)")
+            }
+            #expect(on.together.map { $0[1] } == off.together.map { $0[1] }, "\(label)")
+            #expect(on.reused == off.reused, "\(label)")
+            #expect(on.saved == off.saved, "\(label)")
+            #expect(on.drafted[0] > 0 && on.drafted[2] > 10, "\(label) \(on.drafted)")
+            if first.id == image.id {
+                #expect(on.drafted[1] == 0, "\(label) \(on.drafted)")
+                #expect(off.drafted == [0, 0, 0], "\(label) \(off.drafted)")
+            } else {
+                #expect(on.drafted == off.drafted, "\(label) \(on.drafted) \(off.drafted)")
+                #expect(on.together == off.together, "\(label)")
+                #expect(on.after == off.after, "\(label)")
+            }
+        }
+    }
+
+    /// A saved image prompt holds no assistant history. The request that saves
+    /// it and the one that restores it both draft, with the tokens of a cold
+    /// run, and drafting changes neither what is saved nor how much is reused.
+    @Test func testImageRequestsDraftFromASavedPrompt() async throws {
+        let target = model(budget: 256)
+        func request(_ id: UInt64) throws -> CBv2Request {
+            try savedImageRequest(id, maxTokens: 60, target: target)
+        }
+        var cold = try request(851)
+        cold.prefixCacheEnabled = false
+        let expected =
+            try await imageRun(target, groups: [[cold]], rows: 1, drafts: false)
+            .outputs[cold.id]?.tokens
+        var saved: [[Int]] = []
+        for imageDrafts in [false, true] {
+            let label = "drafts \(imageDrafts)"
+            let donorStore = CompleteCheckpointFixtureStore(segmentBytes: 1 << 20)
+            let donor = try imageEngine(
+                target, rows: 1, drafts: true, imageDrafts: imageDrafts, onlyAlone: true,
+                store: donorStore)
+            let first = await cbv2SchedCollect(try donor.submit(try request(851)))
+            #expect(first.tokens == expected, "\(label)")
+            #expect(((donor.mtpMetricsSnapshot()?.draftedTokens ?? 0) > 0) == imageDrafts, "\(label)")
+            await donor.shutdown()
+            let archives = donorStore.saved
+            #expect(!archives.isEmpty, "\(label) \(donorStore.donationErrors)")
+            #expect(archives.allSatisfy { $0.manifest.mediaTargetOnly }, "\(label)")
+            #expect(archives.allSatisfy { $0.manifest.assistantCodecID == nil }, "\(label)")
+            saved.append(
+                archives.flatMap { [$0.manifest.position, $0.chunks.reduce(0) { $0 + $1.bytes.count }] })
+
+            let store = CompleteCheckpointFixtureStore(archives: archives, segmentBytes: 1 << 20)
+            let engine = try imageEngine(
+                target, rows: 1, drafts: true, imageDrafts: imageDrafts, onlyAlone: true,
+                store: store)
+            let next = try request(852)
+            #expect(try store.stage(engine: engine, request: next), "\(label)")
+            let second = await cbv2SchedCollect(try engine.submit(next))
+            #expect(second.tokens == expected, "\(label)")
+            #expect(
+                second.usage?.prefixCachePrefillTokensSaved == archives.map(\.manifest.position).max(),
+                "\(label)")
+            #expect(((engine.mtpMetricsSnapshot()?.draftedTokens ?? 0) > 0) == imageDrafts, "\(label)")
+            #expect(engine.loopForTesting.mtp?.requestStateCountForTesting ?? 0 == 0, "\(label)")
+            await engine.shutdown()
+        }
+        #expect(saved[0] == saved[1], "drafting changes nothing that is saved")
     }
 
     private final class ImageCarries: @unchecked Sendable {
