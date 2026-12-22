@@ -478,7 +478,10 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
             let greedy = p.temperature < LogitsPipelineV2.greedyEpsilon
             greedyFlags[r] = greedy
             noiseRows.append(
-                (seed: p.seed, id: requestIDs[r].raw, step: UInt64(stepBases[r]), greedy: greedy))
+                (
+                    seed: p.seed, id: p.randomStream(of: requestIDs[r]),
+                    step: UInt64(stepBases[r]), greedy: greedy
+                ))
             guard !greedy else { continue }
             temps[r] = p.temperature
             if p.topK > 0, p.topK < vocab {
@@ -610,7 +613,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 greedyFlags[i] = greedy
                 noiseRows.append(
                     (
-                        seed: p.seed, id: requestIDs[r].raw,
+                        seed: p.seed, id: p.randomStream(of: requestIDs[r]),
                         step: UInt64(stepBases[r] + j), greedy: greedy
                     ))
                 guard !greedy else { continue }

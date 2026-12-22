@@ -44,8 +44,12 @@ public struct CBv2SamplingParams: Sendable {
     public var frequencyPenalty: Float
     public var presencePenalty: Float
     /// Per-request seed. Reproducibility is best-effort under batching
-    /// (documented); the RNG key is (seed, requestID, stepIndex).
+    /// (documented); the RNG key is (seed, random stream, stepIndex).
     public var seed: UInt64?
+    /// The request's random stream; nil uses its engine ID. A caller that sets
+    /// it can repeat a seeded draw without reusing an engine ID, which stays
+    /// fenced until the request's checkpoints are published.
+    public var randomStream: UInt64?
     /// Token-id → additive logit bias.
     public var logitBias: [Int: Float]
     /// Number of top logprobs to report per emitted token (0 = none).
@@ -70,6 +74,9 @@ public struct CBv2SamplingParams: Sendable {
         self.logitBias = logitBias
         self.topLogprobs = topLogprobs
     }
+
+    /// The stream that keys this request's draws, submitted as `id`.
+    func randomStream(of id: CBv2RequestID) -> UInt64 { randomStream ?? id.raw }
 }
 
 public struct CBv2Request: Sendable {

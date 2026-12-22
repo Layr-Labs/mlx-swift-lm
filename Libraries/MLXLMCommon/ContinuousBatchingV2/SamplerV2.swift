@@ -12,11 +12,12 @@
 //    host sync. Greedy and sampled picks are merged with a per-row
 //    `where(greedy, argmax, sampled)`.
 //  - Per-row keyed RNG: each row's noise is generated from its own key,
-//    derived ONLY from (seed, requestID, per-request step index). A row's
+//    derived ONLY from (seed, random stream, per-request step index); the
+//    stream is the requestID unless the request names one. A row's
 //    random stream therefore never depends on its batchmates or on when it
 //    joined the batch — the batch-composition-invariance requirement
 //    (research report 12, item 5). Reproducibility is best-effort under
-//    batching, per the contract: fixed (seed, requestID) reproduces the
+//    batching, per the contract: fixed (seed, stream) reproduces the
 //    same stream across runs given the same per-row logits.
 //
 // Threading: `sample` builds graph nodes only (no eval, no `.item()`).
@@ -39,7 +40,7 @@ public final class SamplerV2 {
     private let fallbackSeed: UInt64
 
     private struct RowState {
-        var id: CBv2RequestID
+        var stream: UInt64
         var seed: UInt64
         var greedy: Bool
         /// Per-request decode step index (number of tokens sampled so far
@@ -72,7 +73,7 @@ public final class SamplerV2 {
     public func setRows(_ rows: [CBv2SamplerRow]) {
         self.rows = rows.map { row in
             RowState(
-                id: row.id,
+                stream: row.params.randomStream(of: row.id),
                 seed: row.params.seed ?? fallbackSeed,
                 greedy: row.params.temperature < Self.greedyEpsilon,
                 step: UInt64(row.outputTokens.count)
@@ -138,7 +139,7 @@ public final class SamplerV2 {
         words.reserveCapacity(2 * rows.count)
         for row in rows {
             let (a, b) = CBv2TopKFirstDraw.keyWords(
-                Self.mix(seed: row.seed, id: row.id.raw, step: row.step))
+                Self.mix(seed: row.seed, id: row.stream, step: row.step))
             words.append(contentsOf: [a, b])
         }
         return MLXArray(words).reshaped([rows.count, 2])
@@ -210,7 +211,7 @@ public final class SamplerV2 {
                 perRow.append(MLXArray.full([1, vocab], values: MLXArray(Float(1))))
                 continue
             }
-            let key = MLXRandom.key(Self.mix(seed: row.seed, id: row.id.raw, step: row.step))
+            let key = MLXRandom.key(Self.mix(seed: row.seed, id: row.stream, step: row.step))
             perRow.append(Self.exponentialNoise(vocab: vocab, key: key))
         }
         return concatenated(perRow, axis: 0)
