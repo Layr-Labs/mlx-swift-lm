@@ -105,7 +105,9 @@ extension UnitTests {
                     problems.append("plan \(step) carries \(tokens) tokens")
                 }
                 let kept = Set(scheduler.waiting.map(\.id))
-                if scheduler.waiting.map(\.id) != queue.filter(kept.contains), plan.preemptions.isEmpty {
+                if scheduler.waiting.map(\.id) != queue.filter(kept.contains),
+                    plan.preemptions.isEmpty
+                {
                     problems.append("plan \(step) reordered the queue")
                 }
                 for (id, _) in plan.assignments {
@@ -131,6 +133,9 @@ extension UnitTests {
 
             func steps(_ id: UInt64) -> [Int] { cells[id, default: []].map(\.step) }
             func sizes(_ id: UInt64) -> [Int] { cells[id, default: []].map(\.tokens) }
+            func firstToken(_ id: UInt64) throws -> Int { try #require(first[id]) }
+            func firstCell(_ id: UInt64) throws -> Int { try #require(steps(id).first) }
+            func lastCell(_ id: UInt64) throws -> Int { try #require(steps(id).last) }
         }
 
         // MARK: Long prompts
@@ -142,7 +147,7 @@ extension UnitTests {
             run.drain()
             #expect(run.problems.isEmpty)
             for (a, b) in zip(ids, ids.dropFirst()) {
-                #expect(run.first[a]! < run.first[b]!)
+                #expect(try run.firstToken(a) < run.firstToken(b))
             }
             #expect(run.first[ids[0]] == Self.cuts(Self.long, grid: shape.grid).count - 1)
             for id in ids { #expect(run.sizes(id) == Self.cuts(Self.long, grid: shape.grid)) }
@@ -163,7 +168,7 @@ extension UnitTests {
             run.drain()
             #expect(run.problems.isEmpty)
             #expect(run.first[first] == alone.first[only])
-            #expect(run.first[second]! < run.first[third]!)
+            #expect(try run.firstToken(second) < run.firstToken(third))
         }
 
         /// Off, the three-partial shape reads all three side by side: the
@@ -186,7 +191,7 @@ extension UnitTests {
             run.scheduler.resume(CBv2RequestID(a))
             run.drain()
             #expect(run.problems.isEmpty)
-            #expect(run.first[a]! < run.first[b]!)
+            #expect(try run.firstToken(a) < run.firstToken(b))
         }
 
         @Test func aStartedLongPromptFinishesBeforeAHigherPriorityOneStarts() throws {
@@ -196,7 +201,7 @@ extension UnitTests {
             let high = try run.add(Self.long, priority: 5)
             run.drain()
             #expect(run.problems.isEmpty)
-            #expect(run.steps(high).first! > run.steps(low).last!)
+            #expect(try run.firstCell(high) > run.lastCell(low))
         }
 
         // MARK: Short prompts
@@ -212,7 +217,8 @@ extension UnitTests {
             #expect(run.problems.isEmpty)
             let cells = Self.cuts(short, grid: shape.grid)
             #expect(run.sizes(quick) == cells)
-            #expect(run.first[quick] == arrived + cells.count - 1, "no plan is spent on the long one")
+            #expect(
+                run.first[quick] == arrived + cells.count - 1, "no plan is spent on the long one")
             // The long prompt pays for the short one's cells and nothing else.
             #expect(
                 run.first[first]
@@ -230,7 +236,7 @@ extension UnitTests {
             run.drain()
             #expect(run.problems.isEmpty)
             #expect(run.steps(quick).first == 1)
-            #expect(run.steps(waiting).first! > run.first[quick]!)
+            #expect(try run.firstCell(waiting) > run.firstToken(quick))
         }
 
         /// Without a competing long prompt, plans match those made with the
@@ -244,7 +250,9 @@ extension UnitTests {
                     for tokens in prompts { _ = try run.add(tokens, output: 12) }
                     var log: [String] = []
                     while run.scheduler.hasWork {
-                        log.append(run.plan().assignments.map { "\($0.id.raw):\($0.numTokens)" }.joined(separator: " "))
+                        log.append(
+                            run.plan().assignments.map { "\($0.id.raw):\($0.numTokens)" }.joined(
+                                separator: " "))
                     }
                     #expect(run.problems.isEmpty)
                     plans.append(log)
@@ -265,7 +273,7 @@ extension UnitTests {
                 #expect(plan.assignments.contains { $0.id.raw == decoder && $0.numTokens == 1 })
             }
             #expect(run.problems.isEmpty)
-            #expect(run.steps(quick).first! <= 9, "after the decode-only plans already owed")
+            #expect(try run.firstCell(quick) <= 9, "after the decode-only plans already owed")
             let prompts = (run.steps(first) + run.steps(quick)).sorted()
             #expect(
                 zip(prompts, prompts.dropFirst()).allSatisfy { $1 - $0 == 3 },
@@ -281,7 +289,10 @@ extension UnitTests {
             for started in [true, false] {
                 let run = Run(Self.scheduler(shape, slots: 6))
                 var target: UInt64 = 0
-                if started { target = try run.add(Self.long); run.plan() }
+                if started {
+                    target = try run.add(Self.long)
+                    run.plan()
+                }
                 for _ in 0 ..< 4 { _ = try run.add(4_118) }
                 if !started { target = try run.add(Self.long) }
                 while run.first[target] == nil, run.step < 2_000 {
@@ -299,13 +310,14 @@ extension UnitTests {
                     #expect(passed(a ..< b) <= Self.limit + shape.budget)
                 }
                 // Before its first cell, short prompts already started finish too.
-                #expect(passed(0 ..< steps.first!) <= Self.limit + 3 * shape.budget)
+                let start = try run.firstCell(target)
+                #expect(passed(0 ..< start) <= Self.limit + 3 * shape.budget)
             }
         }
 
         /// Slots, not cells, are scarce: a waiting long prompt takes the next
         /// free one although short prompts keep arriving.
-        @Test func theLastFreeSlotGoesInArrivalOrder() throws {
+        @Test func aFullSetsNextSlotGoesInArrivalOrder() throws {
             let run = Run(Self.scheduler(Self.shapes[1], slots: 3))
             for output in [30, 60, 90] { _ = try run.add(100, output: output) }
             run.plan()
@@ -313,7 +325,21 @@ extension UnitTests {
             for _ in 0 ..< 20 { _ = try run.add(100, output: 30) }
             while run.steps(first).isEmpty, run.step < 200 { run.plan() }
             #expect(run.problems.isEmpty)
-            #expect(run.steps(first).first! <= 32)
+            #expect(try run.firstCell(first) <= 32)
+        }
+
+        /// Short prompts may pass a waiting long one only while a slot is left
+        /// for it, or their answers would keep it out.
+        @Test func shortPromptsLeaveALongOneTheLastSlot() throws {
+            let run = Run(Self.scheduler(Self.shapes[1], slots: 3, spacing: 0))
+            _ = try run.add(100, output: 500)
+            run.plan()
+            let first = try run.add(Self.long, output: 5)
+            let shorts = try (0 ..< 6).map { _ in try run.add(100, output: 400) }
+            for _ in 0 ..< 4 { run.plan() }
+            #expect(run.problems.isEmpty)
+            #expect(shorts.map { run.steps($0).isEmpty } == [false, true, true, true, true, true])
+            #expect(try run.firstCell(first) == 2)
         }
 
         @Test func aShortPromptThatCannotRunDoesNotHoldTheLongOne() throws {
@@ -339,8 +365,9 @@ extension UnitTests {
                 let quick = try run.add(4_118)
                 let cells = Self.cuts(Self.long, grid: 4_096).count
                 while run.first[first] == nil, run.step < 100 { run.plan() }
+                #expect(run.first[first] != nil)
                 // A ledger that promises room it then refuses costs one plan.
-                #expect(run.steps(first).last! <= cells + (honest ? -1 : 0))
+                #expect(try run.lastCell(first) <= cells + (honest ? -1 : 0))
                 #expect(run.steps(quick).isEmpty)
                 capacity.held = 0
                 run.drain()
@@ -370,9 +397,11 @@ extension UnitTests {
                 #expect(run.problems.isEmpty)
                 let rest = all.indices.filter { $0 != victim }.map { all[$0] }
                 #expect(rest.allSatisfy { run.first[$0] != nil })
-                let order = ids.filter { $0 != all[victim] }.map { run.first[$0]! }
+                let order = try ids.filter { $0 != all[victim] }.map { try run.firstToken($0) }
                 #expect(order == order.sorted())
-                #expect(run.sizes(all[victim]).reduce(0, +) < [Self.long, Self.long, 60_000, 12_000][victim])
+                #expect(
+                    run.sizes(all[victim]).reduce(0, +)
+                        < [Self.long, Self.long, 60_000, 12_000][victim])
             }
         }
 
@@ -424,10 +453,14 @@ extension UnitTests {
                 let live = (run.scheduler.running + run.scheduler.waiting).map(\.id.raw)
                 switch Int.random(in: 0 ..< 60, using: &random) {
                 case 0:
-                    if let id = live.randomElement(using: &random) { run.cancel(id); cancelled.insert(id) }
+                    if let id = live.randomElement(using: &random) {
+                        run.cancel(id)
+                        cancelled.insert(id)
+                    }
                 case 1:
                     if let id = live.randomElement(using: &random) {
-                        run.scheduler.pause(CBv2RequestID(id)); paused.append(id)
+                        run.scheduler.pause(CBv2RequestID(id))
+                        paused.append(id)
                     }
                 case 2:
                     if let id = paused.popLast() { run.scheduler.resume(CBv2RequestID(id)) }
