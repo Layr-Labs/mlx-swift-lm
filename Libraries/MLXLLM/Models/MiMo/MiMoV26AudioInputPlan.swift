@@ -116,8 +116,11 @@ public struct MiMoV26AudioResamplePlan: Codable, Equatable, Sendable {
         let taps = try MiMoV26AudioChecked.add(
             try MiMoV26AudioChecked.product([2, width], "resample taps"), p, "resample taps")
         let coefficients = try MiMoV26AudioChecked.product([q, taps], "resample coefficients")
-        guard coefficients <= maximumCoefficients, coefficients <= Int(Int32.max) else {
-            throw MiMoV26AudioInputError.limit("resample coefficient ceiling/flat native shape")
+        guard coefficients <= Int(Int32.max) else {
+            throw MiMoV26AudioInputError.limit("resample coefficient flat native shape")
+        }
+        guard coefficients <= maximumCoefficients else {
+            throw MiMoV26AudioInputError.memory("resample coefficient ceiling")
         }
         let numerator = try MiMoV26AudioChecked.product([q, frames], "resample length")
         let rawFrames = try MiMoV26AudioChecked.product(
@@ -361,7 +364,7 @@ public struct MiMoV26AudioInputPlan: Equatable, Sendable {
             working, MiMoV26AudioChecked.product([totalMel, c.melBands, 4], "retained mels"),
             "working elements")
         guard working <= limits.maximumWorkingElements else {
-            throw MiMoV26AudioInputError.limit("audio working-element ceiling")
+            throw MiMoV26AudioInputError.memory("audio working-element ceiling")
         }
         return .init(
             configuration: c, limits: limits, pcmDescriptors: pcm, sourceIdentities: identities,
