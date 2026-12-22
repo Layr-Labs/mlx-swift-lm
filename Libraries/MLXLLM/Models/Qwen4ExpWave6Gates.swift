@@ -17,7 +17,6 @@ enum Qwen4ExpWave6Gates {
     static let prefoldHeadSkip = optIn("DARKBLOOM_QWEN4_WAVE6_PREFOLD_HEAD_SKIP")
     static let pair8SDPA = optIn("DARKBLOOM_QWEN4_QSA_PAIR8_SDPA")
     static let pairQSA8x3x2 = optIn("DARKBLOOM_QWEN4_PAIR_QSA_8X3X2")
-    static let kernelPins = optIn("DARKBLOOM_QWEN4_WAVE6_KERNEL_PINS")
     // Wave 7 stage-2 upstream post-main gates (all default OFF).
     static let mtpFullSeqSDPA = optIn("DARKBLOOM_QWEN4_MTP_FULLSEQ_SDPA")
     static let planeNaxL2Opt = optIn("DARKBLOOM_QWEN4_PLANE_NAX_L2OPT")

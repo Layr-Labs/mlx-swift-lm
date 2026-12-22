@@ -315,9 +315,11 @@ enum Qwen4ExpPrefillDense {
                 ).asType(.bfloat16)
                 let px3 = px.reshaped([1, 512, kind.k])
                 let _ = try? checkedEval(px, px3)
-                let res = try? withError { err -> (won: Bool, ratio: Double) in
-                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) {
-                        alt in
+                let res = try? withError { err -> Qwen4ExpColdRace in
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(
+                        "prefill dense \(kind.name) v2 vs \(vsStock ? "stock" : "v1")",
+                        pairs: 12, warmup: 2, cutoff: 0.985
+                    ) { alt in
                         var outs = [MLXArray]()
                         outs.reserveCapacity(cold.count)
                         for (lin, cq) in cold {
@@ -344,9 +346,8 @@ enum Qwen4ExpPrefillDense {
                             same[kind] = banks.count
                         }
                     }
-                    v2Notes[kind] = String(
-                        format: "v2=%@(%d cold, %.4f)", res.won ? "on" : "off", cold.count,
-                        res.ratio)
+                    v2Notes[kind] =
+                        "v2=\(res.won ? "on" : "off")(\(cold.count) cold, \(res.text))"
                 }
             }
         }
@@ -425,9 +426,11 @@ enum Qwen4ExpPrefillDense {
             let px = MLXRandom.normal(
                 [rows, kind.k], key: MLXRandom.key(UInt64(8360 + kind.rawValue))
             ).asType(.bfloat16)
-            let result = try? withError { error -> (won: Bool, ratio: Double) in
+            let result = try? withError { error -> Qwen4ExpColdRace in
                 try checkedEval(px)
-                let r = try Qwen4ExpPrefillMoEAhead.coldRace(pairs: 12, cutoff: 0.985) { alt in
+                let r = try Qwen4ExpPrefillMoEAhead.coldRace(
+                    "prefill dense \(kind.name) rows=\(rows) tall", pairs: 12, cutoff: 0.985
+                ) { alt in
                     var outs = [MLXArray]()
                     outs.reserveCapacity(cold.count)
                     for q in cold {
@@ -441,9 +444,8 @@ enum Qwen4ExpPrefillDense {
             }
             if let result {
                 if result.won { chosen.insert(kind) }
-                notes[kind] = String(
-                    format: "tall %@ (%ld cold, %ld rows, %.4f)", result.won ? "on" : "off",
-                    cold.count, rows, result.ratio)
+                notes[kind] =
+                    "tall \(result.won ? "on" : "off") (\(cold.count) cold, \(rows) rows, \(result.text))"
             } else {
                 notes[kind] = "tall race failed, off"
             }

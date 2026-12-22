@@ -137,24 +137,27 @@ enum Qwen4ExpPrefillMoEAhead {
         let bank: Qwen4ExpSparseMoePrefill.Bank
     }
 
+    /// `run` is not called when `Qwen4ExpKernelTable` settles `label`.
     static func coldRace(
-        pairs: Int = 12, cutoff: Double = 0.985, run: (Bool) throws -> [MLXArray]
-    ) throws -> (won: Bool, ratio: Double) {
+        _ label: String, pairs: Int = 12, cutoff: Double = 0.985, run: (Bool) throws -> [MLXArray]
+    ) throws -> Qwen4ExpColdRace {
+        if let settled = Qwen4ExpKernelTable.settled(label) { return .init(won: settled) }
         for alt in [false, true] {
-            let o = try run(alt); guard !o.isEmpty else { return (false, 1.0) }; try checkedEval(o)
+            let o = try run(alt); guard !o.isEmpty else { return .init(won: false, ratio: 1) }
+            try checkedEval(o)
         }
         var rs = [Double](); rs.reserveCapacity(pairs)
         for t in 0 ..< pairs {
             let af = t % 2 == 1
             func smp(_ alt: Bool) throws -> Double? {
                 let o = try run(alt); guard !o.isEmpty else { return nil }
-                let t0 = DispatchTime.now().uptimeNanoseconds; try checkedEval(o)
-                let dt = DispatchTime.now().uptimeNanoseconds - t0; return dt == 0 ? nil : Double(dt)
+                let t0 = Qwen4ExpKernelTrialClock.now(); try checkedEval(o)
+                let dt = Qwen4ExpKernelTrialClock.now() - t0; return dt == 0 ? nil : Double(dt)
             }
-            guard let a = try smp(af), let b = try smp(!af) else { return (false, 1.0) }
+            guard let a = try smp(af), let b = try smp(!af) else { return .init(won: false, ratio: 1) }
             rs.append(af ? a / b : b / a)
         }
-        let r = rs.sorted()[pairs / 2]; return (r < cutoff, r)
+        let r = rs.sorted()[pairs / 2]; return .init(won: r < cutoff, ratio: r)
     }
 
     private static func evalIncumbent(_ p: RaceProbe) -> MLXArray {
@@ -186,8 +189,11 @@ enum Qwen4ExpPrefillMoEAhead {
             for (idx, spec) in specs.enumerated() {
                 guard idx < flags.count && flags[idx] else { notes.append("\(spec.name)=bad"); continue }
                 if forcedV2 { best = spec; bestName = spec.name; notes.append("\(spec.name)=forced"); break }
-                let res = try? withError { fault -> (won: Bool, ratio: Double) in
-                    let r = try coldRace(pairs: 12, cutoff: 0.985) { alt in
+                let res = try? withError { fault -> Qwen4ExpColdRace in
+                    let r = try coldRace(
+                        "prompt expert \(gateUp ? "up" : "down") \(spec.name) vs \(bestName)",
+                        pairs: 12, cutoff: 0.985
+                    ) { alt in
                         var outs = [MLXArray](); outs.reserveCapacity(ps.count)
                         for p in ps {
                             if let sp = alt ? spec : best {
@@ -202,7 +208,7 @@ enum Qwen4ExpPrefillMoEAhead {
                     try fault.check(); return r
                 }
                 if let res {
-                    notes.append(String(format: "%@=%.4f", spec.name, res.ratio))
+                    notes.append("\(spec.name)=\(res.text)")
                     if res.won { best = spec; bestName = spec.name }
                 }
             }
@@ -924,7 +930,11 @@ extension Qwen4ExpPrefillMoEAhead {
                     log("panels bytes=\(bytePairs) gateUp=\(gateUp) ahead=\(ahead) mismatch")
                     continue
                 }
-                let result = try coldRace(cutoff: best == nil ? 0.97 : 0.985) { alt in
+                let result = try coldRace(
+                    "prompt panels \(gateUp ? "up" : "down") bytes=\(bytePairs) ahead=\(ahead) vs "
+                        + (best.map { "bytes=\($0.bytePairs) ahead=\($0.ahead)" } ?? "registers"),
+                    cutoff: best == nil ? 0.97 : 0.985
+                ) { alt in
                     timed.map { p in
                         if let panel = alt ? candidate : best {
                             return panel.project(p.x, p.sorted, p.rowMap)
@@ -933,7 +943,7 @@ extension Qwen4ExpPrefillMoEAhead {
                     }
                 }
                 log(
-                    "panels bytes=\(bytePairs) gateUp=\(gateUp) ahead=\(ahead) vs \(best?.ahead ?? 0) ratio=\(result.ratio)"
+                    "panels bytes=\(bytePairs) gateUp=\(gateUp) ahead=\(ahead) vs \(best?.ahead ?? 0) ratio=\(result.text)"
                 )
                 if result.won { best = candidate }
             }

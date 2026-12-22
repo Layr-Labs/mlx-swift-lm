@@ -985,7 +985,10 @@ for(int r=0;r<R;++r){float a=res[r];for(ushort sn=16;sn>=1;sn>>=1)a+=simd_shuffl
                 let cL = bf12Launch(rows: r, unroll: u)
                 let curB: MLXFast.MLXFastKernel.Launch?
                 if let b = best { curB = bf12Launch(rows: r, unroll: b) } else { curB = nil }
-                let res = try? Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) { alt in
+                let res = try? Qwen4ExpHCPrefillNax.coldRace(
+                    "router bf12 \(tag) u\(u) vs \(best.map { "u\($0)" } ?? "bf16")",
+                    pairs: 12, warmup: 2, cutoff: 0.985
+                ) { alt in
                     var o: [MLXArray] = []; o.reserveCapacity(ring.count)
                     for e in ring {
                         if alt { o.append(contentsOf: cL([a0, b0, e.w, e.w12, e.lut])) }
@@ -994,7 +997,7 @@ for(int r=0;r<R;++r){float a=res[r];for(ushort sn=16;sn>=1;sn>>=1)a+=simd_shuffl
                     }
                     return o
                 }
-                if let res { ratios.append(String(format: "u%d=%.4f", u, res.ratio)); if res.won { best = u } }
+                if let res { ratios.append("u\(u)=\(res.text)"); if res.won { best = u } }
             }
             if let b = best { chosen[r] = b; summary.append("\(tag)=u\(b)(\(ratios.joined(separator: ",")))") }
             else { summary.append("\(tag)=off(\(ratios.joined(separator: ",")))") }

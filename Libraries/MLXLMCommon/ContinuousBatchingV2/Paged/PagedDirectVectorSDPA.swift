@@ -2185,6 +2185,11 @@ enum PagedDirectVectorSDPA {
             segs.append(MLXRandom.normal([2 * vo], key: MLXRandom.key(UInt64(1200 + l))).asType(dtype))
         }
         for width in 2 ... 4 {
+            if let settled = Qwen4ExpKernelTable.settled("sdpa fused query and key W=\(width)") {
+                if settled { winners.insert(width) }
+                report.append("w\(width)=table\(settled ? "*" : "")")
+                continue
+            }
             let rawQ = MLXRandom.normal([1, width, 16, headDim], key: MLXRandom.key(1101)).asType(dtype)
             let rawK = MLXRandom.normal([1, width, 2, headDim], key: MLXRandom.key(1102)).asType(dtype)
             let vals = MLXRandom.normal([1, 2, width, headDim], key: MLXRandom.key(1103)).asType(dtype)
@@ -2199,7 +2204,7 @@ enum PagedDirectVectorSDPA {
                 initL.append(contentsOf: [table, rawQ, rawK, vals, gate, off, meta, vbase, prev, sc, queryNorm, keyNorm, epsA, logA])
                 try checkedEval(initL)
                 func run(_ f: Bool) throws -> Double {
-                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    let t0 = Qwen4ExpKernelTrialClock.now()
                     var hold: [MLXArray] = [], cur = prev
                     for seg in segs {
                         let o: [MLXArray]
@@ -2212,7 +2217,7 @@ enum PagedDirectVectorSDPA {
                         if o.count == 3 { cur = o[1]; hold.append(o[0]) }
                     }
                     try err.check(); try checkedEval(hold)
-                    return Double(DispatchTime.now().uptimeNanoseconds - t0)
+                    return Double(Qwen4ExpKernelTrialClock.now() - t0)
                 }
                 _ = try run(false); _ = try run(true)
                 for t in 0 ..< 16 {

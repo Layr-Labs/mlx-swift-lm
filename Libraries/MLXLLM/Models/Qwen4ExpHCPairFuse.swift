@@ -348,7 +348,7 @@ float s=0.0f;for(int j=0;j<4;++j)s+=u[j];for(int j=0;j<4;++j)s+=v[j];sums[i]=s;
         if normProjectPair8Mode == .force || incumbent == nil { chosen = okC[0] }
         else if let incumbent {
             for c in okC {
-                if let r = try? Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 1, cutoff: 0.985, run: { alt in
+                if let r = try? Qwen4ExpHCPrefillNax.coldRace("HC norm project pair8 \(c.0)", pairs: 10, warmup: 1, cutoff: 0.985, run: { alt in
                     var o = [MLXArray](); o.reserveCapacity(banks.count)
                     for bk in banks {
                         if alt { let g = runC(c.1, bk); if g.count == 8 { o.append(g[6]) } }
@@ -356,8 +356,8 @@ float s=0.0f;for(int j=0;j<4;++j)s+=u[j];for(int j=0;j<4;++j)s+=v[j];sums[i]=s;
                     }
                     return o
                 }) {
-                    rNotes.append(String(format: "%@=%.4f", c.0, r.ratio))
-                    if r.won, r.ratio < bestR { bestR = r.ratio; chosen = c }
+                    rNotes.append("\(c.0)=\(r.text)")
+                    if r.won, r.ratio ?? 0 < bestR { bestR = r.ratio ?? 0; chosen = c }
                 }
             }
         }
@@ -421,7 +421,7 @@ float s=0.0f;for(int j=0;j<4;++j)s+=u[j];for(int j=0;j<4;++j)s+=v[j];sums[i]=s;
             if noSumOK { pickNo = nsD; notes.append("nosums=dense(forced)") }
         } else {
             var sTag = "off", nTag = "off"
-            if sumOK, let r = try? Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 1, cutoff: 0.985, run: { alt in
+            if sumOK, let r = try? Qwen4ExpHCPrefillNax.coldRace("HC upmix pair8 dense sums", pairs: 10, warmup: 1, cutoff: 0.985, run: { alt in
                 var o = [MLXArray](); o.reserveCapacity(banks.count)
                 for bk in banks {
                     if alt { let g = wsD(bk); if g.count == 5 { o.append(g[4]) } }
@@ -430,9 +430,9 @@ float s=0.0f;for(int j=0;j<4;++j)s+=u[j];for(int j=0;j<4;++j)s+=v[j];sums[i]=s;
                 return o
             }) {
                 if r.won { pickSum = wsD; sTag = "dense" }
-                notes.append(String(format: "s_dense=%.4f", r.ratio))
+                notes.append("s_dense=\(r.text)")
             }
-            if noSumOK, let r = try? Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 1, cutoff: 0.985, run: { alt in
+            if noSumOK, let r = try? Qwen4ExpHCPrefillNax.coldRace("HC upmix pair8 dense", pairs: 10, warmup: 1, cutoff: 0.985, run: { alt in
                 var o = [MLXArray](); o.reserveCapacity(banks.count)
                 for bk in banks {
                     if alt { let g = nsD(bk); if g.count == 4 { o.append(g[2]) } }
@@ -441,7 +441,7 @@ float s=0.0f;for(int j=0;j<4;++j)s+=u[j];for(int j=0;j<4;++j)s+=v[j];sums[i]=s;
                 return o
             }) {
                 if r.won { pickNo = nsD; nTag = "dense" }
-                notes.append(String(format: "n_dense=%.4f", r.ratio))
+                notes.append("n_dense=\(r.text)")
             }
             notes.append("pick=(\(sTag),\(nTag))")
         }

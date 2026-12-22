@@ -825,8 +825,10 @@ enum Qwen4ExpPrefillMoERegFast {
                 var ps = [Qwen4ExpPrefillMoEAhead.RaceProbe]()
                 for p in aheadProbes where p.gateUp == gateUp { ps.append(p) }
                 guard !ps.isEmpty else { continue }
-                let res = try? withError { fault -> (won: Bool, ratio: Double) in
-                    let r = try Qwen4ExpPrefillMoEAhead.coldRace(pairs: 12, cutoff: 0.985) { alt in
+                let res = try? withError { fault -> Qwen4ExpColdRace in
+                    let r = try Qwen4ExpPrefillMoEAhead.coldRace(
+                        "prompt expert \(tag) split early vs registers", pairs: 12, cutoff: 0.985
+                    ) { alt in
                         var outs = [MLXArray]()
                         outs.reserveCapacity(ps.count)
                         for p in ps {
@@ -847,7 +849,7 @@ enum Qwen4ExpPrefillMoERegFast {
                     if res.won {
                         if gateUp { splitEarlyServed.up = true } else { splitEarlyServed.down = true }
                     }
-                    seNotes.append(String(format: "%@=%.4f(%@)", tag, res.ratio, res.won ? "win" : "kept"))
+                    seNotes.append("\(tag)=\(res.text)(\(res.won ? "win" : "kept"))")
                 }
             }
         }

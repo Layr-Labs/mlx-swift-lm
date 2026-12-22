@@ -137,10 +137,12 @@ enum Qwen4ExpHCPrefillNax {
     nonisolated(unsafe) private static var stagedSelected = 0
 
     /// Alternating multi-buffer cold race shared by prefill HC / QSA modules.
+    /// `run` is not called when `Qwen4ExpKernelTable` settles `label`.
     static func coldRace(
-        pairs: Int = 10, warmup: Int = 2, cutoff: Double = 0.985,
+        _ label: String, pairs: Int = 10, warmup: Int = 2, cutoff: Double = 0.985,
         run: (Bool) throws -> [MLXArray]
-    ) throws -> (won: Bool, ratio: Double) {
+    ) throws -> Qwen4ExpColdRace {
+        if let settled = Qwen4ExpKernelTable.settled(label) { return .init(won: settled) }
         for _ in 0 ..< warmup {
             try checkedEval(try run(false))
             try checkedEval(try run(true))
@@ -152,9 +154,9 @@ enum Qwen4ExpHCPrefillNax {
         for p in 0 ..< pairs {
             let order: [Bool] = (p & 1) == 0 ? [false, true] : [true, false]
             for alt in order {
-                let t0 = DispatchTime.now().uptimeNanoseconds
+                let t0 = Qwen4ExpKernelTrialClock.now()
                 try checkedEval(try run(alt))
-                let dt = DispatchTime.now().uptimeNanoseconds &- t0
+                let dt = Qwen4ExpKernelTrialClock.now() &- t0
                 if alt { altNs.append(dt) } else { refNs.append(dt) }
             }
         }
@@ -162,7 +164,7 @@ enum Qwen4ExpHCPrefillNax {
         altNs.sort()
         let refMed = Double(refNs[pairs / 2])
         let ratio = refMed > 0 ? Double(altNs[pairs / 2]) / refMed : 1.0
-        return (ratio <= cutoff, ratio)
+        return .init(won: ratio <= cutoff, ratio: ratio)
     }
 
     static func cloneBank(
@@ -287,12 +289,13 @@ enum Qwen4ExpHCPrefillNax {
             let zeroU = MLXArray(UInt32(0)), zeroB = MLXArray(Float(0)).asType(.bfloat16)
             try checkedEval(zeroU, zeroB)
             var coldBanks: [(MLXArray, MLXArray, MLXArray)] = [], coldProbes: [(MLXArray, MLXArray, MLXArray)] = []
-            for idx in 0 ..< coldCount {
-                coldBanks.append(try cloneBank(up.weight, up.scales, up.biases!, zeroU: zeroU, zeroB: zeroB))
-                let p = makeProbe(512, idx % 2 == 1 ? 3.0 : 1.0, UInt64(8430 + idx * 3))
-                try checkedEval(p.0, p.1, p.2); coldProbes.append(p)
-            }
-            func runCold(_ m: Int) -> [MLXArray] {
+            // Built by the first warm-up run, so a settled choice copies nothing.
+            func runCold(_ m: Int) throws -> [MLXArray] {
+                for idx in coldBanks.count ..< coldCount {
+                    coldBanks.append(try cloneBank(up.weight, up.scales, up.biases!, zeroU: zeroU, zeroB: zeroB))
+                    let p = makeProbe(512, idx % 2 == 1 ? 3.0 : 1.0, UInt64(8430 + idx * 3))
+                    try checkedEval(p.0, p.1, p.2); coldProbes.append(p)
+                }
                 var outs: [MLXArray] = []
                 for idx in 0 ..< coldCount { outs.append(contentsOf: run(coldProbes[idx], m, coldBanks[idx])) }
                 return outs
@@ -300,8 +303,11 @@ enum Qwen4ExpHCPrefillNax {
             var best = 0
             var parts: [String] = []
             for (m, lbl) in [(1, "16k"), (2, "8k")] where modeOK[m] {
-                let r = try coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in runCold(alt ? m : best) }
-                parts.append(String(format: "%@=%.4f", lbl, r.ratio))
+                let r = try coldRace(
+                    "hc up tail \(lbl) vs \(best == 0 ? (useLate ? "late" : "plain") : "16k")",
+                    pairs: 10, warmup: 2, cutoff: 0.985
+                ) { alt in try runCold(alt ? m : best) }
+                parts.append("\(lbl)=\(r.text)")
                 if r.won { best = m }
             }
             try error.check()

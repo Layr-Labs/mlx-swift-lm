@@ -186,9 +186,10 @@ enum Qwen4ExpMoEPrefillCombine {
                     ps.append((so, inv, w, g, sh))
                     let _ = try? checkedEval(so, inv, w, g, sh)
                 }
-                if let res = try? withError({ err -> (won: Bool, ratio: Double) in
-                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) {
-                        alt in
+                if let res = try? withError({ err -> Qwen4ExpColdRace in
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(
+                        "prompt expert combine vec8", pairs: 12, warmup: 2, cutoff: 0.985
+                    ) { alt in
                         var outs = [MLXArray]()
                         outs.reserveCapacity(ps.count)
                         for p in ps {
@@ -204,8 +205,7 @@ enum Qwen4ExpMoEPrefillCombine {
                     return r
                 }) {
                     wonVec8 = res.won
-                    v8Note = String(
-                        format: ", vec8=%@(8 cold, %.4f)", res.won ? "on" : "off", res.ratio)
+                    v8Note = ", vec8=\(res.won ? "on" : "off")(8 cold, \(res.text))"
                 }
             }
         }

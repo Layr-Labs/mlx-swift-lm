@@ -179,39 +179,52 @@ enum Qwen4ExpHCPrefillDown {
                         let n = 16, zU = MLXArray(UInt32(0)), zB = MLXArray(Float(0)).asType(.bfloat16)
                         try checkedEval(zU, zB)
                         var cX: [MLXArray] = [], cD: [Bank] = [], cI: [Bank] = []
-                        for idx in 0 ..< n {
-                            let xC = (MLXRandom.normal([512, 8192], key: MLXRandom.key(UInt64(8720 + idx)))
-                                * Float(1 + 3 * (idx % 2))).asType(.bfloat16)
-                            try checkedEval(xC); cX.append(xC)
-                            cD.append(try Qwen4ExpHCPrefillNax.cloneBank(dB.weight, dB.scales, dB.biases, zeroU: zU, zeroB: zB))
-                            cI.append(try Qwen4ExpHCPrefillNax.cloneBank(iB.weight, iB.scales, iB.biases, zeroU: zU, zeroB: zB))
+                        // Built by the first warm-up run, so a settled choice copies nothing.
+                        func prepareCold() throws {
+                            for idx in cX.count ..< n {
+                                let xC = (MLXRandom.normal([512, 8192], key: MLXRandom.key(UInt64(8720 + idx)))
+                                    * Float(1 + 3 * (idx % 2))).asType(.bfloat16)
+                                try checkedEval(xC); cX.append(xC)
+                                cD.append(try Qwen4ExpHCPrefillNax.cloneBank(dB.weight, dB.scales, dB.biases, zeroU: zU, zeroB: zB))
+                                cI.append(try Qwen4ExpHCPrefillNax.cloneBank(iB.weight, iB.scales, iB.biases, zeroU: zU, zeroB: zB))
+                            }
                         }
                         for m in 1 ... 3 where mOK[m] {
-                            let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                            let r = try Qwen4ExpHCPrefillNax.coldRace(
+                                "hc down inject \(labels[m]) vs \(labels[pickMode])",
+                                pairs: 10, warmup: 2, cutoff: 0.985
+                            ) { alt in
+                                try prepareCold()
                                 var outs: [MLXArray] = []
                                 for idx in 0 ..< n {
                                     outs.append(contentsOf: runJoint(cX[idx], down: cD[idx], inject: cI[idx], rows: 512, mode: alt ? m : pickMode))
                                 }
                                 return outs
                             }
-                            notes.append(String(format: "%@=%.4f", labels[m], r.ratio))
+                            notes.append("\(labels[m])=\(r.text)")
                             if r.won { pickMode = m }
                         }
                     }
                     if siluOK {
-                        let baseP = runJoint(xs[3].reshaped([512, 8192]), down: dB, inject: iB, rows: 512, mode: pickMode)[0]
-                        try checkedEval(baseP)
                         var cP: [MLXArray] = []
-                        for idx in 0 ..< 32 {
-                            let pC = baseP + MLXArray(Float(idx) * 0.001)
-                            try checkedEval(pC); cP.append(pC)
+                        func prepareCold() throws {
+                            guard cP.isEmpty else { return }
+                            let baseP = runJoint(xs[3].reshaped([512, 8192]), down: dB, inject: iB, rows: 512, mode: pickMode)[0]
+                            try checkedEval(baseP)
+                            for idx in 0 ..< 32 {
+                                let pC = baseP + MLXArray(Float(idx) * 0.001)
+                                try checkedEval(pC); cP.append(pC)
+                            }
                         }
-                        let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) { alt in
+                        let r = try Qwen4ExpHCPrefillNax.coldRace(
+                            "hc down vec silu", pairs: 10, warmup: 2, cutoff: 0.985
+                        ) { alt in
+                            try prepareCold()
                             var outs: [MLXArray] = []
                             for p in cP { outs.append(contentsOf: runSumSilu(p, rows: 512, vecSilu: alt)) }
                             return outs
                         }
-                        notes.append(String(format: "silu4=%.4f", r.ratio))
+                        notes.append("silu4=\(r.text)")
                         if r.won { pickVecSilu = true }
                     }
                     raceInfo = notes.joined(separator: ", ")

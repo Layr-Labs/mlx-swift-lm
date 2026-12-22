@@ -310,6 +310,10 @@ public enum CBv2Qwen4CausalSoftmax {
             lock.withLock { fusedGatedVerified = true }
             return "; fused-gated=forced"
         }
+        if let settled = Qwen4ExpKernelTable.settled("qsa prompt gated attention") {
+            lock.withLock { fusedGatedVerified = settled }
+            return "; fused-gated=\(settled ? "on" : "off")(table)"
+        }
         let res = try? withError { e -> (Bool, Double) in
             let probes = try (0 ..< 10).map { idx -> (MLXArray, MLXArray, MLXArray, MLXArray) in
                 let ks = MLXRandom.split(key: MLXRandom.key(UInt64(0x52B0_0000 + idx)), into: 4)
@@ -338,9 +342,9 @@ public enum CBv2Qwen4CausalSoftmax {
             var rn = [UInt64](), an = [UInt64]()
             for p in 0 ..< 10 {
                 for alt in ((p & 1) == 0 ? [false, true] : [true, false]) {
-                    let t0 = DispatchTime.now().uptimeNanoseconds
+                    let t0 = Qwen4ExpKernelTrialClock.now()
                     try checkedEval(try run(alt))
-                    let dt = DispatchTime.now().uptimeNanoseconds &- t0
+                    let dt = Qwen4ExpKernelTrialClock.now() &- t0
                     if alt { an.append(dt) } else { rn.append(dt) }
                 }
             }

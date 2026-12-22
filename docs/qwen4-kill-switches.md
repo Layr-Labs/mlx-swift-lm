@@ -747,7 +747,8 @@ reapply a value at launch.
 | `DARKBLOOM_QWEN4_JOIN_B3_PREFOLD` | Join submitted prefolds for three rows. Excludes competing draft paths. | [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5946), [EngineLoopV2+MTP](../Libraries/MLXLMCommon/ContinuousBatchingV2/MTP/EngineLoopV2+MTP.swift#L37) |
 | `DARKBLOOM_QWEN4_K2_RESCUE_SPLIT` | Split the K2 rescue projection. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L1587) |
 | `DARKBLOOM_QWEN4_K2_SEED_WIDE` | Use a wide K2 seed. | [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L1591) |
-| `DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS` | Pin kernel choices. Presence also vetoes some automatic selections. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L4532), [Qwen4ExpKernelChoice](../Libraries/MLXLLM/Models/Qwen4ExpKernelChoice.swift#L24), [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5930), [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2817), [CBv2ParallelArgMax](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2ParallelArgMax.swift#L64) |
+| `DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS` | Pin kernel choices. Presence also vetoes some automatic selections. | [Qwen4ExpHCFused](../Libraries/MLXLLM/Models/Qwen4ExpHCFused.swift#L4532), [Qwen4ExpKernelTable](../Libraries/MLXLMCommon/Qwen4ExpKernelTable.swift), [Qwen4ExpMTP](../Libraries/MLXLLM/Models/Qwen4ExpMTP.swift#L5930), [Qwen4ExpPlaneHead](../Libraries/MLXLLM/Models/Qwen4ExpPlaneHead.swift#L2817), [CBv2ParallelArgMax](../Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2ParallelArgMax.swift#L64) |
+| `DARKBLOOM_QWEN4_KERNEL_CHOICE_TABLE` | On an M5 Ultra a built-in table fixes every kernel choice and nothing is timed at load. `0`, `false`, `off` or `no` drops it: the M5 Max entries apply and the rest is timed, as on other GPUs. Bit checks run either way. | [Qwen4ExpKernelTable](../Libraries/MLXLMCommon/Qwen4ExpKernelTable.swift) |
 | `DARKBLOOM_QWEN4_KERNEL_CHOICE_TRIALS` | Set the trial count for kernel selection. | [Qwen4ExpKernelChoice](../Libraries/MLXLLM/Models/Qwen4ExpKernelChoice.swift#L14) |
 | `DARKBLOOM_QWEN4_QSA_SELECTOR_FORWARD` | Exact `1` forwards selector choices to verify, canonical and crossover attention. Set `0` to disable. | P2 #624 |
 | `DARKBLOOM_QWEN4_QSA_SKIP_BANK_ROOTS` | Leave unset during selector qualification. `1` skips ordinary bank evaluation roots. | CBv2QsaBankRoots |
@@ -1087,7 +1088,7 @@ reapply a value at launch.
 | Key | Purpose or restriction | SDK source |
 | --- | --- | --- |
 | `DARKBLOOM_QWEN4_WARM_ONCE` | Warm weights once. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L65) |
-| `DARKBLOOM_QWEN4_WAVE6_KERNEL_PINS` | Pin Wave 6 kernel choices. | [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L20) |
+| `DARKBLOOM_QWEN4_WAVE6_KERNEL_PINS` | Pin Wave 6 kernel choices. | [Qwen4ExpKernelTable](../Libraries/MLXLMCommon/Qwen4ExpKernelTable.swift) |
 | `DARKBLOOM_QWEN4_WAVE6_PREFOLD_HEAD_SKIP` | Skip head work during Wave 6 prefold. | [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L17) |
 | `DARKBLOOM_QWEN4_WEIGHT_WARM` | Warm weights. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L60) |
 | `DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR` | Choose warm-up windows for four-row work. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L62) |

@@ -151,6 +151,12 @@ enum Qwen4ExpQSASparseSplit {
                     notes.append("\(w4Labels[forced])=forced")
                     return
                 }
+                let answers = valid.map { Qwen4ExpKernelTable.settled("qsa split \(w4Labels[$0]) vs k0") }
+                if !answers.contains(where: { $0 == nil }) {
+                    picked = answers.firstIndex(of: true).map { valid[$0] + 1 } ?? (w4Mode == "force" ? valid[0] + 1 : 0)
+                    notes.append("table")
+                    return
+                }
                 // 8-pair cold-DRAM race (64 MiB KV >> 48 MB SLC, cutoff = 0.985)
                 let qL = 64, kL = 4096, pairs = 8
                 let qR = (MLXRandom.normal([1, 16, qL, 256], key: MLXRandom.key(0x5153_0100)) * 0.5).asType(.bfloat16)
@@ -166,7 +172,7 @@ enum Qwen4ExpQSASparseSplit {
                 func time(_ idx: Int) -> Double {
                     var best = Double.greatestFiniteMagnitude
                     for r in 0 ..< 3 {
-                        let t0 = DispatchTime.now().uptimeNanoseconds
+                        let t0 = Qwen4ExpKernelTrialClock.now()
                         var outs = [MLXArray]()
                         for p in 0 ..< pairs {
                             let inp = [qR, kPs[p], vPs[p], bPs[p], offR]
@@ -176,7 +182,7 @@ enum Qwen4ExpQSASparseSplit {
                             outs.append(o)
                         }
                         eval(outs)
-                        let dt = Double(DispatchTime.now().uptimeNanoseconds - t0)
+                        let dt = Double(Qwen4ExpKernelTrialClock.now() - t0)
                         if r > 0 && dt < best { best = dt }
                     }
                     return best

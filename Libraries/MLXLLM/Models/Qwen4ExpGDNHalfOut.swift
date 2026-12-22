@@ -130,9 +130,10 @@ enum Qwen4ExpGDNHalfOut {
                 if !cold.isEmpty {
                     let px = MLXRandom.normal([256, k], key: MLXRandom.key(6340)).asType(.bfloat16)
                     let _ = try? checkedEval(px)
-                    let res = try? withError { err -> (won: Bool, ratio: Double) in
-                        let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) {
-                            alt in
+                    let res = try? withError { err -> Qwen4ExpColdRace in
+                        let r = try Qwen4ExpHCPrefillNax.coldRace(
+                            "GDN half out v2", pairs: 12, warmup: 2, cutoff: 0.985
+                        ) { alt in
                             var outs = [MLXArray]()
                             outs.reserveCapacity(cold.count)
                             for cq in cold { outs.append(runKernel(px, cq, v2: alt)) }
@@ -144,9 +145,7 @@ enum Qwen4ExpGDNHalfOut {
                     }
                     if let res {
                         useV2 = res.won
-                        v2Note = String(
-                            format: ", v2=%@(%d cold, %.4f)", res.won ? "on" : "off", cold.count,
-                            res.ratio)
+                        v2Note = ", v2=\(res.won ? "on" : "off")(\(cold.count) cold, \(res.text))"
                     }
                 }
             } else {

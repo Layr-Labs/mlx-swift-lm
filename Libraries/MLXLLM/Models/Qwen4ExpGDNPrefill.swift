@@ -610,9 +610,10 @@ enum Qwen4ExpGDNPrefillPrework {
                     cold.append(a)
                 }
                 let bm = passed ? 1 : 0
-                if let res = try? withError({ err -> (won: Bool, ratio: Double) in
-                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) {
-                        alt in
+                if let res = try? withError({ err -> Qwen4ExpColdRace in
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(
+                        "GDN prompt conv split v2", pairs: 12, warmup: 2, cutoff: 0.985
+                    ) { alt in
                         var outs = [MLXArray]()
                         outs.reserveCapacity(cold.count * 4)
                         for a in cold {
@@ -627,7 +628,7 @@ enum Qwen4ExpGDNPrefillPrework {
                     return r
                 }) {
                     wonV2 = res.won
-                    v2Note = String(format: "%@(8 cold, %.4f)", res.won ? "on" : "off", res.ratio)
+                    v2Note = "\(res.won ? "on" : "off")(8 cold, \(res.text))"
                 }
             } else {
                 v2Note = "DIFFERENT"

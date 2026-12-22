@@ -439,8 +439,9 @@ enum Qwen4ExpGDNPrefillSeq {
                 eval(ab)
                 coldProbes.append((base, ab[0..., 0..., 0 ..< 32], ab[0..., 0..., 32 ..< 64]))
             }
-            let race = try Qwen4ExpHCPrefillNax.coldRace(pairs: 10, warmup: 2, cutoff: 0.985) {
-                alt in
+            let race = try Qwen4ExpHCPrefillNax.coldRace(
+                "GDN paired prefill gates T=\(length)", pairs: 10, warmup: 2, cutoff: 0.985
+            ) { alt in
                 var outs = [MLXArray]()
                 outs.reserveCapacity(coldProbes.count * 2)
                 for p in coldProbes {
@@ -606,10 +607,14 @@ enum Qwen4ExpGDNPrefillSeq {
         }
         var best = [Double](repeating: .infinity, count: candidates.count)
         let chain = 6
-        for round in 0 ..< 6 {
+        let answers = candidates.dropFirst().map {
+            Qwen4ExpKernelTable.settled("GDN prefill \($0.name) vs shared")
+        }
+        let raced = answers.contains(where: { $0 == nil })
+        for round in 0 ..< (raced ? 6 : 0) {
             for (index, candidate) in candidates.enumerated() {
                 Stream().synchronize()
-                let t0 = DispatchTime.now().uptimeNanoseconds
+                let t0 = Qwen4ExpKernelTrialClock.now()
                 var outputs: [MLXArray] = []
                 for _ in 0 ..< chain {
                     let (y, s) = candidate.body(w)
@@ -618,12 +623,15 @@ enum Qwen4ExpGDNPrefillSeq {
                 }
                 eval(outputs)
                 Stream().synchronize()
-                let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6 / Double(chain)
+                let ms = Double(Qwen4ExpKernelTrialClock.now() - t0) / 1e6 / Double(chain)
                 // Round 0 compiles the pipelines.
                 if round > 0 { best[index] = min(best[index], ms) }
             }
         }
-        let winner = best.indices.min(by: { best[$0] < best[$1] }) ?? 0
+        let winner =
+            raced
+            ? best.indices.min(by: { best[$0] < best[$1] }) ?? 0
+            : (answers.firstIndex(of: true) ?? -1) + 1
         let chosen = candidates[winner].variant
         let geometry = Geometry(
             dtype: String(describing: dtype), keyHeads: keyHeads, valueHeads: valueHeads,
@@ -654,7 +662,7 @@ enum Qwen4ExpGDNPrefillSeq {
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let timings = candidates.indices.map {
-            "\(candidates[$0].name)=\(String(format: "%.3f", best[$0]))ms"
+            "\(candidates[$0].name)=\(raced ? String(format: "%.3f", best[$0]) + "ms" : "table")"
         }.joined(separator: " ")
         let message =
             "[qwen4-gdn-prefill-seq] load-time self-check: \(passing.count)/"
