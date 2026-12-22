@@ -110,6 +110,94 @@ extension UnitTests {
             #expect(untouched == file.bytes.subdata(in: 0 ..< 2 * chunk))
         }
 
+        /// Both load modes over the requests that meet a chunk or window edge.
+        @Test(arguments: [GLM5NextLoadChecks.serial, .parallel])
+        func everyLoadModeReturnsTheFileBytesAtChunkAndWindowEdges(_ checks: GLM5NextLoadChecks)
+            throws
+        {
+            let (c, w) = (checks.chunkBytes, Reader.maximumScratchRequestBytes)
+            let size = 2 * w + c + 77
+            let file = try PatternFile(size: size)
+            let chunks = try WeightFileChunkDigests.measure(fileAt: file.url, chunkSize: c).chunks
+            let ranges = [
+                (0, 1), (0, c), (c - 1, 1), (c - 1, 2), (c, c), (c + 1, c - 2), (1, 3 * c),
+                (w - 1, 2), (w - c, 2 * c), (w + 5, w), (size - 77, 77), (size - 78, 78),
+                (size - 1, 1), (0, size),
+            ]
+            for (offset, count) in ranges {
+                let data = try Reader.read(
+                    descriptor: file.fd, fileSize: size, offset: offset, count: count,
+                    chunks: chunks, lanes: checks.lanes, checkUnchanged: {})
+                #expect(data == file.bytes.subdata(in: offset ..< offset + count))
+            }
+        }
+
+        /// One byte changed after the digests were measured, with no file stamp to
+        /// notice it: every read that touches its chunk fails, wherever the chunk
+        /// falls among the lanes, and names the first chunk that differs.
+        @Test(arguments: [GLM5NextLoadChecks.serial, .parallel])
+        func aByteChangedAfterVerificationFailsEveryReadOfItsChunk(_ checks: GLM5NextLoadChecks)
+            throws
+        {
+            let c = checks.chunkBytes
+            let size = 9 * c + 5
+            for changed in [[0], [4 * c + 1], [5 * c - 1], [9 * c + 4], [7 * c, 2 * c + 3]] {
+                let file = try PatternFile(size: size)
+                let chunks = try WeightFileChunkDigests.measure(fileAt: file.url, chunkSize: c)
+                    .chunks
+                let handle = try FileHandle(forUpdating: file.url)
+                for offset in changed {
+                    try handle.seek(toOffset: UInt64(offset))
+                    try handle.write(contentsOf: [file.bytes[offset] ^ 1])
+                }
+                try handle.close()
+                func read(_ offset: Int, _ count: Int) throws -> Data {
+                    try Reader.read(
+                        descriptor: file.fd, fileSize: size, offset: offset, count: count,
+                        chunks: chunks, lanes: checks.lanes, checkUnchanged: {})
+                }
+                let first = changed.min()! / c
+                #expect(throws: GLM5NextArtifactError.invalid("verified chunk \(first)")) {
+                    try read(0, size)
+                }
+                for index in Set(changed.map { $0 / c }) {
+                    #expect(throws: GLM5NextArtifactError.invalid("verified chunk \(index)")) {
+                        try read(index * c, 1)
+                    }
+                }
+                let other = first == 0 ? 1 : 0
+                #expect(
+                    try read(other * c, c) == file.bytes.subdata(in: other * c ..< other * c + c))
+            }
+        }
+
+        /// The bytes returned are the ones that were hashed: a file changed right
+        /// after a read cannot reach that read, and an earlier good read of a
+        /// chunk does not vouch for a later one.
+        @Test func aChunkIsServedFromTheBufferThatWasCheckedAndCheckedAgainNextTime() throws {
+            let checks = GLM5NextLoadChecks.parallel
+            let c = checks.chunkBytes
+            let file = try PatternFile(size: 4 * c)
+            let chunks = try WeightFileChunkDigests.measure(fileAt: file.url, chunkSize: c).chunks
+            let handle = try FileHandle(forUpdating: file.url)
+            defer { try? handle.close() }
+            func read(then change: @escaping () -> Void = {}) throws -> Data {
+                try Reader.read(
+                    descriptor: file.fd, fileSize: 4 * c, offset: 7, count: 3 * c, chunks: chunks,
+                    lanes: checks.lanes, checkUnchanged: {},
+                    readCall: { fd, pointer, length, at in
+                        defer { change() }
+                        return Darwin.pread(fd, pointer, length, at)
+                    })
+            }
+            let served = try read {
+                try? handle.seek(toOffset: UInt64(c + 11))
+                try? handle.write(contentsOf: [file.bytes[c + 11] ^ 1])
+            }
+            #expect(served == file.bytes.subdata(in: 7 ..< 7 + 3 * c))
+            #expect(throws: GLM5NextArtifactError.invalid("verified chunk 1")) { try read() }
+        }
+
         @Test func interruptedReadRetriesTheSameAlignedRequest() throws {
             let file = try PatternFile(size: 3 * Self.a + 10)
             var calls: [Call] = []
@@ -288,6 +376,14 @@ extension UnitTests {
             }
         }
 
+        // The provider removes a `GLM53_` name from a serving process.
+        @Test func onlyZeroRestoresTheSerialLoadChecks() {
+            let flag = "DARKBLOOM_GLM5NEXT_PARALLEL_LOAD_CHECKS"
+            #expect(GLM5NextLoadChecks.selected(in: [flag: "0"]) == .serial)
+            #expect(GLM5NextLoadChecks.selected(in: [flag: "1"]) == .parallel)
+            #expect(GLM5NextLoadChecks.selected(in: [:]) == .parallel)
+        }
+
         @Test func scratchAllowanceIsExposedForResourceQuotes() {
             #expect(
                 GLM5NextArtifactLoader.payloadReadScratchAllowanceBytes
@@ -295,6 +391,9 @@ extension UnitTests {
             #expect(Reader.alignmentBytes % Int(getpagesize()) == 0)
             #expect(GLM5NextArtifactLoader.verificationHostBytes >= 8 * 1024 * 1024)
             #expect(GLM5NextArtifactLoader.verificationHostBytes <= 64 * 1024 * 1024)
+            // The digests of a 200 GB artifact fit in the 64 MiB verification
+            // holds on a Mac that can load one, and that is freed before any payload.
+            #expect(200_000_000_000 / GLM5NextLoadChecks.parallel.chunkBytes * 32 < 64 << 20)
         }
     }
 }

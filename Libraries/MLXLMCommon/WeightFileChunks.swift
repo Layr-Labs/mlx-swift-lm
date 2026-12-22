@@ -48,45 +48,82 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
 
     /// Builds the chunk digests and the whole-file digest from the file's bytes in order.
     public struct Builder {
-        public let chunkSize: Int
+        public var chunkSize: Int { chunks.size }
         private var whole = SHA256()
-        private var chunk = SHA256()
-        private var chunkFill = 0
+        private var chunks: ChunkHasher
         private var byteCount = 0
-        private var digests = Data()
 
-        public init(chunkSize: Int = WeightFileChunkDigests.defaultChunkSize) {
-            precondition(chunkSize > 0)
-            self.chunkSize = chunkSize
+        /// `expectedByteCount` sizes the digest storage up front; it does not limit the file.
+        public init(
+            chunkSize: Int = WeightFileChunkDigests.defaultChunkSize, expectedByteCount: Int = 0
+        ) {
+            precondition(chunkSize > 0 && expectedByteCount >= 0)
+            chunks = ChunkHasher(size: chunkSize)
+            chunks.digests.reserveCapacity(
+                (expectedByteCount / chunkSize + 1) * SHA256.byteCount)
         }
 
         public mutating func update(_ bytes: UnsafeRawBufferPointer) {
             whole.update(bufferPointer: bytes)
+            chunks.update(bytes)
             byteCount += bytes.count
-            var rest = bytes
-            while !rest.isEmpty {
-                let take = min(chunkSize - chunkFill, rest.count)
-                chunk.update(bufferPointer: UnsafeRawBufferPointer(rebasing: rest[..<take]))
-                chunkFill += take
-                rest = UnsafeRawBufferPointer(rebasing: rest[take...])
-                if chunkFill == chunkSize { closeChunk() }
+        }
+
+        /// `update` with the file digest and the chunk digests on two cores.
+        public mutating func updateConcurrently(_ bytes: UnsafeRawBufferPointer) {
+            withUnsafeMutablePointer(to: &whole) { whole in
+                withUnsafeMutablePointer(to: &chunks) { chunks in
+                    nonisolated(unsafe) let (whole, chunks, bytes) = (whole, chunks, bytes)
+                    DispatchQueue.concurrentPerform(iterations: 2) { task in
+                        if task == 0 {
+                            whole.pointee.update(bufferPointer: bytes)
+                        } else {
+                            chunks.pointee.update(bytes)
+                        }
+                    }
+                }
             }
+            byteCount += bytes.count
         }
 
         public mutating func finalize() -> (chunks: WeightFileChunkDigests, sha256: SHA256.Digest) {
-            if chunkFill > 0 { closeChunk() }
+            chunks.finish()
             let chunks = WeightFileChunkDigests(
-                byteCount: byteCount, chunkSize: chunkSize, digests: digests,
+                byteCount: byteCount, chunkSize: chunkSize, digests: chunks.digests,
                 blocks: WeightFileBlockDigests(
                     byteCount: byteCount, blockSize: WeightFileBlockDigests.defaultBlockSize,
                     ranges: []))
             return (chunks, whole.finalize())
         }
+    }
 
-        private mutating func closeChunk() {
+    /// The digests of consecutive chunks of a byte stream.
+    private struct ChunkHasher {
+        let size: Int
+        var digests = Data()
+        private var chunk = SHA256()
+        private var fill = 0
+
+        init(size: Int) { self.size = size }
+
+        mutating func update(_ bytes: UnsafeRawBufferPointer) {
+            var rest = bytes
+            while !rest.isEmpty {
+                let take = min(size - fill, rest.count)
+                chunk.update(bufferPointer: UnsafeRawBufferPointer(rebasing: rest[..<take]))
+                fill += take
+                rest = UnsafeRawBufferPointer(rebasing: rest[take...])
+                if fill == size { close() }
+            }
+        }
+
+        /// Closes a short last chunk.
+        mutating func finish() { if fill > 0 { close() } }
+
+        private mutating func close() {
             digests.append(contentsOf: chunk.finalize())
             chunk = SHA256()
-            chunkFill = 0
+            fill = 0
         }
     }
 

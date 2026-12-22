@@ -91,6 +91,12 @@ final class GLM5NextLocalArtifactFixture {
             files: files)
     }
 
+    func loader(checks: GLM5NextLoadChecks) throws -> GLM5NextArtifactLoader {
+        try .init(
+            directory: directory, expectedIdentity: identity(), storage: storage, checks: checks,
+            descriptorControl: { fcntl($0, $1, $2) })
+    }
+
     func loader(limits: GLM5NextArtifactLimits = .init()) throws -> GLM5NextArtifactLoader {
         try .init(
             directory: directory, expectedIdentity: identity(), storage: storage, limits: limits)
@@ -286,6 +292,51 @@ extension KernelTests {
             #expect(throws: GLM5NextArtifactError.self) {
                 try GLM5NextArtifactLoader(
                     directory: link.directory, expectedIdentity: expected, storage: .float32)
+            }
+        }
+
+        @Test(arguments: [false, true])
+        func bothCheckModesLoadIdenticalTensors(q4: Bool) throws {
+            try Device.withDefaultDevice(.cpu) {
+                let fixture = try GLM5NextLocalArtifactFixture(q4: q4)
+                let (serial, parallel) = (
+                    try fixture.loader(checks: .serial), try fixture.loader(checks: .parallel)
+                )
+                #expect(
+                    serial.resources.conservativeLoadPeakBytes
+                        == parallel.resources.conservativeLoadPeakBytes)
+                for tensor in fixture.tensors {
+                    let (a, b) = (
+                        try serial.tensor(tensor.name), try parallel.tensor(tensor.name)
+                    )
+                    #expect(a.shape == b.shape && a.dtype == b.dtype)
+                    #expect(
+                        a.asData(access: .copy).data == b.asData(access: .copy).data,
+                        "\(tensor.name)")
+                }
+            }
+        }
+
+        /// A shard changed after verification, and after some of its tensors loaded,
+        /// fails the next tensor from it.
+        @Test(arguments: [GLM5NextLoadChecks.serial, .parallel])
+        func aShardChangedBetweenVerificationAndLoadFailsTheLoad(_ checks: GLM5NextLoadChecks)
+            throws
+        {
+            try Device.withDefaultDevice(.cpu) {
+                let fixture = try GLM5NextLocalArtifactFixture()
+                let loader = try fixture.loader(checks: checks)
+                let names = fixture.tensors.filter { $0.shard == fixture.shards[0] }.map(\.name)
+                _ = try loader.tensor(names[0])
+                let url = fixture.url(fixture.shards[0])
+                let last = try Data(contentsOf: url).last!
+                let handle = try FileHandle(forUpdating: url)
+                try handle.seek(toOffset: try handle.seekToEnd() - 1)
+                try handle.write(contentsOf: [last ^ 1])
+                try handle.close()
+                #expect(throws: GLM5NextArtifactError.changed(fixture.shards[0])) {
+                    try loader.tensor(names[1])
+                }
             }
         }
 

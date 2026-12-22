@@ -69,6 +69,29 @@ extension UnitTests {
             #expect(measured.sha256 == SHA256.hash(data: file.bytes))
         }
 
+        /// Windows that end inside a chunk, on its edge and past several chunks.
+        @Test(arguments: [1, 4096, 5000, 1 << 20])
+        func hashingAFileAndItsChunksSideBySideGivesTheSameDigests(window: Int) throws {
+            let size = window == 1 ? 9000 : Self.size
+            let bytes = Data(
+                (0 ..< size).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 9) })
+            var serial = WeightFileChunkDigests.Builder(chunkSize: Self.chunkSize)
+            var concurrent = WeightFileChunkDigests.Builder(
+                chunkSize: Self.chunkSize, expectedByteCount: size)
+            bytes.withUnsafeBytes { bytes in
+                serial.update(bytes)
+                for start in stride(from: 0, to: size, by: window) {
+                    concurrent.updateConcurrently(
+                        UnsafeRawBufferPointer(rebasing: bytes[start ..< min(start + window, size)])
+                    )
+                }
+            }
+            let (expected, actual) = (serial.finalize(), concurrent.finalize())
+            #expect(actual.chunks == expected.chunks)
+            #expect(actual.sha256 == expected.sha256)
+            #expect(actual.sha256 == SHA256.hash(data: bytes))
+        }
+
         @Test func readsReturnTheVerifiedBytesAcrossChunkEdges() throws {
             let file = try PatternFile(size: Self.size)
             let measured = try WeightFileChunkDigests.measure(

@@ -143,6 +143,33 @@ public final class GLM5NextArtifactLoadRoots {
     }
 }
 
+/// How `GLM5NextArtifactLoader` splits its digest checks. Every mode checks
+/// every byte it loads, in the buffer it is served from.
+struct GLM5NextLoadChecks: Equatable, Sendable {
+    /// Bytes per digest. A payload read hashes the whole chunks it touches.
+    let chunkBytes: Int
+    /// Cores that check one payload window; above one, verification also hashes
+    /// a file and its chunks side by side.
+    let lanes: Int
+
+    /// One digest per MiB on one core. A GLM-5.3-Flash load hashes 301 GB of
+    /// chunks for its 182 GB of tensors, whose neighbours load far apart.
+    static let serial = Self(chunkBytes: WeightFileChunkDigests.defaultChunkSize, lanes: 1)
+    /// The same load hashes 197 GB. The digests take 1/4096 of the artifact
+    /// (42 MiB), less than the verification buffers freed before any payload.
+    static let parallel = Self(
+        chunkBytes: 128 * 1024, lanes: GLM5NextArtifactLoader.verificationWorkers)
+
+    /// `DARKBLOOM_GLM5NEXT_PARALLEL_LOAD_CHECKS=0` selects `serial`. The
+    /// provider removes a `GLM53_` name from a serving process at launch.
+    static let flag = "DARKBLOOM_GLM5NEXT_PARALLEL_LOAD_CHECKS"
+    static let current = selected(in: ProcessInfo.processInfo.environment)
+
+    static func selected(in environment: [String: String]) -> Self {
+        environment[flag] == "0" ? serial : parallel
+    }
+}
+
 /// Single-load, caller-serialized local artifact owner. Headers cover ALL three
 /// partitions before a payload can be read. Resolution reads one tensor range,
 /// never a whole-shard dictionary; returned arrays own their bytes independently.
@@ -158,6 +185,7 @@ public final class GLM5NextArtifactLoader {
     /// load-transient bytes, so `resources` does not depend on this choice.
     public let executionPolicy: GLM5NextExecutionPolicy
     private let descriptorControl: (Int32, Int32, Int32) -> Int32
+    private let checks: GLM5NextLoadChecks
     private let directoryFD: Int32
     private let directoryStamp: Stamp
     private let stamps: [String: Stamp]
@@ -238,6 +266,7 @@ public final class GLM5NextArtifactLoader {
         constructionRoots: GLM5NextArtifactLoadRoots? = nil,
         executionPolicy: GLM5NextExecutionPolicy = .reference,
         verification: GLM5NextArtifactVerification = .beforeLoad,
+        checks: GLM5NextLoadChecks = .current,
         descriptorControl: @escaping (Int32, Int32, Int32) -> Int32
     ) throws {
         guard directory.isFileURL, !expectedIdentity.repository.isEmpty,
@@ -302,7 +331,7 @@ public final class GLM5NextArtifactLoader {
                 do {
                     let chunks = try Self.verify(
                         directory: fd, name: name, file: expectedIdentity.files[name]!,
-                        before: fileStamps[name], chunk: chunk,
+                        before: fileStamps[name], chunk: chunk, checks: checks,
                         descriptorControl: descriptorControl,
                         stopped: { failures.stopped || (worker == 0 && Task.isCancelled) })
                     measuredChunks.store(chunks, for: name)
@@ -471,6 +500,7 @@ public final class GLM5NextArtifactLoader {
         transient = try Self.sum(transient, Self.verificationHostBytes)
         transient = try Self.sum(transient, Self.payloadReadScratchAllowanceBytes)
         self.descriptorControl = descriptorControl
+        self.checks = checks
         self.unverified = verification == .withPreparedPayload
         self.parsedPrefixes = prefixes
         self.identity = expectedIdentity
@@ -547,7 +577,7 @@ public final class GLM5NextArtifactLoader {
         // Aligned windows keep F_NOCACHE effective; see GLM5NextAlignedPayloadReader.
         let data = try GLM5NextAlignedPayloadReader.read(
             descriptor: fd, fileSize: Int(expected.bytes), offset: region.offset,
-            count: region.bytes, chunks: verifiedChunks[region.shard],
+            count: region.bytes, chunks: verifiedChunks[region.shard], lanes: checks.lanes,
             checkUnchanged: {
                 guard try Self.stamp(fd, name: region.shard) == expected else {
                     throw GLM5NextArtifactError.changed(region.shard)
@@ -727,7 +757,7 @@ public final class GLM5NextArtifactLoader {
     }
 
     private static let hashChunkBytes = 8 * 1024 * 1024
-    private static let verificationWorkers = max(
+    static let verificationWorkers = max(
         1, min(8, ProcessInfo.processInfo.activeProcessorCount / 2))
     /// Host memory held by full-artifact verification: one aligned chunk per
     /// concurrent worker. Resource quotes must include it.
@@ -735,15 +765,16 @@ public final class GLM5NextArtifactLoader {
 
     private static func verify(
         directory: Int32, name: String, file: GLM5NextArtifactIdentity.File, before: Stamp?,
-        chunk: UnsafeMutableRawPointer, descriptorControl: (Int32, Int32, Int32) -> Int32,
-        stopped: () -> Bool
+        chunk: UnsafeMutableRawPointer, checks: GLM5NextLoadChecks,
+        descriptorControl: (Int32, Int32, Int32) -> Int32, stopped: () -> Bool
     ) throws -> WeightFileChunkDigests {
         let fileFD = try openFile(directory, name, descriptorControl: descriptorControl)
         defer { close(fileFD) }
         guard let before, try stamp(fileFD, name: name) == before else {
             throw GLM5NextArtifactError.changed(name)
         }
-        var hash = WeightFileChunkDigests.Builder()
+        var hash = WeightFileChunkDigests.Builder(
+            chunkSize: checks.chunkBytes, expectedByteCount: file.bytes)
         var remaining = file.bytes
         while remaining > 0 {
             if stopped() { throw CancellationError() }
@@ -755,7 +786,8 @@ public final class GLM5NextArtifactLoader {
                 guard n > 0 else { throw GLM5NextArtifactError.invalid("truncated read") }
                 offset += n
             }
-            hash.update(UnsafeRawBufferPointer(start: chunk, count: count))
+            let window = UnsafeRawBufferPointer(start: chunk, count: count)
+            if checks.lanes > 1 { hash.updateConcurrently(window) } else { hash.update(window) }
             remaining -= count
         }
         let (chunks, sha256) = hash.finalize()
