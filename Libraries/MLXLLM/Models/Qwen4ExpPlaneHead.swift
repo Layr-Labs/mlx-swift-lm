@@ -2615,11 +2615,14 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         rest = simd_sum(rest);
         hi_sq = simd_sum(hi_sq);
         size = simd_sum(size);
+        const float bias_sq = simd_sum(b_raw * b_raw);
         if (lane == 0u) {
           const float hnorm = metal::sqrt(hi_sq);
           const float bound = (metal::sqrt(rest) + hnorm * (0x1p-10f + 0x1p-19f)
               + metal::sqrt(size) * 0x1p-12f) * (1.0f + 0x1p-9f);
-          bounds[row * 8u + block] = plane_half_up(bound);
+          // At least a twelfth of the norm of the 32 lanes' biases: `lost` in the terms rests on it.
+          const float least = metal::sqrt(bias_sq) * ((1.0f + 0x1p-9f) / 12.0f);
+          bounds[row * 8u + block] = plane_half_up(bound < least ? least : bound);
         }
         \(KernelScratch.clear("tg_m tg_wc tg_cc tg_sc"))
         #ifdef PLANE_NAX_L2OPT
@@ -2627,6 +2630,10 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         #endif
         """
 
+    /// `meta`: per block the norm of x plus twelve times what the head's lane sums lose. The head
+    /// adds a lane's inputs in bf16 and multiplies the sum by the lane's bias; the scan reads x
+    /// itself. A block's logits differ by at most |biases| * |lost|, and `bounds` is at least
+    /// |biases| / 12. Below a norm of 2^-30 the squares may vanish, so every tile is scored.
     private static let termsPair8NAXSource = """
         const uint t = threadgroup_position_in_grid.y;
         const uint lane = thread_index_in_simdgroup;
@@ -2645,6 +2652,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         const device T* v = xsrc + (tl * 8u + block) * 256u + lane * 8u;
         #endif
         alignas(16) threadgroup float parts[8];
+        alignas(16) threadgroup float lost[8];
         alignas(16) threadgroup float tg_inv[1];
         device float* p = terms + (t * 8u + block) * 288u;
         const float4 va = float4(v[0], v[1], v[2], v[3]);
@@ -2654,18 +2662,21 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         const float lsum = plane_lane_sum(v);
         p[256u + lane] = lsum;
         const float part = simd_sum(dot(va, va) + dot(vb, vb));
-        if (lane == 0u) parts[block] = part;
+        const float off = lsum - ((va.x + va.y + va.z + va.w) + (vb.x + vb.y + vb.z + vb.w));
+        const float off_sq = simd_sum(off * off);
+        if (lane == 0u) { parts[block] = part; lost[block] = off_sq; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (lane == 0u && block == 0u) {
           float tot = parts[0];
           for (uint k = 1; k < 8; ++k) tot += parts[k];
-          const float norm = metal::sqrt(tot) * (1.0f + 0x1p-10f);
+          const float norm = tot >= 0x1p-60f ? metal::sqrt(tot) * (1.0f + 0x1p-10f) : INFINITY;
           const bool ok = isfinite(norm) && norm < 1.0e15f;
           const float sn = ok ? metal::max(norm, 1.0e-15f) : INFINITY;
           const float inv = (ok && tot > 0.0f) ? (1.0f / sn) : 0.0f;
           tg_inv[0] = inv;
           for (uint k = 0; k < 8; ++k) {
-            meta[t * 16u + k] = ok ? (metal::sqrt(metal::max(parts[k], 0.0f)) * inv + 1.0e-5f) : 1.0f;
+            const float size = metal::sqrt(metal::max(parts[k], 0.0f)) + 12.0f * metal::sqrt(lost[k]);
+            meta[t * 16u + k] = ok ? (size * inv + 1.0e-5f) : 1.0f;
           }
           meta[t * 16u + 8u] = sn;
         }
@@ -2673,7 +2684,7 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         const float inv = tg_inv[0];
         hx[2u * lane] = half4(va * inv);
         hx[2u * lane + 1u] = half4(vb * inv);
-        \(KernelScratch.clear("parts tg_inv"))
+        \(KernelScratch.clear("parts lost tg_inv"))
         """
 
     private static let scanPair8NAXFP4Source = """
@@ -3060,6 +3071,34 @@ extension Qwen4ExpPlaneHead {
             compared = true
         }
         return compared
+    }
+
+    /// The 4-bit bank `[codes, row scales, bounds]` of a head and, for two windows of four
+    /// positions, the pair scan's limit on each tile's logits as `plane_key` words `[tiles, 8]`.
+    static func pairLimitsForTesting(_ linear: QuantizedLinear, limit: Int)
+        -> (bank: [MLXArray], limits: (MLXArray, MLXArray) -> MLXArray?)?
+    {
+        guard let biases = linear.biases, linear.weight.shape == [n, 384],
+            let bank = packNAXBank(sources: [linear.weight, linear.scales, biases])
+        else { return nil }
+        let parts = (limit + 63) / 64
+        return (bank, { a, b in
+            let prepared = termsPair8NAXKernel(
+                [a, b], template: [("T", DType.bfloat16)],
+                grid: (256, 8, 1), threadGroup: (256, 1, 1),
+                outputShapes: [[8, 8, 288], [8, 2048], [8, 16]],
+                outputDTypes: [.float32, .float16, .float32])
+            guard prepared.count == 3 else { return nil }
+            return scanPair8NAXFP4Kernel(
+                [prepared[1], prepared[2]] + bank,
+                template: [
+                    ("T", DType.bfloat16), ("TC", 8), ("M_NAX", 8), ("LIMIT", limit), ("N_ROWS", n),
+                ],
+                grid: (128, 1, parts), threadGroup: (128, 1, 1),
+                outputShapes: [[max(tiles, parts * 16), 8], [parts, 8]],
+                outputDTypes: [.uint16, .uint32]
+            ).first
+        })
     }
     #endif
 }
