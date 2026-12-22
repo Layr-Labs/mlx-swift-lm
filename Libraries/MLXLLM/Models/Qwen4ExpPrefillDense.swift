@@ -231,6 +231,11 @@ enum Qwen4ExpPrefillDense {
         // `projectInputs` passes it through `apply`. Nothing is evaluated.
         var jobs = [(Kind, Linear)]()
         for layer in gdn {
+            // Capture still runs the projection and slices QKV/Z/B/A. Check the
+            // probe's input and fused output widths before either operation.
+            guard layer.hiddenSize == Kind.gdnIn.k,
+                layer.convDim + layer.valueDim + 2 * layer.numVHeads == Kind.gdnIn.n
+            else { continue }
             capturing = true
             captured = []
             _ = layer.projectInputs(
