@@ -6004,10 +6004,40 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
     }
 
+    /// Whether preparing a `modelType` model may set the kernel choices kept
+    /// once per process. They describe the last model that set them, so another
+    /// build's load would drop or replace Qwen4-35B-A3B's while it serves. Only
+    /// that build sets them; any other prepares what belongs to its own model
+    /// and takes the ordinary kernels elsewhere.
+    /// `DARKBLOOM_QWEN4_EXP_SHARED_PREPARE=1` lets every build set them.
+    static func preparesSharedKernels(
+        modelType: String, environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        modelType.hasPrefix("qwen4_moe") || environment["DARKBLOOM_QWEN4_EXP_SHARED_PREPARE"] == "1"
+    }
+
+    /// The token rows this model reads straight from its embedding, checked
+    /// against the module at load.
+    private func prepareTargetRows() {
+        guard let targetRows = model.targetRows else { return }
+        let ok = targetRows.prepare(model.embedTokens)
+        let msg =
+            "[qwen4-target-embed] load-time self-check: \(ok ? "1 ok, 0 mismatched" : "0 ok, 1 mismatched (fallback to embedTokens)")\n"
+        FileHandle.standardError.write(Data(msg.utf8))
+    }
+
     private func prepareProfileKernels() throws {
         model.gdn3.invalidate()
         for layer in model.layers {
             layer.ple?.prepareResidentGather()
+        }
+        guard Self.preparesSharedKernels(modelType: configuration.modelType) else {
+            Qwen4ExpDenseIndexKeyOnly.warmKeyOnlySlices(in: model.layers)
+            prepareTargetRows()
+            prepareGDNDeferredSelfCheck()
+            Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
+            model.gdn3.prepare(model.layers, configuration, exact: model.exactMultirow)
+            return
         }
         let sb20Decode = Qwen4ExpSB20Interleaved.configure(modelType: configuration.modelType)
         Qwen4ExpDenseIndexKeyOnly.warmKeyOnlySlices(in: model.layers)
@@ -6059,12 +6089,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpIndexCapacity.inPlaceEnabled {
             _ = Qwen4ExpIndexCapacity.preCheckInPlace()
         }
-        if let targetRows = model.targetRows {
-            let ok = targetRows.prepare(model.embedTokens)
-            let msg =
-                "[qwen4-target-embed] load-time self-check: \(ok ? "1 ok, 0 mismatched" : "0 ok, 1 mismatched (fallback to embedTokens)")\n"
-            FileHandle.standardError.write(Data(msg.utf8))
-        }
+        prepareTargetRows()
         prepareTileSelfChecks()
         prepareSelectorStreamSelfChecks()
         // Verify the kept suffix with the expert schedules used in serving.

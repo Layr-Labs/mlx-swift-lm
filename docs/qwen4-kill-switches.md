@@ -986,6 +986,7 @@ reapply a value at launch.
 
 | Key | Purpose or restriction | SDK source |
 | --- | --- | --- |
+| `DARKBLOOM_QWEN4_EXP_SHARED_PREPARE` | `1` lets a Flash-Next load set the kernel choices it shares with Qwen4-35B-A3B. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L6016) |
 | `DARKBLOOM_QWEN4_PLE_FUSED_CHAINS` | Fuse PLE chains. | [Qwen4ExpPLEFusedChains](../Libraries/MLXLLM/Models/Qwen4ExpPLEFusedChains.swift#L27) |
 | `DARKBLOOM_QWEN4_PLE_FUSED_CONV` | Fuse convolution. | [Qwen4ExpPLEConvKernel](../Libraries/MLXLLM/Models/Qwen4ExpPLEConvKernel.swift#L32) |
 | `DARKBLOOM_QWEN4_PLE_FUSED_MIX` | Fuse mixing. | [Qwen4ExpPLEMixKernel](../Libraries/MLXLLM/Models/Qwen4ExpPLEMixKernel.swift#L34) |

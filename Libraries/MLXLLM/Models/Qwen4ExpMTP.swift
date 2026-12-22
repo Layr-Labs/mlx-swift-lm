@@ -985,8 +985,10 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         if Qwen4ExpIndexCapacity.inPlaceEnabled {
             _ = Qwen4ExpIndexCapacity.preCheckInPlace()
         }
-        Qwen4ExpPrimeQueryFree.preCheck(assistant.mtp.layers.first?.selfAttn)
-        Qwen4ExpExpertFront.prepareAssistant(assistant.mtp.layers)
+        if Qwen4ExpTextModel.preparesSharedKernels(modelType: target.configuration.modelType) {
+            Qwen4ExpPrimeQueryFree.preCheck(assistant.mtp.layers.first?.selfAttn)
+            Qwen4ExpExpertFront.prepareAssistant(assistant.mtp.layers)
+        }
         assistant.prepareDraftHeadRows()
         if Self.isMoETarget(modelType: target.configuration.modelType),
             assistant.mtp.layers.count == 1, let attention = assistant.mtp.layers.first?.selfAttn
