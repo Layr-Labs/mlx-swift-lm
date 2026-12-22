@@ -249,6 +249,20 @@ final class Qwen4ExpIndexRowBatch {
     private var owners: [ObjectIdentifier] = []
     private var handed: [(keys: MLXArray, positions: MLXArray)] = []
 
+    /// A row of the bank appended a window by itself (`updateIndexer`). That
+    /// write goes into the very arrays the bank handed out, so their identity
+    /// no longer tells that the bank holds the row's history: drop the bank.
+    /// The next cohort append copies every row's own history into a new one.
+    func forget(_ cache: any CBv2Qwen4GatheredCache) {
+        guard !owners.isEmpty, let row = (cache as? PagedLayerCache)?.rows.first,
+            owners.contains(ObjectIdentifier(row))
+        else { return }
+        keys = nil
+        positions = nil
+        owners = []
+        handed = []
+    }
+
     /// Append `rawKeys` `[B, L, D]` and text `positions` `[B, L]` at each row's
     /// `offsets[row]` with `updateIndexer`'s frontier rules. False (nothing
     /// written) where a row needs the one-row path: no committed history,

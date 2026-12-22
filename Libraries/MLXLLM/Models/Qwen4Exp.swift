@@ -2992,6 +2992,7 @@ final class Qwen4ExpAttention: Module {
             positions = window.positions
         }
         let end = offset + length
+        indexRowBatch.forget(cache)
         if Qwen4ExpIndexCapacity.isEnabled() {
             if let stored = cache.qwen4IndexKeys, let storedPos = cache.qwen4IndexPositionIds {
                 guard stored.dim(1) >= offset, storedPos.dim(-1) >= offset else {
