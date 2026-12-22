@@ -290,6 +290,22 @@ extension UnitTests {
                 "Qwen4ExpHCPrefillNax.swift", ["DB = sm == 1"],
                 .bounded(variants: "true, false", "double buffering", owner: "PREFILL", relies: [])),
             Entry(
+                "Qwen4ExpHCPrefillDown.swift", ["P = plan.down", "IP = plan.inject"],
+                .bounded(
+                    variants: "3 (4 + 32 to 512 rows, 4 + 16 to 1,024, 2 + 8 to 2,048)",
+                    "MLX's K partitions for the down and inject banks at a prompt window's width; "
+                        + "the load-time comparison compiles all three",
+                    owner: "PREFILL",
+                    relies: [
+                        ("Qwen4ExpHCPrefillDown.swift", "guard (449 ... 2048).contains(rows) else { return nil }"),
+                        ("Qwen4ExpHCPrefillDown.swift", "while split < 4, tiles * split * 2 <= 256"),
+                        ("Qwen4ExpHCPrefillDown.swift", "static let wideChecks = [449, 480, 513, 700, 1024, 1025, 1601, 2048]"),
+                        (
+                            "Qwen4ExpHCPrefillDown.swift",
+                            "CBv2Qwen4HCInjectDirect.partitions(rows: rows, inputs: 8192)"
+                        ),
+                    ])),
+            Entry(
                 "Qwen4ExpHCUpmixLanes.swift", ["PACKS_PER_THREAD = packs"],
                 .perModel("HC projection width")),
             Entry(
