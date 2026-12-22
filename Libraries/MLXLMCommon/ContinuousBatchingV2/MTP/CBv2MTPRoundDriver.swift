@@ -398,6 +398,9 @@ final class CBv2MTPRoundDriver {
     /// (`CBv2MTPRequestStatefulDrafter.mediaHistoryStartsAtAnswer`). Exact
     /// acceptance only. Fixed at build.
     let mediaHistoryStartsAtAnswer: Bool
+    /// They do so only while no other request runs
+    /// (`CBv2MTPRequestStatefulDrafter.mediaRowsDraftOnlyAlone`). Fixed at build.
+    let mediaRowsDraftOnlyAlone: Bool
     /// True when acceptance may use target-prefix pre-sampling (drafter
     /// opt-in). The planner additionally requires the installed sampler's
     /// `supportsMTPTargetPrefix` before lifting the greedy gate.
@@ -704,6 +707,8 @@ final class CBv2MTPRoundDriver {
         self.mediaHistoryStartsAtAnswer =
             requestStatefulRecurrent && stateful?.mediaHistoryStartsAtAnswer == true
             && config.acceptance == .exact
+        self.mediaRowsDraftOnlyAlone =
+            mediaHistoryStartsAtAnswer && stateful?.mediaRowsDraftOnlyAlone == true
         self.recordsExecutedDraftDepth = stateful?.recordsExecutedDraftDepth == true
         self.depthZeroChaining =
             Self.envDepthZeroChaining && stateful?.supportsDepthZeroChaining == true

@@ -22,9 +22,33 @@ extension EngineLoopV2 {
     /// its own opt-in (`mtpRepetitionPenaltyEligible`). Logprob capture and
     /// bias keep their gates.
     func mtpBasicEligible(_ rec: CBv2ScheduledRequest) -> Bool {
-        mtpHistoryEligible(rec)
+        mtpPlanHistoryEligible(rec)
             && (rec.request.tokenConstraint == nil || grammarMTPEnabled
                 || mtpFreeSpan(rec) != nil)
+    }
+
+    /// `mtpHistoryEligible` for the plan being made: a request with images that
+    /// `mtpHoldsMediaRow` holds is ineligible until it is alone again.
+    func mtpPlanHistoryEligible(_ rec: CBv2ScheduledRequest) -> Bool {
+        !mtpHoldsMediaRow(rec) && mtpHistoryEligible(rec)
+    }
+
+    /// `mediaRowsDraftOnlyAlone`: while another request runs, in its prompt or
+    /// its answer, a request with images plans as it does without
+    /// `mediaHistoryStartsAtAnswer`. It neither drafts nor keeps history, and
+    /// rows decoding beside it stay plain. `beginMTPPlan` releases its history,
+    /// which starts again at the first plan that finds the request alone.
+    func mtpHoldsMediaRow(_ rec: CBv2ScheduledRequest) -> Bool {
+        mtpMediaRowsHeld && multimodalByID[rec.id]?.spans.isEmpty == false
+    }
+
+    /// Fixed per plan: `mtpWantsStep` and `beginMTPPlan` refresh it. Work in
+    /// flight finalizes under `mtpHistoryEligible`, which it does not change.
+    private func refreshMTPMediaRowsHeld() {
+        guard let mtp, mtp.mediaRowsDraftOnlyAlone else { return }
+        mtpMediaRowsHeld =
+            scheduler.running.lazy.filter { !$0.isPaused && !$0.cancelRequested }
+            .prefix(2).count > 1
     }
 
     /// Protected spans still own trusted history for later free-span rounds.
@@ -238,7 +262,7 @@ extension EngineLoopV2 {
         for rec: CBv2ScheduledRequest, recordSkips: Bool
     ) -> CBv2MTPPlanAction {
         guard let mtp else { return .none }
-        guard mtpHistoryEligible(rec) else { return .none }
+        guard mtpPlanHistoryEligible(rec) else { return .none }
         let depth = mtp.planDepth
         guard let state = kvStates[rec.id] else { return .none }
         guard mtpCachedStorageEligible(for: rec.id, state: state) else {
@@ -324,6 +348,7 @@ extension EngineLoopV2 {
     /// Break the chained fast path when the next step must seed or verify.
     func mtpWantsStep(ids: [CBv2RequestID]) -> Bool {
         guard let mtp else { return false }
+        refreshMTPMediaRowsHeld()
         let rows = ids.compactMap { scheduler.record(for: $0) }
         if mtp.config.fixedDraftTokens == 0, mtp.usesRequestStatefulDrafter {
             return false
@@ -338,7 +363,7 @@ extension EngineLoopV2 {
         let decision = mtp.previewDecision(
             plannedDecodeRows: ids.count, canSpeculate: canSpeculate)
         let eligible = rows.filter { rec in
-            guard mtpHistoryEligible(rec), let state = kvStates[rec.id] else { return false }
+            guard mtpPlanHistoryEligible(rec), let state = kvStates[rec.id] else { return false }
             return Self.mtpStorageEligible(state)
         }
         guard !eligible.isEmpty else { return false }
@@ -598,6 +623,7 @@ extension EngineLoopV2 {
             mtpPlanStorageEligibleByID.removeAll(keepingCapacity: true)
         }
         guard let mtp else { return }
+        refreshMTPMediaRowsHeld()
         let rows = mtpPlanDecodeRows()
         if rows.count == 1 {
             let rec = rows[0]
@@ -666,7 +692,7 @@ extension EngineLoopV2 {
             if basicEligible, kvStates[rec.id] != nil, !storageEligible {
                 mtp.recordSkip("kv_unsupported")
             }
-            let keepsHistory = mtp.tracksPersistentHistory && mtpHistoryEligible(rec)
+            let keepsHistory = mtp.tracksPersistentHistory && mtpPlanHistoryEligible(rec)
             if (!basicEligible && !keepsHistory) || !storageEligible
                 || (mtp.planDepth == 0 && !mtp.tracksPersistentHistory)
             {
@@ -704,7 +730,7 @@ extension EngineLoopV2 {
         guard mtp.tracksPersistentHistory else { return false }
         return plan.assignments.contains { assignment in
             guard let rec = scheduler.record(for: assignment.id),
-                mtpHistoryEligible(rec)
+                mtpPlanHistoryEligible(rec)
                     || mtpRecordsPromptHistory(rec, range: Self.mtpPlannedRange(rec, assignment))
             else { return false }
             // Prompt rows acquire their KV state inside execution. Absence
@@ -728,7 +754,7 @@ extension EngineLoopV2 {
         }
         return plan.assignments.allSatisfy { assignment in
             guard let rec = scheduler.record(for: assignment.id) else { return true }
-            guard mtpHistoryEligible(rec) else {
+            guard mtpPlanHistoryEligible(rec) else {
                 return !mtpRecordsPromptHistory(
                     rec, range: Self.mtpPlannedRange(rec, assignment))
             }

@@ -648,6 +648,11 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// hidden rows). Used only with exact acceptance, where a history changes
     /// which tokens are proposed, never which are emitted. Default false.
     var mediaHistoryStartsAtAnswer: Bool { get }
+    /// With `mediaHistoryStartsAtAnswer`: opt in to draft a request with images
+    /// only while no other request runs. Beside another one, both plan as they
+    /// do without `mediaHistoryStartsAtAnswer`; the history starts again when
+    /// the request is alone again. Policy only. Default false.
+    var mediaRowsDraftOnlyAlone: Bool { get }
     /// Called by the MTP-step prompt path right after the final prompt chunk
     /// was observed (the row that samples the first token). A drafter may fold
     /// the queued prompt history into its own state there and return the
@@ -668,6 +673,7 @@ extension CBv2MTPRequestStatefulDrafter {
     public var compactsStepObservedHistory: Bool { false }
     public var stepHistoryRequiresSpeculativeStorage: Bool { false }
     public var mediaHistoryStartsAtAnswer: Bool { false }
+    public var mediaRowsDraftOnlyAlone: Bool { false }
     public var requiresCommittedObservationFence: Bool { false }
     public var supportsOrdinaryDecodeHistory: Bool { false }
     public var supportsDepthZeroChaining: Bool { false }

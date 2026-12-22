@@ -1459,6 +1459,8 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// `beginMTPPlan` and read by `mtpPlanSpeculation` in the same plan) to
     /// avoid re-scanning all 48 KV layers four times per round.
     var mtpPlanSingleStorageEligible: (id: CBv2RequestID, eligible: Bool)?
+    /// This plan's `mtpHoldsMediaRow` verdict: another request runs.
+    var mtpMediaRowsHeld = false
     var mtpPlanStorageEligibleByID: [CBv2RequestID: Bool] = [:]
 
     func flushPendingMTPPostFinalize(clearOnly: Bool = false) {

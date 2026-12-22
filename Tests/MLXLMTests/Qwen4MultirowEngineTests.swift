@@ -846,18 +846,29 @@ struct Qwen4MultirowEngineTests {
         var accepted = 0
     }
 
+    private func imageEngine(
+        _ target: Qwen4ExpTextModel, rows: Int, drafts: Bool, imageDrafts: Bool = true,
+        onlyAlone: Bool, adaptive: Bool = false, maximumSequence: Int = 512
+    ) throws -> EngineV2 {
+        try Qwen4ExpInlineMTPAssistant.$imageRequestsOverride.withValue(imageDrafts) {
+            try Qwen4ExpInlineMTPAssistant.$imageAloneOverride.withValue(onlyAlone) {
+                try engine(
+                    target: target, rows: rows, mtp: drafts, adaptive: adaptive,
+                    maximumSequence: maximumSequence, grammar: true, grammarMTP: false)
+            }
+        }
+    }
+
     /// `groups` are submitted in turn: each after the previous group's first
     /// request finished, so rows join and leave a running batch.
     private func imageRun(
         _ target: Qwen4ExpTextModel, groups: [[CBv2Request]], rows: Int, drafts: Bool,
-        imageDrafts: Bool = true, textPositions: Bool = true, adaptive: Bool = false,
-        maximumSequence: Int = 512
+        imageDrafts: Bool = true, onlyAlone: Bool = false, textPositions: Bool = true,
+        adaptive: Bool = false, maximumSequence: Int = 512
     ) async throws -> ImageRun {
-        let engine = try Qwen4ExpInlineMTPAssistant.$imageRequestsOverride.withValue(imageDrafts) {
-            try engine(
-                target: target, rows: rows, mtp: drafts, adaptive: adaptive,
-                maximumSequence: maximumSequence, grammar: true, grammarMTP: false)
-        }
+        let engine = try imageEngine(
+            target, rows: rows, drafts: drafts, imageDrafts: imageDrafts, onlyAlone: onlyAlone,
+            adaptive: adaptive, maximumSequence: maximumSequence)
         let loop = engine.loopForTesting
         loop.qwen4DecodeTextPositionsActive = textPositions
         var run = ImageRun()
@@ -975,6 +986,106 @@ struct Qwen4MultirowEngineTests {
         expectTokens(alone, [image.id: expected[image.id]!], "off, alone")
     }
 
+    private final class ImageCarries: @unchecked Sendable {
+        private let lock = NSLock()
+        private var rows: [(id: CBv2RequestID, tokens: Int, held: Bool)] = []
+        func record(_ id: CBv2RequestID, tokens: Int, held: Bool) {
+            lock.withLock { rows.append((id, tokens, held)) }
+        }
+        func of(_ id: CBv2RequestID) -> [(id: CBv2RequestID, tokens: Int, held: Bool)] {
+            lock.withLock { rows.filter { $0.id == id } }
+        }
+    }
+
+    /// `first` runs alone, `second` joins after `first` wrote ten tokens and
+    /// leaves long before it ends.
+    private func joinAndLeave(
+        _ target: Qwen4ExpTextModel, first: CBv2Request, second: CBv2Request, onlyAlone: Bool
+    ) async throws -> (outputs: [CBv2RequestID: [Int]], carries: ImageCarries, cohortRows: Int) {
+        let engine = try imageEngine(target, rows: 2, drafts: true, onlyAlone: onlyAlone)
+        let loop = engine.loopForTesting
+        let carries = ImageCarries()
+        loop.onEngineQueueSync {
+            loop.mtp?.carryStoredObserverForTesting = { [unowned loop] carry in
+                carries.record(carry.id, tokens: carry.tokensCount, held: loop.mtpMediaRowsHeld)
+            }
+        }
+        let before = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+        var outputs: [CBv2RequestID: [Int]] = [:]
+        var joined: Task<CBv2SchedCollected, Never>?
+        var written: [Int] = []
+        for await event in try engine.submit(first) {
+            if case .delta(_, let tokens, _) = event { written.append(contentsOf: tokens) }
+            if joined == nil, written.count >= 10 {
+                let stream = try engine.submit(second)
+                joined = Task { await cbv2SchedCollect(stream, timeoutSeconds: 120) }
+            }
+            if case .finished = event { break }
+        }
+        outputs[first.id] = written
+        outputs[second.id] = await joined?.value.tokens
+        #expect(loop.mtp?.requestStateCountForTesting ?? 0 == 0, "assistant states released")
+        let after = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+        await engine.shutdown()
+        return (outputs, carries, (after.rows - before.rows) - (after.calls - before.calls))
+    }
+
+    /// The default (`mediaRowsDraftOnlyAlone`): a request with images drafts
+    /// alone, stops while another request runs beside it, and drafts again
+    /// once that one has left. A request with images that joins and leaves
+    /// never drafts. Every token stays its own. With the rule off the same
+    /// requests draft together.
+    @Test func testImageRequestsDraftOnlyWhileNoOtherRequestRuns() async throws {
+        let target = model(budget: 256)
+        let image = imageRequest(
+            841, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 400, target: target)
+        let joining = [
+            textRequest(842, length: 23, maxTokens: 40),
+            imageRequest(
+                843, length: 33, spans: [1 ..< 32], delta: 6, maxTokens: 40, target: target),
+        ]
+        let text = textRequest(844, length: 30, maxTokens: 400)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [image, text] + joining {
+            expected[request.id] =
+                try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+                .outputs[request.id]?.tokens
+            #expect(expected[request.id]?.count == request.maxTokens)
+        }
+        for second in joining {
+            for onlyAlone in [true, false] {
+                let label = "\(second.id) onlyAlone=\(onlyAlone)"
+                let run = try await joinAndLeave(
+                    target, first: image, second: second, onlyAlone: onlyAlone)
+                #expect(run.outputs[image.id] == expected[image.id], "\(label)")
+                #expect(run.outputs[second.id] == expected[second.id], "\(label)")
+                let counts = run.carries.of(image.id).map(\.tokens)
+                let gaps = zip(counts, counts.dropFirst()).map { $1 - $0 }
+                let widest = try #require(gaps.indices.max { gaps[$0] < gaps[$1] }, "\(label)")
+                if onlyAlone {
+                    // Plain from the plan after `second` joined to its last
+                    // token, with drafts on both sides.
+                    #expect(gaps[widest] >= second.maxTokens - 2, "\(label) \(gaps[widest])")
+                    #expect(widest > 0 && counts.count - widest > 20, "\(label) \(counts.count)")
+                    #expect(!run.carries.of(image.id).contains(where: \.held), "\(label)")
+                    #expect(run.cohortRows == 0, "\(label) \(run.cohortRows)")
+                } else {
+                    #expect(gaps[widest] < second.maxTokens / 2, "\(label) \(gaps[widest])")
+                    #expect(run.cohortRows > 0, "\(label)")
+                }
+            }
+        }
+        let guest = joining[1]
+        for onlyAlone in [true, false] {
+            let run = try await joinAndLeave(
+                target, first: text, second: guest, onlyAlone: onlyAlone)
+            #expect(run.outputs[text.id] == expected[text.id], "\(onlyAlone)")
+            #expect(run.outputs[guest.id] == expected[guest.id], "\(onlyAlone)")
+            #expect(run.carries.of(guest.id).isEmpty == onlyAlone, "\(onlyAlone)")
+            #expect((run.carries.of(text.id).last?.tokens ?? 0) > 200, "the text drafts again")
+        }
+    }
+
     /// Production attention geometry: image rows cross the 2,048-token indexer
     /// budget while they draft, alone and beside a short text row.
     @Test func testImageRequestsCrossTheIndexerBudgetWhileDrafting() async throws {
@@ -1006,6 +1117,7 @@ struct Qwen4MultirowEngineTests {
     }
 
     /// Only an exact multirow target takes it, and only with the switch on.
+    /// Drafting alone only is the default, until its own switch is off.
     @Test func testImageRequestsNeedAnExactMultirowTarget() throws {
         typealias Assistant = Qwen4ExpInlineMTPAssistant
         for value in ["1", " On ", "true", "yes"] {
@@ -1016,6 +1128,10 @@ struct Qwen4MultirowEngineTests {
                 !Assistant.imageRequestsAsked(
                     environment: value.map { [Assistant.imageRequestsKey: $0] } ?? [:]))
         }
+        #expect(
+            Assistant.enabledUnlessOff(Assistant.imageAloneKey, environment: [:])
+                && !Assistant.enabledUnlessOff(
+                    Assistant.imageAloneKey, environment: [Assistant.imageAloneKey: "0"]))
         for (modelType, exact) in [("qwen4_moe_text", true), ("qwen4_exp", false)] {
             var configuration = model().configuration
             configuration.modelType = modelType

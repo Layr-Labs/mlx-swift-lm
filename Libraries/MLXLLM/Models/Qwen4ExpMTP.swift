@@ -2013,6 +2013,17 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// Tests only (nil: the environment's choice). Read when an engine is built.
     @TaskLocal static var imageRequestsOverride: Bool?
     static var imageRequests: Bool { imageRequestsOverride ?? imageRequestsByEnvironment }
+    /// A request with images drafts only while no other request runs. In a
+    /// group its rows carry their own positions, which the shared verify pass
+    /// answers without its text kernels: on an M5 Ultra a drafted step of three
+    /// image rows took 19 ms (three text rows: 14, no drafts: 10).
+    /// `DARKBLOOM_QWEN4_MTP_IMAGE_ALONE=0` lets such groups draft.
+    public var mediaRowsDraftOnlyAlone: Bool { Self.imageAlone }
+    static let imageAloneKey = "DARKBLOOM_QWEN4_MTP_IMAGE_ALONE"
+    static let imageAloneByEnvironment = enabledUnlessOff(imageAloneKey)
+    /// Tests only (nil: the environment's choice). Read when an engine is built.
+    @TaskLocal static var imageAloneOverride: Bool?
+    static var imageAlone: Bool { imageAloneOverride ?? imageAloneByEnvironment }
     public var supportsDepthZeroChaining: Bool { supportsOrdinaryDecodeHistory }
     static let ordinaryHistory = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY")
     /// A cohort's plain step is priced at its chained commit cadence for the
