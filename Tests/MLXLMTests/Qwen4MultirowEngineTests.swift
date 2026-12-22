@@ -965,6 +965,47 @@ struct Qwen4MultirowEngineTests {
         }
     }
 
+    /// Two text rows, no pause: a drafted window of one reaches past the
+    /// indexer budget, so both rows append one by one; the plain step after it
+    /// is still within the budget and goes back to the bank. The longer row
+    /// reads that index a few tokens later, the other when it crosses itself.
+    @Test func testTextRowsKeepTheirIndexWhenADraftedWindowReachesTheBudget() async throws {
+        let target = productionAttentionModel()
+        for (longer, shorter) in [(2_020, 1_700), (2_031, 1_902), (1_987, 1_655)] {
+            let pair = [
+                textRequest(UInt64(longer), length: longer, maxTokens: 260),
+                textRequest(UInt64(shorter), length: shorter, maxTokens: 480),
+            ]
+            var expected: [CBv2RequestID: [Int]] = [:]
+            for request in pair {
+                let engine = try engine(target: target, rows: 1, mtp: false, maximumSequence: 2560)
+                expected[request.id] =
+                    await cbv2SchedCollect(try engine.submit(request), timeoutSeconds: 120).tokens
+                await engine.shutdown()
+            }
+            let engine = try engine(target: target, rows: 2, mtp: true, maximumSequence: 2560)
+            // Every other plan drafts: a window across the budget is followed by
+            // a one-token step before the row is past it.
+            final class Turns: @unchecked Sendable { var plans = 0 }
+            let turns = Turns()
+            try #require(engine.loopForTesting.mtp).planDepthLimitForTesting = { _ in
+                turns.plans += 1
+                return turns.plans % 2 == 0 ? 0 : nil
+            }
+            let streams = try pair.map { (id: $0.id, stream: try engine.submit($0)) }
+            for item in streams {
+                let tokens = await cbv2SchedCollect(item.stream, timeoutSeconds: 120).tokens
+                let reference = try #require(expected[item.id])
+                let part = zip(tokens, reference).enumerated().first { $1.0 != $1.1 }?.offset
+                #expect(
+                    tokens == reference,
+                    "\(item.id): parts at \(part ?? -1) of \(reference.count)")
+            }
+            #expect((engine.mtpMetricsSnapshot()?.draftedTokens ?? 0) > 0)
+            await engine.shutdown()
+        }
+    }
+
     /// Two text rows share an index bank. One is paused (a client that reads
     /// slowly) while the other goes on alone, whose appends go into the arrays
     /// the bank handed out; then both go on together and cross the 2,048-token
