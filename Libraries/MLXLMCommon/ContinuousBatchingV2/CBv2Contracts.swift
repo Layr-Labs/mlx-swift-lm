@@ -1303,6 +1303,15 @@ public struct CBv2SchedulerConfig: Sendable {
     /// held back, nor is the one-shot deferred multimodal-block row. The
     /// first-token deadline projection charges every held step.
     public var decodeStepsBetweenPrefillChunks: Int = 0
+    /// How many tokens of one prompt are read between the decode-only steps
+    /// above; nil (the default) holds them after every chunk. With a span, a
+    /// plan whose prompt chunks all stop inside one, short of its end and of
+    /// the prompt's, owes none, so a prompt that fits a span is read without a
+    /// held step. Spans count from the prompt's first token. Every plan still
+    /// carries the decode rows' own tokens. The first-token deadline
+    /// projection keeps charging the holds after every chunk (conservative
+    /// upper bound).
+    public var decodeHoldSpanTokens: Int? = nil
     /// OPT-IN multi-decode hold cap (nil = disabled, byte-identical to the
     /// historical interleave). While a plan assigns prompt work beside two or
     /// more schedulable decode-ready RUNNING rows, the decode-only hold burst

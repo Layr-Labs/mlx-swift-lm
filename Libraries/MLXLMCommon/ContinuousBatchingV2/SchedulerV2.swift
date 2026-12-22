@@ -2112,6 +2112,8 @@ public final class SchedulerV2 {
             if config.prefillDecodeBudget != nil {
                 // The work budget replaces the static hold debt while ON.
                 decodeOnlyStepsOwed = 0
+            } else if promptChunksStayInsideHoldSpan(assignments) {
+                decodeOnlyStepsOwed = 0
             } else if let cap = config.multiDecodeHoldCap, !layerSlicedPrefillEnabled,
                 let schedulableDecodeRowCount, schedulableDecodeRowCount >= 2
             {
