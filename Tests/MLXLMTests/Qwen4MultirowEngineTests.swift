@@ -1527,18 +1527,21 @@ struct Qwen4MultirowEngineTests {
     /// Drafting alone only is the default, until its own switch is off.
     @Test func testImageRequestsNeedAnExactMultirowTarget() throws {
         typealias Assistant = Qwen4ExpInlineMTPAssistant
-        for value in ["1", " On ", "true", "yes"] {
-            #expect(Assistant.imageRequestsAsked(environment: [Assistant.imageRequestsKey: value]))
+        typealias Default = Qwen4ExpImageRowDefault
+        let ultra = "applegpu_g17d"
+        #expect(Default.measuredGPU == ultra)
+        for value in [nil, "", "other"] {
+            #expect(Default.isOn(value, gpu: ultra))
+            for gpu in ["applegpu_g17s", "applegpu_g15d", ""] {
+                #expect(!Default.isOn(value, gpu: gpu))
+            }
         }
-        for value in [nil, "", "0", "off", "other"] {
-            #expect(
-                !Assistant.imageRequestsAsked(
-                    environment: value.map { [Assistant.imageRequestsKey: $0] } ?? [:]))
+        for gpu in [ultra, "applegpu_g17s"] {
+            for value in ["1", " On ", "true", "yes"] { #expect(Default.isOn(value, gpu: gpu)) }
+            for value in ["0", " Off ", "false", "no"] { #expect(!Default.isOn(value, gpu: gpu)) }
         }
-        #expect(
-            Assistant.enabledUnlessOff(Assistant.imageAloneKey, environment: [:])
-                && !Assistant.enabledUnlessOff(
-                    Assistant.imageAloneKey, environment: [Assistant.imageAloneKey: "0"]))
+        for value in ["1", " On ", "true", "yes"] { #expect(Default.isAsked(value)) }
+        for value in [nil, "", "0", "off", "other"] { #expect(!Default.isAsked(value)) }
         for (modelType, exact) in [("qwen4_moe_text", true), ("qwen4_exp", false)] {
             var configuration = model().configuration
             configuration.modelType = modelType

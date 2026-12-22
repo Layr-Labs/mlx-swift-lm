@@ -180,15 +180,16 @@ public enum Qwen4ExpMultirow {
     /// (`Qwen4ExpAttention.rotatedRows`), the dense rows' one bank attention,
     /// and layers submitted while the step is still being built. Each row
     /// keeps the bits of its one-request call.
+    /// On by default on an M5 Ultra only (`Qwen4ExpImageRowDefault`).
     /// `DARKBLOOM_QWEN4_MULTIROW_POSITIONS=0` attends every row of a batch that
     /// holds one alone and submits the step once, as before.
     static let rowPositionsKey = "DARKBLOOM_QWEN4_MULTIROW_POSITIONS"
     static let rowPositionsByEnvironment = rowPositionsEnabled(
         environment: Qwen4ExpEnvironment.snapshot)
-    static func rowPositionsEnabled(environment: [String: String]) -> Bool {
-        let raw = environment[rowPositionsKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "off", "no"].contains(raw ?? "")
+    static func rowPositionsEnabled(
+        environment: [String: String], gpu: String = Qwen4ExpImageRowDefault.gpu
+    ) -> Bool {
+        Qwen4ExpImageRowDefault.isOn(environment[rowPositionsKey], gpu: gpu)
     }
     /// Tests only (nil: the environment's choice). A static, not a task
     /// local: the engine runs the forward on its own queue.

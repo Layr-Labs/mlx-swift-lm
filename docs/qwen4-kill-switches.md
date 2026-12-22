@@ -94,7 +94,7 @@ Parked bytes remain allocator-active until reuse, idle expiry or the next pressu
 | `DARKBLOOM_QWEN4_MULTIROW_BANK` | on | dense rows attend row by row through their views | `off` | A3B multirow |
 | `DARKBLOOM_QWEN4_MULTIROW_DENSE` | on | per-row rotary and index-query math | `off` | A3B multirow |
 | `DARKBLOOM_QWEN4_MULTIROW_LAYER_ASYNC` | on | multirow steps evaluated once at the end | **`exact 0`** | A3B multirow |
-| `DARKBLOOM_QWEN4_MULTIROW_POSITIONS` | on | rows with their own positions (requests with images) attend alone, and a step that holds one is submitted once at the end | `off` | A3B multirow |
+| `DARKBLOOM_QWEN4_MULTIROW_POSITIONS` | on for an M5 Ultra, off for every other chip | off: rows with their own positions (requests with images) attend alone, and a step that holds one is submitted once at the end | `tri` | A3B multirow |
 | `DARKBLOOM_QWEN4_COMPANY_INVARIANT_PREFILL` | on | the earlier prompt partition (a lone request's 2,048-token solo stripe, plain chunks beside others) | `off` | A3B multirow |
 | `DARKBLOOM_QWEN4_ROUTER_WIDE` | on | one router projection per row vector | `off` | multirow (A3B; Flash-Next only with `DARKBLOOM_QWEN4_BATCHED_QSA=1`) |
 | `DARKBLOOM_QWEN4_QMV_INTERLEAVE` | on | multirow QMV on the row-major grid | `off` | multirow |
@@ -111,8 +111,8 @@ Parked bytes remain allocator-active until reuse, idle expiry or the next pressu
 | `DARKBLOOM_QWEN4_MTP_ROW_WIDTHS` | on | off: one common committed width; a cohort then folds no verify window ahead (`DARKBLOOM_QWEN4_MTP_PREFOLD` stays one-row) | `off` | A3B |
 | `DARKBLOOM_QWEN4_MTP_COHORT_DRAFTS` | on | off: drafts row by row, and a cohort folds no verify window ahead (`prefoldVerifyWindows`) | `off` | A3B |
 | `DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY` | on (exact multirow) | off: seed steps instead of chained depth-zero decode | `off` | A3B |
-| `DARKBLOOM_QWEN4_MTP_IMAGE_REQUESTS` | off | `1`: a request with images drafts from its first answer token (exact multirow), while no other request runs | `on` | A3B |
-| `DARKBLOOM_QWEN4_MTP_IMAGE_ALONE` | on (exact multirow) | off: a request with images that drafts also does so while other requests run, and they draft beside it | `off` | A3B |
+| `DARKBLOOM_QWEN4_MTP_IMAGE_REQUESTS` | on for an M5 Ultra (exact multirow), off for every other chip | off: a request with images never drafts, and neither does any request decoding beside one | `tri` | A3B |
+| `DARKBLOOM_QWEN4_MTP_IMAGE_ALONE` | off | `1`: a request with images drafts only while no other request runs, and requests beside it don't draft | `on` | A3B |
 | `DARKBLOOM_QWEN4_MTP_CONTEXT_COPY` | on for `qwen4_moe`, off for Flash-Next | forces copied-context drafts on or off | `tri` | set: every Qwen4 target |
 | `DARKBLOOM_QWEN4_MTP_COPY_ROUNDS_AS_SAMPLES` | off | `1`: copied-draft rounds count as depth-cost samples again (the behaviour before they were excluded) | `on` | Qwen4 targets with context copy |
 | `DARKBLOOM_QWEN4_MTP_D3_BUMP` | off for `qwen4_moe` (a fully accepted two-draft round does not raise the third draft's estimate), on for Flash-Next | `1` restores the bump; `0` removes it | `tri` | set: every Qwen4 target |

@@ -1997,30 +1997,26 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// so its history needs no prompt row, and the target checks every draft.
     /// Exact multirow targets only: image rows then verify beside text rows
     /// with their own bits. Flash-Next never takes it.
-    /// Off unless `DARKBLOOM_QWEN4_MTP_IMAGE_REQUESTS=1`: several requests with
-    /// images at once decode more slowly with it. Off, requests with images, and
-    /// every row decoding beside one, run without drafts.
+    /// On by default on an M5 Ultra only (`Qwen4ExpImageRowDefault`).
+    /// `DARKBLOOM_QWEN4_MTP_IMAGE_REQUESTS=0` keeps requests with images, and
+    /// every row decoding beside one, without drafts.
     public var mediaHistoryStartsAtAnswer: Bool {
         target.model.exactMultirow && Self.imageRequests
     }
     static let imageRequestsKey = "DARKBLOOM_QWEN4_MTP_IMAGE_REQUESTS"
-    static let imageRequestsByEnvironment = imageRequestsAsked(environment: ProcessInfo.processInfo.environment)
-    /// `1`, `true`, `yes` or `on`, trimmed and in any case.
-    static func imageRequestsAsked(environment: [String: String]) -> Bool {
-        let raw = environment[imageRequestsKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return ["1", "true", "yes", "on"].contains(raw?.lowercased() ?? "")
-    }
+    static let imageRequestsByEnvironment = Qwen4ExpImageRowDefault.isOn(
+        ProcessInfo.processInfo.environment[imageRequestsKey])
     /// Tests only (nil: the environment's choice). Read when an engine is built.
     @TaskLocal static var imageRequestsOverride: Bool?
     static var imageRequests: Bool { imageRequestsOverride ?? imageRequestsByEnvironment }
-    /// A request with images drafts only while no other request runs. In a
-    /// group its rows carry their own positions, which the shared verify pass
-    /// answers without its text kernels: on an M5 Ultra a drafted step of three
-    /// image rows took 19 ms (three text rows: 14, no drafts: 10).
-    /// `DARKBLOOM_QWEN4_MTP_IMAGE_ALONE=0` lets such groups draft.
+    /// Keep a request with images from drafting while another request runs. Off:
+    /// with the shared path for rows with their own positions
+    /// (`Qwen4ExpBatchedQSA.rowPositionsKey`), such groups write faster with
+    /// drafts than without. `DARKBLOOM_QWEN4_MTP_IMAGE_ALONE=1` turns it on.
     public var mediaRowsDraftOnlyAlone: Bool { Self.imageAlone }
     static let imageAloneKey = "DARKBLOOM_QWEN4_MTP_IMAGE_ALONE"
-    static let imageAloneByEnvironment = enabledUnlessOff(imageAloneKey)
+    static let imageAloneByEnvironment = Qwen4ExpImageRowDefault.isAsked(
+        ProcessInfo.processInfo.environment[imageAloneKey])
     /// Tests only (nil: the environment's choice). Read when an engine is built.
     @TaskLocal static var imageAloneOverride: Bool?
     static var imageAlone: Bool { imageAloneOverride ?? imageAloneByEnvironment }
