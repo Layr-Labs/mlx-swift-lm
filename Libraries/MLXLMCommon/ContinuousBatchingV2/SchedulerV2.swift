@@ -434,6 +434,9 @@ public final class SchedulerV2 {
     /// known to be active. Read only when the budget is on.
     public var prefillSliceLayers: Int = 0
     public var prefillModelLayerCount: Int = 0
+    /// Prompt tokens short requests have read past the oldest long prompt since
+    /// its last cell (`CBv2SchedulerConfig.arrivalOrderShortPromptTokens`).
+    private(set) var arrivalOrderPassedTokens = 0
     private(set) var fairShareState = CBv2FairShareState()
     private var fairTurn: UInt64 = 0
 
@@ -1081,6 +1084,10 @@ public final class SchedulerV2 {
         let fairShareOwnerIsWaiting = fairShareOwner?.waiting ?? false
         var fairShareWaitingOrder: [CBv2RequestID]? = nil
 
+        // Which prompts this plan may read when a long one competes
+        // (`arrivalOrderShortPromptTokens`). Nil leaves every pass unchanged.
+        let arrivalOrder = arrivalOrderTurn()
+
         // 0. Starved block-sized chunk from the previous step: first claim on
         // this step's full budget (see `deferredBlockRequestID`). One-shot —
         // re-armed below if the row starves again.
@@ -1312,7 +1319,7 @@ public final class SchedulerV2 {
             // Company-invariant grid only (`disarmsSoloStripe`, EngineV2): there
             // a cell's arithmetic depends on its own cuts alone, which is what
             // leaves the claimed and the passed rows' tokens unchanged by design.
-            guard disarmsSoloStripe, let grid = fixedGrid,
+            guard disarmsSoloStripe, let grid = fixedGrid, arrivalOrder == nil,
                 config.finishingPromptsClaimUnderFixedGrid
                     || claimsWarmShortSuffixOnFixedGrid(rec, grid: grid),
                 !claimStep, fixedGridFinishingClaimID == nil, Self.claimsWholeCell(rec, grid: grid),
@@ -1478,6 +1485,12 @@ public final class SchedulerV2 {
             if isPrefillRow, (fair != nil && rec.id != fair?.candidate)
                 || (mixedOwnStepClaimID != nil && rec.id != mixedOwnStepClaimID)
                 || (fairShareOwnerID != nil && rec.id != fairShareOwnerID)
+            {
+                idx += 1
+                continue
+            }
+            if isPrefillRow, let arrivalOrder, rec.id != deferredRunningID,
+                !arrivalOrder.reads(rec)
             {
                 idx += 1
                 continue
@@ -1794,6 +1807,9 @@ public final class SchedulerV2 {
         // a step-scratch refusal holds admission, or a warm-hit finishing
         // claim took this step's prefill turn.
         if preemptions.isEmpty, !stopScheduling, !admissionHoldActive, !warmClaimDisplacedPrefill {
+            let arrivalOrderQueue = arrivalOrder.flatMap { bringArrivalOrderLongForward($0) }
+            defer { if let arrivalOrderQueue { restoreWaitingOrder(arrivalOrderQueue) } }
+            var arrivalOrderPassing = false
             var wIdx = 0
             while budget > 0 || (fixedGrid != nil && !gridChunkAssigned),
                 running.count < config.maxConcurrentRequests,
@@ -1821,6 +1837,14 @@ public final class SchedulerV2 {
                 // stay blocked here until the finalize-side correction
                 // (recordSampled + discardPendingSamples) zeroes them.
                 guard rec.pendingSamples == 0 else { break }
+                if let arrivalOrder {
+                    guard arrivalOrder.reads(rec) else {
+                        arrivalOrderPassing = true
+                        wIdx += 1
+                        continue
+                    }
+                    guard arrivalOrderHasSlot(passing: arrivalOrderPassing) else { break }
+                }
                 // Mean-TTFT prefill serialization (opt-in): a full complement
                 // of mid-prefill running rows blocks further admission. FCFS:
                 // a capped head waiter must not be jumped, so the pass ends.
@@ -2207,6 +2231,18 @@ public final class SchedulerV2 {
         {
             gridPrefillFairShareServed[owner.rec.arrivalSeq, default: 0] += 1
             result.gridPrefillFairShareServedArrival = owner.rec.arrivalSeq
+        }
+        if let arrivalOrder {
+            result.arrivalOrderPassedTokensBefore = arrivalOrderPassedTokens
+            if !promptWorkHeld, preemptions.isEmpty, (prefillCap ?? 1) > 0 {
+                let long = result.assignments.first { $0.id == arrivalOrder.long.id }?.numTokens ?? 0
+                arrivalOrderPassedTokens = Self.arrivalOrderPassed(
+                    arrivalOrderPassedTokens, long: long, short: prefillTokensAssigned - long,
+                    limit: arrivalOrder.shortLimit)
+            }
+        } else if arrivalOrderPassedTokens > 0, !promptWorkHeld {
+            result.arrivalOrderPassedTokensBefore = arrivalOrderPassedTokens
+            arrivalOrderPassedTokens = 0
         }
         if let fairBatchPolicy, let fairBatchUndo {
             finalizeFairBatchPlan(
@@ -2713,6 +2749,7 @@ public final class SchedulerV2 {
             prefillDecodeCredit = plan.prefillDecodeCreditBefore
         }
         if let before = plan.fairShareBefore { fairShareState = before }
+        if let before = plan.arrivalOrderPassedTokensBefore { arrivalOrderPassedTokens = before }
         if let arrival = plan.gridPrefillFairShareServedArrival {
             let remaining = max(0, (gridPrefillFairShareServed[arrival] ?? 1) - 1)
             if remaining == 0 {

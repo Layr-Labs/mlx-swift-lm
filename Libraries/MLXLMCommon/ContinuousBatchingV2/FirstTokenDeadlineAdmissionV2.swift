@@ -429,6 +429,9 @@ extension SchedulerV2 {
         guard record(for: id) != nil else {
             return .unbounded(reason: .targetMissing)
         }
+        guard arrivalOrderTurn() == nil else {
+            return .unbounded(reason: .unsupportedScheduler)
+        }
         // A grid cell that did not fit holds a first claim on the next step
         // (`prefillChunkAlignment`); the projection does not model the claim.
         guard prefillChunkAlignment == nil || deferredBlockRequestID == nil else {

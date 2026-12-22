@@ -969,6 +969,7 @@ public struct CBv2StepPlan: Sendable {
     /// rollback restores it.
     internal var prefillDecodeCreditBefore = 0
     internal var fairShareBefore: CBv2FairShareState?
+    internal var arrivalOrderPassedTokensBefore: Int?
     /// Only the latest unlaunched fair plan may return its charges. A
     /// scratch refusal may shorten the assignment before rollback.
     internal var gridPrefillFairShareServedArrival: UInt64?
@@ -1370,6 +1371,23 @@ public struct CBv2SchedulerConfig: Sendable {
     /// it here.
     public var finishingPromptsClaimUnderFixedGrid: Bool =
         CBv2SchedulerConfig.envFinishingPromptsClaimUnderFixedGrid
+    /// Arrival-order prefill (opt-in; nil = off): the most tokens a prompt may
+    /// have left to read, after any prefix reuse, and still count as short.
+    /// While a longer prompt competes with other prompts, each plan reads the
+    /// short ones first, wherever they stand in the queue, and otherwise only
+    /// the oldest long one, so long prompts are read one at a time in arrival
+    /// order instead of side by side. Once short prompts have read this many
+    /// tokens since the long prompt's last cell, the long prompt goes first in
+    /// the next plan that reads a prompt, and a waiting long prompt keeps the
+    /// last request slot, so a stream of short prompts cannot stop it. Plans
+    /// without a competing long prompt are unchanged. Every prompt keeps its own
+    /// grid cuts. Only under a company-invariant fixed prefill chunk grid
+    /// (`SchedulerV2.arrivalOrderShortLimit`), whose cell size is the smallest
+    /// limit. The first-token projection declines while a long prompt competes.
+    /// Off unless `DARKBLOOM_CBV2_ARRIVAL_ORDER_PREFILL` is on; a host may also
+    /// set it here.
+    public var arrivalOrderShortPromptTokens: Int? =
+        CBv2SchedulerConfig.envArrivalOrderShortPromptTokens
     /// Warm-hit short-suffix finishing-prompt claim: a waiting text prompt with
     /// an active prefix-reuse plan (`prefixReusePlan != nil`, `numComputedTokens > 0`)
     /// whose remaining uncached suffix is at most `finishingLaneMaxTokens`

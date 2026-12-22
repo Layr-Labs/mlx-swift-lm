@@ -29,7 +29,7 @@ private final class CBv2PrepHoldModel: CBv2SteppableModel {
 }
 
 final class CBv2PromptPreparationHoldTests: XCTestCase {
-    private func engine(holdMs: UInt64 = 500) async throws -> EngineV2 {
+    private func engine(holdMs: UInt64 = 500, arrivalOrder: Int? = nil) async throws -> EngineV2 {
         let model = CBv2PrepHoldModel()
         let kinds = model.inner.layerKinds
         let backend = try PagedKVBackend(
@@ -37,13 +37,15 @@ final class CBv2PromptPreparationHoldTests: XCTestCase {
             config: .init(
                 capacityBytes: 1 << 24, dtype: .bfloat16, maxPrefillChunk: 8,
                 segmentSizeBytes: 1 << 18))
+        var schedulerConfig = CBv2SchedulerConfig(
+            maxConcurrentRequests: 4, maxBatchedTokensPerStep: 64, prefillChunkSize: 8,
+            maxWaiting: 32, enablePrefixCache: false)
+        schedulerConfig.arrivalOrderShortPromptTokens = arrivalOrder
         let engine = EngineV2(
             model: model, layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),
             sampler: CBv2DefaultSampler(fallbackSeed: 0x4B1E),
-            schedulerConfig: .init(
-                maxConcurrentRequests: 4, maxBatchedTokensPerStep: 64, prefillChunkSize: 8,
-                maxWaiting: 32, enablePrefixCache: false),
+            schedulerConfig: schedulerConfig,
             loopConfig: CBv2EngineLoopConfig(idleRecheckInterval: 0.02))
         engine.loopForTesting.setPrepHoldForTesting(nanos: holdMs * 1_000_000)
         // Let the first step find no work and arm the idle recheck.
@@ -326,6 +328,51 @@ final class CBv2PromptPreparationHoldTests: XCTestCase {
         XCTAssertEqual(engine.loopForTesting.prepHoldCountForTesting, 1)
         XCTAssertEqual(engine.loopForTesting.prepHoldDeferredCountForTesting, 0)
         await engine.shutdown()
+    }
+
+    /// Under arrival order a long prompt is read alone, so it starts at once,
+    /// while a burst of short ones is still held. Tokens match the held burst's.
+    func testArrivalOrderStartsALongPromptWithoutItsPeers() async throws {
+        let engine = try await engine(arrivalOrder: 16)
+        let long = try await gridBurst(engine, prompt: 22, firstID: 110)
+        XCTAssertLessThan(long.admits[0] - long.submitted[0].at, 5_000_000)
+        XCTAssertEqual(engine.loopForTesting.prepHoldCountForTesting, 0)
+        let short = try await gridBurst(engine, prompt: 14, firstID: 120)
+        XCTAssertLessThan(short.admits.max()! - short.admits.min()!, 5_000_000)
+        XCTAssertEqual(engine.loopForTesting.prepHoldCountForTesting, 1)
+        await engine.shutdown()
+    }
+
+    /// The same mixed burst with arrival order off and on: every request
+    /// produces the same tokens, and the short one overtakes the long ones.
+    func testArrivalOrderChangesNoTokens() async throws {
+        var outputs: [[[Int]]] = []
+        for order in [nil, 16] {
+            let engine = try await engine(holdMs: 0, arrivalOrder: order)
+            engine.loopForTesting.setCompanyInvariantGridForTesting(8)
+            var submitted: [Submitted] = []
+            for (index, length) in [120, 90, 12, 70].enumerated() {
+                let tokens = (0 ..< length).map { 1 + ($0 * 3 + index) % 9 }
+                submitted.append(
+                    try submit(engine, request(UInt64(130 + index), tokens, maxTokens: 12), nil))
+            }
+            var tokens: [[Int]] = []
+            var first: [UInt64] = []
+            for item in submitted {
+                let collected = await cbv2SchedCollect(item.stream, timeoutSeconds: 20)
+                tokens.append(collected.tokens)
+                first.append(item.at + (try XCTUnwrap(collected.usage?.timing).firstTokenNanos))
+            }
+            XCTAssertTrue(tokens.allSatisfy { $0.count == 12 })
+            outputs.append(tokens)
+            if order != nil {
+                XCTAssertLessThan(first[2], first[0])
+                XCTAssertLessThan(first[0], first[1])
+                XCTAssertLessThan(first[1], first[3])
+            }
+            await engine.shutdown()
+        }
+        XCTAssertEqual(outputs[0], outputs[1])
     }
 
     /// With the deferral off the short-tail burst is held as before.

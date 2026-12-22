@@ -8625,6 +8625,11 @@ extension EngineLoopV2 {
             holds = false
             prepHoldDeferredCount += 1
         }
+        // Under arrival order a long prompt is read alone, so its peers' arrival
+        // changes nothing for it.
+        if holds, let row = scheduler.waiting.first, scheduler.arrivalOrderReadsAlone(row) {
+            holds = false
+        }
         if holds || idleWakeCoalesce {
             if holds { prepHoldCount += 1 }
             prepHoldOpen = holds
