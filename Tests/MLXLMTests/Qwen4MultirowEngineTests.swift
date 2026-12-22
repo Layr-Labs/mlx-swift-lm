@@ -1493,6 +1493,34 @@ struct Qwen4MultirowEngineTests {
         }
     }
 
+    /// Two text rows share an index bank, a request with images joins and
+    /// leaves (its rows append one by one meanwhile), and the text rows then
+    /// cross the indexer budget: the bank they return to must hold the rows
+    /// appended without it.
+    @Test func testTextRowsKeepTheirIndexWhenAnImageRequestLeaves() async throws {
+        let target = productionAttentionModel()
+        let texts = [
+            textRequest(890, length: 1_820, maxTokens: 420),
+            textRequest(891, length: 1_760, maxTokens: 460),
+        ]
+        let starter = textRequest(892, length: 20, maxTokens: 12)
+        let image = imageRequest(
+            893, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 90, target: target)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in texts + [starter, image] {
+            expected[request.id] =
+                try await imageRun(
+                    target, groups: [[request]], rows: 1, drafts: false, maximumSequence: 2560
+                ).outputs[request.id]?.tokens
+        }
+        for drafts in [true, false] {
+            let run = try await imageRun(
+                target, groups: [[starter] + texts, [image]], rows: 4, drafts: drafts,
+                maximumSequence: 2560)
+            expectTokens(run, expected, "drafts=\(drafts)")
+        }
+    }
+
     /// Production attention geometry: a text row builds its index history
     /// beside image rows and then crosses the 2,048-token indexer budget,
     /// where that history first selects what it reads. Image rows below and
