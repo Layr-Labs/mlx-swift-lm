@@ -1067,7 +1067,7 @@ struct Qwen4MultirowEngineTests {
                     // token, with drafts on both sides.
                     #expect(gaps[widest] >= second.maxTokens - 2, "\(label) \(gaps[widest])")
                     #expect(widest > 0 && counts.count - widest > 20, "\(label) \(counts.count)")
-                    #expect(!run.carries.of(image.id).contains(where: \.held), "\(label)")
+                    #expect(run.carries.of(image.id).filter { $0.held }.isEmpty, "\(label)")
                     #expect(run.cohortRows == 0, "\(label) \(run.cohortRows)")
                 } else {
                     #expect(gaps[widest] < second.maxTokens / 2, "\(label) \(gaps[widest])")
