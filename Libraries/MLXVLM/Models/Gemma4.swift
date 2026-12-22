@@ -347,7 +347,7 @@ private class VisionAttn: Module {
         trace?("qNorm", q)
         trace?("kNorm", k)
         trace?("vNorm", v)
-        if let rope {
+        if let rope, rope.dtype == q.dtype, rope.dtype == k.dtype {
             q = rope.rotate(q)
             k = rope.rotate(k)
         } else {

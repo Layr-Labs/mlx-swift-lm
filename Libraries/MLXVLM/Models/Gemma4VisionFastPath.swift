@@ -55,6 +55,9 @@ enum Gemma4VisionFastPath {
             self.sines = expandedDimensions(concatenated(sines, axis: -1), axis: 2)
         }
 
+        /// The usual path casts its tables to the type of the values it turns.
+        var dtype: DType { cosines.dtype }
+
         func rotate(_ x: MLXArray) -> MLXArray {
             let half = x.dim(-1) / (2 * axes)
             let swapped = (0 ..< axes).flatMap { axis in

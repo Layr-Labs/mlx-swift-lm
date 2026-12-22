@@ -55,6 +55,24 @@ struct Gemma4VisionFastPathTests {
         }
     }
 
+    /// Patches in one type and queries in another: the tables made for the patches do not fit.
+    @Test("Queries of another type than the patches take the usual path")
+    func mixedTypes() throws {
+        let tower = try tower(.bfloat16)
+        let wide = tower.parameters().flattened().filter { $0.0.contains("self_attn") }
+        #expect(!wide.isEmpty)
+        try tower.update(
+            parameters: ModuleParameters.unflattened(
+                wide.map { ($0.0, $0.1.asType(.float32)) }), verify: [])
+        let pixels = MLXRandom.uniform(low: 0, high: 1, [1, 3, 240, 336], key: MLXRandom.key(5))
+        let bytes = [false, true].map { fast in
+            Gemma4VisionFastPath.$enabledOverride.withValue(fast) {
+                tower(pixels).asData(access: .copy).data
+            }
+        }
+        #expect(bytes[0] == bytes[1])
+    }
+
     @Test("Unset, it is on for an M5 Ultra only; the switch decides on every GPU")
     func switchAndDefault() {
         let key = Gemma4VisionFastPath.environmentKey
