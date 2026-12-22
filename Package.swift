@@ -76,7 +76,7 @@ let package = Package(
     dependencies: [
         .package(
             url: "https://github.com/Layr-Labs/mlx-swift.git",
-            revision: "8dfe1a2bda576c89b738c3541095becb871c6be4"),
+            revision: "b44b8989c89770fe3116035bc63b47c6a16c3701"),
         // 602.0.0 floor: swift.org publishes signed prebuilt swift-syntax artifacts only for
         // >= 602 tags on current toolchains; a 600.x/601.x resolution falls back to the full
         // source compile of swift-syntax.
