@@ -110,8 +110,8 @@ public struct VideoReaderFailure: Error, Equatable, Sendable, CustomStringConver
 
     /// Decoder, hardware, memory, permission and interruption faults of the
     /// decoding machine. Another provider can decode the same bytes, so these
-    /// refuse as retryable. A missing decoder is not one: it is usually a codec
-    /// that no machine decodes.
+    /// refuse as retryable. A missing decoder is not one: that is usually a codec
+    /// no machine decodes, though AV1 depends on the machine.
     /// Audio and video passes share the table; only video passes raise
     /// VideoToolbox codes.
     static let transientCodes: [String: Set<Int>] = [
