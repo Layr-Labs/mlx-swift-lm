@@ -641,6 +641,13 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// takes speculative writes (`EngineLoopV2.mtpStorageEligible`), as
     /// ordinary-decode history requires. Default false.
     var stepHistoryRequiresSpeculativeStorage: Bool { get }
+    /// Opt in when this history may start at any committed position: a draft
+    /// round needs no row of the prompt. A request with images then speculates
+    /// from its first answer token. Its prompt runs exactly as it does without
+    /// the opt-in and is never observed (embedding-spliced forwards return no
+    /// hidden rows). Used only with exact acceptance, where a history changes
+    /// which tokens are proposed, never which are emitted. Default false.
+    var mediaHistoryStartsAtAnswer: Bool { get }
     /// Called by the MTP-step prompt path right after the final prompt chunk
     /// was observed (the row that samples the first token). A drafter may fold
     /// the queued prompt history into its own state there and return the
@@ -660,6 +667,7 @@ extension CBv2MTPRequestStatefulDrafter {
     }
     public var compactsStepObservedHistory: Bool { false }
     public var stepHistoryRequiresSpeculativeStorage: Bool { false }
+    public var mediaHistoryStartsAtAnswer: Bool { false }
     public var requiresCommittedObservationFence: Bool { false }
     public var supportsOrdinaryDecodeHistory: Bool { false }
     public var supportsDepthZeroChaining: Bool { false }

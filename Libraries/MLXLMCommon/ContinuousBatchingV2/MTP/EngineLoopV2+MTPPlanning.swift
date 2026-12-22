@@ -58,10 +58,20 @@ extension EngineLoopV2 {
             // The current multimodal seam does not return trusted pre-norm
             // hidden rows from embedding-spliced forwards. Only persistent-history
             // drafters require those rows; stateless Gemma keeps its established
-            // frozen-KV multimodal path.
+            // frozen-KV multimodal path. A drafter whose history may start at
+            // the answer takes the request once its whole prompt is committed.
             multimodalHistoryEligible: Self.mtpMultimodalHistoryEligible(
                 hasSpans: multimodalByID[rec.id]?.spans.isEmpty == false,
-                tracksPersistentHistory: mtp?.tracksPersistentHistory == true))
+                tracksPersistentHistory: mtp?.tracksPersistentHistory == true)
+                || (mtp?.mediaHistoryStartsAtAnswer == true && Self.mtpAnswerStarted(rec)))
+    }
+
+    /// The request's whole prompt is computed and its first answer token is
+    /// confirmed, so every later row is an ordinary token forward. False again
+    /// while a preempted request recomputes its prompt.
+    static func mtpAnswerStarted(_ rec: CBv2ScheduledRequest) -> Bool {
+        rec.generatedTokenCount > 0
+            && rec.numComputedTokens >= rec.request.promptTokens.count
     }
 
     static func mtpIneligibility(

@@ -1992,6 +1992,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     public var supportsOrdinaryDecodeHistory: Bool {
         target.model.exactMultirow && Self.ordinaryHistory
     }
+    /// A request with images drafts from its first answer token. The head
+    /// already starts a long text prompt from its last `primeTokenLimit` rows,
+    /// so its history needs no prompt row, and the target checks every draft.
+    /// Exact multirow targets only: image rows then verify beside text rows
+    /// with their own bits. Flash-Next never takes it.
+    /// `DARKBLOOM_QWEN4_MTP_IMAGE_REQUESTS=0` keeps requests with images, and
+    /// every row decoding beside one, without drafts.
+    public var mediaHistoryStartsAtAnswer: Bool {
+        target.model.exactMultirow && Self.imageRequests
+    }
+    static let imageRequestsKey = "DARKBLOOM_QWEN4_MTP_IMAGE_REQUESTS"
+    static let imageRequestsByEnvironment = enabledUnlessOff(imageRequestsKey)
+    /// Tests only (nil: the environment's choice). Read when an engine is built.
+    @TaskLocal static var imageRequestsOverride: Bool?
+    static var imageRequests: Bool { imageRequestsOverride ?? imageRequestsByEnvironment }
     public var supportsDepthZeroChaining: Bool { supportsOrdinaryDecodeHistory }
     static let ordinaryHistory = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_ORDINARY_HISTORY")
     /// A cohort's plain step is priced at its chained commit cadence for the

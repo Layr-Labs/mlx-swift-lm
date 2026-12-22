@@ -394,6 +394,10 @@ final class CBv2MTPRoundDriver {
     /// instead of keeping every row target-only. Only the recurrent fallback
     /// qualifies: its decode is row-exact, so the mixed step changes no row.
     let ineligibleRowsDecodeBesideSpeculation: Bool
+    /// Requests with images speculate from their first answer token
+    /// (`CBv2MTPRequestStatefulDrafter.mediaHistoryStartsAtAnswer`). Exact
+    /// acceptance only. Fixed at build.
+    let mediaHistoryStartsAtAnswer: Bool
     /// True when acceptance may use target-prefix pre-sampling (drafter
     /// opt-in). The planner additionally requires the installed sampler's
     /// `supportsMTPTargetPrefix` before lifting the greedy gate.
@@ -697,6 +701,9 @@ final class CBv2MTPRoundDriver {
         self.supportsOrdinaryDecodeHistory =
             requestStatefulRecurrent && stateful?.supportsOrdinaryDecodeHistory == true
             && stateful?.requiresCommittedObservationFence == false
+        self.mediaHistoryStartsAtAnswer =
+            requestStatefulRecurrent && stateful?.mediaHistoryStartsAtAnswer == true
+            && config.acceptance == .exact
         self.recordsExecutedDraftDepth = stateful?.recordsExecutedDraftDepth == true
         self.depthZeroChaining =
             Self.envDepthZeroChaining && stateful?.supportsDepthZeroChaining == true
