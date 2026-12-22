@@ -3,6 +3,7 @@
 #if canImport(AVFoundation)
 @preconcurrency import AVFoundation
 import CoreMedia
+import CoreVideo
 import Foundation
 import VideoToolbox
 
@@ -52,20 +53,78 @@ public struct VideoReaderFailure: Error, Equatable, Sendable, CustomStringConver
         self.init(status: reader.status.rawValue, error: reader.error, medium: medium)
     }
 
+    /// `error` as a reader failure when AVFoundation says why it could not read
+    /// the media, such as an image generator's or an asset property's error. Nil
+    /// for any other error, a cancelled operation, and an unknown error without a
+    /// cause: those say nothing about the media or the decoder.
+    public init?(explaining error: any Error, medium: Medium = .video) {
+        let native = error as NSError
+        guard native.domain == AVFoundationErrorDomain,
+            native.code != AVError.Code.operationCancelled.rawValue,
+            native.code != AVError.Code.unknown.rawValue
+                || native.userInfo[NSUnderlyingErrorKey] != nil
+        else { return nil }
+        self.init(
+            status: AVAssetReader.Status.failed.rawValue, error: native, medium: medium)
+    }
+
+    /// The failure of a reader pass over the frame of `track` at `time`. Nil when
+    /// the pass reads it, could not run, or failed with an error that explains
+    /// nothing. An image generator reports a damaged sample as a
+    /// decoder malfunction, which is transient; the reader names the sample. A
+    /// generator's transient error is the machine's unless this blames the media.
+    package static func readingFrame(
+        of asset: AVAsset, track: AVAssetTrack, at time: CMTime, fps: Double
+    ) throws -> VideoReaderFailure? {
+        guard let reader = try? AVAssetReader(asset: asset) else { return nil }
+        let output = AVAssetReaderTrackOutput(
+            track: track,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return nil }
+        reader.add(output)
+        reader.timeRange = CMTimeRange(
+            start: time,
+            duration: CMTime(seconds: fps > 0 ? 1 / fps : 1, preferredTimescale: 1_000_000))
+        defer { reader.cancelReading() }
+        if reader.startReading() {
+            while VideoReaderRetry.nextSample(output, of: reader) != nil {
+                try Task.checkCancellation()
+            }
+        }
+        guard reader.status == .failed, let error = reader.error else { return nil }
+        return VideoReaderFailure(explaining: error)
+    }
+
     /// `AVErrorMediaServicesWereReset` and `AVErrorOperationInterrupted`. `AVError.Code`
     /// declares them on iOS only; the codes mean the same in any SDK.
     static let mediaServicesWereReset = -11819
     static let operationInterrupted = -11847
+    /// `AVErrorSandboxExtensionDenied`, `AVErrorMediaExtensionDisabled` and
+    /// `AVErrorMediaExtensionConflict`, the last two declared for macOS 15.
+    static let sandboxExtensionDenied = -11884
+    static let mediaExtensionDisabled = -11886
+    static let mediaExtensionConflict = -11887
+    /// `memFullErr`, which Core Services declares on macOS only.
+    static let memoryFull = -108
 
-    /// Decoder, hardware and interruption faults of the decoding machine. Another
-    /// provider can decode the same bytes, so these refuse as retryable. Audio
-    /// and video passes share the table; only video passes raise VideoToolbox codes.
+    /// Decoder, hardware, memory, permission and interruption faults of the
+    /// decoding machine. Another provider can decode the same bytes, so these
+    /// refuse as retryable. A missing decoder is not one: that is usually a codec
+    /// no machine decodes, though AV1 depends on the machine.
+    /// Audio and video passes share the table; only video passes raise
+    /// VideoToolbox codes.
     static let transientCodes: [String: Set<Int>] = [
         AVFoundationErrorDomain: [
             AVError.Code.outOfMemory.rawValue,
             AVError.Code.decoderTemporarilyUnavailable.rawValue,
+            AVError.Code.diskFull.rawValue,
+            AVError.Code.rosettaNotInstalled.rawValue,
             mediaServicesWereReset,
             operationInterrupted,
+            sandboxExtensionDenied,
+            mediaExtensionDisabled,
+            mediaExtensionConflict,
         ],
         NSOSStatusErrorDomain: [
             Int(kVTInvalidSessionErr),
@@ -73,6 +132,33 @@ public struct VideoReaderFailure: Error, Equatable, Sendable, CustomStringConver
             Int(kVTVideoDecoderMalfunctionErr),
             Int(kVTVideoDecoderNotAvailableNowErr),
             Int(kVTVideoDecoderRemovedErr),
+            Int(kVTCouldNotCreateInstanceErr),
+            Int(kVTSessionMalfunctionErr),
+            Int(kVTVideoDecoderNeedsRosettaErr),
+            Int(kVTVideoDecoderCallbackMessagingErr),
+            Int(kVTVideoDecoderUnknownErr),
+            Int(kVTExtensionDisabledErr),
+            memoryFull,
+            Int(kCMBlockBufferStructureAllocationFailedErr),
+            Int(kCMBlockBufferBlockAllocationFailedErr),
+            Int(kCMFormatDescriptionError_AllocationFailed),
+            Int(kCMSampleBufferError_AllocationFailed),
+            Int(kCMSimpleQueueError_AllocationFailed),
+            Int(kCMBufferQueueError_AllocationFailed),
+            Int(kCMClockError_AllocationFailed),
+            Int(kCMTimebaseError_AllocationFailed),
+            Int(kCMSyncError_AllocationFailed),
+            Int(kCVReturnAllocationFailed),
+            Int(kCVReturnPoolAllocationFailed),
+            Int(kCVReturnWouldExceedAllocationThreshold),
+            Int(kCVReturnRetry),
+        ],
+        NSPOSIXErrorDomain: [
+            Int(ENOMEM), Int(ENFILE), Int(EMFILE), Int(ENOSPC),
+        ],
+        NSCocoaErrorDomain: [
+            CocoaError.Code.xpcConnectionInterrupted.rawValue,
+            CocoaError.Code.xpcConnectionInvalid.rawValue,
         ],
     ]
 

@@ -87,11 +87,39 @@ final class VideoReaderRetryTests: XCTestCase {
             (AVFoundationErrorDomain, -11819),
             (AVFoundationErrorDomain, AVError.Code.decoderTemporarilyUnavailable.rawValue),
             (AVFoundationErrorDomain, -11847),
+            (AVFoundationErrorDomain, AVError.Code.diskFull.rawValue),
+            (AVFoundationErrorDomain, AVError.Code.rosettaNotInstalled.rawValue),
+            (AVFoundationErrorDomain, -11884),
+            (AVFoundationErrorDomain, -11886),
+            (AVFoundationErrorDomain, -11887),
             (NSOSStatusErrorDomain, Int(kVTInvalidSessionErr)),
             (NSOSStatusErrorDomain, Int(kVTAllocationFailedErr)),
             (NSOSStatusErrorDomain, Int(kVTVideoDecoderMalfunctionErr)),
             (NSOSStatusErrorDomain, Int(kVTVideoDecoderNotAvailableNowErr)),
             (NSOSStatusErrorDomain, Int(kVTVideoDecoderRemovedErr)),
+            (NSOSStatusErrorDomain, Int(kVTCouldNotCreateInstanceErr)),
+            (NSOSStatusErrorDomain, -108),
+            (NSOSStatusErrorDomain, Int(kCMBlockBufferStructureAllocationFailedErr)),
+            (NSOSStatusErrorDomain, Int(kCMBlockBufferBlockAllocationFailedErr)),
+            (NSOSStatusErrorDomain, Int(kCMFormatDescriptionError_AllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCMSampleBufferError_AllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCVReturnAllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCVReturnPoolAllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kVTSessionMalfunctionErr)),
+            (NSOSStatusErrorDomain, Int(kVTVideoDecoderNeedsRosettaErr)),
+            (NSOSStatusErrorDomain, Int(kVTVideoDecoderCallbackMessagingErr)),
+            (NSOSStatusErrorDomain, Int(kVTVideoDecoderUnknownErr)),
+            (NSOSStatusErrorDomain, Int(kVTExtensionDisabledErr)),
+            (NSOSStatusErrorDomain, Int(kCMSimpleQueueError_AllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCMBufferQueueError_AllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCMClockError_AllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCMTimebaseError_AllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCMSyncError_AllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCVReturnWouldExceedAllocationThreshold)),
+            (NSOSStatusErrorDomain, Int(kCVReturnRetry)),
+            (NSPOSIXErrorDomain, 12), (NSPOSIXErrorDomain, 23),
+            (NSPOSIXErrorDomain, 24), (NSPOSIXErrorDomain, 28),
+            (NSCocoaErrorDomain, 4097), (NSCocoaErrorDomain, 4099),
         ]
         XCTAssertEqual(
             Set(transient.map { "\($0.0) \($0.1)" }),
@@ -109,6 +137,8 @@ final class VideoReaderRetryTests: XCTestCase {
         for (domain, code) in [
             (AVFoundationErrorDomain, AVError.Code.unknown.rawValue),
             (AVFoundationErrorDomain, AVError.Code.decodeFailed.rawValue),
+            (AVFoundationErrorDomain, AVError.Code.decoderNotFound.rawValue),
+            (NSOSStatusErrorDomain, Int(kVTCouldNotFindVideoDecoderErr)),
             (NSOSStatusErrorDomain, -11847),
             ("MLXLMCommon.MemoryBackedVideoAssetError", 2),
         ] {
@@ -120,6 +150,31 @@ final class VideoReaderRetryTests: XCTestCase {
         let silent = VideoReaderFailure(status: AVAssetReader.Status.reading.rawValue, error: nil)
         XCTAssertFalse(silent.isTransient)
         XCTAssertEqual(silent.description, "video reader status 1: no error")
+    }
+
+    /// An AVFoundation error explains a failure unless it is a cancelled
+    /// operation or an unknown error without a cause.
+    func testOnlyAVFoundationErrorsWithACauseExplainAFailure() {
+        func error(_ code: AVError.Code, underlying: Int? = nil) -> NSError {
+            NSError(
+                domain: AVFoundationErrorDomain, code: code.rawValue,
+                userInfo: underlying.map {
+                    [NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: $0)]
+                } ?? [:])
+        }
+        XCTAssertEqual(
+            VideoReaderFailure(explaining: error(.fileFailedToParse))?.isTransient, false)
+        XCTAssertEqual(
+            VideoReaderFailure(explaining: error(.unknown, underlying: -12909))?.isTransient, false)
+        XCTAssertEqual(
+            VideoReaderFailure(explaining: error(.unknown, underlying: -12904))?.isTransient, true)
+        XCTAssertEqual(
+            VideoReaderFailure(explaining: error(.outOfMemory), medium: .audio)?.medium, .audio)
+        XCTAssertNil(VideoReaderFailure(explaining: error(.unknown)))
+        XCTAssertNil(VideoReaderFailure(explaining: error(.operationCancelled)))
+        XCTAssertNil(
+            VideoReaderFailure(explaining: NSError(domain: NSOSStatusErrorDomain, code: -12909)))
+        XCTAssertNil(VideoReaderFailure(explaining: CancellationError()))
     }
 
     func testRetryRunsOneSecondPassAndReportsEachFailedPass() async throws {

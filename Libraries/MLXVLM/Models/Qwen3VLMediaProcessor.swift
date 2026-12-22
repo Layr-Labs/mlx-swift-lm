@@ -130,12 +130,16 @@ public struct Qwen3VLMediaProcessor {
         let resizedWidth: Int
         if let bounds = checkpointImageBounds {
             // Checked arithmetic: a budget below the checkpoint minimum fails
-            // as `Qwen4ExpMediaGeometry.Failure.invalidBudget`.
-            let size = try Qwen4ExpMediaGeometry.image(
-                height: height, width: width,
-                factor: factor, minPixels: processing?.minPixels ?? bounds.min, maxPixels: maxPixels
-            )
-            (resizedHeight, resizedWidth) = (size.height, size.width)
+            // as `Qwen4ExpMediaGeometry.Failure.invalidBudget`. With a valid
+            // factor, `invalidGeometry` is the image's own aspect ratio.
+            do {
+                let size = try Qwen4ExpMediaGeometry.image(
+                    height: height, width: width, factor: factor,
+                    minPixels: processing?.minPixels ?? bounds.min, maxPixels: maxPixels)
+                (resizedHeight, resizedWidth) = (size.height, size.width)
+            } catch Qwen4ExpMediaGeometry.Failure.invalidGeometry where factor > 0 {
+                throw VLMError.imageProcessingFailure("Qwen image has unsupported dimensions")
+            }
         } else {
             let minPixels = processing?.minPixels ?? min(config.size.minPixels, maxPixels)
             try requireSafeTargetSize(

@@ -654,6 +654,7 @@ public enum MediaProcessing {
         // Collect the frames
         var ciImages: [CIImage] = []
         var timestamps: [CMTime] = []
+        var decoderFault: (failure: VideoReaderFailure, time: CMTime)?
 
         for await result in generator.images(for: sampledTimes) {
             try Task.checkCancellation()
@@ -665,11 +666,26 @@ public enum MediaProcessing {
                 try Task.checkCancellation()
                 ciImages.append(try frame.image.asCIImage())
                 timestamps.append(frame.timeStamp)
-            case .failure(requestedTime: _, _):
-                break
+            case .failure(requestedTime: let requested, let error):
+                // The first one: the last time is the clip's end, where a reader
+                // has no frame to read.
+                if decoderFault == nil, let failure = VideoReaderFailure(explaining: error),
+                    failure.isTransient
+                {
+                    decoderFault = (failure, requested)
+                }
             }
         }
         try Task.checkCancellation()
+        // No frame, and the generator blames this machine's decoder. That is not
+        // an empty clip; a reader tells a damaged clip from a busy decoder.
+        if ciImages.isEmpty, let decoderFault,
+            let track = try await asset.loadTracks(withMediaType: .video).first
+        {
+            let rate = Double(try await track.load(.nominalFrameRate))
+            throw try VideoReaderFailure.readingFrame(
+                of: asset, track: track, at: decoderFault.time, fps: rate) ?? decoderFault.failure
+        }
 
         let framesAsArrays = try convertToArraysCheckingCancellation(ciImages)
         return ProcessedFrames(
