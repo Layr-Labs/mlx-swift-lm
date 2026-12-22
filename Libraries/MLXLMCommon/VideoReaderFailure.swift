@@ -68,8 +68,9 @@ public struct VideoReaderFailure: Error, Equatable, Sendable, CustomStringConver
             status: AVAssetReader.Status.failed.rawValue, error: native, medium: medium)
     }
 
-    /// The failure of a reader pass over the frame of `track` at `time`, nil when
-    /// the reader reads it. An image generator reports a damaged sample as a
+    /// The failure of a reader pass over the frame of `track` at `time`. Nil when
+    /// the pass reads it, could not run, or failed with an error that explains
+    /// nothing. An image generator reports a damaged sample as a
     /// decoder malfunction, which is transient; the reader names the sample. A
     /// generator's transient error is the machine's unless this blames the media.
     package static func readingFrame(
@@ -85,12 +86,14 @@ public struct VideoReaderFailure: Error, Equatable, Sendable, CustomStringConver
         reader.timeRange = CMTimeRange(
             start: time,
             duration: CMTime(seconds: fps > 0 ? 1 / fps : 1, preferredTimescale: 1_000_000))
-        guard reader.startReading() else { return VideoReaderFailure(reader: reader) }
         defer { reader.cancelReading() }
-        while VideoReaderRetry.nextSample(output, of: reader) != nil {
-            try Task.checkCancellation()
+        if reader.startReading() {
+            while VideoReaderRetry.nextSample(output, of: reader) != nil {
+                try Task.checkCancellation()
+            }
         }
-        return reader.status == .failed ? VideoReaderFailure(reader: reader) : nil
+        guard reader.status == .failed, let error = reader.error else { return nil }
+        return VideoReaderFailure(explaining: error)
     }
 
     /// `AVErrorMediaServicesWereReset` and `AVErrorOperationInterrupted`. `AVError.Code`
