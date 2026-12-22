@@ -44,11 +44,13 @@ extension EngineLoopV2 {
 
     /// Fixed per plan: `mtpWantsStep` and `beginMTPPlan` refresh it. Work in
     /// flight finalizes under `mtpHistoryEligible`, which it does not change.
+    /// A waiting request counts: this plan may admit it after the refresh.
     private func refreshMTPMediaRowsHeld() {
         guard let mtp, mtp.mediaRowsDraftOnlyAlone else { return }
         mtpMediaRowsHeld =
-            scheduler.running.lazy.filter { !$0.isPaused && !$0.cancelRequested }
-            .prefix(2).count > 1
+            !scheduler.waiting.isEmpty
+            || scheduler.running.lazy.filter { !$0.isPaused && !$0.cancelRequested }
+                .prefix(2).count > 1
     }
 
     /// Protected spans still own trusted history for later free-span rounds.
