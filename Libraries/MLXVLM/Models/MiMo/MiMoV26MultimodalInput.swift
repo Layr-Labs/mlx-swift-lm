@@ -324,6 +324,22 @@ enum MiMoV26MediaMetadata {
 }
 
 extension MiMoV26MultimodalProcessor {
+    /// Plans a request's clips. It reads only their lengths and rates, so a
+    /// refusal is the input's, typed apart from the same error in the native phase.
+    static func audioPlan(
+        clips: [MiMoV26AudioPCMDescriptor], configuration: MiMoV26AudioInputConfiguration,
+        limits: MiMoV26AudioInputLimits
+    ) throws -> MiMoV26AudioInputPlan {
+        do {
+            return try MiMoV26AudioInputPlan.make(
+                clips: clips, configuration: configuration, limits: limits)
+        } catch MiMoV26AudioInputError.input {
+            throw MiMoV26MultimodalError.invalidInput("audio clip length or rate")
+        } catch MiMoV26AudioInputError.limit {
+            throw MiMoV26MultimodalError.limit("audio plan")
+        }
+    }
+
     /// Host-only planning. Does not allocate MLX arrays or execute a tower.
     public func plan(_ input: MiMoV26MultimodalInput) throws -> MiMoV26MultimodalPlan {
         try checkOwner()
@@ -558,7 +574,7 @@ extension MiMoV26MultimodalProcessor {
         let audioPlan =
             try clips.isEmpty
             ? nil
-            : MiMoV26AudioInputPlan.make(
+            : Self.audioPlan(
                 clips: clips.map(\.descriptor),
                 configuration: audioCodec!.input.configuration, limits: l.audio)
         if let audioPlan {
