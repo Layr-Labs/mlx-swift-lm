@@ -296,6 +296,55 @@ final class CBv2VideoSeamTests: XCTestCase {
             2 * Self.expectedPerFrameSoftTokens)
     }
 
+    /// A thin image keeps one pooling cell on its short side and the patch
+    /// budget on its long side, so the tower takes it in both orientations.
+    /// 800 x 8 used to resize to 640 x 16: 160 patches where the tower takes 64.
+    func testThinImagesStayInsideTheTowerPatchBudget() async throws {
+        let processor = try makeProcessor()
+        let vlm = try makeTinyVLM()
+        eval(vlm)
+        for (width, height, size) in [
+            (800, 8, [16, 256]), (8, 800, [256, 16]), (5000, 1, [16, 256]), (64, 64, [64, 64]),
+        ] {
+            let image = CIImage(color: CIColor(red: 0.2, green: 0.4, blue: 0.6))
+                .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+            let prepared = try await processor.prepare(
+                input: UserInput(chat: [.user("look", images: [.ciImage(image)])]))
+            let pixels = try XCTUnwrap(prepared.image)
+            XCTAssertEqual(
+                pixels.frames?.map { [$0.h, $0.w] }, [size], "\(width) x \(height)")
+            let features = vlm.perImageVisionFeatures(
+                pixels: pixels.pixels, frames: pixels.frames)
+            eval(features)
+            XCTAssertEqual(features.map { $0.dim(1) }, [Self.imageSoftTokens])
+        }
+    }
+
+    /// A clip whose frame size changes gets each frame's own soft-token count.
+    /// Every frame block used to take the first frame's, which did not match the
+    /// tower's features.
+    func testFramesOfDifferentSizesKeepTheirOwnTokenCounts() async throws {
+        func frame(_ seconds: Double, _ width: Int, _ height: Int) -> UserInput.VideoFrame {
+            .init(
+                frame: CIImage(color: CIColor(red: 0.2, green: 0.4, blue: 0.6))
+                    .cropped(to: CGRect(x: 0, y: 0, width: width, height: height)),
+                timeStamp: CMTime(seconds: seconds, preferredTimescale: 600))
+        }
+        let prepared = try await makeProcessor().prepare(
+            input: UserInput(
+                chat: [.user("clip", videos: [.frames([frame(0, 64, 64), frame(2, 96, 40)])])]))
+        let video = try XCTUnwrap(prepared.video)
+        // 32 x 32 px is 4 tokens; 96 x 40 fits 48 x 16 px, which is 3.
+        XCTAssertEqual(video.frames?.map { [$0.h, $0.w] }, [[32, 32], [16, 48]])
+        let spans = placeholderRuns(
+            in: promptTokens(of: prepared), id: Gemma4VideoStubTokenizer.videoMarkerId)
+        XCTAssertEqual(spans.map(\.length), [4, 3])
+        let vlm = try makeTinyVLM()
+        eval(vlm)
+        let features = vlm.perVideoFrameVisionFeatures(pixels: video.pixels, frames: video.frames)
+        XCTAssertEqual(features.map { $0.dim(1) }, spans.map(\.length))
+    }
+
     /// The two-block mask is a DIFFERENT attention shape than one merged
     /// block: under per-frame blocks, frame-1 queries cannot see frame-2
     /// keys and the timestamp text between them stays causal. This is the

@@ -8,6 +8,68 @@ import Testing
 
 extension UnitTests {
 
+    /// `Qwen3VLMediaProcessor.imageGrid` under a checkpoint's image bounds: the
+    /// Qwen4 and Prism 9B image path. No pixels, no model.
+    @Suite
+    struct QwenCheckpointImageGridTests {
+        private typealias Geometry = Qwen4ExpMediaGeometry
+
+        private func processor(patchSize: Int = 16) throws -> Qwen3VLMediaProcessor {
+            let configuration = try JSONDecoder().decode(
+                Qwen3VLProcessorConfiguration.self,
+                from: Data(
+                    """
+                    {"size":{"shortest_edge":65536,"longest_edge":16777216},
+                     "patch_size":\(patchSize),"temporal_patch_size":2,"merge_size":2,
+                     "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],
+                     "image_processor_type":"Qwen2VLImageProcessorFast"}
+                    """.utf8))
+            return Qwen3VLMediaProcessor(
+                configuration, checkpointImageBounds: (65_536, 16_777_216))
+        }
+
+        /// (height, width) above 200:1, in both orientations.
+        @Test(arguments: [(32, 6432), (6432, 32), (32, 6401), (6401, 32), (1, 201), (201, 1)])
+        func aspectRatioAboveTheLimitIsTheImagesFault(height: Int, width: Int) throws {
+            let processor = try processor()
+            #expect(
+                throws: VLMError.imageProcessingFailure("Qwen image has unsupported dimensions")
+            ) {
+                try processor.imageGrid(height: height, width: width)
+            }
+        }
+
+        @Test
+        func theLimitAndAnOrdinaryImageKeepTheirGrids() throws {
+            let processor = try processor()
+            func grid(_ height: Int, _ width: Int) throws -> [Int] {
+                let grid = try processor.imageGrid(height: height, width: width)
+                return [grid.t, grid.h, grid.w]
+            }
+            #expect(try grid(32, 6400) == [1, 2, 400])
+            #expect(try grid(6400, 32) == [1, 400, 2])
+            #expect(try grid(1024, 1024) == [1, 64, 64])
+            #expect(try grid(1, 1) == [1, 16, 16], "scaled up to the checkpoint minimum")
+        }
+
+        /// A pixel budget, integer overflow and a broken patch size are not the
+        /// image's, so they keep the geometry's own failure.
+        @Test
+        func budgetOverflowAndConfigurationFailuresStayAsTheyAre() throws {
+            let processor = try processor()
+            #expect(throws: Geometry.Failure.invalidBudget) {
+                try processor.imageGrid(
+                    height: 1024, width: 1024, processing: .init(maxPixels: 1024))
+            }
+            #expect(throws: Geometry.Failure.overflow) {
+                try processor.imageGrid(height: 1 << 40, width: 1 << 40)
+            }
+            #expect(throws: Geometry.Failure.invalidGeometry) {
+                try self.processor(patchSize: 0).imageGrid(height: 32, width: 6432)
+            }
+        }
+    }
+
     /// Size and rectangle helpers of `MediaProcessing`. These helpers use
     /// only `CGSize` and `CGRect`, so the expected values are exact.
     @Suite

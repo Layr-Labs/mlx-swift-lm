@@ -383,6 +383,65 @@ extension KernelTests {
             }
         }
 
+        /// Patch 2 x merge 2 gives a factor of 4. 804 x 4 is 201:1, 800 x 4 is
+        /// the limit.
+        @Test
+        func stillImageAboveTheAspectLimitIsRejected() async throws {
+            func prepare(_ width: Int, _ height: Int) async throws -> LMInput {
+                let image = CIImage(color: CIColor(red: 1, green: 0, blue: 0))
+                    .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+                return try await Self.processor(
+                    template: "<|vision_start|><|image_pad|><|vision_end|>hi"
+                ).prepare(input: UserInput(prompt: .text("hi"), images: [.ciImage(image)]))
+            }
+            for (width, height) in [(804, 4), (4, 804)] {
+                await #expect(
+                    throws: VLMError.imageProcessingFailure(
+                        "Qwen image has unsupported dimensions")
+                ) {
+                    _ = try await prepare(width, height)
+                }
+            }
+            for (width, height) in [(800, 4), (4, 800), (32, 32)] {
+                let frames = try await prepare(width, height).image?.frames
+                #expect(frames?.map { [$0.t, $0.h, $0.w] } == [[1, height / 2, width / 2]])
+            }
+        }
+
+        @Test
+        func videoSettingsDecideWhetherVideoIsTaken() throws {
+            #expect(try Self.processor().takesVideo)
+            #expect(try !Self.processor(withVideo: false).takesVideo)
+        }
+
+        /// A frame the generator dropped twice carries the generator's error,
+        /// which tells the media's fault from this Mac's decoder. Without one, or
+        /// for AV1 on a Mac without its decoder, another Mac may read it.
+        @Test
+        func droppedFrameKeepsItsReaderError() {
+            typealias Sampler = Qwen4ExpVideoSampler
+            func error(_ code: AVError.Code) -> NSError {
+                NSError(domain: AVFoundationErrorDomain, code: code.rawValue)
+            }
+            func failure(
+                _ error: NSError?, _ codec: CMVideoCodecType = kCMVideoCodecType_H264,
+                decodesAV1: Bool = false
+            ) -> any Error {
+                Sampler.droppedFrameFailure(error, codecs: [codec], decodesAV1: decodesAV1)
+            }
+            for code in [AVError.Code.decodeFailed, .noImageAtTime, .decoderNotFound] {
+                let media = failure(error(code)) as? VideoReaderFailure
+                #expect(media?.isTransient == false, "\(code)")
+            }
+            let busy = failure(error(.decoderTemporarilyUnavailable)) as? VideoReaderFailure
+            #expect(busy?.isTransient == true)
+            #expect(failure(nil) as? Sampler.Failure == .missingFrame)
+            let av1 = kCMVideoCodecType_AV1
+            #expect(failure(error(.decoderNotFound), av1) as? Sampler.Failure == .missingFrame)
+            #expect(
+                failure(error(.decodeFailed), av1, decodesAV1: true) is VideoReaderFailure)
+        }
+
         /// Only a frame the presentation-time reader dropped stays a sampler
         /// failure, which a retry may clear; the in-order count is the bytes'.
         @Test
