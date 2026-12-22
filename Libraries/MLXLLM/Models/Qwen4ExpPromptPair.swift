@@ -229,9 +229,11 @@ extension Qwen4ExpTextModel: CBv2PromptPiecesForwardable {
             if rows > 0 { Qwen4ExpHistoryTail.record(width: window.dim(1), kept: rows) }
             return rows
         }
-        let residual = model.cbv2ForwardPromptPair(
-            first, second, caches: attending, leading: leading, state: recurrentState,
-            historyTailRows: (tails[0], tails[1]))
+        let residual = Qwen4ExpPrefillMirror.withAhead(rows: first.dim(1)) {
+            model.cbv2ForwardPromptPair(
+                first, second, caches: attending, leading: leading, state: recurrentState,
+                historyTailRows: (tails[0], tails[1]))
+        }
         let mixed = model.hyperConnectionMixer.mix(residual.second)
         let last = mixed[0..., (mixed.dim(1) - 1)..., 0...]
         let logits =

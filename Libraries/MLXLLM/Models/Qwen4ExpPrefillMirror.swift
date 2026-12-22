@@ -144,10 +144,54 @@ enum Qwen4ExpPrefillMirror {
         return modelType?.hasPrefix("qwen4_moe") ?? false
     }
 
+    /// That wait leaves the GPU idle once a QSA layer while the host builds the
+    /// layers up to the next one. Every prompt over one piece pays it, whose
+    /// second piece fetches the first one's few MB, and so does every prompt
+    /// that goes on from a saved one. With this switch on, a piece whose layers
+    /// attend at most `shortRangeBytes` of K and V (16,384 tokens for A3B) hands
+    /// each QSA layer to the GPU and waits for the one `aheadLayers` before it
+    /// (`Ahead`): the GPU keeps work, and at most `aheadLayers + 1` ranges are
+    /// alive. Admission declares the further ones (`aheadBytes`). Evaluation
+    /// order only, so the same bits. Off by default; exactly `1`:
+    /// DARKBLOOM_QWEN4_PREFILL_SHORT_RANGE_AHEAD=1.
+    static let shortRangeEnvFlag = "DARKBLOOM_QWEN4_PREFILL_SHORT_RANGE_AHEAD"
+    static let shortRangeBytes = 32 << 20
+    static let aheadLayers = 2
+    static let shortRangeAheadByEnvironment = Qwen4ExpEnvironment.snapshot[shortRangeEnvFlag] == "1"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var shortRangeAheadOverride: Bool?
+    static var shortRangeAhead: Bool { shortRangeAheadOverride ?? shortRangeAheadByEnvironment }
+    /// What a request's short ranges can hold beyond the one always declared.
+    static var aheadBytes: Int { shortRangeAhead ? aheadLayers * shortRangeBytes : 0 }
+
+    /// One forward's QSA outputs the host has gone past. Used by the thread that
+    /// builds that forward only.
+    final class Ahead: @unchecked Sendable {
+        private(set) var outputs: [MLXArray] = []
+
+        func pass(_ output: MLXArray) {
+            asyncEval(output)
+            outputs.append(output)
+            if outputs.count > Qwen4ExpPrefillMirror.aheadLayers { eval(outputs.removeFirst()) }
+        }
+    }
+    @TaskLocal static var ahead: Ahead?
+
+    /// A forward of `rows` rows a request: prompt pieces may go ahead.
+    static func withAhead<R>(rows: Int, _ body: () -> R) -> R {
+        guard shortRangeAhead, rows > maximumVerifyRows else { return body() }
+        return $ahead.withValue(Ahead(), operation: body)
+    }
+
     /// After a bounded-gather layer's attention (see `boundedGatherEnvFlag`).
-    static func layerBoundary(_ output: MLXArray) {
+    /// `rangeBytes`: the K and V it attended.
+    static func layerBoundary(_ output: MLXArray, rangeBytes: Int) {
         CBv2DeferredHostFill.resolveBeforeEvaluation()
-        eval(output)
+        if let ahead, rangeBytes <= shortRangeBytes {
+            ahead.pass(output)
+        } else {
+            eval(output)
+        }
     }
 
     /// Arms or disarms `cache`'s mirror for its current row before a prefill

@@ -2483,7 +2483,8 @@ final class Qwen4ExpAttention: Module {
             if boundedPrefillGather, let gathersBefore,
                 (cache as? PagedLayerCache)?.prefillHistoryGathers != gathersBefore
             {
-                Qwen4ExpPrefillMirror.layerBoundary(output)
+                Qwen4ExpPrefillMirror.layerBoundary(
+                    output, rangeBytes: views[0].keys.nbytes + views[0].values.nbytes)
             }
             if attendedRows < L { tailAttendedRows = attendedRows }
             return output.reshaped(B, attendedRows, -1).asType(x.dtype)
@@ -4015,11 +4016,14 @@ final class Qwen4ExpTextModelInner: Module {
         decodePLE: Bool = false
     ) -> MLXArray {
         func run() -> MLXArray {
-            self.forwardResidualImpl(
-                inputs, inputEmbeddings: inputEmbeddings, caches: caches,
-                recurrentState: recurrentState, positionIds: positionIds,
-                captureRecurrentWindow: captureRecurrentWindow, lastLayerTailRows: lastLayerTailRows,
-                historyTailRows: historyTailRows, decodePLE: decodePLE)
+            Qwen4ExpPrefillMirror.withAhead(rows: inputs.dim(1)) {
+                self.forwardResidualImpl(
+                    inputs, inputEmbeddings: inputEmbeddings, caches: caches,
+                    recurrentState: recurrentState, positionIds: positionIds,
+                    captureRecurrentWindow: captureRecurrentWindow,
+                    lastLayerTailRows: lastLayerTailRows, historyTailRows: historyTailRows,
+                    decodePLE: decodePLE)
+            }
         }
         guard Qwen4ExpAffineQMV.gdn3Requested else { return run() }
         return gdn3.withTarget(

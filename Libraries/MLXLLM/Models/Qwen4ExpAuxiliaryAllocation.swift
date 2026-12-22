@@ -151,6 +151,8 @@ extension Qwen4ExpTextModel {
     /// A3B in bfloat16), three times that when the gather is not bounded.
     /// Declared once a request, one allocation at token granularity; nil
     /// where the model's family does not declare it (Flash-Next by default).
+    /// Short ranges that go on ahead (`Qwen4ExpPrefillMirror.aheadBytes`) add
+    /// theirs as padding: up to that length further ranges, above it none.
     var prefillGatherAllocationSpec: CBv2AuxiliaryAllocationSpec? {
         let c = configuration
         let gather = Qwen4ExpPrefillMirror.gatherDeclared(modelType: c.modelType)
@@ -161,7 +163,8 @@ extension Qwen4ExpTextModel {
         let (perToken, overflow) = values.multipliedReportingOverflow(by: qsaKVElementBytes)
         guard !overflow else { return nil }
         return CBv2AuxiliaryAllocationSpec(
-            bytesPerToken: perToken, allocationCount: 1, tokenGranularity: 1, tokenPadding: 0)
+            bytesPerToken: perToken, allocationCount: 1, tokenGranularity: 1,
+            tokenPadding: gather.bounded ? Qwen4ExpPrefillMirror.aheadBytes / perToken : 0)
     }
 }
 
