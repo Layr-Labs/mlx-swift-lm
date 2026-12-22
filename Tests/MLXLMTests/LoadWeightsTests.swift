@@ -4,6 +4,7 @@ import Foundation
 import MLX
 import MLXNN
 import XCTest
+import os
 
 @testable import MLXLMCommon
 
@@ -24,15 +25,31 @@ private final class SidecarDeclaringModel: TwoLayerModel, AdditionalWeightFilesP
     var additionalWeightFiles: [String] { ["projector.safetensors"] }
 }
 
-private final class PreparedSidecarDeclaringModel: TwoLayerModel,
+/// A model that leaves a table in its files and reads it while serving.
+private final class ExternalTableModel: TwoLayerModel, AdditionalWeightFilesProviding,
+    CheckpointWeightLoadFiltering
+{
+    var additionalWeightFiles: [String] { ["projector.safetensors"] }
+    var checkpointWeightLoadFilter: CheckpointWeightLoadFilter { { _ in true } }
+    var skipWholeShardPrefetch: Bool { true }
+}
+
+private class PreparedSidecarDeclaringModel: TwoLayerModel,
     AdditionalWeightFilesProviding, LanguageModel, KVCacheDimensionProvider
 {
     var additionalWeightFiles: [String] { ["projector.safetensors"] }
     let kvHeads: [Int] = []
     private(set) var preparationCount = 0
     private(set) var projectorValuesAtPreparation: [Float] = []
+    private let onPreparation: () -> Void
+
+    init(onPreparation: @escaping () -> Void = {}) {
+        self.onPreparation = onPreparation
+        super.init()
+    }
 
     func prepare() throws {
+        onPreparation()
         preparationCount += 1
         projectorValuesAtPreparation = projector.weight.asArray(Float.self)
     }
@@ -46,6 +63,11 @@ private final class PreparedSidecarDeclaringModel: TwoLayerModel,
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         layer(inputs)
     }
+}
+
+/// A model that times kernels while it prepares its inference state.
+private final class KernelTimingModel: PreparedSidecarDeclaringModel, LoadTimeKernelTiming {
+    var timesKernelsAtLoad: Bool { true }
 }
 
 private final class FailingInferenceStateModel: Module, LanguageModel,
@@ -487,6 +509,64 @@ final class LoadWeightsTests: XCTestCase {
         try await loadWeights(modelDirectory: directory, model: model)
 
         XCTAssertEqual(model.projector.weight.asArray(Float.self), [1, 2, 3, 4])
+    }
+
+    /// The observer deletes the checkpoint, so a later read of a weight file fails the load.
+    func testTheObserverRunsOnceTheLoadIsDoneWithTheFiles() async throws {
+        for (asynchronous, timing) in [(false, false), (true, false), (false, true), (true, true)] {
+            let directory = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try writeSidecarCheckpoint(in: directory)
+
+            let log = OSAllocatedUnfairLock(initialState: [String]())
+            let observer = WeightLoadObserver(
+                didReadWeights: { verified in
+                    log.withLock { $0.append("read, \(verified.count) verified") }
+                    try? FileManager.default.removeItem(at: directory)
+                },
+                willTimeKernels: { log.withLock { $0.append("will time") } })
+            let model =
+                timing
+                ? KernelTimingModel { log.withLock { $0.append("prepared") } }
+                : PreparedSidecarDeclaringModel { log.withLock { $0.append("prepared") } }
+            if asynchronous {
+                try await WeightLoadObserver.$current.withValue(observer) {
+                    try await loadWeights(modelDirectory: directory, model: model)
+                }
+            } else {
+                try loadObserved(model, from: directory, observer)
+            }
+
+            XCTAssertEqual(
+                log.withLock { $0 },
+                ["read, 0 verified"] + (timing ? ["will time"] : []) + ["prepared"])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+            XCTAssertEqual(model.projectorValuesAtPreparation, [1, 2, 3, 4])
+        }
+    }
+
+    func testTheObserverDoesNotHearOfAModelThatKeepsReadingItsFiles() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try writeSidecarCheckpoint(in: directory)
+
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let model = ExternalTableModel()
+        try loadObserved(
+            model, from: directory,
+            WeightLoadObserver(didReadWeights: { _ in calls.withLock { $0 += 1 } }))
+
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+        XCTAssertEqual(model.projector.weight.asArray(Float.self), [1, 2, 3, 4])
+    }
+
+    /// A synchronous scope, so `loadWeights` resolves to the synchronous overload.
+    private func loadObserved(
+        _ model: BaseLanguageModel, from directory: URL, _ observer: WeightLoadObserver
+    ) throws {
+        try WeightLoadObserver.$current.withValue(observer) {
+            try loadWeights(modelDirectory: directory, model: model)
+        }
     }
 
     func testAsyncLoadWeightsPropagatesErrors() async throws {

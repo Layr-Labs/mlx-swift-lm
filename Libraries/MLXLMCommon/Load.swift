@@ -321,6 +321,36 @@ func loadModelCheckpoint(files: [CheckpointFile], isRead: @escaping @Sendable (S
 /// materialize (for example Qwen4's SSD-backed learned PLE table).
 public typealias CheckpointWeightLoadFilter = @Sendable (String) -> Bool
 
+/// Lets a caller of a model load follow it. Both closures run on the loading thread.
+public struct WeightLoadObserver: Sendable {
+    /// Called once when `loadWeights` has every weight in memory and will not read its files
+    /// again, with the files whose every loaded byte came from a verified source
+    /// (``WeightFileSnapshot``): the source checked the bytes in the buffer they were loaded
+    /// into, so a change to one of these files since its verification either failed the load
+    /// or did not reach the model. A file read by its path is not among them. Not called by a
+    /// load that keeps reading its files (mapped weights, a table left on disk).
+    public var didReadWeights: @Sendable (_ verified: [URL]) -> Void
+    /// Called once before a model times kernels against each other. Return when the caller's
+    /// own work no longer uses the CPU or the GPU.
+    public var willTimeKernels: @Sendable () -> Void
+
+    public init(
+        didReadWeights: @escaping @Sendable (_ verified: [URL]) -> Void = { _ in },
+        willTimeKernels: @escaping @Sendable () -> Void = {}
+    ) {
+        self.didReadWeights = didReadWeights
+        self.willTimeKernels = willTimeKernels
+    }
+
+    @TaskLocal public static var current: WeightLoadObserver?
+}
+
+/// Implemented by models that choose between checked kernels by their measured time while they
+/// prepare their inference state. Other work on the machine can change such a choice.
+public protocol LoadTimeKernelTiming {
+    var timesKernelsAtLoad: Bool { get }
+}
+
 /// Implemented by models that must exclude some checkpoint tensors before
 /// bulk materialization. The returned closure must capture only immutable,
 /// Sendable configuration; shard reads invoke it concurrently.
@@ -783,6 +813,19 @@ public func loadWeights(
             mark("bf16 convert")
         }
 
+        if let observer = WeightLoadObserver.current {
+            // The loader evaluated every array it read, so the files are done with
+            // unless an array maps one or the model reads a table from them.
+            if packedCheckpoint == nil, mappedRangeHolders.isEmpty,
+                filterOwner?.skipWholeShardPrefetch != true
+            {
+                observer.didReadWeights(weightFiles.filter { $0.source != nil }.map(\.url))
+            }
+            if (model as? any LoadTimeKernelTiming)?.timesKernelsAtLoad == true {
+                observer.willTimeKernels()
+            }
+        }
+
         // Build derived inference-only state and realize the model while the loader
         // still has exclusive access. Forward passes must remain read-only.
         materializeModelForInference(model)
@@ -831,18 +874,21 @@ public func loadWeights(
     let model = SendableBox(model)
     try await withCheckedThrowingContinuation {
         (continuation: CheckedContinuation<Void, any Error>) in
+        let observer = WeightLoadObserver.current
         DispatchQueue.global(qos: .userInitiated).async {
-            // The caller's withError does not reach this thread.
+            // The caller's withError and task-local values do not reach this thread.
             continuation.resume(
                 with: Result {
-                    try withLoaderThreadError {
-                        try loadWeights(
-                            modelDirectory: modelDirectory, model: model.consume(),
-                            quantization: quantization,
-                            perLayerQuantization: perLayerQuantization,
-                            weightFileSelection: weightFileSelection,
-                            excludedComponents: excludedComponents,
-                            componentLoading: componentLoading)
+                    try WeightLoadObserver.$current.withValue(observer) {
+                        try withLoaderThreadError {
+                            try loadWeights(
+                                modelDirectory: modelDirectory, model: model.consume(),
+                                quantization: quantization,
+                                perLayerQuantization: perLayerQuantization,
+                                weightFileSelection: weightFileSelection,
+                                excludedComponents: excludedComponents,
+                                componentLoading: componentLoading)
+                        }
                     }
                 })
         }
