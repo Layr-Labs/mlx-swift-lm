@@ -228,6 +228,7 @@ value does.
 | `DARKBLOOM_QWEN4_MULTIROW_ROUTER_GEMV` | on | off: multirow router rows keep one gathered GEMV slice per vector | `off` |
 | `DARKBLOOM_QWEN4_INDEX_ROW_BATCH` | on | off: dense rows append their QSA index windows row by row instead of to one cohort bank per layer | `off` |
 | `DARKBLOOM_QWEN4_GDN_ROW_STATES` | on | off: several rows' FP32 states are concatenated into one `[B, ...]` input (about 2 MiB a row a layer) instead of each row reading its own in place | `off` |
+| `DARKBLOOM_QWEN4_GDN_STATES_IN_PLACE` | on | off: two to four rows copy their FP32 states (about 2 MiB a row a layer) before each fused step instead of reading them in place through their strides | `off` |
 | `DARKBLOOM_QWEN4_MOE_PREFILL` | on | off: A3B prompt windows keep the shared sparse-MoE block | `off` |
 | `DARKBLOOM_QWEN4_MOE_FRONT_EARLY_RANKS` | on | off: every routed front SIMD group runs all eight rank-selection steps | `off` |
 | `DARKBLOOM_QWEN4_MOE_TAIL_LANE_COMBINE` | on | off: the parallel tail combines a quad's four rows in one lane, in turn | `off` |

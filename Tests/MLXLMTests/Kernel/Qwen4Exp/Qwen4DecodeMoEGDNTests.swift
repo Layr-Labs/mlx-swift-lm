@@ -1616,6 +1616,95 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    func testQwen4GDNStatesInPlaceSwitch() {
+        let key = "DARKBLOOM_QWEN4_GDN_STATES_IN_PLACE"
+        for value in [nil, "", "1", "on", "other"] {
+            XCTAssertTrue(
+                Qwen4ExpGDNFusedStep.statesInPlace(environment: value.map { [key: $0] } ?? [:]))
+        }
+        for value in ["0", " Off ", "false", "no"] {
+            XCTAssertFalse(Qwen4ExpGDNFusedStep.statesInPlace(environment: [key: value]))
+        }
+        for vector in [false, true] {
+            let source = Qwen4ExpGDNFusedStep.inPlaceRowsSource(vector: vector)
+            for row in 0 ..< Qwen4ExpGDNFusedStep.maximumInPlaceStateRows {
+                XCTAssertTrue(source.contains("row_strides = state_in\(row)_strides;"))
+            }
+        }
+    }
+
+    /// Two to four rows reading their FP32 states in place against the copies
+    /// and against one concatenated state: the same output, conv stack and
+    /// state stack bits. The states are what a cohort hands back (views of one
+    /// `[rows, steps, ...]` stack), a transposed state, a state one element
+    /// off a 16-byte boundary and one with every second key of a wider array.
+    func testQwen4GDNStatesInPlaceKeepTheCopiedLaunchBits() throws {
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            "Qwen4ExpGDNFusedStep is not verified on this GPU family")
+        let gdn = try qwen4A3BHeadGDN(seed: 131)
+        let qScale = Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k
+        for rows in 2 ... 5 {
+            for steps in [1, 2, 3] {
+                let seed = UInt64(5_100 + rows * 10 + steps)
+                let (conv, input, stack, wide) = withRandomState(MLXRandom.RandomState(seed: seed))
+                {
+                    (
+                        MLXRandom.normal([rows, 3, gdn.convDim]).asType(.bfloat16),
+                        (MLXRandom.normal([rows, steps, 512]) * 0.5).asType(.bfloat16),
+                        (MLXRandom.normal([rows, 2, 32, 128, 128]) * 0.1).asType(.float32),
+                        (MLXRandom.normal([1, 32, 128, 257]) * 0.1).asType(.float32)
+                    )
+                }
+                let views = (0 ..< rows).map { row in
+                    stack[row ..< row + 1].reshaped(2, 32, 128, 128)[row % 2 ..< row % 2 + 1]
+                }
+                var mixed = views
+                mixed[0] = views[0].swappedAxes(2, 3)
+                mixed[1] = wide[0..., 0..., 0..., 1 ..< 129]
+                if rows > 2 { mixed[2] = wide[0..., 0..., 0..., .stride(to: 256, by: 2)] }
+                eval([conv, input] + views + mixed)
+                let p = gdn.projectInputs(input, B: rows, S: steps)
+                func run(_ states: [MLXArray], inPlace: Bool) throws -> [MLXArray] {
+                    let out = try XCTUnwrap(
+                        Qwen4ExpGDNFusedStep.$statesInPlaceOverride.withValue(inPlace) {
+                            Qwen4ExpGDNFusedStep.apply(
+                                qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: conv,
+                                convWeight: gdn.conv1d.weight, ssmRows: states, aLog: gdn.aLog,
+                                dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                                eps: gdn.norm.eps, keyHeads: 16, valueHeads: 32)
+                        })
+                    return [out.normed, out.convStack, out.stateStack]
+                }
+                for (name, states) in [("views", views), ("mixed", mixed)] {
+                    let joined = try XCTUnwrap(
+                        Qwen4ExpGDNFusedStep.apply(
+                            qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: conv,
+                            convWeight: gdn.conv1d.weight, ssm: concatenated(states, axis: 0),
+                            aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale,
+                            normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
+                            valueHeads: 32))
+                    let want = [joined.normed, joined.convStack, joined.stateStack]
+                    for vector in [false, true] {
+                        try Qwen4ExpGDNVecState.$scope.withValue(vector) {
+                            let own = try run(states, inPlace: true)
+                            let copied = try run(states, inPlace: false)
+                            eval(own + copied + want)
+                            for (index, part) in ["output", "conv stack", "state stack"]
+                                .enumerated()
+                            {
+                                let label =
+                                    "\(part) rows=\(rows) S=\(steps) \(name) vector=\(vector)"
+                                assertBitIdentical(own[index], want[index], label)
+                                assertBitIdentical(copied[index], want[index], label + " copied")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The fused GDN window step with its FP32 state rows moved as float4s
     /// (`Qwen4ExpGDNVecState`) against today's kernel: the same output, conv
     /// stack and state stack bits, for one row at windows of 1, 2 and 3

@@ -71,6 +71,11 @@ extension UnitTests {
                 "GDN step rows vector state",
                 Qwen4ExpGDNFusedStep.vecStateSource(Qwen4ExpGDNFusedStep.rowsSource, rows: true)
             ),
+            ("GDN step rows in place", Qwen4ExpGDNFusedStep.inPlaceRowsSource(vector: false)),
+            (
+                "GDN step rows in place vector state",
+                Qwen4ExpGDNFusedStep.inPlaceRowsSource(vector: true)
+            ),
             ("HC norm", qwen4HCNormSource),
             ("HC split", qwen4HCNormHybridSource(rows: 256)),
             ("HC wide", qwen4HCNormHybridWideSource(rows: 256)),
