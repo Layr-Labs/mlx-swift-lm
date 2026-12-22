@@ -48,6 +48,18 @@ private func prefetchShards(_ urls: [URL]) {
 private func prefetchShards(_ urls: [URL]) {}
 #endif
 
+/// The files to give the read-ahead hint. A file with a verified source is left out: the source
+/// reads around the file cache, or has just filled it, so the hint would only read the file from
+/// disk again beside the load and leave a copy of it in memory. `DARKBLOOM_FAST_WEIGHT_READ=0`
+/// gives every file the hint.
+func shardsToPrefetch(
+    _ files: [CheckpointFile],
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> [URL] {
+    let all = environment["DARKBLOOM_FAST_WEIGHT_READ"] == "0"
+    return files.filter { all || $0.source == nil }.map(\.url)
+}
+
 /// One tensor's byte range in a safetensors file, from the file's own header.
 struct SafetensorSpan {
     let name: String
@@ -748,7 +760,7 @@ public func loadWeights(
         // would explicitly pull the 30 GiB SSD table into the unified buffer
         // cache even though the key filter below never evaluates those arrays.
         if filterOwner?.skipWholeShardPrefetch != true {
-            prefetchShards(weightFiles.map(\.url))
+            prefetchShards(shardsToPrefetch(weightFiles))
             mark("rdadvise")
         } else {
             mark("rdadvise skipped (checkpoint filter)")

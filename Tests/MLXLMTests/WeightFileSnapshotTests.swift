@@ -163,6 +163,22 @@ final class WeightFileSnapshotTests: XCTestCase {
         XCTAssertEqual(reported.withLock { $0 }, [["model.safetensors"], []])
     }
 
+    func testOnlyFilesWithoutAVerifiedSourceGetTheReadAheadHint() throws {
+        final class Source: WeightFileSource {
+            let byteCount = 0
+            func read(into buffer: UnsafeMutableRawBufferPointer, at offset: Int) throws {}
+        }
+        let plain = URL(fileURLWithPath: "/plain")
+        let verified = URL(fileURLWithPath: "/verified")
+        let files = [
+            CheckpointFile(url: plain), CheckpointFile(url: verified, source: Source()),
+        ]
+        XCTAssertEqual(shardsToPrefetch(files, environment: [:]), [plain])
+        let key = "DARKBLOOM_FAST_WEIGHT_READ"
+        XCTAssertEqual(shardsToPrefetch(files, environment: [key: "1"]), [plain])
+        XCTAssertEqual(shardsToPrefetch(files, environment: [key: "0"]), [plain, verified])
+    }
+
     func testAParentFolderReplacedAfterVerificationLeavesTheVerifiedWeights() throws {
         for (verifiedIndex, replacement, replacementIndex) in [
             (false, "model.safetensors", false),
