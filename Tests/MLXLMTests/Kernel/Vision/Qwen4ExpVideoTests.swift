@@ -436,6 +436,7 @@ extension KernelTests {
             let busy = failure(error(.decoderTemporarilyUnavailable)) as? VideoReaderFailure
             #expect(busy?.isTransient == true)
             #expect(failure(nil) as? Sampler.Failure == .missingFrame)
+            #expect(failure(error(.unknown)) as? Sampler.Failure == .missingFrame, "no cause")
             let av1 = kCMVideoCodecType_AV1
             #expect(failure(error(.decoderNotFound), av1) as? Sampler.Failure == .missingFrame)
             #expect(

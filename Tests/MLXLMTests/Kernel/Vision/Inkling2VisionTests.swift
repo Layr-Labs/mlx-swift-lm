@@ -208,6 +208,20 @@ extension KernelTests {
 
         /// A request with exactly the cap of images is prepared: one
         /// placeholder run and one grid per image.
+        /// A float image can hold NaN and values outside 0...1. Neither traps:
+        /// NaN reads as 0, and the rest are clamped.
+        @Test func nonFinitePixelsAreRead() throws {
+            let pixels: [Float] = [
+                .nan, .nan, .nan, 1, .infinity, 2, -1, 1, 0.5, 0.5, 0.5, .nan, 1, 0, 1, 1,
+            ]
+            let image = CIImage(
+                bitmapData: pixels.withUnsafeBytes { Data($0) }, bytesPerRow: 4 * 16,
+                size: CGSize(width: 4, height: 1), format: .RGBAf, colorSpace: nil)
+            let read = try Inkling2RGBImage(image)
+            #expect(read.width == 4 && read.height == 1)
+            #expect(Array(read.bytes[9 ..< 12]) == [255, 0, 255])
+        }
+
         @Test func requestAtTheImageCapIsPrepared() async throws {
             let cap = Inkling2Processor.maximumImagesPerRequest
             let tokenizer = Inkling2PlaceholderTokenizer(images: cap)

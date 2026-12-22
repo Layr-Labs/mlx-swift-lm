@@ -92,6 +92,14 @@ final class VideoReaderRetryTests: XCTestCase {
             (NSOSStatusErrorDomain, Int(kVTVideoDecoderMalfunctionErr)),
             (NSOSStatusErrorDomain, Int(kVTVideoDecoderNotAvailableNowErr)),
             (NSOSStatusErrorDomain, Int(kVTVideoDecoderRemovedErr)),
+            (NSOSStatusErrorDomain, Int(kVTCouldNotCreateInstanceErr)),
+            (NSOSStatusErrorDomain, -108),
+            (NSOSStatusErrorDomain, Int(kCMBlockBufferStructureAllocationFailedErr)),
+            (NSOSStatusErrorDomain, Int(kCMBlockBufferBlockAllocationFailedErr)),
+            (NSOSStatusErrorDomain, Int(kCMFormatDescriptionError_AllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCMSampleBufferError_AllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCVReturnAllocationFailed)),
+            (NSOSStatusErrorDomain, Int(kCVReturnPoolAllocationFailed)),
         ]
         XCTAssertEqual(
             Set(transient.map { "\($0.0) \($0.1)" }),
@@ -120,6 +128,31 @@ final class VideoReaderRetryTests: XCTestCase {
         let silent = VideoReaderFailure(status: AVAssetReader.Status.reading.rawValue, error: nil)
         XCTAssertFalse(silent.isTransient)
         XCTAssertEqual(silent.description, "video reader status 1: no error")
+    }
+
+    /// An AVFoundation error explains a failure unless it is a cancelled
+    /// operation or an unknown error without a cause.
+    func testOnlyAVFoundationErrorsWithACauseExplainAFailure() {
+        func error(_ code: AVError.Code, underlying: Int? = nil) -> NSError {
+            NSError(
+                domain: AVFoundationErrorDomain, code: code.rawValue,
+                userInfo: underlying.map {
+                    [NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: $0)]
+                } ?? [:])
+        }
+        XCTAssertEqual(
+            VideoReaderFailure(explaining: error(.fileFailedToParse))?.isTransient, false)
+        XCTAssertEqual(
+            VideoReaderFailure(explaining: error(.unknown, underlying: -12909))?.isTransient, false)
+        XCTAssertEqual(
+            VideoReaderFailure(explaining: error(.unknown, underlying: -12904))?.isTransient, true)
+        XCTAssertEqual(
+            VideoReaderFailure(explaining: error(.outOfMemory), medium: .audio)?.medium, .audio)
+        XCTAssertNil(VideoReaderFailure(explaining: error(.unknown)))
+        XCTAssertNil(VideoReaderFailure(explaining: error(.operationCancelled)))
+        XCTAssertNil(
+            VideoReaderFailure(explaining: NSError(domain: NSOSStatusErrorDomain, code: -12909)))
+        XCTAssertNil(VideoReaderFailure(explaining: CancellationError()))
     }
 
     func testRetryRunsOneSecondPassAndReportsEachFailedPass() async throws {

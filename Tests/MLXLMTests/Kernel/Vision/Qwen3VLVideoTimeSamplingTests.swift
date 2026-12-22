@@ -210,8 +210,9 @@ extension KernelTests {
             }
         }
 
-        /// A clip with intact tables and zeroed samples: no frame decodes on any
-        /// Mac, so the failure is the media's, not one a retry clears.
+        /// A clip with intact tables and NAL lengths but inverted samples: no
+        /// frame decodes on any Mac, so the failure is the media's, not one a
+        /// retry clears.
         @Test
         func clipWhoseSamplesDoNotDecodeIsTheMediasFault() async throws {
             let (folder, url) = try await Self.temporaryClip(frames: 20, fps: 10)
@@ -227,7 +228,13 @@ extension KernelTests {
                 let header = short == 1 ? 16 : 8
                 guard size >= header, offset + size <= bytes.count else { break }
                 if bytes[offset + 4 ..< offset + 8].elementsEqual("mdat".utf8) {
-                    bytes.resetBytes(in: offset + header ..< offset + size)
+                    var unit = offset + header
+                    while unit + 5 <= offset + size {
+                        let end = unit + 4 + integer(unit, 4)
+                        guard end > unit + 5, end <= offset + size else { break }
+                        for index in unit + 5 ..< end { bytes[index] = ~bytes[index] }
+                        unit = end
+                    }
                 }
                 offset += size
             }
