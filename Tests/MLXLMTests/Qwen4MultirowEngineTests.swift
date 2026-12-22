@@ -1023,7 +1023,7 @@ struct Qwen4MultirowEngineTests {
             var configuration = model().configuration
             configuration.modelType = modelType
             let target = Qwen4ExpTextModel(configuration)
-            let assistant = Assistant(
+            let assistant = try Assistant(
                 configuration: configuration, blockSize: 3, target: target,
                 verificationMode: .rectangular)
             for on in [true, false] {
