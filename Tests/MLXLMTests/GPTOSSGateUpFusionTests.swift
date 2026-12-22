@@ -168,4 +168,22 @@ struct GPTOSSGateUpFusionTests {
         let layer0 = try #require(model.namedModules().first { $0.0 == prefix }?.1 as? SwiGLUSwitchGLU)
         #expect(!layer0.hasFusedGateUp)
     }
+
+    @Test("fused gate-up policy admits 32-expert (20B) and 128-expert (120B) GPT-OSS geometries only")
+    func fusedGateUpExpertPolicy() throws {
+        func makeConfig(experts: Int) throws -> GPTOSSConfiguration {
+            try JSONDecoder().decode(GPTOSSConfiguration.self, from: Data("""
+            {"model_type":"gpt_oss","num_hidden_layers":0,"num_local_experts":\(experts),
+             "num_experts_per_tok":4,"vocab_size":64,"rms_norm_eps":0.00001,
+             "hidden_size":2880,"intermediate_size":2880,"head_dim":64,
+             "num_attention_heads":64,"num_key_value_heads":8,"sliding_window":128}
+            """.utf8))
+        }
+        #expect(try GPTOSSModel.useFusedGateUp(for: makeConfig(experts: 32), enabled: true))
+        #expect(try GPTOSSModel.useFusedGateUp(for: makeConfig(experts: 128), enabled: true))
+        #expect(try !GPTOSSModel.useFusedGateUp(for: makeConfig(experts: 32), enabled: false))
+        #expect(try !GPTOSSModel.useFusedGateUp(for: makeConfig(experts: 128), enabled: false))
+        #expect(try !GPTOSSModel.useFusedGateUp(for: makeConfig(experts: 4), enabled: true))
+        #expect(try !GPTOSSModel.useFusedGateUp(for: makeConfig(experts: 64), enabled: true))
+    }
 }

@@ -66,14 +66,18 @@ struct GPTOSSCompiledExpertsTests {
         #expect(!GPTOSSCompiledExpertsPolicy.resolve(nil, globalCompile: nil))
         #expect(GPTOSSCompiledExpertsPolicy.resolve("1", globalCompile: nil))
         #expect(!GPTOSSCompiledExpertsPolicy.resolve("1", globalCompile: "0"))
-        for batch in [1, 2, 4] {
-            #expect(GPTOSSCompiledExpertsPolicy.eligible(inputDims: 2880, hiddenDims: 2880, experts: 32,
-                        shape: [batch, 1, 2880], indicesShape: [batch, 1, 4], dtype: .float32))
+        for experts in [32, 128] {
+            for batch in [1, 2, 4] {
+                #expect(GPTOSSCompiledExpertsPolicy.eligible(inputDims: 2880, hiddenDims: 2880, experts: experts,
+                            shape: [batch, 1, 2880], indicesShape: [batch, 1, 4], dtype: .float32))
+            }
+            for shape in [[8, 1, 2880], [1, 2, 2880], [1, 1, 64]] {
+                #expect(!GPTOSSCompiledExpertsPolicy.eligible(inputDims: 2880, hiddenDims: 2880, experts: experts,
+                            shape: shape, indicesShape: [shape[0], shape[1], 4], dtype: .float32))
+            }
         }
-        for shape in [[8, 1, 2880], [1, 2, 2880], [1, 1, 64]] {
-            #expect(!GPTOSSCompiledExpertsPolicy.eligible(inputDims: 2880, hiddenDims: 2880, experts: 32,
-                        shape: shape, indicesShape: [shape[0], shape[1], 4], dtype: .float32))
-        }
+        #expect(!GPTOSSCompiledExpertsPolicy.eligible(inputDims: 2880, hiddenDims: 2880, experts: 64,
+                    shape: [1, 1, 2880], indicesShape: [1, 1, 4], dtype: .float32))
     }
 
     @Test("split/fused graph preserves dtype, finite output parity, and parameter tree")

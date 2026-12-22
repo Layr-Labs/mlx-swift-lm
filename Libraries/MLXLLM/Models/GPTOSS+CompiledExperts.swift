@@ -16,7 +16,7 @@ enum GPTOSSCompiledExpertsPolicy {
         inputDims: Int, hiddenDims: Int, experts: Int,
         shape: [Int], indicesShape: [Int], dtype: DType
     ) -> Bool {
-        guard inputDims == 2880, hiddenDims == 2880, experts == 32,
+        guard inputDims == 2880, hiddenDims == 2880, [32, 128].contains(experts),
             shape.count == 3, [1, 2, 4].contains(shape[0]),
             shape[1] == 1, shape[2] == inputDims,
             indicesShape == [shape[0], 1, 4]
