@@ -2851,6 +2851,17 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             eval(banks)
             assertBitIdentical(banks[0], banks[1], "bank from \(blocks) blocks")
         }
+        // The load check runs the kernel itself: another norm fails it, and so
+        // does a source the kernel declines, which serves the ops.
+        XCTAssertTrue(Qwen4ExpPooledKeyKernel.matchesOps(attention, source: source))
+        let otherNorm = Qwen4ExpPooledKeyKernel.Source(
+            weight: normWeight + MLXArray(0.5, dtype: .bfloat16), eps: source.eps,
+            invFreq: source.invFreq, rotaryDim: source.rotaryDim)
+        XCTAssertFalse(Qwen4ExpPooledKeyKernel.matchesOps(attention, source: otherNorm))
+        let declined = Qwen4ExpPooledKeyKernel.Source(
+            weight: source.weight, eps: source.eps, invFreq: source.invFreq[0 ..< 8],
+            rotaryDim: source.rotaryDim)
+        XCTAssertFalse(Qwen4ExpPooledKeyKernel.matchesOps(attention, source: declined))
         let planes = broadcast(ramp[.newAxis, 0..., 0...], to: [3, 1, 48])
         XCTAssertFalse(applies(keys, planes, 0, 1), "image positions keep the ops")
         XCTAssertFalse(applies(keys, ramp, 0, 5), "prompts keep the ops")

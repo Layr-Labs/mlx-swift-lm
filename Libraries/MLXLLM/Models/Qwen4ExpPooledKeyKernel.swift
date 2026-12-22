@@ -89,59 +89,68 @@ enum Qwen4ExpPooledKeyKernel {
         ])[0]
     }
 
-    /// Load-time bit check against the op chain on `attention`'s own norm and
-    /// rotation. A mismatch or an error keeps the op chain.
+    /// Whether the kernel itself gives the op chain's bits on `attention`'s own
+    /// norm and rotation, for one to four blocks at positions up to 262K. False
+    /// where it declines a case or an evaluation fails: the op chain is never
+    /// compared with itself.
+    static func matchesOps(_ attention: Qwen4ExpAttention, source: Source) -> Bool {
+        let dtype = source.weight.dtype
+        return (try? withError { error -> Bool in
+            CBv2DeferredHostFill.resolveBeforeEvaluation()
+            var checks: [MLXArray] = []
+            for (index, first) in [0, 2_044, 131_068, 262_112].enumerated() {
+                let seed = UInt64(0x504b_0000 + index * 4)
+                // Magnitudes spread over 2^±12, so the order of the sum shows.
+                let spread = pow(
+                    MLXArray(Float(2)),
+                    MLXRandom.uniform(
+                        low: Float(-12), high: Float(12), [1, 32, 128],
+                        key: MLXRandom.key(seed + 1)))
+                let normal = MLXRandom.normal([1, 32, 128], key: MLXRandom.key(seed))
+                let positions = MLXArray((0 ..< 32).map { Int32(first + $0) }, [1, 32])
+                for keys in [normal.asType(dtype), (normal * spread).asType(dtype)] {
+                    for (start, stop) in [(0, 1), (5, 6), (6, 8), (1, 4), (4, 8)] {
+                        guard
+                            let fused = $enabledOverride.withValue(
+                                true,
+                                operation: {
+                                    apply(
+                                        indexKeys: keys, positions: positions, source: source,
+                                        compressRatio: 4, startBlock: start, stopBlock: stop)
+                                })
+                        else { return false }
+                        let ops = Qwen4ExpGatheredQSA.poolCompletedIndexKeys(
+                            indexKeys: keys, indexPositionIds: positions, compressRatio: 4,
+                            indexKeyNorm: { attention.indexer.kLayerNorm($0) },
+                            applyIndexRope: { states, positions in
+                                attention.mrope.apply(
+                                    queries: states, keys: states, positionIds: positions
+                                ).0
+                            }, startBlock: start, stopBlock: stop)
+                        checks.append(
+                            all(fused.view(dtype: .uint16) .== ops.view(dtype: .uint16)))
+                    }
+                }
+            }
+            try error.check()
+            try checkedEval(checks)
+            return checks.allSatisfy { $0.item(Bool.self) }
+        }) ?? false
+    }
+
+    /// Load-time bit check (`matchesOps`). A mismatch, a declined case or an
+    /// error keeps the op chain.
     static func preCheck(_ attention: Qwen4ExpAttention?) {
         guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu, let attention,
             attention.indexer.compressRatio == 4, let source = attention.pooledKeySource
         else { return }
         let dtype = source.weight.dtype
         if lock.withLock({ verified.contains(dtype) }) { return }
-        let ok =
-            (try? withError { error -> Bool in
-                CBv2DeferredHostFill.resolveBeforeEvaluation()
-                var checks: [MLXArray] = []
-                for (index, first) in [0, 2_044, 131_068, 262_140].enumerated() {
-                    let seed = UInt64(0x504b_0000 + index * 4)
-                    // Magnitudes spread over 2^±12, so the order of the sum shows.
-                    let spread = pow(
-                        MLXArray(Float(2)),
-                        MLXRandom.uniform(
-                            low: Float(-12), high: Float(12), [1, 32, 128],
-                            key: MLXRandom.key(seed + 1)))
-                    let normal = MLXRandom.normal([1, 32, 128], key: MLXRandom.key(seed))
-                    let positions = MLXArray((0 ..< 32).map { Int32(first + $0) }, [1, 32])
-                    for keys in [normal.asType(dtype), (normal * spread).asType(dtype)] {
-                        for (start, stop) in [(0, 1), (5, 6), (6, 8)] {
-                            func pool(_ fused: Bool) -> MLXArray {
-                                $enabledOverride.withValue(fused) {
-                                    Qwen4ExpGatheredQSA.poolCompletedIndexKeys(
-                                        indexKeys: keys, indexPositionIds: positions,
-                                        compressRatio: 4,
-                                        indexKeyNorm: { attention.indexer.kLayerNorm($0) },
-                                        applyIndexRope: { states, positions in
-                                            attention.mrope.apply(
-                                                queries: states, keys: states,
-                                                positionIds: positions
-                                            ).0
-                                        }, fused: source, startBlock: start, stopBlock: stop)
-                                }
-                            }
-                            checks.append(
-                                all(
-                                    pool(true).view(dtype: .uint16)
-                                        .== pool(false).view(dtype: .uint16)))
-                        }
-                    }
-                }
-                try error.check()
-                try checkedEval(checks)
-                return checks.allSatisfy { $0.item(Bool.self) }
-            }) ?? false
+        let ok = matchesOps(attention, source: source)
         if ok { lock.withLock { _ = verified.insert(dtype) } }
         FileHandle.standardError.write(
             Data(
-                "[qwen4-qsa-pooled-key] load-time self-check: \(ok ? "ok" : "mismatched (off)")\n"
+                "[qwen4-qsa-pooled-key] load-time self-check: \(ok ? "ok" : "mismatched or declined (off)")\n"
                     .utf8))
     }
 
