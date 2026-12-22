@@ -242,8 +242,14 @@ enum Qwen4ExpVideoSampler {
             let (again, error) = try await generatedFrames(asset, times: [distinct[index]], resize)
             guard let frame = again[0] else {
                 try Task.checkCancellation()
-                throw droppedFrameFailure(
+                let failure = droppedFrameFailure(
                     error, codecs: formats.map { CMFormatDescriptionGetMediaSubType($0) })
+                if (failure as? VideoReaderFailure)?.isTransient == true,
+                    let read = try readerFailure(asset, track: track, at: distinct[index], fps: fps)
+                {
+                    throw read
+                }
+                throw failure
             }
             read[index] = frame
         }
@@ -262,6 +268,29 @@ enum Qwen4ExpVideoSampler {
             return Failure.missingFrame
         }
         return error.flatMap { VideoReaderFailure(explaining: $0) } ?? Failure.missingFrame
+    }
+
+    /// The error of an asset reader over the frame at `time`, nil when it reads
+    /// the frame. The generator reports a damaged sample as a decoder malfunction;
+    /// the reader names it.
+    private static func readerFailure(
+        _ asset: AVAsset, track: AVAssetTrack, at time: CMTime, fps: Double
+    ) throws -> VideoReaderFailure? {
+        guard let reader = try? AVAssetReader(asset: asset) else { return nil }
+        let output = AVAssetReaderTrackOutput(
+            track: track,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return nil }
+        reader.add(output)
+        reader.timeRange = CMTimeRange(
+            start: time, duration: CMTime(seconds: 1 / fps, preferredTimescale: 1_000_000))
+        guard reader.startReading() else { return VideoReaderFailure(reader: reader) }
+        defer { reader.cancelReading() }
+        while VideoReaderRetry.nextSample(output, of: reader) != nil {
+            try Task.checkCancellation()
+        }
+        return reader.status == .failed ? VideoReaderFailure(reader: reader) : nil
     }
 
     /// The frame count of a shown span (its duration times the nominal rate,
