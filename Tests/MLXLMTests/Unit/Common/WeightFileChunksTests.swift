@@ -69,6 +69,53 @@ extension UnitTests {
             #expect(measured.sha256 == SHA256.hash(data: file.bytes))
         }
 
+        /// Reads are 8 MiB: less than one, exactly two, and several with a short last one.
+        @Test(arguments: [0, 1, 5000, 16 << 20, (33 << 20) + 5], [false, true])
+        func readingAheadAndCachingChangeNoDigest(size: Int, cached: Bool) throws {
+            let file = try PatternFile(size: size)
+            let block = WeightFileBlockDigests.defaultBlockSize
+            let ranges =
+                size > 20 << 20 ? [100 ..< 9000, (8 << 20) - block ..< (24 << 20) + 1] : []
+            let plain = try ChunkVerifiedWeightFile.measuring(url: file.url, blockRanges: ranges)
+            let ahead = try ChunkVerifiedWeightFile.measuring(
+                url: file.url, blockRanges: ranges, cached: cached, readsAhead: true)
+            #expect(ahead.sha256 == SHA256.hash(data: file.bytes))
+            #expect(ahead.sha256 == plain.sha256)
+            #expect(ahead.file.chunkDigests == plain.file.chunkDigests)
+            #expect(try read(ahead.file, 0, size) == file.bytes)
+        }
+
+        /// A changed byte is refused when the reads that follow come from the file cache.
+        @Test func aCachedFileIsCheckedInTheBufferItIsReadInto() throws {
+            let file = try PatternFile(size: 9 << 20)
+            let measured = try ChunkVerifiedWeightFile.measuring(
+                url: file.url, cached: true, readsAhead: true)
+            try file.flip(at: (3 << 20) + 17)
+            #expect(throws: WeightFileReadError.chunkMismatch(path: file.url.path, chunk: 3)) {
+                try read(measured.file, 0, 9 << 20)
+            }
+            #expect(try read(measured.file, 0, 3 << 20) == file.bytes.prefix(3 << 20))
+        }
+
+        private final class FailingSource: WeightFileSource {
+            struct Refused: Error {}
+            let byteCount = 40 << 20
+            let failsAt: Int
+            init(failsAt: Int) { self.failsAt = failsAt }
+            func read(into buffer: UnsafeMutableRawBufferPointer, at offset: Int) throws {
+                if offset <= failsAt, failsAt < offset + buffer.count { throw Refused() }
+                buffer.initializeMemory(as: UInt8.self, repeating: 1)
+            }
+        }
+
+        @Test(arguments: [0, 8 << 20, (40 << 20) - 1], [false, true])
+        func aFailedReadFailsTheMeasurement(failsAt: Int, readsAhead: Bool) throws {
+            #expect(throws: FailingSource.Refused.self) {
+                try WeightFileChunkDigests.measure(
+                    source: FailingSource(failsAt: failsAt), readsAhead: readsAhead)
+            }
+        }
+
         /// Windows that end inside a chunk, on its edge and past several chunks.
         @Test(arguments: [1, 4096, 5000, 1 << 20])
         func hashingAFileAndItsChunksSideBySideGivesTheSameDigests(window: Int) throws {
