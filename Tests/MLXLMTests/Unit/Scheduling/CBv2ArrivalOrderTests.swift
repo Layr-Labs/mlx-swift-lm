@@ -22,6 +22,7 @@ extension UnitTests {
             Shape(grid: 2_048, budget: 6_208, partials: 3),
             Shape(grid: 4_096, budget: 12_288, partials: 3),
             Shape(grid: 4_096, budget: 4_096, partials: 1),
+            Shape(grid: 2_048, budget: 6_208, partials: 1),
         ]
         static let limit = CBv2SchedulerConfig.defaultArrivalOrderShortPromptTokens
         static let long = 131_188
@@ -237,6 +238,38 @@ extension UnitTests {
             #expect(run.problems.isEmpty)
             #expect(run.steps(quick).first == 1)
             #expect(try run.firstCell(waiting) > run.firstToken(quick))
+        }
+
+        /// With one partial prefill, short prompts that arrive together are read
+        /// one after another, alone and ahead of a half-read long prompt. With
+        /// three, they share every step.
+        @Test func onePartialPrefillReadsShortPromptsOneAfterAnother() throws {
+            let prompts = [2_375, 4_820, 9_276]
+            let one = Self.shapes[3]
+            for behindLong in [false, true] {
+                let run = Run(Self.scheduler(one))
+                let long = behindLong ? try run.add(Self.long) : nil
+                if behindLong { for _ in 0 ..< 8 { run.plan() } }
+                let arrived = run.step
+                let ids = try prompts.map { try run.add($0) }
+                run.drain()
+                #expect(run.problems.isEmpty)
+                var next = arrived
+                for (id, tokens) in zip(ids, prompts) {
+                    let cells = Self.cuts(tokens, grid: one.grid)
+                    #expect(run.sizes(id) == cells)
+                    #expect(run.steps(id) == Array(next ..< next + cells.count))
+                    next += cells.count
+                }
+                if let long {
+                    #expect(run.sizes(long) == Self.cuts(Self.long, grid: one.grid))
+                    #expect(try run.firstToken(long) > run.firstToken(ids[2]))
+                }
+            }
+            let shared = Run(Self.scheduler(Self.shapes[0]))
+            let ids = try prompts.map { try shared.add($0) }
+            shared.plan()
+            #expect(ids.allSatisfy { shared.steps($0) == [0] })
         }
 
         /// Without a competing long prompt, plans match those made with the
