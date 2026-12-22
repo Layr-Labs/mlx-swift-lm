@@ -1575,7 +1575,7 @@ final class Qwen4ExpAttention: Module {
         _ x: MLXArray, cache: any CBv2AttendingLayerCache,
         positionIds: MLXArray? = nil,
         batchedQSAEnabled: Bool? = nil,
-        promptTail: Bool = false, assistantRow: MLXArray? = nil,
+        promptTail: Bool = false, historyTailRows: Int = 0, assistantRow: MLXArray? = nil,
         trioProjection: Qwen4TrioProjection? = nil,
         deferCopyQuery: Bool = false,
         projected: [MLXArray]? = nil,
@@ -1752,7 +1752,7 @@ final class Qwen4ExpAttention: Module {
                         rotaryDim: ropeDims) : nil,
                 sparseGate: sparseGate,
                 alreadyGated: &alreadyGated,
-                tailQueryRows: tailQueryRows,
+                tailQueryRows: tailQueryRows, historyTailRows: historyTailRows,
                 tailAttendedRows: &tailAttendedRows)
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
@@ -1853,6 +1853,10 @@ final class Qwen4ExpAttention: Module {
             projectionRows.assistant(gated, cache: cache)
         {
             return outProjection(take(warmed, assistantRow, axis: 1))
+        }
+        if historyTailRows > 0, tailAttendedRows == historyTailRows {
+            return padded(
+                outProjection(warmed), widths: [0, .init((L - tailAttendedRows, 0)), 0])
         }
         if tailAttendedRows > 0 {
             if trims.output {
@@ -2141,7 +2145,7 @@ final class Qwen4ExpAttention: Module {
         fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil,
         sparseGate: MLXArray? = nil,
         alreadyGated: inout Bool,
-        tailQueryRows: Int = 0, tailAttendedRows: inout Int
+        tailQueryRows: Int = 0, historyTailRows: Int = 0, tailAttendedRows: inout Int
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -2397,11 +2401,16 @@ final class Qwen4ExpAttention: Module {
                 preconditionFailure(
                     "Qwen4 QSA indexer side-state shorter than the gathered KV")
             }
+            // Every row's K, V and index keys are stored above; only the rows
+            // read later attend (`Qwen4ExpHistoryTail`).
+            let attendedRows = (1 ..< L).contains(historyTailRows) ? historyTailRows : L
             let output = Qwen4ExpGatheredQSA.attend(
-                queries: queries,
+                queries: attendedRows < L
+                    ? queries[0..., 0..., (L - attendedRows)..., 0...] : queries,
                 keys: views[0].keys,
                 values: views[0].values,
-                indexQueries: indexQueries,
+                indexQueries: attendedRows < L
+                    ? indexQueries[0..., (L - attendedRows)..., 0..., 0...] : indexQueries,
                 indexKeys: indexKeys,
                 indexPositionIds: indexPositionIds,
                 queryHeads: attentionHeads,
@@ -2421,7 +2430,8 @@ final class Qwen4ExpAttention: Module {
             {
                 Qwen4ExpPrefillMirror.layerBoundary(output)
             }
-            return output.reshaped(B, L, -1).asType(x.dtype)
+            if attendedRows < L { tailAttendedRows = attendedRows }
+            return output.reshaped(B, attendedRows, -1).asType(x.dtype)
         }
         if gatheredDecodeEligible(batch: B, length: L, offset: offset, positionIds: positionIds) {
             // Fusion `_gathered_text_decode`. Past the budget the model is
@@ -2670,6 +2680,19 @@ final class Qwen4ExpAttention: Module {
     }
 
     func verifyOutput(_ gated: MLXArray) -> MLXArray { outProjection(gated) }
+
+    /// The output gate and `o_proj` as a prompt window takes them
+    /// (`Qwen4ExpHistoryTail`'s load-time check).
+    func gateAndProject(_ attended: MLXArray, gate: MLXArray) -> MLXArray {
+        let (B, L) = (attended.dim(0), attended.dim(1))
+        guard Qwen4ExpFusions.isEnabled, attended.dtype == gate.dtype else {
+            return outProjection(attended * sigmoid(gate.reshaped(B, L, -1)))
+        }
+        return outProjection(
+            Qwen35DecodeFusions.sigmoidGate(
+                attended.reshaped(B, L, attentionHeads, -1), gate
+            ).reshaped(B, L, -1))
+    }
 
     private func qwen4Linear(_ linear: Linear, _ x: MLXArray) -> MLXArray {
         Qwen4ExpAffineQMM.apply(linear, x)
@@ -3441,6 +3464,7 @@ final class Qwen4ExpDecoderLayer: Module {
         captureRecurrentWindow: Bool = false,
         moeTailRows: Int = 0,
         promptTail: Bool = false,
+        historyTailRows: Int = 0,
         decodePLE: Bool = false,
         selectOutputRow: MLXArray? = nil,
         cohortOutputRows: MLXArray? = nil,
@@ -3623,6 +3647,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 selfAttn!.cbv2Forward(
                     attnInput, cache: attentionCache, positionIds: positionIds,
                     promptTail: promptTail && moeTailRows == Qwen4ExpAttentionRows.queryRows,
+                    historyTailRows: historyTailRows,
                     assistantRow: selectOutputRow, trioProjection: eligibleTrio,
                     deferCopyQuery: deferCopyQuery)
             }
@@ -3760,6 +3785,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 let oneRow: Bool = Qwen4ExpLastLayerTail.oneRowMoEVerified
                 return routedMLP(mlpMixed, tailRows: moeTailRows, replicateLastRow: oneRow)
             }
+            if historyTailRows > 0 { return routedMLP(mlpMixed, tailRows: historyTailRows) }
             let mlpInput = Qwen4ExpWeightWarm.beforeMLP(
                 mlpMixed,
                 mixerUp: captureRecurrentWindow && selectOutputRow == nil
@@ -3929,6 +3955,7 @@ final class Qwen4ExpTextModelInner: Module {
         positionIds: MLXArray? = nil,
         captureRecurrentWindow: Bool = false,
         lastLayerTailRows: Int = 0,
+        historyTailRows: Int = 0,
         decodePLE: Bool = false
     ) -> MLXArray {
         func run() -> MLXArray {
@@ -3936,7 +3963,7 @@ final class Qwen4ExpTextModelInner: Module {
                 inputs, inputEmbeddings: inputEmbeddings, caches: caches,
                 recurrentState: recurrentState, positionIds: positionIds,
                 captureRecurrentWindow: captureRecurrentWindow, lastLayerTailRows: lastLayerTailRows,
-                decodePLE: decodePLE)
+                historyTailRows: historyTailRows, decodePLE: decodePLE)
         }
         guard Qwen4ExpAffineQMV.gdn3Requested else { return run() }
         return gdn3.withTarget(
@@ -3954,6 +3981,7 @@ final class Qwen4ExpTextModelInner: Module {
         positionIds: MLXArray? = nil,
         captureRecurrentWindow: Bool = false,
         lastLayerTailRows: Int = 0,
+        historyTailRows: Int = 0,
         decodePLE: Bool = false
     ) -> MLXArray {
         // The engine's step forward (`cbv2Forward` and MTP verify enter here).
@@ -4268,6 +4296,8 @@ final class Qwen4ExpTextModelInner: Module {
                         moeTailRows: modelLayerIndex == layers.count - 1 ? lastLayerTailRows : 0,
                         promptTail: lastLayerTailRows > 0 && inputEmbeddings == nil
                             && !captureRecurrentWindow,
+                        historyTailRows: modelLayerIndex == layers.count - 1
+                            && !captureRecurrentWindow ? historyTailRows : 0,
                         decodePLE: decodePLE,
                         submitFirstMixer: modelLayerIndex == 0 ? submitFirstMixer : nil,
                         preparedInput: prepared?.0, attentionBranch: branches?.0,
@@ -5689,6 +5719,9 @@ public class Qwen4ExpTextModel:
     public let configuration: Qwen4ExpTextConfiguration
     private let kernelEnvironment: Qwen4ExpEnvironment.ModelSnapshot?
     let gdnReadiness = Qwen4ExpGDNDeferred.Readiness()
+    /// Residual rows the installed MTP drafter reads before a prompt chunk's
+    /// end (`Qwen4ExpHistoryTail`); nil: all of them. Set once at load.
+    var mtpHistoryRows: Int?
     // CBv2 asks for this immutable metadata several times while building a
     // step. Cache only the BF16 layout and still read the live embedding dtype.
     private let bfloatRecurrentSpec: CBv2RecurrentStateSpec?
@@ -7171,13 +7204,20 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             }
             return attending
         }
+        let historyTail = Qwen4ExpHistoryTail.active(
+            width: tokens.dim(1), batch: tokens.dim(0), history: mtpHistoryRows)
         let residual = model.cbv2ForwardResidual(
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
-            captureRecurrentWindow: false)
+            captureRecurrentWindow: false, historyTailRows: historyTail)
         if recurrentState.first?.layerSlice?.pending != nil { return (residual, residual) }
+        if historyTail > 0 { Qwen4ExpHistoryTail.record() }
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
-            model.hyperConnectionMixer.mix(residual)
+            // Only the last row is read below.
+            historyTail > 0 && Qwen4ExpLastLayerTail.mixVerified
+                ? model.hyperConnectionMixer.mix(
+                    residual[0..., (residual.dim(1) - Qwen4ExpLastLayerTail.tailRows)..., 0...])
+                : model.hyperConnectionMixer.mix(residual)
         }
         let last = mixed[0..., (mixed.dim(1) - 1)..., 0...]
         switch requirement {

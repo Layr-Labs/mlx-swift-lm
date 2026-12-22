@@ -759,6 +759,7 @@ reapply a value at launch.
 | --- | --- | --- |
 | `DARKBLOOM_QWEN4_LAST_LAYER_ATTN_LAST_BLOCK` | Limit final attention to the last block. | [Qwen4ExpLastLayerTail](../Libraries/MLXLLM/Models/Qwen4ExpLastLayerTail.swift#L38) |
 | `DARKBLOOM_QWEN4_LAST_LAYER_ATTN_TAIL` | Select final attention tail rows. | [Qwen4ExpAttentionRows](../Libraries/MLXLLM/Models/Qwen4ExpAttentionRows.swift#L18) |
+| `DARKBLOOM_QWEN4_LAST_LAYER_HISTORY_TAIL` | Run the last layer's attention and experts only for the prompt rows the MTP drafter keeps. | [Qwen4ExpHistoryTail](../Libraries/MLXLLM/Models/Qwen4ExpHistoryTail.swift#L24) |
 | `DARKBLOOM_QWEN4_LAST_LAYER_MLP_TAIL` | Select final feed-forward tail rows. | [Qwen4ExpLastLayerTail](../Libraries/MLXLLM/Models/Qwen4ExpLastLayerTail.swift#L47) |
 | `DARKBLOOM_QWEN4_LAST_LAYER_MOE_ONE_ROW` | Use one expert row in the final layer. | [Qwen4ExpLastLayerTail](../Libraries/MLXLLM/Models/Qwen4ExpLastLayerTail.swift#L61) |
 | `DARKBLOOM_QWEN4_LAST_LAYER_TAIL` | Restrict final-layer work to the tail. | [Qwen4ExpLastLayerTail](../Libraries/MLXLLM/Models/Qwen4ExpLastLayerTail.swift#L29) |
