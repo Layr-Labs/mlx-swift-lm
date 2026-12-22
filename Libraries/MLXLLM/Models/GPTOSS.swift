@@ -696,10 +696,14 @@ public class GPTOSSModel: Module, LLMModel, KVCacheDimensionProvider {
     var savedFusedExpertPaths = Set<String>()
     static let fusedGateUpEnabled =
         ProcessInfo.processInfo.environment["DARKBLOOM_GPTOSS_FUSED_GATE_UP"] != "0"
-    private var useFusedGateUp: Bool {
-        Self.fusedGateUpEnabled && configuration.hiddenSize == 2880
-            && configuration.intermediateSize == 2880 && configuration.localExperts == 32
+    static func useFusedGateUp(
+        for configuration: GPTOSSConfiguration, enabled: Bool = fusedGateUpEnabled
+    ) -> Bool {
+        enabled && configuration.hiddenSize == 2880
+            && configuration.intermediateSize == 2880
+            && [32, 128].contains(configuration.localExperts)
     }
+    var useFusedGateUp: Bool { Self.useFusedGateUp(for: configuration) }
     @ModuleInfo(key: "lm_head") var lmHead: Linear
 
     public init(_ config: GPTOSSConfiguration) {

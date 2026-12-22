@@ -3,6 +3,7 @@ import MLX
 import MLXNN
 import MLXRandom
 import Testing
+
 @testable import MLXLLM
 @testable import MLXLMCommon
 
@@ -15,10 +16,11 @@ struct GPTOSSCompiledExpertsTests {
         let recorder = CBv2ForwardShapeRecorder()
         try recorder.reset()
         let before = recorder.snapshot()
-        for _ in 0..<2 {
+        for _ in 0 ..< 2 {
             let step = recorder.beginStep()
             let output = CBv2ForwardShapeObservation.dispatch(step: step, phase: .decode) {
-                let call = CBv2ForwardShapeObservation.beginTarget(liveBatchRows: 2, sequenceWidth: 1)
+                let call = CBv2ForwardShapeObservation.beginTarget(
+                    liveBatchRows: 2, sequenceWidth: 1)
                 defer { call?.end() }
                 return expert.compiledExpertForward(input, indices)
             }
@@ -36,9 +38,10 @@ struct GPTOSSCompiledExpertsTests {
     }
 
     private func layer(fused: Bool = false) -> SwiGLUSwitchGLU {
-        MLXRandom.seed(0xC0DEC0DE)
-        let layer = SwiGLUSwitchGLU(inputDims: 64, hiddenDims: 64,
-                                    numExperts: 4, bias: true, fusedGateUp: fused)
+        MLXRandom.seed(0xC0DE_C0DE)
+        let layer = SwiGLUSwitchGLU(
+            inputDims: 64, hiddenDims: 64,
+            numExperts: 4, bias: true, fusedGateUp: fused)
         quantize(model: layer, groupSize: 32, bits: 4, mode: .mxfp4)
         eval(layer)
         return layer
@@ -46,7 +49,7 @@ struct GPTOSSCompiledExpertsTests {
 
     private func inputs(batch: Int, dtype: DType) -> (MLXArray, MLXArray) {
         let input = (MLXRandom.normal([batch, 1, 64]) * 0.25).asType(dtype)
-        let ids: [UInt32] = (0..<(batch * 4)).map { UInt32(($0 * 3 + 1) % 4) }
+        let ids: [UInt32] = (0 ..< (batch * 4)).map { UInt32(($0 * 3 + 1) % 4) }
         return (input, MLXArray(ids).reshaped(batch, 1, 4))
     }
 
@@ -58,7 +61,9 @@ struct GPTOSSCompiledExpertsTests {
         #expect(actual.shape == expected.shape)
         let error = abs(actual.asType(.float32) - expected.asType(.float32)).max().item(Float.self)
         #expect(error.isFinite && error <= 1e-5)
-        #expect(argMax(actual, axis: -1).asArray(Int32.self) == argMax(expected, axis: -1).asArray(Int32.self))
+        #expect(
+            argMax(actual, axis: -1).asArray(Int32.self)
+                == argMax(expected, axis: -1).asArray(Int32.self))
     }
 
     @Test("default off; multi-token prefill, B8, and other geometry stay eager")
@@ -66,14 +71,24 @@ struct GPTOSSCompiledExpertsTests {
         #expect(!GPTOSSCompiledExpertsPolicy.resolve(nil, globalCompile: nil))
         #expect(GPTOSSCompiledExpertsPolicy.resolve("1", globalCompile: nil))
         #expect(!GPTOSSCompiledExpertsPolicy.resolve("1", globalCompile: "0"))
-        for batch in [1, 2, 4] {
-            #expect(GPTOSSCompiledExpertsPolicy.eligible(inputDims: 2880, hiddenDims: 2880, experts: 32,
+        for experts in [32, 128] {
+            for batch in [1, 2, 4] {
+                #expect(
+                    GPTOSSCompiledExpertsPolicy.eligible(
+                        inputDims: 2880, hiddenDims: 2880, experts: experts,
                         shape: [batch, 1, 2880], indicesShape: [batch, 1, 4], dtype: .float32))
-        }
-        for shape in [[8, 1, 2880], [1, 2, 2880], [1, 1, 64]] {
-            #expect(!GPTOSSCompiledExpertsPolicy.eligible(inputDims: 2880, hiddenDims: 2880, experts: 32,
+            }
+            for shape in [[8, 1, 2880], [1, 2, 2880], [1, 1, 64]] {
+                #expect(
+                    !GPTOSSCompiledExpertsPolicy.eligible(
+                        inputDims: 2880, hiddenDims: 2880, experts: experts,
                         shape: shape, indicesShape: [shape[0], shape[1], 4], dtype: .float32))
+            }
         }
+        #expect(
+            !GPTOSSCompiledExpertsPolicy.eligible(
+                inputDims: 2880, hiddenDims: 2880, experts: 64,
+                shape: [1, 1, 2880], indicesShape: [1, 1, 4], dtype: .float32))
     }
 
     @Test("split/fused graph preserves dtype, finite output parity, and parameter tree")
@@ -98,7 +113,10 @@ struct GPTOSSCompiledExpertsTests {
         let (x, ids) = inputs(batch: 2, dtype: .float32)
         assertParity(module, x, ids)
         let parameters = Dictionary(uniqueKeysWithValues: module.parameters().flattened())
-        module.update(parameters: ModuleParameters.unflattened([("down_proj.bias", parameters["down_proj.bias"]! + 1)]))
+        module.update(
+            parameters: ModuleParameters.unflattened([
+                ("down_proj.bias", parameters["down_proj.bias"]! + 1)
+            ]))
         assertParity(module, x, ids)
         parameters["up_proj.bias"]!._updateInternal(parameters["up_proj.bias"]! + 2)
         assertParity(module, x, ids)
