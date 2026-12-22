@@ -63,6 +63,17 @@ extension UnitTests {
                 ])
         }
 
+        @Test func aLoadSaysWhetherItTimesKernels() {
+            for (gpu, off, times) in [
+                ("Apple M5 Ultra", nil, false), ("Apple M5 Ultra", "0", true), ("Apple M5 Max", nil, true),
+            ] as [(String, String?, Bool)] {
+                let env = off.map { ["DARKBLOOM_QWEN4_KERNEL_CHOICE_TABLE": $0] } ?? [:]
+                Table.$override.withValue(Table.resolve(gpu: gpu, environment: env)) {
+                    #expect(Table.timesAtLoad == times, "\(gpu) \(off ?? "unset")")
+                }
+            }
+        }
+
         @Test func wave6EntriesNeedTheirSwitch() {
             let label = "8-bit verify K=2048 N=12352 rows=2 vec_r2"
             for gpu in ["Apple M5 Ultra", "Apple M5 Max"] {

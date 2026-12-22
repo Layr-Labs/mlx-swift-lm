@@ -36,6 +36,9 @@ package struct Qwen4ExpKernelTable: Equatable, Sendable {
     /// Tests only.
     @TaskLocal package static var override: Self?
 
+    /// Whether a Qwen4 load on this GPU may time kernels.
+    package static var timesAtLoad: Bool { !(override ?? current).complete }
+
     /// The answer for `label` on this GPU, logged, or nil when the caller has to
     /// time it. Ask only after the bit comparison passed.
     package static func settled(_ label: String) -> Bool? {
