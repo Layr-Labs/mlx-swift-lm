@@ -29,12 +29,20 @@ enum Qwen4ExpHistoryTail {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }
 
+    /// One target's rows, set by each drafter that loads for it. Drafters that
+    /// read different rows, or one whose check failed, leave every row.
+    struct Policy: Sendable {
+        private(set) var rows: Int?
+        private var adopted = false
+
+        mutating func adopt(_ next: Int?) {
+            rows = adopted && rows != next ? nil : next
+            adopted = true
+        }
+    }
+
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var verified = false
     nonisolated(unsafe) private static var calls = 0
-    /// Tests only: small models have no load-time check.
-    @TaskLocal static var verifiedOverride: Bool?
-    static var isVerified: Bool { verifiedOverride ?? lock.withLock { verified } }
     /// Prompt chunks whose last layer ran over its tail only.
     static func snapshot() -> Int { lock.withLock { calls } }
     /// Logs the 1st, 2nd, 4th, 8th ... chunk, so a server log shows it at work.
@@ -63,24 +71,26 @@ enum Qwen4ExpHistoryTail {
     }
 
     static func active(width: Int, batch: Int, history: Int?) -> Int {
-        guard batch == 1, isVerified, Qwen4ExpDecodeProfile.dumpDirectory == nil,
+        guard batch == 1, Qwen4ExpDecodeProfile.dumpDirectory == nil,
             Qwen4ExpStageRepeat.spec == nil
         else { return 0 }
         return rows(width: width, history: history)
     }
 
-    static func preCheck(_ layer: Qwen4ExpDecoderLayer?, history: Int?) {
-        lock.withLock { verified = false }
+    static func preCheck(_ layer: Qwen4ExpDecoderLayer?, history: Int?) -> Bool {
+        // Row lists form their own groups from a tile's first row.
         guard isEnabled(), let history, let layer, !layer.isLinear, !layer.hasPLE,
-            let attention = layer.selfAttn, Device.defaultDevice().deviceType == .gpu
-        else { return }
+            let attention = layer.selfAttn, !attention.qsaRowLists,
+            Device.defaultDevice().deviceType == .gpu
+        else { return false }
         let start = DispatchTime.now().uptimeNanoseconds
         let hidden = layer.mlpHyperConnection.hiddenSize
         var checked = 0
         let ok =
             (try? withError { fault -> Bool in
-                // Whole chunks, and a last chunk whose tail is as short as it gets.
-                for (index, width) in [2048, 4096, 4097].enumerated() {
+                // Whole chunks, and last chunks whose final query tile is one row,
+                // a few rows and most of a tile.
+                for (index, width) in [2048, 4096, 4097, 2080, 3500].enumerated() {
                     let keep = rows(width: width, history: history)
                     guard keep > 0 else { continue }
                     let seed = UInt64(0x4854_0000 + index * 8)
@@ -96,12 +106,12 @@ enum Qwen4ExpHistoryTail {
                 }
                 return checked > 0
             }) ?? false
-        lock.withLock { verified = ok }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         let message =
             "[qwen4-last-layer-history-tail] load-time self-check: \(ok ? "ok" : "off"), "
             + "\(checked) widths, \(history) rows kept, \(String(format: "%.0f", ms)) ms\n"
         FileHandle.standardError.write(Data(message.utf8))
+        return ok
     }
 
     /// The last `rows` rows of both windows, bit for bit.
@@ -147,7 +157,7 @@ extension Qwen4ExpAttention {
                 indexerHeadDim: indexer.headDim, compressRatio: ratio,
                 tokenBudget: indexer.tokenBudget,
                 indexKeyNorm: { $0 }, applyIndexRope: { states, _ in states },
-                pooledIndexKeys: pooled,
+                pooledIndexKeys: pooled, leadingRows: start,
                 scoreTile: scoreTile, inexactPrefill: inexactPrefill, selectorV2: selectorV2,
                 qsaGQA8Depad: qsaGQA8Depad, rowListsEligible: qsaRowLists)
             return gateAndProject(

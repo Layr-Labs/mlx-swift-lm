@@ -373,6 +373,7 @@ enum Qwen4ExpGatheredQSA {
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
         pooledIndexKeys: MLXArray?,
+        leadingRows: Int = 0,
         scoreTile: Bool = false, inexactPrefill: Bool = false, selectorV2: Bool = false,
         qsaGQA8Depad: Bool = false, rowListsEligible: Bool = false
     ) -> MLXArray {
@@ -382,6 +383,7 @@ enum Qwen4ExpGatheredQSA {
         precondition(keys.dim(1) == kvHeads && keys.dim(3) == headDim)
         precondition(queryHeads % kvHeads == 0)
         precondition(tokenBudget > 0 && tokenBudget % compressRatio == 0)
+        precondition(leadingRows >= 0)
 
         let batch = 1
         let queryTokens = queries.dim(2)
@@ -400,7 +402,7 @@ enum Qwen4ExpGatheredQSA {
         let chunk = queryChunk(
             keyTokens: keyTokens, compressRatio: ratio, native: nativeEligible,
             scoreTile: scoreTile,
-            queryTokens: queryTokens,
+            queryTokens: leadingRows + queryTokens,
             qualifiedForBalance: inexactPrefill && ratio == Qwen4ExpNativeIndexer.maskRatio)
         let pooled: MLXArray?
         if maxBlocks > 0 {
@@ -422,7 +424,10 @@ enum Qwen4ExpGatheredQSA {
         var outputs: [MLXArray] = []
         var start = 0
         while start < queryTokens {
-            let stop = min(start + chunk, queryTokens)
+            // The tiles of the whole window: a row keeps the kernels its tile's
+            // width selects when the rows before it are left out.
+            let row = leadingRows + start
+            let stop = min(start + chunk - row % chunk, queryTokens)
             let chunkTokens = stop - start
             let absolute = int32Range(queryStart + start, queryStart + stop)
             let visible = (absolute + 1).reshaped([1, chunkTokens])

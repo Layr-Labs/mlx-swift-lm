@@ -51,8 +51,9 @@ final class Qwen4ExpHistoryTailTests: XCTestCase {
     private func run(_ model: Qwen4ExpTextModel, chunks: [Int], history: Int?) throws
         -> (hidden: [MLXArray], logits: MLXArray, state: [MLXArray])
     {
-        model.mtpHistoryRows = history
-        defer { model.mtpHistoryRows = nil }
+        model.mtpHistory = .init()
+        model.mtpHistory.adopt(history)
+        defer { model.mtpHistory = .init() }
         let caches = try model.cbv2LayerKinds.enumerated().map { index, kind in
             let row = CBv2FullSequenceKV(
                 promptLength: 4096, maxLength: 8192, kvHeads: 1, headDim: 64)
@@ -107,17 +108,14 @@ final class Qwen4ExpHistoryTailTests: XCTestCase {
             Qwen4ExpHistoryTail.isEnabled(environment: [Qwen4ExpHistoryTail.envFlag: "1"]))
     }
 
-    /// Whole chunks, a last chunk shorter than the history and one longer.
+    /// Whole chunks, a last chunk shorter than the history and one longer, and
+    /// one whose last row is alone in its query tile.
     func testKeptRowsLogitsAndCachesKeepTheirBits() throws {
         let model = model()
-        for chunks in [[1536, 1536, 40], [1536, 1601]] {
-            let full = try Qwen4ExpHistoryTail.$verifiedOverride.withValue(true) {
-                try run(model, chunks: chunks, history: nil)
-            }
+        for chunks in [[1536, 1536, 40], [1536, 1601], [1536, 2049]] {
+            let full = try run(model, chunks: chunks, history: nil)
             let before = Qwen4ExpHistoryTail.snapshot()
-            let tail = try Qwen4ExpHistoryTail.$verifiedOverride.withValue(true) {
-                try run(model, chunks: chunks, history: 513)
-            }
+            let tail = try run(model, chunks: chunks, history: 513)
             XCTAssertEqual(Qwen4ExpHistoryTail.snapshot() - before, 2, "\(chunks)")
             for (index, (a, b)) in zip(full.hidden, tail.hidden).enumerated() {
                 XCTAssertEqual(a.shape, b.shape)
@@ -138,13 +136,50 @@ final class Qwen4ExpHistoryTailTests: XCTestCase {
         }
     }
 
-    func testUnverifiedOrKilledRunsEveryRow() throws {
-        let model = model()
-        let before = Qwen4ExpHistoryTail.snapshot()
-        _ = try Qwen4ExpHistoryTail.$verifiedOverride.withValue(false) {
-            try run(model, chunks: [1536], history: 513)
+    func testDraftersThatDisagreeKeepEveryRow() {
+        var policy = Qwen4ExpHistoryTail.Policy()
+        XCTAssertNil(policy.rows)
+        policy.adopt(513)
+        policy.adopt(513)
+        XCTAssertEqual(policy.rows, 513)
+        policy.adopt(4097)
+        XCTAssertNil(policy.rows)
+        var failedFirst = Qwen4ExpHistoryTail.Policy()
+        failedFirst.adopt(nil)
+        failedFirst.adopt(513)
+        XCTAssertNil(failedFirst.rows)
+    }
+
+    /// A tail attends in the whole window's query tiles, so its last rows take
+    /// the kernels their own tile's width selects.
+    func testTailKeepsTheWindowsQueryTiles() {
+        let keyTokens = 3000
+        func random(_ shape: [Int], _ seed: UInt64) -> MLXArray {
+            MLXRandom.normal(shape, key: MLXRandom.key(seed)).asType(.bfloat16)
         }
-        XCTAssertEqual(Qwen4ExpHistoryTail.snapshot(), before)
+        let k = random([1, 2, keyTokens, 256], 1)
+        let v = random([1, 2, keyTokens, 256], 2)
+        let pooled = random([1, keyTokens / 4, 128], 3)
+        for width in [2048, 2049, 2064, 2080] {
+            let q = random([1, 16, width, 256], 4)
+            let index = random([1, width, 4, 128], 5)
+            func attend(_ start: Int) -> MLXArray {
+                Qwen4ExpGatheredQSA.attend(
+                    queries: q[0..., 0..., start..., 0...], keys: k, values: v,
+                    indexQueries: index[0..., start..., 0..., 0...],
+                    indexKeys: pooled, indexPositionIds: pooled,
+                    queryHeads: 16, kvHeads: 2, headDim: 256, indexerHeadDim: 128,
+                    compressRatio: 4, tokenBudget: 2048,
+                    indexKeyNorm: { $0 }, applyIndexRope: { states, _ in states },
+                    pooledIndexKeys: pooled, leadingRows: start,
+                    scoreTile: true, inexactPrefill: true, selectorV2: true)
+            }
+            let start = width - Qwen4ExpHistoryTail.rows(width: width, history: 513)
+            XCTAssertGreaterThan(start, 0)
+            XCTAssertEqual(
+                Qwen4ExpKernelSupport.bitPatterns(attend(0)[0..., start..., 0..., 0...]),
+                Qwen4ExpKernelSupport.bitPatterns(attend(start)), "\(width)")
+        }
     }
 
     /// Rows above the newest `limit` pairs and the frontier are poisoned: the

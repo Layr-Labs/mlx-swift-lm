@@ -1000,9 +1000,10 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
         assistant.prepareMTPModuleKernels()
         assistant.prepareAccept3()
         assistant.prepareTrioDrafts()
-        target.mtpHistoryRows = Qwen4ExpHistoryTail.historyRows(
+        let history = Qwen4ExpHistoryTail.historyRows(
             limit: assistant.primeTokenLimit, trims: assistant.checkpointPolicy.trim)
-        Qwen4ExpHistoryTail.preCheck(target.model.layers.last, history: target.mtpHistoryRows)
+        target.mtpHistory.adopt(
+            Qwen4ExpHistoryTail.preCheck(target.model.layers.last, history: history) ? history : nil)
         return assistant
     }
 

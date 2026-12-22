@@ -2421,7 +2421,7 @@ final class Qwen4ExpAttention: Module {
                 tokenBudget: indexer.tokenBudget,
                 indexKeyNorm: indexKeyNorm,
                 applyIndexRope: applyIndexRope,
-                pooledIndexKeys: pooled,
+                pooledIndexKeys: pooled, leadingRows: L - attendedRows,
                 scoreTile: scoreTile, inexactPrefill: inexactPrefill, selectorV2: selectorV2,
                 qsaGQA8Depad: qsaGQA8Depad, rowListsEligible: qsaRowLists)
             Qwen4ExpQSALayerSync.afterAttend(output, keyTokens: views[0].keys.dim(2))
@@ -5719,9 +5719,9 @@ public class Qwen4ExpTextModel:
     public let configuration: Qwen4ExpTextConfiguration
     private let kernelEnvironment: Qwen4ExpEnvironment.ModelSnapshot?
     let gdnReadiness = Qwen4ExpGDNDeferred.Readiness()
-    /// Residual rows the installed MTP drafter reads before a prompt chunk's
-    /// end (`Qwen4ExpHistoryTail`); nil: all of them. Set once at load.
-    var mtpHistoryRows: Int?
+    /// What the MTP drafters of this model read of a prompt chunk
+    /// (`Qwen4ExpHistoryTail`), set as each one loads.
+    var mtpHistory = Qwen4ExpHistoryTail.Policy()
     // CBv2 asks for this immutable metadata several times while building a
     // step. Cache only the BF16 layout and still read the live embedding dtype.
     private let bfloatRecurrentSpec: CBv2RecurrentStateSpec?
@@ -7205,7 +7205,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             return attending
         }
         let historyTail = Qwen4ExpHistoryTail.active(
-            width: tokens.dim(1), batch: tokens.dim(0), history: mtpHistoryRows)
+            width: tokens.dim(1), batch: tokens.dim(0), history: mtpHistory.rows)
         let residual = model.cbv2ForwardResidual(
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
@@ -7215,11 +7215,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             Qwen4ExpHistoryTail.record(width: tokens.dim(1), kept: historyTail)
         }
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
-            // Only the last row is read below.
-            historyTail > 0 && Qwen4ExpLastLayerTail.mixVerified
-                ? model.hyperConnectionMixer.mix(
-                    residual[0..., (residual.dim(1) - Qwen4ExpLastLayerTail.tailRows)..., 0...])
-                : model.hyperConnectionMixer.mix(residual)
+            model.hyperConnectionMixer.mix(residual)
         }
         let last = mixed[0..., (mixed.dim(1) - 1)..., 0...]
         switch requirement {
