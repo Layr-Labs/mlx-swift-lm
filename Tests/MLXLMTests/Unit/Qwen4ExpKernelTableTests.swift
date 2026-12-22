@@ -13,7 +13,7 @@ extension UnitTests {
         private static let listed = Table.tables.keys.sorted()
 
         @Test func onlyAListedGPUSettlesEveryChoice() {
-            #expect(Self.listed == ["Apple M5 Ultra"])
+            #expect(Self.listed == ["Apple M5 Max", "Apple M5 Ultra"])
             for gpu in Self.listed {
                 let table = Table.resolve(gpu: gpu, environment: [:])
                 #expect(table.complete)
@@ -21,7 +21,7 @@ extension UnitTests {
                 #expect(table.answer("expert front single-dedup vs folded-lanes rows=3") == false)
                 #expect(table.answer("a kernel nobody measured") == false)
             }
-            for gpu in ["Apple M5 Max", "Apple M5 Ultra Next", "Apple M3 Ultra", ""] {
+            for gpu in ["Apple M4 Max", "Apple M5 Ultra Next", "Apple M3 Ultra", ""] {
                 let table = Table.resolve(gpu: gpu, environment: [:])
                 #expect(!table.complete, "\(gpu)")
                 #expect(table.answer("6-bit head rows=2") == true, "\(gpu)")
@@ -32,10 +32,12 @@ extension UnitTests {
         /// The rollback gives a listed GPU what every other GPU gets.
         @Test func rollbackAndOverride() {
             let gpu = "Apple M5 Ultra"
-            let elsewhere = Table.resolve(gpu: "Apple M5 Max", environment: [:])
+            let elsewhere = Table.resolve(gpu: "Apple M3 Ultra", environment: [:])
             for off in ["0", " off ", "FALSE", "no"] {
                 let env = ["DARKBLOOM_QWEN4_KERNEL_CHOICE_TABLE": off]
-                #expect(Table.resolve(gpu: gpu, environment: env) == elsewhere, "\(off)")
+                for gpu in Self.listed {
+                    #expect(Table.resolve(gpu: gpu, environment: env) == elsewhere, "\(gpu) \(off)")
+                }
             }
             for on in ["1", "", "on", "junk"] {
                 let env = ["DARKBLOOM_QWEN4_KERNEL_CHOICE_TABLE": on]
@@ -51,9 +53,9 @@ extension UnitTests {
             #expect(Table.resolve(gpu: gpu, environment: [pins: " "]).complete)
         }
 
-        /// The M5 Max entries hold on an M5 Ultra except where a measurement there disagrees.
+        /// The shared entries hold on an M5 Ultra except where a measurement there disagrees.
         @Test func theUltraTableChangesOnlyMeasuredEntries() {
-            let shared = Table.resolve(gpu: "Apple M5 Max", environment: [:]).choices
+            let shared = Table.resolve(gpu: "Apple M3 Ultra", environment: [:]).choices
             let ultra = Table.resolve(gpu: "Apple M5 Ultra", environment: [:]).choices
             #expect(
                 shared.filter { ultra[$0.key] != $0.value } == [
@@ -63,9 +65,22 @@ extension UnitTests {
                 ])
         }
 
+        /// The M5 Max's own entries only add to the shared ones, and reach no other GPU.
+        @Test func theMaxTableStaysOnTheMax() {
+            let shared = Table.resolve(gpu: "Apple M3 Ultra", environment: [:]).choices
+            let max = Table.resolve(gpu: "Apple M5 Max", environment: [:]).choices
+            #expect(shared.allSatisfy { max[$0.key] == $0.value })
+            #expect(max.count == shared.count + 43)
+            #expect(max["mtp fuse mlp_residual+final_hc T=1"] == true)
+            let ultra = Table.resolve(gpu: "Apple M5 Ultra", environment: [:])
+            #expect(ultra.choices["mtp fuse mlp_residual+final_hc T=1"] == nil)
+            #expect(shared["mtp fuse mlp_residual+final_hc T=1"] == nil)
+        }
+
         @Test func aLoadSaysWhetherItTimesKernels() {
             for (gpu, off, times) in [
-                ("Apple M5 Ultra", nil, false), ("Apple M5 Ultra", "0", true), ("Apple M5 Max", nil, true),
+                ("Apple M5 Ultra", nil, false), ("Apple M5 Ultra", "0", true),
+                ("Apple M5 Max", nil, false), ("Apple M5 Max", "0", true), ("Apple M3 Ultra", nil, true),
             ] as [(String, String?, Bool)] {
                 let env = off.map { ["DARKBLOOM_QWEN4_KERNEL_CHOICE_TABLE": $0] } ?? [:]
                 Table.$override.withValue(Table.resolve(gpu: gpu, environment: env)) {

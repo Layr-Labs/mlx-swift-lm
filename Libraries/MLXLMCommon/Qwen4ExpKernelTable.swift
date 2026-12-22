@@ -10,13 +10,15 @@ import Foundation
 /// - A GPU with its own table (`complete`) never times kernels at load. A choice
 ///   the table doesn't list keeps the original kernel. **A new kernel for such a
 ///   GPU needs a `true` line in its table, or it never serves there.**
-/// - Any other GPU uses the M5 Max entries and times every choice they don't list.
+/// - Any other GPU uses the shared M5 Max entries and times every choice they
+///   don't list.
 ///
 /// An entry needs a clear winner: at least 10 launches timed it, at least 95 % of
 /// them agree, and the median of the launches' ratios (new time / original time)
-/// is at most 0.98 (`true`) or at least 1.02 (`false`). A choice without one is
-/// left out. Where a whole-model speed test disagrees with the trials, the entry
-/// follows the speed test and says so.
+/// is at most 0.98 (`true`) or at least 1.02 (`false`). Launches also agree when the
+/// new kernel was faster in every one of them, however little. A choice without a
+/// winner is left out. Where a whole-model speed test disagrees with the trials, the
+/// entry follows the speed test and says so.
 package struct Qwen4ExpKernelTable: Equatable, Sendable {
     package var choices: [String: Bool]
     package var complete: Bool
@@ -50,7 +52,7 @@ package struct Qwen4ExpKernelTable: Equatable, Sendable {
         return answer
     }
 
-    /// `DARKBLOOM_QWEN4_KERNEL_CHOICE_TABLE=0` drops the per-GPU tables: the M5 Max
+    /// `DARKBLOOM_QWEN4_KERNEL_CHOICE_TABLE=0` drops the per-GPU tables: the shared
     /// entries apply and the rest is timed, as on a GPU without a table.
     /// `DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS` replaces everything: `0` with nothing,
     /// `label=1;label=0` with that list. Either way every other choice is timed.
@@ -80,7 +82,9 @@ package struct Qwen4ExpKernelTable: Equatable, Sendable {
     }
 
     /// The GPUs that never time a kernel at load, by Metal device name.
-    package static let tables: [String: [String: Bool]] = ["Apple M5 Ultra": m5Ultra]
+    package static let tables: [String: [String: Bool]] = [
+        "Apple M5 Ultra": m5Ultra, "Apple M5 Max": m5MaxOwn,
+    ]
 
     /// M5 Ultra, measured on 80-core GPUs: 12 launches with 120 balanced pairs per
     /// choice, and 23 launches with 6 to 24 pairs for what those didn't reach. The
@@ -168,8 +172,62 @@ package struct Qwen4ExpKernelTable: Equatable, Sendable {
         "prompt expert up split early vs registers": false,
     ]
 
-    /// M5 Max (40-core GPU), 120 balanced pairs per choice in each of two
-    /// model loads; `true` where the mean of the two medians is below 0.985.
+    /// M5 Max on top of the entries further down, measured on a 40-core GPU: 40
+    /// loads on Dec 21 and 22, 2026, 14 of them with the M5 Max settings on, 6 to
+    /// 24 pairs per choice and load. The 32-core model reports
+    /// the same name and hasn't been measured. Choices without a clear winner stay
+    /// out, so they keep the original kernel.
+    private static let m5MaxOwn: [String: Bool] = [
+        // Faster.
+        "hc fold opt T=1 RPT=2 PFW": true,
+        "plane head pair8 nax vs 2x4": true,
+        "plane head v3 f16 rows=2": true,
+        "plane head v3 f16 rows=3": true,
+        "plane head v3 f16 rows=4": true,
+        "plane head v3 fp16+f16 rows=3": true,
+        "plane head v3 fp16+f16 rows=4": true,
+        "plane head v3 rows=2": true,
+        "plane head v3 rows=3": true,
+        "plane head v3 rows=4": true,
+        "prompt tail 1-row head (coalesced)": true,
+        "prompt tail 1-row head (legacy)": true,
+        "qsa prefill ascending topk vs topk+sort rows=512": true,
+        // Faster in every one of 14 loads, by less than 2 % in some of them.
+        "hc fold opt T=2 RPT=4 guard": true,
+        "mtp fuse mlp_residual+final_hc T=1": true,
+        "plane head v3 fp16+f16 rows=2": true,
+        // Slower.
+        "6-bit head rows=2 compact vs incumbent": false,
+        "6-bit head rows=2 compact_prep vs incumbent": false,
+        "6-bit head rows=3 compact vs incumbent": false,
+        "6-bit head rows=3 compact_prep vs incumbent": false,
+        "6-bit head rows=4 compact vs incumbent": false,
+        "6-bit head rows=4 compact_prep vs incumbent": false,
+        "8-bit verify K=4096 N=2048 rows=2 vec_r2 vs incumbent": false,
+        "8-bit verify K=4096 N=2048 rows=3 vec_r2 vs incumbent": false,
+        "draft Q4 fused panel t1 tail=false confidence=false": false,
+        "draft Q4 fused panel t1 tail=false confidence=true": false,
+        "draft Q4 fused panel t1 tail=true confidence=false": false,
+        "draft Q4 fused panel t1 tail=true confidence=true": false,
+        "draft Q4 fused tail=false confidence=false vs stock": false,
+        "draft Q4 fused tail=false confidence=true vs stock": false,
+        "draft Q4 fused tail=true confidence=false vs stock": false,
+        "draft Q4 staged tail=false confidence=false vs stock": false,
+        "draft Q4 staged tail=false confidence=true vs stock": false,
+        "expert front single-dedup vs folded-lanes rows=4": false,
+        "expert tail cold tgpDedupU4R2 vs parallelR2 rows=2": false,
+        "expert tail cold tgpDedupU4R2 vs parallelR2 rows=3": false,
+        "expert tail cold tgpDedupU4R2 vs parallelR2 rows=4": false,
+        "expert tail cold tgpDedupU8R1 vs parallelR2 rows=2": false,
+        "expert tail cold tgpDedupU8R1 vs parallelR2 rows=3": false,
+        "expert tail cold tgpDedupU8R1 vs parallelR2 rows=4": false,
+        "expert tail cold tgpDedupU8R2 vs parallelR2 rows=2": false,
+        "expert tail cold tgpDedupU8R2 vs parallelR2 rows=3": false,
+        "expert tail cold tgpDedupU8R2 vs parallelR2 rows=4": false,
+    ]
+
+    /// Shared by every GPU. M5 Max (40-core GPU), 120 balanced pairs per choice in
+    /// each of two model loads; `true` where the mean of the two medians is below 0.985.
     /// Two entries follow the median over 40 further M5 Max loads instead,
     /// where that differed by more than 1.5 %: the packed GDN windows that
     /// keep six of two or four rows. The double-inject, prompt tail and
