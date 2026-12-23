@@ -3,17 +3,22 @@
 import Foundation
 import MLX
 
-/// `DARKBLOOM_QWEN_VISION_ROTATED_QKV=1` (off by default): one kernel takes a vision block's
-/// joint Q/K/V projection apart, rotates Q and K and lays all three out for the attention,
-/// instead of the split, two rotations of six steps each, and six copies. `RotaryTable.apply`'s
-/// arithmetic in its order, in float32 and without contraction, so the same bits. Read once.
+/// `DARKBLOOM_QWEN4_VISION_ROTATED_QKV=1` (off by default): in Qwen4's vision tower one kernel
+/// takes a block's joint Q/K/V projection apart, rotates Q and K and lays all three out for the
+/// attention, instead of the split, two rotations of six steps each, and six copies.
+/// `RotaryTable.apply`'s arithmetic in its order, in float32 and without contraction, so the
+/// same bits. Read once.
 enum QwenVisionRotatedQKV {
-    static let environmentKey = "DARKBLOOM_QWEN_VISION_ROTATED_QKV"
+    static let environmentKey = "DARKBLOOM_QWEN4_VISION_ROTATED_QKV"
     static let enabledInProcess =
         ProcessInfo.processInfo.environment[environmentKey] == "1"
     /// Tests only (nil: the process's setting).
     @TaskLocal static var override: Bool?
     static var enabled: Bool { override ?? enabledInProcess }
+
+    static func supports(visionModelType: String) -> Bool {
+        visionModelType == Qwen35VisionFastPath.qwen4VisionModelType
+    }
 
     private static let kernel = MLXFast.metalKernel(
         name: "qwen_vision_rotated_qkv", inputNames: ["qkv", "cosines", "sines"],

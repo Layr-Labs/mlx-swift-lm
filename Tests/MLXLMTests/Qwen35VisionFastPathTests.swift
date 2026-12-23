@@ -475,6 +475,24 @@ final class Qwen35VisionFastPathTests: XCTestCase {
         }
     }
 
+    /// Every other Qwen tower keeps its steps, whatever the switch says.
+    func testRotatedLayoutIsForQwen4Only() throws {
+        let grids = [THW(1, 4, 4)]
+        let input = pixels(rows: 16)
+        try Qwen35VisionFastPathRuntime.$enabledOverride.withValue(true) {
+            try QwenVisionRotatedQKV.$override.withValue(true) {
+                for (type, blocks) in [("qwen3_5", 0), ("qwen4_moe_vision", 2)] {
+                    let model = try makeTower(modelType: type)
+                    XCTAssertTrue(model.fastPathEnabled, type)
+                    let before = CBv2WayCounts.bySize(.visionLayout).values.reduce(0, +)
+                    eval(model(input, gridTHW: grids).0)
+                    let after = CBv2WayCounts.bySize(.visionLayout).values.reduce(0, +)
+                    XCTAssertEqual(Int(after - before), blocks, type)
+                }
+            }
+        }
+    }
+
     func testDisallowedModelTypeNeverRunsFastPath() throws {
         let counter = Counter()
         let input = pixels(rows: 16)

@@ -767,12 +767,18 @@ enum Qwen3VLVision {
         let scale: Float
         /// `Qwen3VLVisionFusedSDPA` for this tower.
         let fusedHead72: Bool
+        /// Whether `QwenVisionRotatedQKV` may serve this tower.
+        let rotatedLayout: Bool
 
         @ModuleInfo(key: "qkv") var qkv: Linear
         @ModuleInfo(key: "proj") var proj: Linear
 
-        init(dim: Int, numHeads: Int, fusedHead72: Bool = Qwen3VLVisionFusedSDPA.isEnabled) {
+        init(
+            dim: Int, numHeads: Int, fusedHead72: Bool = Qwen3VLVisionFusedSDPA.isEnabled,
+            rotatedLayout: Bool = false
+        ) {
             self.fusedHead72 = fusedHead72
+            self.rotatedLayout = rotatedLayout
             self.numHeads = numHeads
             self.headDim = dim / numHeads
             self.scale = pow(Float(headDim), -0.5)
@@ -861,7 +867,7 @@ enum Qwen3VLVision {
             let sequenceLength = x.dim(0)
 
             var qkvStates = qkv(x)
-            if QwenVisionRotatedQKV.enabled {
+            if rotatedLayout, QwenVisionRotatedQKV.enabled {
                 return proj(
                     rotatedAttention(qkvStates, segments: segments, rotaryTable: rotaryTable))
             }
@@ -929,7 +935,8 @@ enum Qwen3VLVision {
             _attention.wrappedValue = Attention(
                 dim: config.hiddenSize, numHeads: config.numHeads,
                 fusedHead72: Qwen3VLVisionFusedSDPA.enabledOverride
-                    ?? Qwen3VLVisionFusedSDPA.enabled(forVisionModelType: config.modelType))
+                    ?? Qwen3VLVisionFusedSDPA.enabled(forVisionModelType: config.modelType),
+                rotatedLayout: QwenVisionRotatedQKV.supports(visionModelType: config.modelType))
             _mlp.wrappedValue = MLP(
                 dim: config.hiddenSize,
                 hiddenDim: config.intermediateSize,
