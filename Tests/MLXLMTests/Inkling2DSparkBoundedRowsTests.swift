@@ -53,8 +53,8 @@ struct Inkling2DSparkBoundedRowsTests {
         ]
     }
 
-    /// Never below what the state can hold: the pool for the whole bound, three more copies of
-    /// every layer's context (gathered, joined with the block, restored), the rows of two prompt
+    /// Never below what the state can hold: the pool for the whole bound, a round's copies of
+    /// every layer's context and the restored one, the rows of two prompt
     /// chunks twice each, and a full queue of decoded rows that each keep a step alive.
     @Test(arguments: [
         Inkling2DSparkDrafter.StateLimits(promptRows: 2_048, requests: 8),
@@ -81,9 +81,10 @@ struct Inkling2DSparkBoundedRowsTests {
                 + min(tokens, Inkling2DSparkDrafter.boundedRowLimit) * step
             for index in 0 ..< c.numHiddenLayers {
                 let rows = c.isLocal(layer: index) ? min(tokens, c.slidingWindowSize) : tokens
-                // Keys and values are arrays of their own.
+                // Keys and values are arrays of their own: half a copy each.
                 held +=
-                    3 * 2 * (try #require(policy.upperBound(byteCount: layer * (rows + 8))))
+                    (Inkling2DSparkStatePrice.roundHalfCopies + 2)
+                    * (try #require(policy.upperBound(byteCount: layer * (rows + 8))))
             }
             let charged = try #require(price.bytes(forTokens: tokens))
             tightest = min(tightest, charged - held)
@@ -246,7 +247,8 @@ struct Inkling2DSparkBoundedRowsTests {
     @Test func theCopiesOfARoundAndOfARestore() throws {
         try Inkling2DSparkDrafter.$boundedRowsOverride.withValue(true) {
             let drafter = try Self.realGeometryDrafter()
-            for boundary in [8_192, 20_480, 40_960, 81_920] {
+            let price = try Self.projection(try #require(drafter.requestStateAllocationSpecs))
+            for boundary in [8_192, 20_480, 40_960, 81_920, 163_840] {
                 Stream.gpu.synchronize()
                 Memory.clearCache()
                 let before = Memory.activeMemory
@@ -284,6 +286,13 @@ struct Inkling2DSparkBoundedRowsTests {
                     "[ink-price] at \(prompt): held \(held), write +\(write) = "
                         + "\(Double(write) / copy) copies, rounds +\(rounds) = "
                         + "\(rounds.map { Double($0) / copy }) copies")
+                let peak = held + max(write, try #require(rounds.max()))
+                let charged = try #require(price.bytes(forTokens: prompt + 256))
+                #expect(peak <= charged, "\(prompt) tokens: \(peak) > \(charged)")
+                // The checkpoint is this test's own; the round's copies alone, without the
+                // price's constant part to hide in.
+                let slope = Double(try #require(rounds.max()) - 80_000_000) / copy
+                #expect(slope <= Double(Inkling2DSparkStatePrice.roundHalfCopies) / 2)
                 drafter.releaseRequestState(state)
             }
         }
@@ -325,7 +334,7 @@ struct Inkling2DSparkBoundedRowsTests {
         let after = try #require(try Self.projection(Self.declared(c)).bytes(forTokens: tokens))
         #expect(before >= undeclared * tokens)
         #expect(after < undeclared * tokens)
-        #expect(after < 1_600_000_000)
+        #expect(after < 2_000_000_000)
         print("[ink-price] tokens=\(tokens) before=\(before) after=\(after)")
     }
 

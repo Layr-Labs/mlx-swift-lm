@@ -9,7 +9,8 @@
   `Inkling2DSparkDrafter.stateLimits` from its engine's scheduler, queued rows are written
   into the context K/V when 64 are waiting and their step has finished, and the drafter
   declares one envelope for its state (`Inkling2DSparkStatePrice`). Per token it covers the
-  full-attention layer's K/V in the pool, gathered, joined with the block and restored; a
+  full-attention layer's K/V in the pool, the 3.5 copies a round holds of it at most
+  (measured, 8K to 164K tokens) and the restored checkpoint, which is written piece by piece; a
   constant covers the sliding layers, prompt-chunk rows, queued rows and segment rounding.
 - Rounds of several requests then run each request's block over its own context
   (`DARKBLOOM_INKLING2_DSPARK_ROW_BLOCKS`): padding holds the longest context once per request.
