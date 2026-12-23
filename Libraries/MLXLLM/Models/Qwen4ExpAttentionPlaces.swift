@@ -407,7 +407,7 @@ enum Qwen4ExpAttentionPlaces {
         if let known = lock.withLock({ verdict }) { return known }
         let same = (try? withError { fault -> Bool in
             for (requests, width, bindings) in [
-                (3, 2, 1), (2, 1, 3), (3, 3, 8), (4, 1, 8), (2, 3, 8), (2, 4, 2),
+                (3, 2, 1), (2, 1, 3), (3, 3, 8), (4, 1, 8), (2, 3, 8), (2, 4, 2), (1, 1, 8), (1, 6, 8),
             ] {
                 guard
                     try Pages.probe(

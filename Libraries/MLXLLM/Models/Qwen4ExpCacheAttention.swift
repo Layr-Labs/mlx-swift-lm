@@ -18,20 +18,30 @@ import MLXLMCommon
 /// A query finds only its own request's page table and length. A block whose page
 /// lies in no bound segment reads as zeros, as the copy holds them.
 ///
-/// Off unless `DARKBLOOM_QWEN4_CACHE_ATTENTION=1` (with `JOINT_KV=1`).
+/// Off unless `DARKBLOOM_QWEN4_CACHE_ATTENTION=1` (with `JOINT_KV=1`). One request with one
+/// to six rows reads the pages the same way with
+/// `DARKBLOOM_QWEN4_CACHE_ATTENTION_ALONE=1` on top (`attendAlone`).
 enum Qwen4ExpCacheAttention {
     static let environmentKey = "DARKBLOOM_QWEN4_CACHE_ATTENTION"
     static let requested = Qwen4ExpEnvironment.processSnapshot[environmentKey] == "1"
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var override: Bool?
 
+    static let aloneEnvironmentKey = "DARKBLOOM_QWEN4_CACHE_ATTENTION_ALONE"
+    static let aloneRequested = Qwen4ExpEnvironment.processSnapshot[aloneEnvironmentKey] == "1"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var aloneOverride: Bool?
+
     typealias Rows = Qwen4ExpBatchedSparseQSA
     private static let lock = NSLock()
     nonisolated(unsafe) private static var verdicts: [Rows.Kind: Bool] = [:]
     nonisolated(unsafe) private static var kernels: [Key: Kernels] = [:]
     nonisolated(unsafe) private static var attended = 0
-    /// Attention calls that read the pages (graph-path evidence).
+    nonisolated(unsafe) private static var attendedAlone = 0
+    /// Attention calls of several requests that read the pages (graph-path evidence).
     static var calls: Int { lock.withLock { attended } }
+    /// The same for one request.
+    static var aloneCalls: Int { lock.withLock { attendedAlone } }
 
     private struct Key: Hashable { let gqa: Int, depad: Bool }
     private struct Kernels { let scores, values: MLXFast.MLXFastKernel }
@@ -248,7 +258,7 @@ enum Qwen4ExpCacheAttention {
     /// active) takes `Qwen4ExpAttentionPlaces`' kernels.
     static func attend(
         queries: MLXArray, blocks: MLXArray, offsets: MLXArray, pages: PagedJointPages,
-        gqa: Int, partitions: Int, depad: Bool, places: Bool? = nil
+        gqa: Int, partitions: Int, depad: Bool, places: Bool? = nil, alone: Bool = false
     ) -> MLXArray {
         let rows = queries.dim(0)
         let heads = gqa * Rows.kvHeads
@@ -301,9 +311,62 @@ enum Qwen4ExpCacheAttention {
             threadGroup: (32, places ? 1 : warps, 1),
             outputShapes: [shape, [1]], outputDTypes: [queries.dtype, .int32])
         pages.finished(out[1])
-        lock.withLock { attended += 1 }
-        if places { Qwen4ExpAttentionPlaces.record(alone: false, rows: rows) }
+        lock.withLock {
+            if alone { attendedAlone += 1 } else { attended += 1 }
+        }
+        if places { Qwen4ExpAttentionPlaces.record(alone: alone, rows: rows) }
         return out[0]
+    }
+
+    enum Alone {
+        case attended(MLXArray)
+        /// Written, but its pages lie in more segments than a launch binds.
+        case copied(keys: MLXArray, values: MLXArray)
+    }
+
+    /// One request's decode or verify rows (`Qwen4ExpCompactQSA`): writes their keys and
+    /// values as today, then attends on the pages without copying the selected rows. Nil,
+    /// with nothing written, where this isn't on or doesn't fit.
+    static func attendAlone(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, selected: MLXArray,
+        cache: any CBv2Qwen4SelectedKVCache, offset: Int, depad: Bool
+    ) -> Alone? {
+        guard aloneOverride ?? aloneRequested, let cache = cache as? PagedLayerCache,
+            queries.ndim == 4, queries.dim(0) == 1, queries.dtype == .bfloat16,
+            queries.dim(1) % Rows.kvHeads == 0, queries.dim(3) == Rows.headDim
+        else { return nil }
+        let (heads, width) = (queries.dim(1), queries.dim(2))
+        // One request's own default (`Qwen4ExpParallelQSA.attend`).
+        let partitions = Qwen4ExpParallelQSA.valuePartitions(requested: nil, fallback: 4)
+        let kind = Rows.Kind(
+            gqa: heads / Rows.kvHeads, dtype: String(describing: queries.dtype),
+            partitions: partitions, depad: depad)
+        guard active(kind), (1 ... 6).contains(width),
+            selected.shape == [1, width, Rows.blockBudget], selected.dtype == .int32,
+            cache.qwen4CanGatherSelectedBlocks(keys: keys, values: values)
+        else { return nil }
+        var pages: PagedJointPages?
+        if let copy = cache.qwen4UpdateAndReadSelectedBlocks(
+            keys: keys, values: values, selectedBlocks: selected, queryOffset: offset,
+            reading: { pages = $0 })
+        {
+            notice("1 request keeps the copy")
+            return .copied(keys: copy.keys, values: copy.values)
+        }
+        guard let pages else {
+            preconditionFailure("Qwen4 cache attention: written without pages or a copy")
+        }
+        notice("1 request reads \(pages.storage.count) segments")
+        CBv2WayCounts.took(.cacheAttentionAlone, width)
+        let output = attend(
+            queries: queries.transposed(0, 2, 1, 3).reshaped([width, heads, 1, Rows.headDim]),
+            blocks: Qwen4ExpHostIndexIntegers.unsigned(selected).reshaped([
+                width, 1, 1, Rows.blockBudget,
+            ]),
+            offsets: MLXArray(
+                (0 ..< width).flatMap { [Int32(offset + $0), Int32(offset + width)] }, [width, 2]),
+            pages: pages, gqa: kind.gqa, partitions: partitions, depad: depad, alone: true)
+        return .attended(output.reshaped([1, width, heads, Rows.headDim]))
     }
 
     // MARK: Load check
@@ -322,7 +385,8 @@ enum Qwen4ExpCacheAttention {
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         let start = DispatchTime.now().uptimeNanoseconds
         let same = (try? withError { fault -> Bool in
-            for (requests, width, bindings) in [(3, 2, 1), (2, 1, 3), (3, 3, 8), (4, 1, 8)] {
+            let alone = aloneOverride ?? aloneRequested ? [(1, 1, 8), (1, 3, 2), (1, 6, 8)] : []
+            for (requests, width, bindings) in [(3, 2, 1), (2, 1, 3), (3, 3, 8), (4, 1, 8)] + alone {
                 guard try probe(kind, requests: requests, width: width, bindings: bindings, fault: fault)
                 else { return false }
             }

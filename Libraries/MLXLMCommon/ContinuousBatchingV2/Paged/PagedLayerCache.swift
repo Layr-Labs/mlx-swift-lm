@@ -1162,6 +1162,35 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             selectedBlocks, queryOffset: queryOffset, keyTokens: queryOffset + keys.dim(2))
     }
 
+    /// `qwen4UpdateAndGatherSelectedBlocks` for a reader that takes the selected rows
+    /// from the pages itself: the same write and advance, then nil once `reading` has
+    /// the pages (it must call their `finished`). Where they can't be handed out
+    /// (`PagedJointSelectedGather.pages`), the copy as above.
+    package func qwen4UpdateAndReadSelectedBlocks(
+        keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray, queryOffset: Int,
+        reading: (PagedJointPages) -> Void
+    ) -> (keys: MLXArray, values: MLXArray)? {
+        precondition(qwen4CanGatherSelectedBlocks(keys: keys, values: values))
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [keys, values])
+        dropPrefillMirrorsForDecodeCall()
+        let row = pagedRows[0], width = keys.dim(2)
+        row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
+        advancePositionOffsets(by: width)
+        if PagedJointSelectedGather.active, row.gatherV2, !pool.usesStepOwnedAttention,
+            !pool.writeValidation.isFaulted, row.absoluteOffset == queryOffset + width,
+            let pages = PagedJointSelectedGather.pages(
+                group: pool.group(row.groupKey),
+                requests: [
+                    row.jointGatherRequest(offset: queryOffset, keyTokens: queryOffset + width)
+                ], width: width)
+        {
+            reading(pages)
+            return nil
+        }
+        return row.gatherSelectedBlocks(
+            selectedBlocks, queryOffset: queryOffset, keyTokens: queryOffset + width)
+    }
+
     /// `qwen4CanGatherSelectedBlocks` for 1...6 query columns (decode or MTP
     /// verify) whose gather goes into `batch` (`PagedSelectedBlockBatch`).
     /// Checked before any write.

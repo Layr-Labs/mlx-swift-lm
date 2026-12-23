@@ -1230,7 +1230,11 @@ struct Qwen4ExpBatchedSparseQSATests {
         }
         let perRow = try makePool()
         let batched = try makePool()
+        // Each row on its own again, read from the pages (`CACHE_ATTENTION_ALONE`).
+        let readsAlone = Qwen4ExpCacheAttention.override == true && joint == nil
+        let alone = readsAlone ? try makePool() : nil
         defer {
+            alone?.states.forEach { alone?.backend.release($0) }
             perRow.states.forEach { perRow.backend.release($0) }
             batched.states.forEach { batched.backend.release($0) }
         }
@@ -1263,6 +1267,27 @@ struct Qwen4ExpBatchedSparseQSATests {
                     decodeSelector: true, fusedGather: true,
                     decodeCore: false, decodeQK: false,
                     incrementalDecode: false, compactVerify: true))
+            if let alone {
+                let before = Qwen4ExpCacheAttention.aloneCalls
+                let read = try Qwen4ExpCacheAttention.$aloneOverride.withValue(true) {
+                    try #require(
+                        Qwen4ExpCompactQSA.attend(
+                            queries: queries, keys: keys, values: values,
+                            indexQueries: indexQueries, cache: alone.layers[index],
+                            offset: length, indexerHeadDim: 128,
+                            indexKeyNorm: norm, applyIndexRope: rope,
+                            decodeSelector: true, fusedGather: true,
+                            decodeCore: true, decodeQK: true,
+                            incrementalDecode: false, compactVerify: true))
+                }
+                #expect(
+                    Self.bytes(read) == Self.bytes(refOut),
+                    "one request, \(length) tokens, \(width) rows")
+                // Segments of 1 MB: more than a launch binds, so the copy again.
+                #expect(
+                    Qwen4ExpCacheAttention.aloneCalls == before + (segment > 1 << 20 ? 1 : 0))
+                #expect(alone.rows[index].absoluteOffset == length + width)
+            }
             referenceRows.append(refOut.reshaped(1, width, -1))
             let placeholder = try Batched.$pending.withValue(
                 Batched.Pending(collector: collector, row: index)

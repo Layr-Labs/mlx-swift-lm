@@ -424,10 +424,34 @@ enum Qwen4ExpCompactQSA {
             Qwen4ExpSelectedKVInvocation.record(width: width, logicalTokens: keyTokens)
             return (placeholder, false)
         }
+        let gateForKernel: MLXArray? = {
+            guard let gate, gate.ndim == 4, gate.dtype == queries.dtype,
+                gate.shape == [1, width, queries.dim(1), queries.dim(3)],
+                Qwen4ExpDecodePV.gateFusionReady(
+                    gqa: queries.dim(1) / Qwen4ExpNativeSparseGQA.kvHeads, dtype: queries.dtype)
+            else { return nil }
+            return gate
+        }()
         let compact: (keys: MLXArray, values: MLXArray)
         let gatherSelected: MLXArray = (diagKey != nil && W7FDiagnostics.gatherPin)
             ? MLXArray.zeros([1, width, 512], dtype: .int32) : selected.asType(.int32)
-        if fusedGather, cache.qwen4CanGatherSelectedBlocks(keys: keys, values: values) {
+        let alone =
+            fusedGather && diagKey == nil && gateForKernel == nil
+            ? Qwen4ExpCacheAttention.attendAlone(
+                queries: queries, keys: keys, values: values, selected: gatherSelected,
+                cache: cache, offset: offset, depad: qsaGQA8Depad) : nil
+        if case .attended(let output)? = alone {
+            if width == 1 {
+                Qwen4ExpQSAInvocation.recordDecode()
+            } else {
+                Qwen4ExpQSAInvocation.recordVerify()
+            }
+            Qwen4ExpSelectedKVInvocation.record(width: width, logicalTokens: keyTokens)
+            return (output, false)
+        }
+        if case .copied(let keys, let values)? = alone {
+            compact = (keys, values)
+        } else if fusedGather, cache.qwen4CanGatherSelectedBlocks(keys: keys, values: values) {
             compact = cache.qwen4UpdateAndGatherSelectedBlocks(
                 keys: keys, values: values, selectedBlocks: gatherSelected,
                 queryOffset: offset)
@@ -445,14 +469,6 @@ enum Qwen4ExpCompactQSA {
         }
         // All optional checks preceded the write. A nil here is a programming
         // error, never permission to write/advance this row a second time.
-        let gateForKernel: MLXArray? = {
-            guard let gate, gate.ndim == 4, gate.dtype == queries.dtype,
-                gate.shape == [1, width, queries.dim(1), queries.dim(3)],
-                Qwen4ExpDecodePV.gateFusionReady(
-                    gqa: queries.dim(1) / Qwen4ExpNativeSparseGQA.kvHeads, dtype: queries.dtype)
-            else { return nil }
-            return gate
-        }()
         let partitions =
             width == 1
             ? Qwen4ExpGatheredQSA.decodeOutputPartitions()
