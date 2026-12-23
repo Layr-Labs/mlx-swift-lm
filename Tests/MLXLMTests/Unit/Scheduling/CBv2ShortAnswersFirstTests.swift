@@ -23,10 +23,11 @@ extension UnitTests {
             /// Per plan, who had a row in it.
             var rows: [Set<UInt64>] = []
 
-            init(_ first: Int, limit: Int? = CBv2ArrivalOrderTests.limit, breath: Duration? = nil) {
+            init(_ first: Int, limit: Int? = CBv2ArrivalOrderTests.limit, breath: Duration? = nil, share: Double? = nil) {
                 var config = Order.scheduler(.init(grid: 4_096, budget: 4_096, partials: 3), spacing: 1).config
                 config.shortAnswersFirstTokens = first
                 config.shortAnswersFirstBreath = breath
+                config.shortAnswersFirstJobShare = share
                 config.arrivalOrderShortPromptTokens = limit
                 let scheduler = SchedulerV2(config: config)
                 scheduler.fixedPrefillChunkGrid = 4_096
@@ -49,6 +50,25 @@ extension UnitTests {
                 _ = run.scheduler.updateShortAnswersFirst(now: now)
                 rows.append(Set(run.plan().assignments.map(\.id.raw)))
                 return rows[rows.count - 1]
+            }
+
+            /// Texts one after the other for `plans` plans. Returns, per job, in how many
+            /// of the plans in which it was writing it had no row, and the largest share
+            /// of its writing time it had waited at any moment.
+            func texts(_ plans: Int, jobs: [UInt64], output: Int = 150) throws -> [UInt64: (missed: Int, worst: Double)] {
+                var text = try run.add(300, output: output), seen: [UInt64: (missed: Int, worst: Double)] = [:]
+                for _ in 0 ..< plans {
+                    let had = plan()
+                    for id in jobs {
+                        guard let row = row(id), let since = row.shortAnswersFirst.writesSince else { continue }
+                        let state = row.shortAnswersFirst, time = since.duration(to: now)
+                        let waited = state.waited + (state.waitingSince.map { $0.duration(to: now) } ?? .zero)
+                        let old = seen[id] ?? (0, 0)
+                        seen[id] = (old.missed + (had.contains(id) ? 0 : 1), max(old.worst, time > .zero ? waited / time : 0))
+                    }
+                    if row(text) == nil { text = try run.add(300, output: output) }
+                }
+                return seen
             }
 
             func write(_ id: UInt64, until tokens: Int) {
@@ -117,6 +137,100 @@ extension UnitTests {
             }
             #expect(longest <= 117, "\(longest) steps of 13 ms")
             #expect(Double(waited) / Double(rows.count) < 0.27 && waited > 500, "\(waited) of \(rows.count)")
+        }
+
+        /// With a share the job never has waited for more of its writing time, however
+        /// closely the texts come, and uses nearly all of what it may.
+        @Test(arguments: [0.05, 0.08, 0.12])
+        func aJobNeverWaitsForMoreThanItsShare(share: Double) throws {
+            let bench = Bench(200, breath: .milliseconds(150), share: share)
+            let job = try bench.job(100_000)
+            let seen = try #require(try bench.texts(8_000, jobs: [job])[job])
+            // One step of 13 ms may pass before the scheduler looks again.
+            #expect(seen.worst < share + 0.01, "\(seen.worst)")
+            #expect(Double(seen.missed) / 8_000 > share * 0.75 && Double(seen.missed) / 8_000 <= share, "\(seen.missed) of 8000")
+        }
+
+        /// A new job has earned nothing yet: a text beside it writes with it. Later
+        /// there is room for a whole short answer.
+        @Test func aNewJobHasNoRoomYet() throws {
+            let bench = Bench(200, share: 0.08)
+            let job = try bench.job()
+            bench.write(job, until: 70)
+            let early = try bench.run.add(300, output: 60)
+            while bench.run.first[early] == nil { bench.plan() }
+            #expect(bench.plan() == [job, early], "0.9 s of writing are worth 0.07 s")
+            while bench.row(early) != nil { bench.plan() }
+            // 13 s of writing earn 1 s.
+            bench.write(job, until: 1_000)
+            let late = try bench.run.add(300, output: 60)
+            while bench.run.first[late] == nil { bench.plan() }
+            while bench.row(late) != nil { #expect(bench.plan() == [late]) }
+            #expect(bench.plan() == [job])
+        }
+
+        /// Several jobs: the one with the least room decides for all, and a job that
+        /// has finished no longer does.
+        @Test func theJobWithTheLeastRoomDecidesForAll() throws {
+            let bench = Bench(200, share: 0.08)
+            let old = try bench.job(100_000)
+            bench.write(old, until: 1_000)
+            // It ends before it has earned the shortest wait (97 tokens).
+            let young = try bench.job(90)
+            bench.write(young, until: 70)
+            let text = try bench.run.add(300, output: 400)
+            while bench.run.first[text] == nil { bench.plan() }
+            #expect(bench.plan() == [old, young, text], "the old job could wait, the young one can't")
+            while bench.row(young) != nil { bench.plan() }
+            #expect(bench.row(text)!.generatedTokenCount < 100)
+            #expect(bench.plan() == [text], "the young one has finished")
+            #expect(bench.row(old)!.isPaused)
+        }
+
+        /// Three jobs that start one after another, texts all the time: each stays
+        /// within its own share at every moment.
+        @Test func everyJobKeepsItsOwnAccount() throws {
+            let bench = Bench(200, breath: .milliseconds(150), share: 0.08)
+            var jobs = [try bench.job(3_000)]
+            var seen = try bench.texts(600, jobs: jobs)
+            for _ in 0 ..< 2 {
+                jobs.append(try bench.job(3_000))
+                for (id, value) in try bench.texts(1_200, jobs: jobs) {
+                    seen[id] = ((seen[id]?.missed ?? 0) + value.missed, max(seen[id]?.worst ?? 0, value.worst))
+                }
+            }
+            #expect(seen.count == 3)
+            for id in jobs { #expect(seen[id]!.worst < 0.09, "\(id): \(seen[id]!)") }
+            #expect(seen[jobs[0]]!.missed > 0)
+        }
+
+        /// The same for a job that was writing: its time in the queue earns nothing.
+        @Test func aWritingJobEarnsNothingInTheQueue() throws {
+            let bench = Bench(200, share: 0.08)
+            let job = try bench.job()
+            bench.write(job, until: 1_000)
+            #expect(bench.run.scheduler.requeueOnCapacity(CBv2RequestID(job)))
+            #expect(bench.row(job)!.shortAnswersFirst.writesSince == nil && bench.row(job)!.shortAnswersFirst.waited == .zero)
+            // A minute later it is read again and writes on.
+            bench.plan(after: .seconds(60))
+            bench.write(job, until: 1_010)
+            let text = try bench.run.add(300, output: 400)
+            while bench.run.first[text] == nil { bench.plan() }
+            #expect(bench.plan() == [job, text], "a few steps of writing earn no wait")
+        }
+
+        /// Out of memory and back in the queue: the account begins again.
+        @Test func theAccountBeginsAgainAfterTheQueue() throws {
+            let bench = Bench(200, share: 0.08)
+            let job = try bench.job()
+            bench.write(job, until: 1_000)
+            let text = try bench.run.add(300, output: 400)
+            while bench.run.first[text] == nil { bench.plan() }
+            #expect(bench.plan() == [text])
+            #expect(bench.run.scheduler.requeueOnCapacity(CBv2RequestID(job)))
+            #expect(bench.row(job)!.shortAnswersFirst.writesSince == nil && bench.row(job)!.shortAnswersFirst.waited == .zero)
+            for _ in 0 ..< 10 { bench.plan() }
+            #expect(!bench.row(job)!.isPaused, "no room from before")
         }
 
         /// A step with a piece of a long prompt takes 0.4 s: the clock counts, not
@@ -212,6 +326,13 @@ extension UnitTests {
             for usual in ["", "49", "1001", "-1", "x"] { #expect(breath(usual) == .milliseconds(150)) }
             #expect(breath("50") == .milliseconds(50) && breath(" 300 ") == .milliseconds(300))
             #expect(CBv2SchedulerConfig().shortAnswersFirstBreath == .milliseconds(150))
+            func share(_ value: String?) -> Double? {
+                CBv2SchedulerConfig.shortAnswersFirstJobShare(
+                    environment: value.map { ["DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST_JOB_SHARE": $0] } ?? [:])
+            }
+            for off in [nil, "", "0", "26", "-5", "5%", "x"] { #expect(share(off) == nil) }
+            #expect(share("1") == 0.01 && share(" 8 ") == 0.08 && share("25") == 0.25)
+            #expect(CBv2SchedulerConfig().shortAnswersFirstJobShare == nil)
         }
     }
 }

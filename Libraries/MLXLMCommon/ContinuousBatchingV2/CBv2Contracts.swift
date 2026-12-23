@@ -1444,6 +1444,11 @@ public struct CBv2SchedulerConfig: Sendable {
     /// streams never stand still for longer: every 150 ms by default; nil lets them
     /// wait without a break. `DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST_BREATH_MS`.
     public var shortAnswersFirstBreath: Duration? = CBv2SchedulerConfig.envShortAnswersFirstBreath
+    /// The largest share of its writing time an image job waits for short answers,
+    /// counted since its first token; nil (the default) leaves it at the quarter
+    /// above. Without room for one job no job waits.
+    /// `DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST_JOB_SHARE`, in percent.
+    public var shortAnswersFirstJobShare: Double? = CBv2SchedulerConfig.envShortAnswersFirstJobShare
     /// Warm-hit short-suffix finishing-prompt claim: a waiting text prompt with
     /// an active prefix-reuse plan (`prefixReusePlan != nil`, `numComputedTokens > 0`)
     /// whose remaining uncached suffix is at most `finishingLaneMaxTokens`
