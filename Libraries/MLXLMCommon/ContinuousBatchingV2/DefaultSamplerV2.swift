@@ -125,6 +125,19 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         pipeline?.topKFirstDraw = pipeline?.vocabSize == vocabulary
     }
 
+    /// `CBv2ModelCapabilities.topPDrawVocabulary`: the step draw of a batch with
+    /// top-p and neither top-k nor min-p comes from `CBv2TopPDraw` (the same
+    /// tokens). MTP verification keeps the full sort.
+    private(set) var topPDraw = false
+
+    /// Opts in to `topPDraw`, once, before the first step. Runs the draw's check
+    /// (`CBv2TopPDraw.verified`); if it fails, the full sort stays.
+    func enableTopPDraw() {
+        precondition(configuredIDs.isEmpty, "the top-p draw must be chosen before sampling")
+        topPDraw = CBv2TopPDraw.verified()
+        pipeline?.topPDraw = topPDraw
+    }
+
     public func sample(
         logits: MLXArray, params: [CBv2SamplingParams], requestIDs: [CBv2RequestID],
         stepIndex: Int, pendingSampledTokens: MLXArray?,
@@ -162,6 +175,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         if pipeline?.vocabSize != vocab {
             pipeline = LogitsPipelineV2(vocabSize: vocab)
             pipeline?.topKFirstDraw = topKFirstDraw && vocab == topKFirstDrawVocabulary
+            pipeline?.topPDraw = topPDraw
             configuredIDs = []
         }
         let pipeline = self.pipeline!
@@ -274,6 +288,11 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         if let candidates = output.topKFirst {
             return committed(
                 sampler.sample(from: output.sampling, topKFirst: candidates), output: output,
+                params: params, requestIDs: requestIDs, pipeline: pipeline)
+        }
+        if let topP = output.topPOnly {
+            return committed(
+                sampler.sample(from: output.sampling, topP: topP), output: output,
                 params: params, requestIDs: requestIDs, pipeline: pipeline)
         }
         let tokens = sampler.sample(from: output.sampling)

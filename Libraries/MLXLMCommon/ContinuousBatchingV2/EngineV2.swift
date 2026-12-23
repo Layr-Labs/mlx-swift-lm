@@ -413,6 +413,12 @@ public final class EngineV2: CBv2Engine, CBv2NativeWorkShutdownReporting, @unche
         {
             sampler.enableTopKFirstDraw(vocabulary: modelCapabilities.topKFirstDrawVocabulary)
         }
+        if CBv2TopPDraw.requested,
+            modelCapabilities.topPDrawVocabulary == CBv2TopPDraw.vocabulary,
+            let sampler = sampler as? CBv2DefaultSampler
+        {
+            sampler.enableTopPDraw()
+        }
         if let violation = Self.backendCapabilityViolation(
             capabilities: modelCapabilities, backend: backend)
         {

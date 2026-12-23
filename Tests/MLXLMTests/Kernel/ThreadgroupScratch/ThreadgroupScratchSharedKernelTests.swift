@@ -24,6 +24,7 @@ extension KernelTests {
                 ("affine quantized vectors", AffineQuantizedVectors.source),
                 ("parallel argmax partial", CBv2ParallelArgMax.partialSource),
                 ("top-k first draw kept", CBv2TopKFirstDraw.keptSource),
+                ("top-p draw", CBv2TopPDraw.source),
                 ("Qwen 3.5 A3B router", qwen35A3BRowOwnedRouterSource),
                 ("Gemma 4 attention prologue", Gemma4FusedNorms.attentionPrologueSource),
                 (

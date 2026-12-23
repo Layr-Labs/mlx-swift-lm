@@ -67,6 +67,10 @@ public struct CBv2ModelCapabilities: Sendable, Equatable {
     /// together. The engine runs the draw's self-check at this vocabulary at
     /// load. The same tokens. Default 0: off.
     public var topKFirstDrawVocabulary = 0
+    /// The vocabulary of a model whose batches with top-p and neither top-k nor
+    /// min-p may draw without the full sort (`DARKBLOOM_CBV2_TOPP_DRAW`,
+    /// `CBv2TopPDraw`, which covers one width). The same tokens. Default 0: off.
+    public var topPDrawVocabulary = 0
     /// Causal media embeddings substituted at scalar positions are the only
     /// out-of-band input, so a media request bound to an identity of its
     /// evaluated embeddings and spans may capture and restore recurrent

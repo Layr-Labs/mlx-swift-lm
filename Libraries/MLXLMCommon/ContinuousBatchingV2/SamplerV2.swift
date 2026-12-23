@@ -57,6 +57,8 @@ public final class SamplerV2 {
     /// (`CBv2ModelCapabilities.parallelArgMaxSampling`). Set once, before the
     /// first `setRows`.
     var parallelArgMax = false
+    /// The last few steps' routes of the top-p draw, not read yet.
+    private var topPRoutes: [MLXArray] = []
     /// [B] bool, built once per membership change.
     private var greedyMask: MLXArray?
 
@@ -130,6 +132,22 @@ public final class SamplerV2 {
                 greedy: greedyMask, keys: keyWords())
         else { return sample(from: candidates.masked(logits)) }
         return drawn
+    }
+
+    /// `sample(from:)` after stage (4)'s full sort of `logits` with `topP [rows, 1]`
+    /// alone, without the sort (`CBv2TopPDraw`, whose cases `logits` must be).
+    func sample(from logits: MLXArray, topP: MLXArray) -> MLXArray {
+        CBv2WayCounts.took(.topPDraw, rows.count)
+        let drawn = CBv2TopPDraw.draw(
+            x: logits, topP: topP, greedy: greedyMask, keys: keyWords())
+        // Which rows took the replay is read a few steps later, when that
+        // step is long finished, so counting never waits for the GPU.
+        topPRoutes.append(drawn.route)
+        if topPRoutes.count > 4 {
+            let replayed = topPRoutes.removeFirst().asArray(Int32.self).filter { $0 < 0 }.count
+            if replayed > 0 { CBv2WayCounts.took(.topPReplay, replayed) }
+        }
+        return drawn.tokens
     }
 
     /// `[rows, 2]` uint32: each row's `MLXRandom.key` words at its current

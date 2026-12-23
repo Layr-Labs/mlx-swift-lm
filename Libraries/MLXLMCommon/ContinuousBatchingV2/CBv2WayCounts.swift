@@ -14,6 +14,7 @@ public enum CBv2WayCounts {
         case imagePipeline, visionLayout, mixedLongRows
         case joinedPrologue, joinedGeGLU, expertFront
         case expertDown
+        case topPDraw, topPReplay
 
         var label: String {
             switch self {
@@ -38,6 +39,8 @@ public enum CBv2WayCounts {
             case .joinedGeGLU: "joined-geglu(rows)"
             case .expertFront: "expert-front(rows)"
             case .expertDown: "expert-down(rows)"
+            case .topPDraw: "top-p-draw(rows)"
+            case .topPReplay: "top-p-replay(rows)"
             }
         }
     }

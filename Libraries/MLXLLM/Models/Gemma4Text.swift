@@ -3306,6 +3306,7 @@ extension Gemma4TextModel: CBv2ModelCapabilityProviding {
     public var cbv2Capabilities: CBv2ModelCapabilities {
         var capabilities = CBv2ModelCapabilities.attentionOnly
         capabilities.parallelArgMaxSampling = Gemma4ParallelArgMax.overrideForTesting ?? wave4.parallelArgMax
+        capabilities.topPDrawVocabulary = vocabularySize
         return capabilities
     }
 }
