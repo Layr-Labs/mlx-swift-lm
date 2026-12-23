@@ -30,6 +30,7 @@ public enum CBv2WayCounts {
         case secondDraftFirst
         case packedHead
         case shortAnswerWaits
+        case promptPairs, imagePromptPairs
         case wideWindows
 
         var label: String {
@@ -76,6 +77,8 @@ public enum CBv2WayCounts {
             case .secondDraftFirst: "second-draft-first(requests)"
             case .packedHead: "packed-head(rows)"
             case .shortAnswerWaits: "short-answer-waits(jobs)"
+            case .promptPairs: "prompt-pairs(requests)"
+            case .imagePromptPairs: "image-prompt-pairs(requests)"
             case .wideWindows: "wide-windows(rows)"
             }
         }

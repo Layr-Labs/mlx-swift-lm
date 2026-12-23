@@ -646,6 +646,10 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
                     try await Task.sleep(nanoseconds: 200_000)
                 }
                 let before = Qwen4ExpPromptPair.snapshot()
+                func counted(_ way: CBv2WayCounts.Way) -> UInt64 {
+                    CBv2WayCounts.bySize(way)[1 + writers] ?? 0
+                }
+                let counts = (counted(.promptPairs), counted(.imagePromptPairs))
                 let gone = try engine.submit(try prompt(20, images: images))
                 let joined = Date().addingTimeInterval(20)
                 while Qwen4ExpPromptPair.snapshot().pairs == before.pairs, Date() < joined {
@@ -658,6 +662,8 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
                 XCTAssertEqual(got.tokens, want["\(images)"], label)
                 XCTAssertEqual(after.pairs - before.pairs, 2, label)
                 XCTAssertEqual(after.images - before.images, images ? 2 : 0, label)
+                XCTAssertEqual(counted(.promptPairs) - counts.0, 2, label)
+                XCTAssertEqual(counted(.imagePromptPairs) - counts.1, images ? 2 : 0, label)
                 for (name, stream) in zip(["writer", "second"], streams) {
                     let answer = await Self.collect(stream)
                     XCTAssertEqual(answer.tokens, want[name], "\(label), \(name)")

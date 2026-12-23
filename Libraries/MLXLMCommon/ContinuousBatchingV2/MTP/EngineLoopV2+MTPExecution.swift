@@ -711,6 +711,9 @@ extension EngineLoopV2 {
                     pieces = (first, second, forward.firstHidden)
                     firstPooledIndexBlocks = forward.firstPooledIndexBlocks
                 }
+                // By the requests in the step: one alone, more beside writers.
+                CBv2WayCounts.took(.promptPairs, work.count)
+                if multimodal != nil { CBv2WayCounts.took(.imagePromptPairs, work.count) }
                 do {
                     cacheInnerState.append(contentsOf: try evaluation.evaluate())
                 } catch {
