@@ -1165,6 +1165,47 @@ struct Qwen4MultirowEngineTests {
         await together.shutdown()
     }
 
+    /// A submitted draft step left out of the target's submission: the same tokens for one to
+    /// three requests, and the way really taken.
+    @Test(arguments: [16, 256], [1, 2, 3])
+    func testDraftsSubmittedOnceKeepTheTokens(budget: Int, rows: Int) async throws {
+        let target = model(budget: budget)
+        defer { CBv2MTPDraftsSubmittedOnce.override = nil }
+        func tokens(_ once: Bool) async throws -> [CBv2RequestID: [Int]] {
+            CBv2MTPDraftsSubmittedOnce.override = once
+            let engine = try engine(target: target, rows: rows, mtp: true, prefold: true)
+            engine.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
+            let streams = try requests().prefix(rows).map { request in
+                var longer = request
+                longer.maxTokens = 48
+                return (id: request.id, stream: try engine.submit(longer))
+            }
+            var out: [CBv2RequestID: [Int]] = [:]
+            await withTaskGroup(of: (CBv2RequestID, CBv2SchedCollected).self) { group in
+                for item in streams {
+                    group.addTask {
+                        (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 60))
+                    }
+                }
+                for await (id, collected) in group {
+                    #expect(collected.finishReason == .length, "\(id)")
+                    out[id] = collected.tokens
+                }
+            }
+            await engine.shutdown()
+            return out
+        }
+        func taken() -> UInt64 {
+            CBv2WayCounts.bySize(.draftsSubmittedOnce).values.reduce(0, +)
+        }
+        let start = taken()
+        let today = try await tokens(false)
+        #expect(today.count == rows)
+        #expect(taken() == start)
+        #expect(try await tokens(true) == today)
+        #expect(taken() > start)
+    }
+
     // MARK: - Requests with images
 
     /// A request as a served image request arrives: causal spans over

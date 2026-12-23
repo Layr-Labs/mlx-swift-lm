@@ -23,6 +23,7 @@ public enum CBv2WayCounts {
         case cacheAttentionAlone
         case selectTiles
         case filteredDraw
+        case draftsSubmittedOnce
 
         var label: String {
             switch self {
@@ -59,6 +60,7 @@ public enum CBv2WayCounts {
             case .cacheAttentionAlone: "cache-attention-alone(rows)"
             case .selectTiles: "select-tiles(rows)"
             case .filteredDraw: "filtered-draw(rows)"
+            case .draftsSubmittedOnce: "drafts-submitted-once(requests)"
             }
         }
     }

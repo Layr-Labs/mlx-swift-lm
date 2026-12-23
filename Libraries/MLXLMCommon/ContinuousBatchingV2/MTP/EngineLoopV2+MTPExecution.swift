@@ -1372,6 +1372,8 @@ extension EngineLoopV2 {
         var copiedWindow: MLXArray?
         var blockDraftIDs: MLXArray?
         var assistantEvalTargets: [MLXArray] = []
+        // Draft steps submitted on their own, left out of the target's submission.
+        var submittedDraftTargets: [MLXArray] = []
         var lookupHit = false
         var skippedDrafter = false
         var externalBypassRefused = false
@@ -1591,6 +1593,7 @@ extension EngineLoopV2 {
                     batch > 1
                     || !stateful.draftStepHasNoDeviceWork(requestStates[0], planned: plannedDepth)
                 if submitsStep { allDirect = false }
+                var stepSubmitted = false
                 if submitsStep, draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
                     retainNativeWork(
                         stepEvalTargets,
@@ -1606,12 +1609,18 @@ extension EngineLoopV2 {
                         asyncEval(stepEvalTargets)
                         try nativeWorkSubmitted()
                         mtp.recordEarlyDraftSubmission()
+                        stepSubmitted = true
                     } else if CBv2MTPActivationWindow.enabled {
                         let line = "CBV2_B3_PREFOLD_JOIN_V1 rows=3 depth=1\n"
                         try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
                     }
                 }
-                assistantEvalTargets.append(contentsOf: stepEvalTargets)
+                if stepSubmitted, CBv2MTPDraftsSubmittedOnce.active {
+                    submittedDraftTargets.append(contentsOf: stepEvalTargets)
+                    CBv2WayCounts.took(.draftsSubmittedOnce, batch)
+                } else {
+                    assistantEvalTargets.append(contentsOf: stepEvalTargets)
+                }
                 let stepTokens = nextRows.count == 1 ? nextRows[0] : concatenated(nextRows, axis: 0)
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
@@ -1792,7 +1801,9 @@ extension EngineLoopV2 {
         let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) })
         {
             try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-                try CBv2CopiedVerify.withWindow(copiedWindow, roots: assistantEvalTargets) {
+                try CBv2CopiedVerify.withWindow(
+                    copiedWindow, roots: assistantEvalTargets + submittedDraftTargets
+                ) {
                     try mtpBuildTargetVerification(
                         columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows,
                         driver: mtp, packedTokens: packedTokens, accept3: accept3,
