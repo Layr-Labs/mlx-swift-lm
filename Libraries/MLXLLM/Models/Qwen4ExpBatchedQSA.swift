@@ -244,8 +244,10 @@ public enum Qwen4ExpMultirow {
     }
 
     /// `DARKBLOOM_QWEN4_COHORT_WINDOW_ROWS=N` (with `COHORT_ONE_WINDOW=1`; unset: 4): windows of
-    /// 6, 8, 9 and 12 rows, up to N, run their experts and 8-bit projections as one window too.
-    /// No kernel table lists these widths, so a load takes each launch on its bits alone.
+    /// 6, 8, 9 and 12 rows, up to N, run their experts as one window too and search the output
+    /// head in one pass. No kernel table lists these widths, so a load takes the launches on
+    /// their bits alone. Mixers have their own launches (`Qwen4ExpHCCohort`); one launch for the
+    /// 8-bit projections of all rows cost the whole step more than it saved.
     static let largerWindows: [Int] = {
         let raw = Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_COHORT_WINDOW_ROWS"]
         guard oneWindowEnabled, let widest = raw.flatMap({ Int($0) }) else { return [] }

@@ -172,9 +172,8 @@ extension KernelTests {
                         model.withVerifyWindow(tokens) {
                             if requests * width == 4 {
                                 #expect(Qwen4ExpHCWindow.current?.tokens == 4)
+                                #expect(Qwen4ExpVerifyTile8.window?.rows == 4)
                             }
-                            #expect(Qwen4ExpVerifyTile8.window?.rows == requests * width)
-                            #expect(Qwen4ExpVerifyTile8.window?.launches.count == 2)
                             return outputs(layer, hyper, branch, injection)
                         }
                     }

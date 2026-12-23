@@ -224,7 +224,7 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
     }
 
     func withWindow<R>(_ tokens: MLXArray, _ body: () -> R) -> R {
-        guard tokens.ndim == 2, tokens.dim(0) == 1, Qwen4ExpExpertFront.widths.contains(tokens.dim(1)),
+        guard tokens.ndim == 2, tokens.dim(0) == 1, (2 ... 4).contains(tokens.dim(1)),
             let plan = lock.withLock({ plan }), let window = plan.windows[tokens.dim(1)],
             plan.stream == .default
         else { return Self.$window.withValue(nil, operation: body) }
@@ -264,10 +264,6 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
                     geometry.rowsPerSimdgroup == 2, geometry.rowsPerThreadgroup == rows,
                     let launch = Self.choose(banks, k: k, n: n, rows: rows)
                 else { continue }
-                windows[rows, default: Window(rows: rows)].launches[k] = launch
-            }
-            for rows in Qwen4ExpMultirow.largerWindows {
-                guard let launch = Self.jointLaunch(banks, k: k, n: n, rows: rows) else { continue }
                 windows[rows, default: Window(rows: rows)].launches[k] = launch
             }
         }
@@ -1181,124 +1177,6 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             return faster ? (wide, wideSplit) : nil
         }
     }
-
-    /// Output rows a SIMD group takes in a larger joint window (`jointLaunch`).
-    private static let jointOutputs: Int = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_COHORT_WINDOW_Q8"]
-        return raw.flatMap { Int($0) } == 2 ? 2 : 4
-    }()
-
-    /// The rows of several requests in one launch that reads the bank once
-    /// (`Qwen4ExpMultirow.largerWindows`): `source` for `TC` tokens and `R` output rows, its
-    /// closing sums in rounds of 32. Nil unless every row has the bits it gets alone.
-    private static func jointLaunch(_ banks: [QuantizedLinear], k: Int, n: Int, rows: Int)
-        -> MLXFast.MLXFastKernel.Launch?
-    {
-        let launch = try? withError { error -> MLXFast.MLXFastKernel.Launch? in
-            let launch = jointKernel.prepare(
-                template: [
-                    ("T", DType.bfloat16), ("K_SIZE", k), ("N_SIZE", n), ("TC", rows),
-                    ("R", jointOutputs),
-                ],
-                grid: (32, 1, n / jointOutputs), threadGroup: (32, 1, 1),
-                outputShapes: [[1, rows, n]], outputDTypes: [.bfloat16])
-            try error.check()
-            let trial = Window(rows: rows, launches: [k: launch])
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            for (i, factor) in [Float(0.5), 4, 0.01].enumerated() {
-                let x = (MLXRandom.normal(
-                    [1, rows, k], key: MLXRandom.key(UInt64(0x5639_0000 + rows * 16 + i)))
-                    * factor).asType(.bfloat16)
-                for q in banks {
-                    guard let biases = q.biases, let y = trial.apply(q, x) else { return nil }
-                    var alone = [MLXArray]()
-                    for t in 0 ..< rows {
-                        guard
-                            let one = checked(
-                                Qwen4ExpAffineQMV.tryMatmul(
-                                    x: x[0..., t ..< t + 1, 0...], weight: q.weight,
-                                    scales: q.scales, biases: biases, bits: 8, groupSize: 64),
-                                rows: 1, n: n)
-                        else { return nil }
-                        alone.append(one)
-                    }
-                    let same = all(
-                        y.view(dtype: .uint16)
-                            .== concatenated(alone, axis: 1).view(dtype: .uint16))
-                    try error.check()
-                    try checkedEval(same)
-                    guard same.item(Bool.self) else { return nil }
-                }
-            }
-            return launch
-        }
-        let line = "[qwen4-verify-tile8] joint K=\(k) N=\(n) rows=\(rows): "
-            + "\((launch ?? nil) == nil ? "DIFFERENT or failed, off" : "bit-exact, used")\n"
-        FileHandle.standardError.write(Data(line.utf8))
-        return launch ?? nil
-    }
-
-    private static let jointKernel = MLXFast.metalKernel(
-        name: "qwen4_verify_q8_joint", inputNames: ["x", "w", "scales", "biases"],
-        outputNames: ["y"],
-        source: """
-            static_assert(alignof(packed_uint2) == 4 && alignof(packed_ushort4) == 2,
-                          "packed loads need only scalar alignment");
-            static_assert(K_SIZE % 256 == 0 && N_SIZE % R == 0, "whole tiles only");
-            const uint lane = thread_index_in_simdgroup;
-            const uint row = threadgroup_position_in_grid.z * R;
-            float result[TC][R] = {};
-            for (uint k = 0; k < K_SIZE; k += 256) {
-              const uint col = k + lane * 8;
-              uint2 pw[R];
-              T sc_raw[R], bs_raw[R];
-              _Pragma("clang loop unroll(full)")
-              for (int r = 0; r < R; ++r) {
-                const uint wi = (row + r) * (K_SIZE / 4) + col / 4;
-                const uint gi = (row + r) * (K_SIZE / 64) + col / 64;
-                pw[r] = uint2(*(const device packed_uint2*)(w + wi));
-                sc_raw[r] = scales[gi];
-                bs_raw[r] = biases[gi];
-              }
-              half4 lo[R], hi[R];
-              float s[R], b[R];
-              _Pragma("clang loop unroll(full)")
-              for (int r = 0; r < R; ++r) {
-                lo[r] = half4(as_type<uchar4>(pw[r].x));
-                hi[r] = half4(as_type<uchar4>(pw[r].y));
-                s[r] = float(sc_raw[r]);
-                b[r] = float(bs_raw[r]);
-              }
-              _Pragma("clang loop unroll(full)")
-              for (int t = 0; t < TC; ++t) {
-                const device packed_ushort4* a = (const device packed_ushort4*)(x + t * K_SIZE + col);
-                const float4 u = float4(as_type<vec<T, 4>>(ushort4(a[0])));
-                const float4 v = float4(as_type<vec<T, 4>>(ushort4(a[1])));
-                float sum = 0.0f;
-                for (int j = 0; j < 4; ++j) sum += u[j];
-                for (int j = 0; j < 4; ++j) sum += v[j];
-                _Pragma("clang loop unroll(full)")
-                for (int r = 0; r < R; ++r) {
-                  float dot8 = 0.0f;
-                  for (int j = 0; j < 4; ++j) dot8 += u[j] * float(lo[r][j]);
-                  for (int j = 0; j < 4; ++j) dot8 += v[j] * float(hi[r][j]);
-                  const float term = s[r] * dot8 + sum * b[r];
-                  result[t][r] += term;
-                }
-              }
-            }
-            constexpr int NV = TC * R;
-            _Pragma("clang loop unroll(full)")
-            for (int h = 0; h < NV; h += 32) {
-              float flat[32];
-              _Pragma("clang loop unroll(full)")
-              for (int i = 0; i < 32; ++i) flat[i] = h + i < NV ? result[(h + i) / R][(h + i) % R] : 0.0f;
-              const float value = qwen4_lane_sum<32>(flat, lane);
-              const uint at = uint(h) + lane;
-              if (at < uint(NV)) y[(at / uint(R)) * N_SIZE + row + at % uint(R)] = T(value);
-            }
-            """,
-        header: Qwen4ExpLaneSums.header, ensureRowContiguous: true)
 
     private static let fourRowKernel = fourRows(
         name: "qwen4_verify_q8_pair_rows4", inputs: ["x"], token: "x + t * K_SIZE")
