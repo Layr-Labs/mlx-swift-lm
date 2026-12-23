@@ -170,8 +170,8 @@ extension UnitTests {
             Entry(
                 "Qwen4ExpHCCohort.swift", ["ROWS = rows", "CHUNK = chunk(rows)"],
                 .bounded(
-                    variants: "6, 8, 9", "joint rows, all prepared at load", owner: "DECODE",
-                    relies: [("Qwen4ExpHCCohort.swift", "static let widths = [6, 8, 9]")])),
+                    variants: "6, 8, 9, 12", "joint rows, all prepared at load", owner: "DECODE",
+                    relies: [("Qwen4ExpHCCohort.swift", "static let widths = [6, 8, 9, 12]")])),
             Entry(
                 "Qwen4ExpWideSelect.swift", [#"\(blocks)"#],
                 .bounded(

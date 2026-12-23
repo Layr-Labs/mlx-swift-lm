@@ -647,7 +647,7 @@ final class Qwen4ExpGatedResidual: Module {
     let exactMultirow: Bool
     // One model-owned, prequalified folded launch. Written at load only.
     var foldedUpmix: Qwen4ExpHCFused.FoldedUpmix?
-    /// The checked launches for six, eight and nine rows (`Qwen4ExpHCCohort`). Written at load only.
+    /// The checked launches for six, eight, nine and twelve rows (`Qwen4ExpHCCohort`). Written at load only.
     var cohort: Qwen4ExpHCCohort.Mixer?
     var wideDown = false
     /// The wide HC launch's default split for this model (`Qwen4ExpHCFused.Plan`).

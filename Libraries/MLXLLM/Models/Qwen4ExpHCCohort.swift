@@ -1,6 +1,6 @@
 // Copyright © 2026 Eigen Labs.
 //
-// The mixer of six, eight or nine token rows of several requests in three
+// The mixer of six, eight, nine or twelve token rows of several requests in three
 // launches that read its weights once: norm, down + inject, up. The folded
 // launches they replace give every row its own threadgroup, so each row reads
 // the banks again.
@@ -25,11 +25,11 @@ enum Qwen4ExpHCCohort {
     @TaskLocal static var override: Bool?
     static var enabled: Bool { override ?? enabledInProcess }
 
-    /// Three requests with one or two drafts each, and two or four with
+    /// Three requests with one to three drafts each, and two or four with
     /// three or one.
-    static let widths = [6, 8, 9]
+    static let widths = [6, 8, 9, 12]
     /// Rows the up-mix takes in one pass over a column's weights.
-    static func chunk(_ rows: Int) -> Int { rows == 8 ? 4 : 3 }
+    static func chunk(_ rows: Int) -> Int { rows.isMultiple(of: 4) ? 4 : 3 }
 
     struct Launches: Sendable {
         let rows: Int

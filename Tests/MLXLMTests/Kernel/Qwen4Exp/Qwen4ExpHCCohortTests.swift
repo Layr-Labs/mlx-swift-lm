@@ -8,7 +8,7 @@ import Testing
 @testable import MLXLMCommon
 
 extension KernelTests {
-    /// The mixers of six, eight and nine rows in one pass over the weights.
+    /// The mixers of six, eight, nine and twelve rows in one pass over the weights.
     @Suite(.serialized)
     struct Qwen4ExpHCCohortTests {
         typealias Support = Qwen4ExpKernelSupport
@@ -30,7 +30,7 @@ extension KernelTests {
                 for mixer in mixers {
                     #expect(mixer.cohort?.launches.keys.sorted() == Qwen4ExpHCCohort.widths)
                 }
-                for (requests, width) in [(3, 2), (2, 3), (4, 2), (2, 4), (3, 3)] {
+                for (requests, width) in [(3, 2), (2, 3), (4, 2), (2, 4), (3, 3), (3, 4), (4, 3)] {
                     let tokens = MLXArray.zeros([requests, width], dtype: .int32)
                     for (index, mixer) in mixers.enumerated() {
                         let seed = UInt64(1000 * requests + 100 * width + 3 * index)
