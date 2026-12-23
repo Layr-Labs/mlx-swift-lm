@@ -757,6 +757,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     /// Tests: this assistant's prefold choice (nil: `resolvedPrefold`).
     final class PrefoldStorage: @unchecked Sendable {
         var forTesting: Bool?
+        var secondDraftFirstForTesting: Bool?
         #if DEBUG
             var coldForTesting: Bool?
         #endif
@@ -1614,6 +1615,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// The proposal's probability under the rows it was scored on
         /// (`draftWidthGate`).
         var confidence: MLXArray?
+        /// The next round's second proposal, where it was submitted as soon as this round was
+        /// read (`secondDraftTargets`). Its head row follows the kept ones in the cache until
+        /// that round takes it over or drops it.
+        var second: SecondDraft?
 
         init(
             baseOffset: Int, width: Int, draft: MLXArray?, mixed: MLXArray? = nil,
@@ -1631,7 +1636,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var arrays: [MLXArray] {
             (cacheOnly ? [] : [draft, mixed].compactMap { $0 } + [residual])
                 + [committedTokens, committedHidden, confidence].compactMap { $0 }
+                + (second?.arrays ?? [])
         }
+    }
+
+    struct SecondDraft {
+        let draft, residual, mixed: MLXArray
+        var arrays: [MLXArray] { [residual, mixed, draft] }
     }
 
     final class RequestState: CBv2MTPCopyWindowState, CBv2MTPRequestResidencyReporting {
@@ -1648,6 +1659,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var roundBaseOffset = 0
         var roundValidHistoryOffset = 0
         var roundDraftSteps = 0
+        /// The second proposal this round took over from its prefold and hasn't used yet.
+        var roundSecond: SecondDraft?
+        /// The last round was planned with more than one draft.
+        var plansSecondDraft = false
         var roundSkippedColdInputCount = 0
         var roundInFlight = false
         var isReleased = false
@@ -1802,8 +1817,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
         var committedInputCount: Int {
             // A finalized prefold also holds the next carry's row, which the
-            // ordinary state keeps out of the head until the next round.
-            let prefoldCarry = !roundInFlight && prefold?.keptRows != nil ? 1 : 0
+            // ordinary state keeps out of the head until the next round, and maybe
+            // the row of that round's second draft.
+            let prefoldCarry =
+                !roundInFlight && prefold?.keptRows != nil ? (prefold?.second == nil ? 1 : 2) : 0
             let committedCache =
                 roundInFlight ? roundValidHistoryOffset : cacheOffset - prefoldCarry
             let inFlightColdBase = roundInFlight ? roundSkippedColdInputCount : 0
@@ -1937,11 +1954,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundStepCopied = false
             roundLogTokens.removeAll(keepingCapacity: true)
             roundFirstConfidence = nil
+            roundSecond = nil
             cachedCopyProposal = nil
         }
 
         func clearAll() {
             prefold = nil
+            roundSecond = nil
             heldPrefold = nil
             primedPrompt = nil
             caches.removeAll(keepingCapacity: false)
@@ -3724,6 +3743,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             if Self.roundLog { state.roundLogTokens.append(draft) }
             state.roundDraftSteps += 1
             return (draft, hidden)
+        } else if state.roundDraftSteps == 1, let second = state.roundSecond {
+            // On the device since the previous round was read.
+            state.roundSecond = nil
+            state.roundRoots.append(contentsOf: second.arrays)
+            if Self.roundLog { state.roundLogTokens.append(second.draft) }
+            state.roundDraftSteps = 2
+            return (second.draft, second.residual)
         }
         if isFirstStep { state.heldPrefold = nil }
         if isFirstStep, state.prefold != nil {
@@ -3882,6 +3908,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     preconditionFailure(
                         "Lightning MTP cohort prefold consumption failed after precheck")
                 }
+                // Several requests draft their second step together.
+                dropSecondDraft(state)
                 drafts.append(consumed.tokens)
                 residuals.append(consumed.hidden)
             }
@@ -3966,7 +3994,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let prefold = state.prefold, let kept = prefold.keptRows,
             !state.roundInFlight, state.backlogTokens.isEmpty, state.backlogHidden.isEmpty,
             state.targetHiddenFrontier == nil,
-            state.cacheOffset == prefold.baseOffset + kept,
+            state.cacheOffset == prefold.baseOffset + kept + (prefold.second == nil ? 0 : 1),
             (prefold.committedTokens?.dim(1) ?? 0) == kept - 1
         else { return nil }
         return prefold
@@ -5499,7 +5527,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let prefold = consumablePrefold(for: state) else { return nil }
         state.prefold = nil
         state.roundBaseOffset = prefold.baseOffset
-        state.roundValidHistoryOffset = state.cacheOffset
+        state.roundValidHistoryOffset = state.cacheOffset - (prefold.second == nil ? 0 : 1)
+        state.plansSecondDraft = false
         state.roundSkippedColdInputCount = 0
         state.roundInFlight = true
         state.roundTrustedHidden = [prefold.committedHidden].compactMap { $0 } + [hidden]
@@ -5536,9 +5565,18 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.roundLogTokens.append(draft)
         }
         state.roundDraftSteps = 1
+        state.roundSecond = prefold.second
+        if !state.roundCopy.isEmpty { dropSecondDraft(state) }
         state.roundFirstConfidence = state.roundCopy.isEmpty ? prefold.confidence : nil
         Qwen4ExpPrefoldInvocation.record(consumed: true)
         return (draft, copyOnly ? hidden : prefold.residual)
+    }
+
+    /// A second draft the round won't use: its head row goes.
+    private func dropSecondDraft(_ state: RequestState) {
+        guard state.roundSecond != nil else { return }
+        state.roundSecond = nil
+        trim(state: state, to: state.roundValidHistoryOffset)
     }
 
     /// Undo a finalized prefold: the head drops the folded rows and the
@@ -5595,6 +5633,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int? {
+        if planned > 1 { (requestState as? RequestState)?.plansSecondDraft = true }
         guard planned > 1, drafted == 1 || drafted == 2, let gate = Self.draftWidthGate,
             let state = requestState as? RequestState, !state.isReleased, state.roundInFlight,
             state.roundCopy.isEmpty, state.roundDraftSteps == drafted
@@ -5816,6 +5855,54 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPNaturalGrammarSource {
         else { return }
         state.prefold = nil
         Qwen4ExpPrefoldInvocation.record(consumed: false)
+    }
+}
+
+extension Qwen4ExpInlineMTPAssistant: CBv2MTPSecondDraftFirst {
+    /// `DARKBLOOM_QWEN4_MTP_SECOND_DRAFT_FIRST=1`: one request's second draft goes to the device
+    /// as soon as the round before is read, ahead of the engine's own work between two rounds.
+    /// That work outlasts the first draft, which the device already has, so it stood still.
+    /// The same graph on the same head rows: the drafts are the ordinary second step's.
+    /// Off by default; read once.
+    static let secondDraftFirst =
+        Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_MTP_SECOND_DRAFT_FIRST"] == "1"
+
+    package var submitsSecondDraftFirst: Bool {
+        prefoldStorage.secondDraftFirstForTesting ?? Self.secondDraftFirst
+    }
+
+    package func secondDraftTargets(requestState: any CBv2MTPRequestState) -> [MLXArray]? {
+        guard submitsSecondDraftFirst, !Self.forceDoubleForward,
+            let state = requestState as? RequestState, !state.isReleased, state.plansSecondDraft,
+            let prefold = consumablePrefold(for: state), prefold.second == nil,
+            !prefold.cacheOnly, let first = prefold.draft, !expectsCopiedRound(state)
+        else { return nil }
+        let output = moduleForwardLast(
+            hidden: prefold.residual, tokens: first.reshaped([1, 1]), cache: state.caches,
+            isSpeculativeDraft: true)
+        let mixed = output.mixed[0..., (output.mixed.dim(1) - 1)..., 0...]
+        let second = SecondDraft(
+            draft: draftToken(
+                hidden: mixed, shortlist: nil, chained: true,
+                maximumHostToken: state.maximumHostToken,
+                recentHighTokens: state.recentHighTokens, requestState: state, depth: 2).token,
+            residual: output.residual[0..., (output.residual.dim(1) - 1)..., 0...], mixed: mixed)
+        prefold.second = second
+        return second.arrays + state.cacheRoots
+    }
+
+    /// The next round will most likely copy its drafts and has no use for the head's.
+    private func expectsCopiedRound(_ state: RequestState) -> Bool {
+        guard let copy = state.contextCopy else { return false }
+        if Self.copyStep > 0, state.copyStepQuiet == 0,
+            copy.proposeStep(limit: Self.copyStep, enter: Self.copyStepMatch).drafts.count
+                >= Self.copyStepMinimum
+        {
+            return true
+        }
+        return !copy.isPaused && !copy.answerOnly
+            && !copy.proposeRound(limit: maximumDraftTokens ?? Self.defaultMaximumDraftTokens)
+                .drafts.isEmpty
     }
 }
 

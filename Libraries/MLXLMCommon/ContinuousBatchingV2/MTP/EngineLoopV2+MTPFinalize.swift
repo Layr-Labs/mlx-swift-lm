@@ -1142,6 +1142,42 @@ extension EngineLoopV2 {
             }
         }
 
+        // One request alone: its drafter settles and its second draft goes out first. Until then
+        // the device only has the first one to do, which is over before the tokens are counted
+        // and sent and the next round is planned.
+        var settledFirst: (id: CBv2RequestID, copied: Bool)?
+        if !prelaunchedAssistantFinalized, nativeShutdownState == nil,
+            let drafter = mtp.drafter as? any CBv2MTPSecondDraftFirst,
+            drafter.submitsSecondDraftFirst, verify.rows.count == 1, outcomes.count == 1,
+            scheduler.waiting.isEmpty, scheduler.running.count == 1
+        {
+            let outcome = outcomes[0]
+            let rec = outcome.rec
+            let tokens = outcome.committed.prefix(outcome.naturalEmitted)
+            // Only where every token stays and the request goes on.
+            if let state = outcome.metadata.assistantState,
+                outcome.naturalEmitted == outcome.accepted + 1,
+                tokens.count == outcome.naturalEmitted, !outcome.siblingBranch2,
+                outcome.constraintFailure == nil, !outcome.nonFiniteAfterPrefix,
+                !rec.cancelRequested, !rec.isPaused, rec.request.stopStrings.isEmpty,
+                rec.generatedTokenCount + tokens.count + 2 < rec.request.maxTokens,
+                !tokens.contains(where: { rec.request.stopTokens.contains($0) })
+            {
+                settledFirst = (outcome.metadata.id, drafter.roundUsesCopiedDrafts(state))
+                let row = outcome.batchIndex ..< outcome.batchIndex + 1
+                drafter.finalizeRound(
+                    requestState: state, confirmedInputTokens: 1 + outcome.accepted,
+                    committedDraftTokens: verify.draftIDs[row, 0 ..< outcome.accepted],
+                    committedTargetHidden: verify.lastHidden[row, 0 ..< outcome.accepted, 0...])
+                drafter.observeCommittedHostTokens(
+                    tokens, startingAt: rec.tokens.count, requestState: state)
+                if let targets = drafter.secondDraftTargets(requestState: state) {
+                    asyncEval(targets)
+                    CBv2WayCounts.took(.secondDraftFirst, 1)
+                }
+            }
+        }
+
         round.finalizedVerifyIDs = Set(outcomes.map { $0.metadata.id })
         round.claimedSeedCostNanos = mtp.claimPendingSeedCost(
             decodeRowBucket: mtp.planDecodeRowBucket,
@@ -1358,7 +1394,9 @@ extension EngineLoopV2 {
             // A round whose drafts were copied from the context does not train
             // the depth policy's acceptance estimates.
             var copiedRound = false
-            if !prelaunchedAssistantFinalized,
+            if let settledFirst, settledFirst.id == id {
+                copiedRound = settledFirst.copied
+            } else if !prelaunchedAssistantFinalized,
                 confirmed > 0, let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 let state = metadata.assistantState
             {

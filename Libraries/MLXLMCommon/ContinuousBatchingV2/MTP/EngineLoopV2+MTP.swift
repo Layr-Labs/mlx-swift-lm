@@ -14,6 +14,15 @@ package protocol CBv2SubmittedPrefolds: AnyObject {
     func hasSubmittedPrefolds(_ states: [any CBv2MTPRequestState]) -> Bool
 }
 
+/// One request's second draft can go to the device as soon as its round is read, before the
+/// engine counts and sends the tokens and plans the next round.
+package protocol CBv2MTPSecondDraftFirst: CBv2MTPRequestStatefulDrafter {
+    var submitsSecondDraftFirst: Bool { get }
+    /// The next round's second draft behind its first, for a round just finalized; nil where that
+    /// round most likely won't take it. The round takes it over or drops it with its head row.
+    func secondDraftTargets(requestState: any CBv2MTPRequestState) -> [MLXArray]?
+}
+
 package enum CBv2ThreeRowPrefold {
     package static let enabled =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_B3_EARLY_MOE"] == "1"

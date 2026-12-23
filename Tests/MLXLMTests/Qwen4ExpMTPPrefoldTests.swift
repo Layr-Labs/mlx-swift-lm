@@ -386,6 +386,92 @@ struct Qwen4ExpMTPPrefoldTests {
             }
         }
 
+        /// `SECOND_DRAFT_FIRST`: the second draft submitted right after a round is finalized is
+        /// the ordinary second step's, bit for bit, and so is everything the head keeps, whether
+        /// the next round takes it over, stops at one draft, is discarded or never comes.
+        @Test(arguments: 0 ... 2, ["taken", "one draft", "discarded", "observed"])
+        func theSecondDraftAheadIsTheOrdinaryOne(accepted: Int, next: String) throws {
+            let a = try assistant(modelType: "qwen4_moe_text", seed: 77)
+            a.prefoldStorage.forTesting = true
+            a.prefoldStorage.secondDraftFirstForTesting = true
+            let states = [a.makeRequestState(), a.makeRequestState()]
+            defer { for state in states { a.releaseRequestState(state) } }
+            let rows = try states.map(typed)
+            let drafts = round(a, states[0])
+            #expect(round(a, states[1]) == drafts)
+            var target = drafts + [5]
+            if accepted < 2 { target[accepted] = (target[accepted] + 1) % 128 }
+            let window = hidden(3, 0.3), draftIDs = MLXArray(drafts).reshaped([1, 2])
+            for state in states {
+                try checkedEval(
+                    #require(
+                        a.prefoldVerifyWindow(
+                            targetHidden: window, targetTokens: MLXArray(target).reshaped([1, 3]),
+                            draftTokens: draftIDs, requestState: state)))
+                a.finalizeRound(
+                    requestState: state, confirmedInputTokens: 1 + accepted,
+                    committedDraftTokens: draftIDs[0..., 0 ..< accepted],
+                    committedTargetHidden: window[0..., 0 ..< accepted, 0...])
+            }
+            // Only where the last round was planned with a second draft.
+            #expect(a.secondDraftTargets(requestState: states[1]) == nil)
+            rows[1].plansSecondDraft = true
+            try checkedEval(#require(a.secondDraftTargets(requestState: states[1])))
+            #expect(a.secondDraftTargets(requestState: states[1]) == nil, "once a round")
+            #expect(rows[1].cacheOffset == rows[0].cacheOffset + 1)
+            #expect(rows[1].committedInputCount == rows[0].committedInputCount)
+
+            if next == "observed" {
+                for state in states {
+                    a.observeCommittedTarget(
+                        .init(tokens: ids(2, seed: 3), hidden: hidden(2, 0.5)), requestState: state)
+                }
+            } else {
+                var steps: [[MLXArray]] = [[], []]
+                for (i, state) in states.enumerated() {
+                    var token = MLXArray([target[accepted]]).reshaped([1, 1])
+                    var h = window[0..., accepted ..< accepted + 1, 0...]
+                    for _ in 0 ..< (next == "one draft" ? 1 : 2) {
+                        let step = a.draftStep(
+                            tokens: token, hidden: h, shortlist: nil, requestState: state)
+                        steps[i] += [step.tokens, step.hidden]
+                        token = step.tokens.reshaped([1, 1])
+                        h = step.hidden
+                    }
+                    try checkedEval(steps[i] + a.evaluationTargets(for: state))
+                }
+                for (x, y) in zip(steps[0], steps[1]) { #expect(try sameColdBits(x, y)) }
+                #expect(rows[0].roundDraftSteps == rows[1].roundDraftSteps)
+                #expect(rows[0].roundValidHistoryOffset == rows[1].roundValidHistoryOffset)
+                if next == "discarded" {
+                    for state in states { a.discardRound(requestState: state) }
+                } else {
+                    // The next window folds over whatever row the round didn't use.
+                    let count = rows[0].roundDraftSteps
+                    let made = concatenated(
+                        (0 ..< count).map { steps[0][2 * $0].reshaped([1, 1]) }, axis: 1)
+                    let after = concatenated([made, MLXArray([Int32(8)]).reshaped([1, 1])], axis: 1)
+                    for state in states {
+                        try checkedEval(
+                            #require(
+                                a.prefoldVerifyWindow(
+                                    targetHidden: hidden(count + 1, 0.6), targetTokens: after,
+                                    draftTokens: made, requestState: state)))
+                        a.finalizeRound(
+                            requestState: state, confirmedInputTokens: count + 1,
+                            committedDraftTokens: made,
+                            committedTargetHidden: hidden(count + 1, 0.6)[0..., 0 ..< count, 0...])
+                    }
+                }
+            }
+            #expect(rows[0].cacheOffset == rows[1].cacheOffset)
+            #expect(rows[0].committedInputCount == rows[1].committedInputCount)
+            #expect(rows[0].backlogInputCount == rows[1].backlogInputCount)
+            for (x, y) in zip(try activeColdHistory(rows[0]), try activeColdHistory(rows[1])) {
+                #expect(try sameColdBits(x, y))
+            }
+        }
+
         // Compare active bytes only. Capacity and unused storage can differ.
         private func activeColdHistory(_ row: A.RequestState) throws -> [MLXArray] {
             let layer = try #require(row.caches.first as? CBv2LayerCache)

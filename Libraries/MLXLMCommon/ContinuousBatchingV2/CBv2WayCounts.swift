@@ -25,6 +25,7 @@ public enum CBv2WayCounts {
         case filteredDraw
         case draftsSubmittedOnce
         case historyInTurn
+        case secondDraftFirst
 
         var label: String {
             switch self {
@@ -63,6 +64,7 @@ public enum CBv2WayCounts {
             case .filteredDraw: "filtered-draw(rows)"
             case .draftsSubmittedOnce: "drafts-submitted-once(requests)"
             case .historyInTurn: "history-in-turn(rows)"
+            case .secondDraftFirst: "second-draft-first(requests)"
             }
         }
     }

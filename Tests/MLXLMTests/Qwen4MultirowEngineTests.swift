@@ -2108,6 +2108,43 @@ struct Qwen4MultirowEngineTests {
         expectTokens(together, expected, "budget, together")
     }
 
+    /// One request alone with `SECOND_DRAFT_FIRST`: the same tokens from the same drafts, as many
+    /// of them accepted, below and above the indexer budget and across it. Run it with
+    /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE_LO=0` too: then every round takes its second draft, and
+    /// with `1` none does.
+    @Test func testSecondDraftFirstKeepsTokensAndAcceptance() async throws {
+        let target = productionAttentionModel()
+        target.prepareSparseRowsSelfChecks()
+        let requests = Self.budgetRequests([(300, 60), (2_020, 80), (2_301, 60)])
+        func run(_ first: Bool) async throws -> (
+            tokens: [[Int]], drafted: [Int], accepted: [Int], ahead: UInt64
+        ) {
+            var tokens: [[Int]] = [], drafted: [Int] = [], accepted: [Int] = []
+            let before = CBv2WayCounts.bySize(.secondDraftFirst)[1] ?? 0
+            for request in requests {
+                let engine = try engine(target: target, rows: 1, mtp: true, maximumSequence: 2560)
+                let driver = try #require(engine.loopForTesting.mtp)
+                driver.planDepthLimitForTesting = { _ in 2 }
+                let drafter = try #require(driver.drafter as? Qwen4ExpInlineMTPAssistant)
+                drafter.prefoldStorage.secondDraftFirstForTesting = first
+                let output = await cbv2SchedCollect(try engine.submit(request), timeoutSeconds: 300)
+                #expect(output.finishReason == .length)
+                let metrics = try #require(engine.mtpMetricsSnapshot())
+                tokens.append(output.tokens)
+                drafted.append(metrics.draftedTokens)
+                accepted.append(metrics.acceptedTokens)
+                await engine.shutdown()
+            }
+            let after = CBv2WayCounts.bySize(.secondDraftFirst)[1] ?? 0
+            return (tokens, drafted, accepted, after - before)
+        }
+        let off = try await run(false), on = try await run(true)
+        #expect(on.tokens == off.tokens)
+        #expect(on.drafted == off.drafted && on.accepted == off.accepted)
+        #expect(off.ahead == 0 && on.ahead > 0)
+        print("qwen4 second draft first: \(on.ahead) ahead, drafted \(on.drafted), accepted \(on.accepted)")
+    }
+
     /// The index side in one launch (`Qwen4ExpJointIndex`): text and image rows
     /// past the indexer budget, and rows that cross it, alone and together,
     /// with zero to three drafts and the rollbacks they bring, keep the tokens
