@@ -1165,14 +1165,19 @@ struct Qwen4MultirowEngineTests {
         await together.shutdown()
     }
 
-    /// A submitted draft step left out of the target's submission: the same tokens for one to
-    /// three requests, and the way really taken.
-    @Test(arguments: [16, 256], [1, 2, 3])
-    func testDraftsSubmittedOnceKeepTheTokens(budget: Int, rows: Int) async throws {
-        let target = model(budget: budget)
-        defer { CBv2MTPDraftsSubmittedOnce.override = nil }
-        func tokens(_ once: Bool) async throws -> [CBv2RequestID: [Int]] {
-            CBv2MTPDraftsSubmittedOnce.override = once
+    /// A submitted draft step left out of the target's submission, and the head's history kept
+    /// twice: the same tokens for one to three requests, and the way really taken.
+    @Test(arguments: [1, 2, 3], [CBv2WayCounts.Way.draftsSubmittedOnce, .historyInTurn])
+    func testDraftHistoryAppendsKeepTheTokens(rows: Int, way: CBv2WayCounts.Way) async throws {
+        defer {
+            CBv2MTPDraftsSubmittedOnce.override = nil
+            Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = nil
+        }
+        func tokens(
+            _ on: Bool, _ target: Qwen4ExpTextModel
+        ) async throws -> [CBv2RequestID: [Int]] {
+            CBv2MTPDraftsSubmittedOnce.override = on && way == .draftsSubmittedOnce
+            Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = on && way == .historyInTurn
             let engine = try engine(target: target, rows: rows, mtp: true, prefold: true)
             engine.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
             let streams = try requests().prefix(rows).map { request in
@@ -1196,14 +1201,17 @@ struct Qwen4MultirowEngineTests {
             return out
         }
         func taken() -> UInt64 {
-            CBv2WayCounts.bySize(.draftsSubmittedOnce).values.reduce(0, +)
+            CBv2WayCounts.bySize(way).values.reduce(0, +)
         }
-        let start = taken()
-        let today = try await tokens(false)
-        #expect(today.count == rows)
-        #expect(taken() == start)
-        #expect(try await tokens(true) == today)
-        #expect(taken() > start)
+        for budget in [16, 256] {
+            let target = model(budget: budget)
+            let start = taken()
+            let today = try await tokens(false, target)
+            #expect(today.count == rows)
+            #expect(taken() == start)
+            #expect(try await tokens(true, target) == today, "budget \(budget)")
+            #expect(taken() > start, "budget \(budget)")
+        }
     }
 
     // MARK: - Requests with images

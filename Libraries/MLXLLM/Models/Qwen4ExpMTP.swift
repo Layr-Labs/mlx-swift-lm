@@ -465,6 +465,14 @@ final class Qwen4ExpMTPModule: Module {
 
 public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     static let cacheAllocationStep = 256
+    /// `DARKBLOOM_QWEN4_MTP_HISTORY_IN_TURN=1`: the head's K/V rows are kept twice and appended to
+    /// in turn (`CBv2FullSequenceKV.appendsInTurn`); `stateAllocationSpecs` prices two copies
+    /// either way.
+    private static let historyInTurn =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_HISTORY_IN_TURN"] == "1"
+    /// Tests only (nil: the process's setting).
+    nonisolated(unsafe) static var historyInTurnForTesting: Bool?
+    static var appendsHistoryInTurn: Bool { historyInTurnForTesting ?? historyInTurn }
 
     private let mtp: Qwen4ExpMTPModule
     private let target: Qwen4ExpTextModel
@@ -869,6 +877,7 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
                 kvHeads: target.configuration.kvHeads,
                 headDim: target.configuration.headDim,
                 growthStep: compactsHistory ? Self.cacheAllocationStep : nil)
+            row.appendsInTurn = Self.appendsHistoryInTurn
             return CBv2LayerCache(layerIndex: index, kind: kind, rows: [row])
         }
     }
