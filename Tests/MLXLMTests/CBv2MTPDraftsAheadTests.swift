@@ -207,6 +207,51 @@ struct CBv2MTPDraftsAheadTests {
         #expect((accepted[true] ?? 0) > 0)
     }
 
+    /// `Gemma4GroupRounds`: one choice turns the four parts on, a part's own
+    /// switch takes it out again, and without it nothing changes. The answers are
+    /// those of plain steps.
+    @Test func oneChoiceTurnsOnWhatGroupsNeed() async throws {
+        let (target, model) = try models()
+        let drafter = try Gemma4CBv2MTPDrafter(drafter: model, target: target)
+        func parts() -> [Bool] {
+            [
+                drafter.commitsAcceptedPrefixPerRow, drafter.batchesVerifyColumnsAsDecodeRows,
+                drafter.verifySortMinimumAssignments != nil, drafter.draftsAhead,
+            ]
+        }
+        #expect(parts() == [false, false, false, false])
+        let keys = [
+            Gemma4MTPRowWidths.environmentKey, Gemma4MTPColumnsAsRows.environmentKey,
+            Gemma4CBv2MTPDrafter.wideWindowsKey, Gemma4CBv2MTPDrafter.draftsAheadKey,
+        ]
+        for (index, key) in keys.enumerated() {
+            drafter.groupRounds = Gemma4GroupRounds(environment: [key: "0"])
+            #expect(parts() == keys.indices.map { $0 != index }, "\(key)")
+        }
+        drafter.groupRounds = Gemma4GroupRounds(
+            environment: [Gemma4MTPColumnsAsRows.environmentKey: "lone", keys[0]: ""])
+        #expect(parts() == [true, true, true, true])
+
+        let prompts = [30, 90, 60, 20].enumerated().map {
+            makePromptTokens(length: $1, seed: UInt64(41 + $0), vocabSize: Self.vocabulary)
+        }
+        for temperature in [Float(0), 1] {
+            func requests() -> [CBv2Request] {
+                prompts.enumerated().map {
+                    request(UInt64(60 + $0), $1, tokens: 24 + 9 * $0, temperature: temperature)
+                }
+            }
+            let plain = try engine(target, nil)
+            let expected = try await answers(plain, requests())
+            await plain.shutdown()
+            let drafting = try engine(target, drafter, k: 1)
+            let before = counts()
+            #expect(try await answers(drafting, requests()) == expected, "at \(temperature)")
+            await drafting.shutdown()
+            #expect(counts().taken > before.taken)
+        }
+    }
+
     /// Gemma's own drafter: one to four requests that start and end at different
     /// moments, greedy and seeded, with and without a stop token.
     @Test(arguments: [1, 2, 4], [Float(0), 1])

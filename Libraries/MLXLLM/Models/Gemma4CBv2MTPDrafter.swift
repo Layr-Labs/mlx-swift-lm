@@ -89,6 +89,10 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     private let rectangularVerify: Bool
     private let rowWidthOverride: Bool?
 
+    /// Set by the owner before the engine is built: the parts that rounds of
+    /// several requests need, on together. nil leaves each to its own switch.
+    public var groupRounds: Gemma4GroupRounds?
+
     /// Binds `drafter` to `target` (idempotent on the same target) so
     /// drafter/target compatibility validation runs here.
     public init(drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget) throws {
@@ -158,7 +162,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
         }
         // Explicit Wave 4 routing, including its rollback, owns the complete window.
         if Gemma4MTPColumnsAsRows.wave4Selected || rectangularVerify { return rectangularVerify }
-        return Gemma4MTPColumnsAsRows.enabled
+        return groupRounds?.columnsAsRows ?? Gemma4MTPColumnsAsRows.enabled
     }
 
     public func batchesVerifyColumnsAsDecodeRows(rows: Int) -> Bool {
@@ -188,7 +192,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     /// `DARKBLOOM_GEMMA4_MTP_ROW_WIDTHS`: a multi-row round commits each
     /// row's own accepted prefix instead of the common minimum width.
     public var commitsAcceptedPrefixPerRow: Bool {
-        rowWidthOverride ?? Gemma4MTPRowWidths.enabled
+        rowWidthOverride ?? groupRounds?.rowWidths ?? Gemma4MTPRowWidths.enabled
     }
 
     public func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
@@ -280,7 +284,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
 
     /// 12 rows with 8 experts each stay unsorted.
     public var verifySortMinimumAssignments: Int? {
-        (wideWindowsOverride ?? Self.wideWindowsInProcess) ? 97 : nil
+        (wideWindowsOverride ?? groupRounds?.wideWindows ?? Self.wideWindowsInProcess) ? 97 : nil
     }
 
     // MARK: - Drafts behind the running round
@@ -291,7 +295,9 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     private static let draftsAheadInProcess =
         ProcessInfo.processInfo.environment[draftsAheadKey] == "1"
 
-    public var draftsAhead: Bool { draftsAheadOverride ?? Self.draftsAheadInProcess }
+    public var draftsAhead: Bool {
+        draftsAheadOverride ?? groupRounds?.draftsAhead ?? Self.draftsAheadInProcess
+    }
 
     /// The captures reach past the anchors, which only the GPU knows: masks hide
     /// what the round gives back. Rows that lose drafts see up to that many
