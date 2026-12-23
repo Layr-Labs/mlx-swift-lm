@@ -17,7 +17,7 @@ struct CBv2MTPDraftsAheadTests {
 
     /// Proposes the target's answer with a wrong token now and then, from the
     /// anchor it is given, and checks the token it is given against that anchor.
-    private final class Scripted: CBv2MTPAheadDrafter {
+    private final class Scripted: CBv2MTPAheadDrafter, CBv2MTPStepGrammarSource {
         private final class Cursor: CBv2MTPPreparedCapture {
             let anchors: MLXArray
             var step = 0
@@ -28,6 +28,7 @@ struct CBv2MTPDraftsAheadTests {
         private let promptLength: Int
         private let wrongEvery: Int
         let draftsAhead: Bool
+        let masksGrammarInStep: Bool
         let mtpTargetIdentity: ObjectIdentifier?
         var supportsTargetPrefixAcceptance: Bool { true }
         /// Engine queue only, read after shutdown: 1 for each wrong seed token.
@@ -36,8 +37,9 @@ struct CBv2MTPDraftsAheadTests {
 
         init(
             _ script: [Int], promptLength: Int, wrongEvery: Int, ahead: Bool,
-            target: Gemma4TextModel
+            target: Gemma4TextModel, inStep: Bool = true
         ) {
+            masksGrammarInStep = inStep
             self.script = MLXArray(script.map(Int32.init) + [Int32](repeating: 0, count: 64))
             self.promptLength = promptLength
             self.wrongEvery = wrongEvery
@@ -110,7 +112,8 @@ struct CBv2MTPDraftsAheadTests {
     }
 
     private func engine(
-        _ target: Gemma4TextModel, _ drafter: (any CBv2MTPDrafter)?, k: Int = 2
+        _ target: Gemma4TextModel, _ drafter: (any CBv2MTPDrafter)?, k: Int = 2,
+        constrained: Bool = false
     ) throws -> EngineV2 {
         let kinds = target.cbv2LayerKinds
         let backend = try PagedKVBackend(
@@ -118,17 +121,18 @@ struct CBv2MTPDraftsAheadTests {
             config: PagedKVPoolConfig(
                 capacityBytes: 16 << 20, dtype: .float32, maxPrefillChunk: 16,
                 nominalMaxSequenceLength: 512, segmentSizeBytes: 2 * 16 * 2 * 2 * 64 * 4))
+        var mtpConfig = CBv2MTPConfig(
+            enabled: drafter != nil, maxDraftTokens: k, maxSpeculativeBatch: 4,
+            fixedDraftTokens: k, verificationMode: .rectangular,
+            maxAutomaticRectangularTokens: 16, constrainedSpeculation: constrained)
+        mtpConfig.constrainedSpeculationNeedsPreview = constrained
         return EngineV2(
             model: CBv2SteppableLanguageModelAdapter(target), layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),
             schedulerConfig: CBv2SchedulerConfig(
                 maxConcurrentRequests: 4, maxBatchedTokensPerStep: 256, prefillChunkSize: 16,
                 maxWaiting: 16),
-            mtpDrafter: drafter,
-            mtpConfig: CBv2MTPConfig(
-                enabled: drafter != nil, maxDraftTokens: k, maxSpeculativeBatch: 4,
-                fixedDraftTokens: k, verificationMode: .rectangular,
-                maxAutomaticRectangularTokens: 16))
+            mtpDrafter: drafter, mtpConfig: mtpConfig)
     }
 
     private func request(
@@ -205,6 +209,40 @@ struct CBv2MTPDraftsAheadTests {
         // Alone the rounds are the same; in company rows join at other moments.
         if rows == 1 { #expect(accepted[true] == accepted[false]) }
         #expect((accepted[true] ?? 0) > 0)
+    }
+
+    /// Under a grammar: masks in the verify step make the round's target tokens the constrained
+    /// ones, so the next drafts can run behind it; tokens drawn at finalize are not on the GPU
+    /// yet, and nothing is sent ahead. Either way the answers are those of plain steps.
+    @Test(arguments: [1, 3], [true, false])
+    func constrainedRoundsDraftAheadWhereTheStepDraws(_ rows: Int, _ inStep: Bool) async throws {
+        let (target, _) = try models()
+        let prompt = makePromptTokens(length: 40, seed: 5, vocabSize: Self.vocabulary)
+        func item(_ id: UInt64) -> CBv2Request {
+            var item = request(id, prompt, tokens: 60)
+            item.tokenConstraint = CBv2QuarterConstraint(maxTokens: 60)
+            return item
+        }
+        let plain = try engine(target, nil)
+        let script = try await answers(plain, [item(1)])[0]
+        await plain.shutdown()
+        #expect(script.count == 60)
+        for ahead in [false, true] {
+            let drafter = Scripted(
+                script, promptLength: prompt.count, wrongEvery: 4, ahead: ahead, target: target,
+                inStep: inStep)
+            let drafting = try engine(target, drafter, constrained: true)
+            let before = counts()
+            let found = try await answers(drafting, (0 ..< rows).map { item(UInt64(20 + $0)) })
+            let metrics = try #require(drafting.mtpMetricsSnapshot())
+            await drafting.shutdown()
+            #expect(found.allSatisfy { $0 == script }, "ahead \(ahead)")
+            #expect(metrics.acceptedTokens > 0)
+            #expect(drafter.wrongSeeds.reduce(0) { $0 + $1.sum().item(Int.self) } == 0)
+            #expect((counts().taken > before.taken) == (ahead && inStep))
+            let drawn = metrics.controllerFallbacks["grammar_drawn_in_step"] ?? 0
+            #expect((drawn > 0) == inStep)
+        }
     }
 
     /// `Gemma4GroupRounds`: one choice turns the four parts on, a part's own

@@ -644,7 +644,7 @@ private final class CBv2StepMaskDrafter: CBv2MTPStepGrammarSource {
 
 /// Refuses about a quarter of the vocabulary at every position; nothing is allowed at
 /// `deadState`. `previews` false: no pure preview, as most tool grammars.
-private final class CBv2QuarterConstraint: CBv2TokenConstraint, Sendable {
+final class CBv2QuarterConstraint: CBv2TokenConstraint, Sendable {
     let mode: CBv2TokenConstraintMode = .required
     let initialState = 0
     let fallbackTokenID = 0
