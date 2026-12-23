@@ -405,8 +405,9 @@ struct Gemma4FusedNormsTests {
 
     /// `DARKBLOOM_GEMMA4_JOINED_READS`: a step of one or several requests takes
     /// both joined kernels and keeps its logits.
-    /// `DARKBLOOM_GEMMA4_EXPERT_FRONT` with it, at the width it covers; from
-    /// eight rows on the experts are sorted and keep their own launches.
+    /// `DARKBLOOM_GEMMA4_EXPERT_FRONT` and `_EXPERT_DOWN` with it, at the width
+    /// they cover; from eight rows on the experts are sorted and keep their own
+    /// launches.
     @Test(arguments: [1, 2, 3, 4, 8], [false, true])
     func joinedReadsAreTakenAndKeepLogits(rows: Int, front: Bool) throws {
         guard verified else { return }
@@ -427,15 +428,22 @@ struct Gemma4FusedNormsTests {
         try #require(try layer.mlp.prepareFusedGateUp())
         func decode(_ joined: Bool) -> (logits: Data, recorded: [Data], taken: [UInt64]) {
             func counts() -> [UInt64] {
-                [.joinedPrologue, .joinedGeGLU, .expertFront].map {
+                [.joinedPrologue, .joinedGeGLU, .expertFront, .expertDown].map {
                     CBv2WayCounts.bySize($0)[rows] ?? 0
                 }
             }
             return Gemma4FusedNorms.$joinedReadsOverride.withValue(joined) {
                 GeGLUExpertFront.$enabledOverride.withValue(joined && front) {
-                    GeGLUExpertFront.$launchObserverForTesting.withValue({ built.add("front") }) {
-                        ExactGeGLU.$joinedLaunchObserverForTesting.withValue(
-                            { built.add("geglu") }, operation: step)
+                    GeGLUExpertFront.$downEnabledOverride.withValue(joined && front) {
+                        GeGLUExpertFront.$launchObserverForTesting.withValue({ built.add("front") })
+                        {
+                            GeGLUExpertFront.$downLaunchObserverForTesting.withValue(
+                                { built.add("down") }
+                            ) {
+                                ExactGeGLU.$joinedLaunchObserverForTesting.withValue(
+                                    { built.add("geglu") }, operation: step)
+                            }
+                        }
                     }
                 }
             }
@@ -453,10 +461,10 @@ struct Gemma4FusedNormsTests {
         let separate = decode(false)
         #expect(built.names.isEmpty)
         let joined = decode(true)
-        #expect(built.names == (takesFront ? ["front", "geglu"] : ["geglu"]))
+        #expect(built.names == (takesFront ? ["front", "down", "geglu"] : ["geglu"]))
         let again = decode(false)
-        #expect(separate.taken == [0, 0, 0] && again.taken == [0, 0, 0])
-        #expect(joined.taken == [1, 1, takesFront ? 1 : 0])
+        #expect(separate.taken == [0, 0, 0, 0] && again.taken == [0, 0, 0, 0])
+        #expect(joined.taken == [1, 1, takesFront ? 1 : 0, takesFront ? 1 : 0])
         #expect(joined.recorded == separate.recorded && joined.recorded.count == 3)
         #expect(joined.logits == separate.logits && again.logits == separate.logits)
     }

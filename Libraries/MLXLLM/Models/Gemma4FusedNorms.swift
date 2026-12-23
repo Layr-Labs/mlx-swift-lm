@@ -13,6 +13,7 @@ import MLX
 import MLXFast
 import MLXLMCommon
 import MLXNN
+
 #if canImport(os)
 import os
 #endif
@@ -485,42 +486,42 @@ enum Gemma4FusedNorms {
         const uint heads = is_q ? NQ : NK;
         """ + rows + """
 
-        const size_t out_row = ((size_t(b) * heads + head) * TOKENS + t) * axis_size;
-        const uint base = lid * N_READS;
-        const bool full = base + N_READS <= axis_size;
-        float acc = 0;
-        float xv[N_READS];
-        for (int i = 0; i < N_READS; i++) {
-          xv[i] = (full || base + i < axis_size) ? static_cast<float>(src[row + base + i]) : 0;
-        }
+            const size_t out_row = ((size_t(b) * heads + head) * TOKENS + t) * axis_size;
+            const uint base = lid * N_READS;
+            const bool full = base + N_READS <= axis_size;
+            float acc = 0;
+            float xv[N_READS];
+            for (int i = 0; i < N_READS; i++) {
+              xv[i] = (full || base + i < axis_size) ? static_cast<float>(src[row + base + i]) : 0;
+            }
 
-        """ + squares("xv") + reduce("inv") + """
-              if (is_q || is_k) {
-                const device T* w = is_q ? wq : wk;
-                for (int i = 0; i < N_READS; i++) {
-                  if (full || base + i < axis_size) {
-                    normed[base + i] = w[base + i] * static_cast<T>(xv[i] * inv);
+            """ + squares("xv") + reduce("inv") + """
+                  if (is_q || is_k) {
+                    const device T* w = is_q ? wq : wk;
+                    for (int i = 0; i < N_READS; i++) {
+                      if (full || base + i < axis_size) {
+                        normed[base + i] = w[base + i] * static_cast<T>(xv[i] * inv);
+                      }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    device T* dst = is_q ? qo : ko;
+                    const float position = static_cast<float>(t + uint(offsets[b]));
+                    for (uint i = lid; i < HALF; i += TPG) {
+                      const float x1 = static_cast<float>(normed[i]);
+                      const float x2 = static_cast<float>(normed[i + HALF]);
+                      \(RoPEForm.rotationSource)
+                      dst[out_row + i] = static_cast<T>(rx1);
+                      dst[out_row + i + HALF] = static_cast<T>(rx2);
+                    }
+                  } else {
+                    for (int i = 0; i < N_READS; i++) {
+                      if (full || base + i < axis_size) {
+                        vo[out_row + base + i] = static_cast<T>(xv[i] * inv);
+                      }
+                    }
                   }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                device T* dst = is_q ? qo : ko;
-                const float position = static_cast<float>(t + uint(offsets[b]));
-                for (uint i = lid; i < HALF; i += TPG) {
-                  const float x1 = static_cast<float>(normed[i]);
-                  const float x2 = static_cast<float>(normed[i + HALF]);
-                  \(RoPEForm.rotationSource)
-                  dst[out_row + i] = static_cast<T>(rx1);
-                  dst[out_row + i + HALF] = static_cast<T>(rx2);
-                }
-              } else {
-                for (int i = 0; i < N_READS; i++) {
-                  if (full || base + i < axis_size) {
-                    vo[out_row + base + i] = static_cast<T>(xv[i] * inv);
-                  }
-                }
-              }
-              threadgroup_clear(lid, TPG, local_inv_mean, local_sums, normed);
-            """
+                  threadgroup_clear(lid, TPG, local_inv_mean, local_sums, normed);
+                """
     }
 
     private static let attentionPrologueKernel = MLXFast.metalKernel(

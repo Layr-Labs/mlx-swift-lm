@@ -898,9 +898,11 @@ open class SwitchGLU: Module {
             isGeluActivation,
             let activated = GeGLUExpertFront.apply(x, idx, gate: gateProj, up: upProj)
         {
-            x = projectExpert(
-                downProj, downInput(transformHidden(activated)), idx, sortedIndices: false,
-                hostRowIndices: hostRows)
+            let hidden = downInput(transformHidden(activated))
+            x =
+                GeGLUExpertFront.applyDown(hidden, idx, down: downProj)
+                ?? projectExpert(
+                    downProj, hidden, idx, sortedIndices: false, hostRowIndices: hostRows)
             return (x, nil, false)
         }
         if let gateUpProj {

@@ -36,6 +36,8 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
         let joinedGeGLU: Bool
         /// Whether the experts' gate, up and GeGLU are one launch.
         let expertFront: Bool
+        /// Whether their down projection behind it is the short program.
+        let expertDown: Bool
     }
 
     private struct Entry {
@@ -179,7 +181,8 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
                         arguments[0], arguments[1], arguments[2], isExpertPrefill: false,
                         routing: middle.routing, expertRows: middle.expertRows,
                         exactGeGLU: middle.exactGeGLU,
-                        joinedGeGLU: middle.joinedGeGLU, expertFront: middle.expertFront)
+                        joinedGeGLU: middle.joinedGeGLU, expertFront: middle.expertFront,
+                        expertDown: middle.expertDown)
                     return [dense, experts] + (weights.map { [$0] } ?? [])
                 }
                 return [owner.feedforward(arguments[0], isExpertPrefill: false)]

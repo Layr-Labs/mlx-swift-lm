@@ -13,6 +13,7 @@ public enum CBv2WayCounts {
         case jointIndex, hostIntegers, cacheAttention, finalMixer
         case imagePipeline, visionLayout, mixedLongRows
         case joinedPrologue, joinedGeGLU, expertFront
+        case expertDown
 
         var label: String {
             switch self {
@@ -36,6 +37,7 @@ public enum CBv2WayCounts {
             case .joinedPrologue: "joined-prologue(rows)"
             case .joinedGeGLU: "joined-geglu(rows)"
             case .expertFront: "expert-front(rows)"
+            case .expertDown: "expert-down(rows)"
             }
         }
     }

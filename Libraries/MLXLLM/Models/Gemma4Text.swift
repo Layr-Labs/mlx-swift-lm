@@ -2035,9 +2035,13 @@ public class Gemma4DecoderLayer: Module {
                         $0.switchGLU, assignments: tokens * router.topK, dtype: x.dtype)
                 } == true
             if expertFront { CBv2WayCounts.took(.expertFront, x.dim(0)) }
+            let expertDown =
+                expertFront
+                && experts.map { GeGLUExpertFront.prepareDown($0.switchGLU, dtype: x.dtype) } == true
+            if expertDown { CBv2WayCounts.took(.expertDown, x.dim(0)) }
             let middle = Gemma4CompiledFeedforwardCache.Middle(
                 routing: routing, expertRows: expertRows, exactGeGLU: exactGeGLU,
-                joinedGeGLU: joinedGeGLU, expertFront: expertFront)
+                joinedGeGLU: joinedGeGLU, expertFront: expertFront, expertDown: expertDown)
             if let outputs = compiledFusedMiddle.call(
                 self, norms, middle: middle, isExpertPrefill: isExpertPrefill)
             {
@@ -2047,7 +2051,7 @@ public class Gemma4DecoderLayer: Module {
                 (dense, expertOutput, expertWeights) = fusedFeedforwardMiddle(
                     norms[0], norms[1], norms[2], isExpertPrefill: isExpertPrefill,
                     routing: routing, expertRows: expertRows, exactGeGLU: exactGeGLU,
-                    joinedGeGLU: joinedGeGLU, expertFront: expertFront)
+                    joinedGeGLU: joinedGeGLU, expertFront: expertFront, expertDown: expertDown)
             }
             guard dense.dtype == x.dtype, expertOutput.dtype == x.dtype else {
                 let summed =
@@ -2100,15 +2104,18 @@ public class Gemma4DecoderLayer: Module {
     func fusedFeedforwardMiddle(
         _ dense: MLXArray, _ experts: MLXArray, _ router: MLXArray, isExpertPrefill: Bool,
         routing: Gemma4FusedNorms.Routing? = nil, expertRows: Bool = false,
-        exactGeGLU: Bool = false, joinedGeGLU: Bool = false, expertFront: Bool = false
+        exactGeGLU: Bool = false, joinedGeGLU: Bool = false, expertFront: Bool = false,
+        expertDown: Bool = false
     ) -> (MLXArray, MLXArray, MLXArray?) {
         // The dense MLP's and the experts' GeGLU may run as `ExactGeGLU` here.
         ExactGeGLU.$inScope.withValue(exactGeGLU) {
             ExactGeGLU.$joinedInScope.withValue(joinedGeGLU) {
                 GeGLUExpertFront.$inScope.withValue(expertFront) {
-                    fusedFeedforwardMiddleBody(
-                        dense, experts, router, isExpertPrefill: isExpertPrefill,
-                        routing: routing, expertRows: expertRows)
+                    GeGLUExpertFront.$downInScope.withValue(expertDown) {
+                        fusedFeedforwardMiddleBody(
+                            dense, experts, router, isExpertPrefill: isExpertPrefill,
+                            routing: routing, expertRows: expertRows)
+                    }
                 }
             }
         }
