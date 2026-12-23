@@ -235,6 +235,9 @@ public final class SchedulerV2 {
     /// prefill chunks, or waiting admission. nil ⇒ planning is byte-identical
     /// to plain decode.
     public var speculationPlanner: ((CBv2ScheduledRequest) -> Int)?
+    /// Set by the engine before each plan: the one decode-ready row this step
+    /// takes, its neighbours waiting untouched (`mtpCopyStep`). nil: all of them.
+    var decodeStepOwner: CBv2RequestID?
     /// Pure upper bound for `1+k` deadline projection. The live planner has
     /// engine-state side effects and cannot be called from a non-mutating
     /// projection; this bound keeps speculative false rejection capped at the
@@ -1490,6 +1493,10 @@ public final class SchedulerV2 {
             // flip `isDecodeReady`, and the quota must charge what the row
             // WAS when it was scheduled.
             let isPrefillRow = !rec.isDecodeReady
+            if !isPrefillRow, let owner = decodeStepOwner, rec.id != owner {
+                idx += 1
+                continue
+            }
             if isPrefillRow, (fair != nil && rec.id != fair?.candidate)
                 || (mixedOwnStepClaimID != nil && rec.id != mixedOwnStepClaimID)
                 || (fairShareOwnerID != nil && rec.id != fairShareOwnerID)

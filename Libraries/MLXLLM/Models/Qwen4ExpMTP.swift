@@ -1668,6 +1668,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             proposal: (drafts: [Int], short: Bool, tiny: Bool)
         )?
         var singleRequestCopyDepth: Int?
+        /// The next round's drafts when it is a step of the request's own
+        /// (`copyStep`), and the chances it sits out after such steps failed.
+        var copyStepDrafts: [Int] = []
+        var copyStepShort = false
+        var copyStepRound = false
+        var copyStepMisses = 0
+        var copyStepQuiet = 0
         var copiesFullLongWindow: Bool {
             guard let depth = singleRequestCopyDepth, depth > 0,
                 depth <= Qwen4ExpInlineMTPAssistant.qwen4MoEMaximumDraftTokens
@@ -1865,7 +1872,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             owner: ObjectIdentifier, caches: [any KVCache],
             coldPromptReplayEligible: Bool, contextCopy: Bool = false
         ) {
-            self.contextCopy = contextCopy ? Qwen4ExpMTPContextCopy() : nil
+            self.contextCopy =
+                contextCopy
+                ? Qwen4ExpMTPContextCopy(startsAtAnswer: Qwen4ExpInlineMTPAssistant.copyStep > 0)
+                : nil
             self.owner = owner
             self.caches = caches
             self.coldPromptReplayEligible = coldPromptReplayEligible
@@ -1885,6 +1895,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             roundCopyShort = false
             roundCopyTiny = false
             singleRequestCopyDepth = nil
+            copyStepDrafts = []
+            copyStepRound = false
             roundStepCopied = false
             roundLogTokens.removeAll(keepingCapacity: true)
             roundFirstConfidence = nil
@@ -3445,11 +3457,57 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
     public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int {
         guard let state = requestState as? RequestState, !state.isReleased,
-            !state.roundInFlight, let copy = state.contextCopy, !copy.isPaused
+            !state.roundInFlight, let copy = state.contextCopy, !copy.isPaused, !copy.answerOnly
         else { return 0 }
         return gatedCopyProposal(state, copy: copy, limit: min(limit, maximumDraftTokens ?? limit))
             .drafts.count
     }
+
+    /// `DARKBLOOM_QWEN4_MTP_COPY_STEP=N` (3 to 6; off by default): a request whose newest tokens
+    /// repeat an earlier stretch of its own text, a JSON answer its thoughts already hold for
+    /// one, gets a step of its own with up to `N` copied drafts while its neighbours sit that
+    /// step out; never two such steps in a row in company. Requests with pictures then index
+    /// their answer. Drafts only: the target verifies every one. Read once.
+    static let copyStep: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_STEP"]
+        guard let raw, let value = Int(raw.trimmingCharacters(in: .whitespaces)),
+            (3 ... parityMaximumDraftTokens).contains(value)
+        else { return 0 }
+        return value
+    }()
+    /// The match such a step needs (`DARKBLOOM_QWEN4_MTP_COPY_STEP_MATCH`, 4 to 32, default 6)
+    /// and the fewest drafts it is worth.
+    static let copyStepMatch: Int = {
+        let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_STEP_MATCH"]
+        guard let raw, let value = Int(raw.trimmingCharacters(in: .whitespaces)),
+            (4 ... 32).contains(value)
+        else { return 6 }
+        return value
+    }()
+    static let copyStepMinimum = 3
+
+    public func planCopyStep(requestState: any CBv2MTPRequestState, limit: Int) -> Int {
+        guard Self.copyStep > 0, let state = requestState as? RequestState, !state.isReleased,
+            !state.roundInFlight, let copy = state.contextCopy
+        else { return 0 }
+        state.copyStepDrafts = []
+        let (drafts, length) = copy.proposeStep(
+            limit: min(limit, Self.copyStep), enter: Self.copyStepMatch)
+        guard drafts.count >= Self.copyStepMinimum else { return 0 }
+        guard state.copyStepQuiet == 0 else {
+            state.copyStepQuiet -= 1
+            return 0
+        }
+        state.copyStepDrafts = drafts
+        state.copyStepShort = length < Qwen4ExpMTPContextCopy.enterMatch
+        return drafts.count
+    }
+
+    public func dropCopyStep(requestState: any CBv2MTPRequestState) {
+        (requestState as? RequestState)?.copyStepDrafts = []
+    }
+
+    public var plansCopySteps: Bool { Self.copyStep > 0 }
 
     /// Opt-in only: `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=1` waits for the
     /// prefolded first draft; unset or `0` reads it only when already finished.
@@ -3846,7 +3904,13 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
     private func prepareRoundCopyIfNeeded(_ state: RequestState) {
         guard let copy = state.contextCopy else { return }
-        if copy.isPaused {
+        if !state.copyStepDrafts.isEmpty {
+            state.roundCopy = state.copyStepDrafts
+            state.roundCopyShort = state.copyStepShort
+            state.copyStepRound = true
+        } else if copy.answerOnly {
+            state.roundCopy = []
+        } else if copy.isPaused {
             copy.notePausedProposal()
             state.roundCopy = []
         } else {
@@ -4911,6 +4975,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         {
             state.copyWindowsBroken += 1
             state.copyBreakCounted = true
+        }
+        if state.copyStepRound {
+            if committedDraftCount * 2 >= state.roundDraftSteps {
+                state.copyStepMisses = 0
+            } else {
+                state.copyStepMisses += 1
+                state.copyStepQuiet = min(32, 2 << state.copyStepMisses)
+            }
         }
         if !state.roundCopy.isEmpty, !state.roundCopyTiny {
             state.contextCopy?.observe(accepted: committedDraftCount, short: state.roundCopyShort)

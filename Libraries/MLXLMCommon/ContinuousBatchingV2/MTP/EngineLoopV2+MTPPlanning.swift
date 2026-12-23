@@ -617,6 +617,41 @@ extension EngineLoopV2 {
         return planned.depth == 0 && !planned.isExploration
     }
 
+    /// The request whose copied drafts get the next step to themselves
+    /// (`CBv2MTPRequestStatefulDrafter.planCopyStep`): the one with the most, only while every
+    /// live request is writing, and in company only after a step they all shared.
+    private func mtpCopyStep(
+        _ rows: [CBv2ScheduledRequest]
+    ) -> (rec: CBv2ScheduledRequest, depth: Int)? {
+        guard let mtp, let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
+            stateful.plansCopySteps, mtp.config.acceptance == .exact,
+            mtp.config.verificationMode != .serialTarget, !rows.isEmpty,
+            scheduler.waiting.isEmpty, scheduler.running.count == rows.count,
+            rows.count == 1 || !mtp.lastPlanWasCopyStep
+        else { return nil }
+        var best: (rec: CBv2ScheduledRequest, depth: Int)?
+        for rec in rows {
+            guard mtpBasicEligible(rec), let state = kvStates[rec.id],
+                Self.mtpStorageEligible(state), mtp.hasValidCarry(for: rec)
+            else { continue }
+            let depth = mtp.copyStepDepth(
+                for: rec.id, limit: rec.request.maxTokens - rec.generatedTokenCount - 1)
+            guard depth > 0 else { continue }
+            let fits =
+                1 + depth <= scheduler.config.maxBatchedTokensPerStep
+                && capacity?.hasHeadroom(
+                    additionalTokens: rec.capacityTokensForChunk(
+                        start: rec.numComputedTokens, count: 1 + depth)) ?? true
+            guard fits, depth > best?.depth ?? 0 else {
+                mtp.dropCopyStep(for: rec.id)
+                continue
+            }
+            if let best { mtp.dropCopyStep(for: best.rec.id) }
+            best = (rec, depth)
+        }
+        return best
+    }
+
     /// Select one controller depth for all decode rows in the scheduler plan.
     /// Chunked-prefill neighbors do not change the controller batch bucket.
     func beginMTPPlan() {
@@ -626,7 +661,11 @@ extension EngineLoopV2 {
         }
         guard let mtp else { return }
         refreshMTPMediaRowsHeld()
-        let rows = mtpPlanDecodeRows()
+        let writing = mtpPlanDecodeRows()
+        let copyStep = mtpCopyStep(writing)
+        mtp.lastPlanWasCopyStep = copyStep != nil
+        scheduler.decodeStepOwner = copyStep?.rec.id
+        let rows = copyStep.map { [$0.rec] } ?? writing
         if rows.count == 1 {
             let rec = rows[0]
             let eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
@@ -666,6 +705,7 @@ extension EngineLoopV2 {
         ) { depth, reason in
             mtp.clampPlanDepth(to: depth, reason: reason)
         }
+        if let copyStep { mtp.takeCopyStep(depth: copyStep.depth) }
         if mtp.planDepth > 0 {
             let carryMissingRows = eligibleRows.filter { !mtp.hasValidCarry(for: $0) }.count
             let carryReadyRows = eligibleRows.count - carryMissingRows

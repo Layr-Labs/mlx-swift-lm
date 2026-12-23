@@ -1100,6 +1100,39 @@ final class CBv2MTPRoundDriver {
         metricsLock.unlock()
     }
 
+    /// The plan is a step of one request's own with `depth` copied drafts: the
+    /// controller's caps hold for drafts of the head. Its choice is left as it is.
+    func takeCopyStep(depth: Int) {
+        depthController.cancelCommittedWindow(decodeRowBucket: planDecision.decodeRowBucket)
+        planDecision = CBv2MTPDepthDecision(
+            depth: depth, decodeRowBucket: planDecision.decodeRowBucket,
+            reason: "copy_step", isExploration: false)
+        if uncommittedPlanDepth != nil { uncommittedPlanDepth = depth }
+        controllerMeasurementEligible = false
+        recordControllerFallback("copy_step")
+    }
+
+    /// Whether the last plan was a step of one request's own.
+    var lastPlanWasCopyStep = false
+
+    /// The copied drafts `id` would take in a step of its own, its carry token recorded first
+    /// (`copiedDraftDepth`).
+    func copyStepDepth(for id: CBv2RequestID, limit: Int) -> Int {
+        guard limit > 0, let stateful = drafter as? any CBv2MTPRequestStatefulDrafter,
+            let state = assistantStates[id], let carry = carries[id]
+        else { return 0 }
+        stateful.observeCommittedHostTokens(
+            [carry.token][...], startingAt: carry.kvOffset, requestState: state)
+        return stateful.planCopyStep(requestState: state, limit: limit)
+    }
+
+    func dropCopyStep(for id: CBv2RequestID) {
+        guard let stateful = drafter as? any CBv2MTPRequestStatefulDrafter,
+            let state = assistantStates[id]
+        else { return }
+        stateful.dropCopyStep(requestState: state)
+    }
+
     /// Under executed-depth recording, a round whose width gate narrowed it
     /// from the planned depth to `actualDepth` samples the depth it executed:
     /// rewrite its decision (preserving reason and exploration), move the
