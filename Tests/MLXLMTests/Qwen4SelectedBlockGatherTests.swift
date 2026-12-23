@@ -100,6 +100,21 @@ struct Qwen4SelectedBlockGatherTests {
 
     /// The served geometry (2 KV heads of 256) on 1 MB segments: a 16K row
     /// spans more segments than one pass binds.
+    /// The two halves as views have the bytes, shape and layout of the copies,
+    /// also for a kernel that needs row-contiguous input.
+    @Test
+    func keysAndValuesAsViewsHaveTheCopiesBytes() {
+        let rows = MLXRandom.normal([2, 1, 2, 2_051 * 3, 256], key: MLXRandom.key(7))
+            .asType(.bfloat16)
+        let copied = PagedSelectedBlockGather.keysAndValues(rows, views: false)
+        let viewed = PagedSelectedBlockGather.keysAndValues(rows, views: true)
+        for (a, b) in [(copied.keys, viewed.keys), (copied.values, viewed.values)] {
+            #expect(a.shape == b.shape && a.dtype == b.dtype)
+            #expect(Self.bytes(a) == Self.bytes(b))
+            #expect(Self.bytes(contiguous(a + a)) == Self.bytes(contiguous(b + b)))
+        }
+    }
+
     @Test
     func segmentedRowsAcrossBindingGroupsMatchTokenIndices() throws {
         try check(

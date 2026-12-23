@@ -1139,7 +1139,21 @@ enum PagedSelectedBlockGather {
             group.writeFence = fence
             output = depends(input: destination!, dependencies: [fence])
         }
-        return (output[0], output[1])
+        return keysAndValues(output)
+    }
+
+    /// `DARKBLOOM_QWEN4_SELECTED_KV_VIEWS=1`: hand out the two halves of the
+    /// gathered `[2, 1, H, slots, D]` rows as views. A single index is a `take`
+    /// in MLX and copies its half, 6 MB a layer each for three verify rows,
+    /// between the gather and the attention that waits for it.
+    static let viewsRequested =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SELECTED_KV_VIEWS"] == "1"
+
+    static func keysAndValues(_ rows: MLXArray, views: Bool = viewsRequested)
+        -> (keys: MLXArray, values: MLXArray)
+    {
+        guard views else { return (rows[0], rows[1]) }
+        return (rows[0 ..< 1].squeezed(axis: 0), rows[1 ..< 2].squeezed(axis: 0))
     }
 }
 
