@@ -92,6 +92,16 @@ enum Qwen4ExpDraftHistory {
         else { return nil }
         return value
     }
+
+    /// Counts the requests of one pass of the draft layer whose history is past the 2,048
+    /// tokens it would select from without the switch.
+    static func count(_ cache: any CBv2AttendingLayerCache) {
+        guard let denseTokens else { return }
+        let ends = cache.rows.map(\.absoluteOffset).filter { $0 > 2_048 }
+        let dense = ends.count { $0 <= denseTokens }
+        if dense > 0 { CBv2WayCounts.took(.denseHistory, dense) }
+        if dense < ends.count { CBv2WayCounts.took(.longHistory, ends.count - dense) }
+    }
 }
 
 // MARK: - MTPModule
@@ -338,6 +348,7 @@ final class Qwen4ExpMTPModule: Module {
     ) -> (mixed: MLXArray, residual: MLXArray, picked: Bool) {
         let choice = Qwen4TrioProjection(accepted: accepted)
         let layer = layers[0]
+        Qwen4ExpDraftHistory.count(bank)
         let input = fuseInputs(tokenIds: tokens, embedTokens: embedTokens, hiddenStates: hidden)
         // runLayer only handles B1. Use the parent's B3 offset handling.
         if Qwen4ExpMTPFullSeqSDPA.modeEnabled { Qwen4ExpMTPFullSeqSDPA.syncOffset(bank) }
@@ -366,6 +377,7 @@ final class Qwen4ExpMTPModule: Module {
             fuseInputs(tokenIds: nextTokenIds, embedTokens: embedTokens, hiddenStates: hidden)
         }
         precondition(cache.count == layers.count, "Qwen4 Lightning MTP cache count mismatch")
+        if let bank = cache.first { Qwen4ExpDraftHistory.count(bank) }
         if Qwen4ExpMTPFullSeqSDPA.modeEnabled {
             for lc in cache { Qwen4ExpMTPFullSeqSDPA.syncOffset(lc) }
         }
@@ -414,6 +426,7 @@ final class Qwen4ExpMTPModule: Module {
                     Qwen4ExpMTPFullSeqSDPA.syncOffset(cache[0])
                 }
                 if finalHCResidualFused || direct != nil {
+                    Qwen4ExpDraftHistory.count(cache[0])
                     let deferred = layer.cbv2ForwardDeferred(
                         .hidden(input), inputIds: nextTokenIds, modelLayerIndex: 0,
                         attentionCache: cache[0], recurrentState: [], positionIds: nil,
@@ -4086,9 +4099,6 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.backlogHidden.count == state.backlogTokens.count,
             "Lightning MTP trusted backlog diverged")
 
-        if let tokens = Qwen4ExpDraftHistory.denseTokens, state.cacheOffset > 2_048 {
-            CBv2WayCounts.took(state.cacheOffset < tokens ? .denseHistory : .longHistory, 1)
-        }
         state.roundBaseOffset = state.cacheOffset
         state.roundValidHistoryOffset = state.cacheOffset
         state.roundDraftSteps = 0
