@@ -2164,7 +2164,16 @@ struct Qwen4MultirowEngineTests {
         let groups = [
             Array(texts[0 ..< 3]), texts, Array(images[0 ..< 2]), images, [texts[0], images[1]],
         ]
+        // The reference without the pages, the value places and the selection tiles.
+        Qwen4ExpCacheAttention.resetForTesting()
+        Qwen4ExpAttentionPlaces.resetForTesting()
+        Qwen4ExpSelectTiles.resetForTesting()
         let expected = try await run(texts + images, together: false)
+        target.prepareSparseRowsSelfChecks()
+        if Qwen4ExpAttentionPlaces.requested { Qwen4ExpAttentionPlaces.checkAlone() }
+        if Qwen4ExpSelectTiles.requested { #expect(Qwen4ExpSelectTiles.check()) }
+        let aloneBefore = Qwen4ExpCacheAttention.aloneCalls
+        let tilesBefore = Qwen4ExpSelectTiles.calls
         for attention in attentions {
             let index = try #require(Qwen4ExpJointIndex(attention))
             #expect(index.matchesOps(attention))
@@ -2173,6 +2182,7 @@ struct Qwen4MultirowEngineTests {
         let before = Qwen4ExpJointIndexInvocation.snapshot()
         let alone = try await run(texts + images, together: false)
         #expect(alone == expected)
+        let aloneTiles = Qwen4ExpSelectTiles.calls.choices - tilesBefore.choices
         let between = Qwen4ExpJointIndexInvocation.snapshot()
         #expect(between[1] > before[1])
         for group in groups {
@@ -2200,6 +2210,12 @@ struct Qwen4MultirowEngineTests {
         print(
             "qwen4 cache attention depth \(depth): \(pages) calls from the pages, "
                 + "\(places) with their places")
+        let tiles = Qwen4ExpSelectTiles.calls.choices - tilesBefore.choices - aloneTiles
+        if Qwen4ExpSelectTiles.requested { #expect(aloneTiles > 0 && tiles > 0) }
+        print(
+            "qwen4 one request depth \(depth): "
+                + "\(Qwen4ExpCacheAttention.aloneCalls - aloneBefore) calls from the pages; "
+                + "choices on tiles: \(aloneTiles) alone, \(tiles) in groups")
         let after = Qwen4ExpJointIndexInvocation.snapshot()
         print("qwen4 joint index depth \(depth): \(before) -> \(between) -> \(after)")
         // Drafted windows of several requests are joined only with
