@@ -110,6 +110,9 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     package var appendsInTurn = false
     /// The copy whose turn is next: its first `rows` rows are the history's.
     private var nextCopy: (keys: MLXArray, values: MLXArray, rows: Int)?
+    /// The last append's rows, the ones the next copy lacks. Read from the current copy instead,
+    /// they would keep it in flight up to its own turn.
+    private var lastRows: (keys: MLXArray, values: MLXArray, offset: Int)?
     private var capacity: Int
     package private(set) var directWriteFence: MLXArray?
     private var directBackingRealized = false
@@ -221,6 +224,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
         keys = nil
         values = nil
         nextCopy = nil
+        lastRows = nil
         directWriteFence = nil
         checkpointBacking = nil
     }
@@ -275,8 +279,19 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
             )
         let missing = min(next.rows, absoluteOffset) ..< absoluteOffset
         if !missing.isEmpty {
-            next.keys[.ellipsis, missing, 0...] = current[.ellipsis, missing, 0...]
-            next.values[.ellipsis, missing, 0...] = currentValues[.ellipsis, missing, 0...]
+            let source: (keys: MLXArray, values: MLXArray)
+            if let last = lastRows, missing.lowerBound >= last.offset,
+                missing.upperBound <= last.offset + last.keys.dim(2)
+            {
+                let rows = missing.lowerBound - last.offset ..< missing.upperBound - last.offset
+                source = (last.keys[.ellipsis, rows, 0...], last.values[.ellipsis, rows, 0...])
+            } else {
+                source = (
+                    current[.ellipsis, missing, 0...], currentValues[.ellipsis, missing, 0...]
+                )
+            }
+            next.keys[.ellipsis, missing, 0...] = source.keys
+            next.values[.ellipsis, missing, 0...] = source.values
         }
         if nextCopy != nil { CBv2WayCounts.took(.historyInTurn, missing.count) }
         nextCopy = (current, currentValues, absoluteOffset)
@@ -286,6 +301,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
 
     package func commitDirectWrite(count n: Int, fence: MLXArray) {
         nextCopy = nil
+        lastRows = nil
         precondition(directBackingRealized && n > 0 && n <= capacity - absoluteOffset)
         appends += 1
         absoluteOffset += n
@@ -328,6 +344,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
         } else {
             nextCopy = nil
         }
+        if appendsInTurn { lastRows = (newKeys, newValues, absoluteOffset) }
         ensureCapacity(absoluteOffset + n, keyTemplate: newKeys, valueTemplate: newValues)
 
         keys![.ellipsis, absoluteOffset ..< (absoluteOffset + n), 0...] = newKeys
