@@ -942,12 +942,16 @@ struct Qwen4ExpBatchedSparseQSATests {
                         (4, [2_055, 3_103, 2_560, 2_821]),
                     ] {
                         for width in 1 ... 4 {
-                            for flags: Qwen4ExpSparseBatchOptimizations.Flags in [.all, .pipelined] {
+                            for (flags, segment) in [
+                                (.all, 4), (.pipelined, 64), (.all, 1),
+                            ] as [(Qwen4ExpSparseBatchOptimizations.Flags, Int)] {
                                 let before = Qwen4ExpCacheAttention.calls
                                 try checkOptimizedCollector(
                                     rows: rows, width: width, selects: true, optimizations: flags,
-                                    offsets: offsets, jointKV: true)
-                                #expect(Qwen4ExpCacheAttention.calls == before + 1)
+                                    offsets: offsets, jointKV: true, segmentBytes: segment << 20)
+                                // 1 MB segments hold 256 tokens: more than one launch binds,
+                                // so the window keeps the copy.
+                                #expect(Qwen4ExpCacheAttention.calls == before + (segment > 1 ? 1 : 0))
                             }
                         }
                     }

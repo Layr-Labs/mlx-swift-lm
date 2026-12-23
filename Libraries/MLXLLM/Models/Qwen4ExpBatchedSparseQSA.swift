@@ -340,6 +340,10 @@ enum Qwen4ExpBatchedSparseQSA {
                     offsets: entries.map(\.offset), into: batch,
                     reading: readsPages ? { self.pages = $0 } : nil)
             {
+                Qwen4ExpCacheAttention.notice(
+                    pages.map { "\(entries.count) requests read \($0.storage.count) segments" }
+                        ?? "\(entries.count) requests keep the copy"
+                            + (readsPages ? ", in too many segments" : ", kernels not in use"))
                 guard pages != nil || batch.count == entries.count * width else { return nil }
                 // As below, once every row's KV frontier is in place.
                 for write in writes
@@ -349,6 +353,7 @@ enum Qwen4ExpBatchedSparseQSA {
                 Qwen4ExpBatchedSparseQSAInvocation.recordSelect()
                 return selected
             }
+            Qwen4ExpCacheAttention.notice("\(entries.count) requests: no joint write")
             var gatherSlotRows = 0
             for (index, entry) in entries.enumerated() {
                 let write = writes[index]

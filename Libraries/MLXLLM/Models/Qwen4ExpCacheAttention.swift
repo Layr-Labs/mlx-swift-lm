@@ -41,7 +41,17 @@ enum Qwen4ExpCacheAttention {
         (override ?? requested) && lock.withLock { verdicts[kind] } == true
     }
 
-    static func resetForTesting() { lock.withLock { verdicts = [:] } }
+    static func resetForTesting() { lock.withLock { verdicts = [:]; said = [] } }
+
+    nonisolated(unsafe) private static var said: Swift.Set<String> = []
+
+    /// Once for each way a joint window goes: read from the pages, or why not.
+    static func notice(_ text: @autoclosure () -> String) {
+        guard override ?? requested else { return }
+        let line = text()
+        guard lock.withLock({ said.count < 16 && said.insert(line).inserted }) else { return }
+        FileHandle.standardError.write(Data("[qwen4-cache-attention] \(line)\n".utf8))
+    }
 
     // MARK: Kernels
 
