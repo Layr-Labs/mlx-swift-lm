@@ -659,6 +659,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         guard s.stagedInputCount == 0, s.configuredBound > 0,
             s.pendingRows >= Self.boundedRowLimit
         else { return [] }
+        CBv2WayCounts.took(.boundedDraftRows, s.pendingRows / Self.boundedRowLimit)
         ensureStorage(s)
         flushContext(s)
         boundedFlushCountForTesting += 1

@@ -32,6 +32,7 @@ public enum CBv2WayCounts {
         case shortAnswerWaits
         case promptPairs, imagePromptPairs
         case wideWindows
+        case boundedDraftRows
 
         var label: String {
             switch self {
@@ -80,6 +81,7 @@ public enum CBv2WayCounts {
             case .promptPairs: "prompt-pairs(requests)"
             case .imagePromptPairs: "image-prompt-pairs(requests)"
             case .wideWindows: "wide-windows(rows)"
+            case .boundedDraftRows: "bounded-draft-rows(64s)"
             }
         }
     }

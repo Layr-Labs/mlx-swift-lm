@@ -427,6 +427,8 @@ struct Inkling2DSparkBoundedRowsTests {
             try drafter.configureRequestState(request, maximumSequenceLength: 1_024)
             let state = try #require(request as? Inkling2DSparkDrafter.State)
             var longest = 0
+            func counted() -> UInt64 { CBv2WayCounts.bySize(.boundedDraftRows)[1] ?? 0 }
+            let before = counted()
             for index in 0 ..< 400 {
                 let at = index % source
                 drafter.observeCommittedTarget(
@@ -442,6 +444,7 @@ struct Inkling2DSparkBoundedRowsTests {
             }
             #expect(longest == (bounded ? Inkling2DSparkDrafter.boundedRowLimit - 1 : 399))
             #expect(drafter.boundedFlushCountForTesting == (bounded ? 6 : 0))
+            if bounded { #expect(counted() >= before + 6) }
             let drafts = Inkling2DSparkTests.draft(
                 drafter, state: request, anchor: 1,
                 seed: features[(399 % source) ..< (399 % source + 1)].reshaped(1, 1, -1),
