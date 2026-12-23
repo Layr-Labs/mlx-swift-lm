@@ -239,7 +239,29 @@ public enum Qwen4ExpMultirow {
     @TaskLocal static var oneWindowOverride: Bool?
 
     static func asOneWindow(rows: Int, width: Int) -> Bool {
-        (oneWindowOverride ?? oneWindowEnabled) && rows > 1 && width > 1 && rows * width <= 4
+        (oneWindowOverride ?? oneWindowEnabled) && rows > 1 && width > 1
+            && (rows * width <= 4 || largerWindows.contains(rows * width))
+    }
+
+    /// `DARKBLOOM_QWEN4_COHORT_WINDOW_ROWS=N` (with `COHORT_ONE_WINDOW=1`; unset: 4): windows of
+    /// 6, 8, 9 and 12 rows, up to N, run their experts and 8-bit projections as one window too.
+    /// No kernel table lists these widths, so a load takes each launch on its bits alone.
+    static let largerWindows: [Int] = {
+        let raw = Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_COHORT_WINDOW_ROWS"]
+        guard oneWindowEnabled, let widest = raw.flatMap({ Int($0) }) else { return [] }
+        return [6, 8, 9, 12].filter { $0 <= widest }
+    }()
+
+    /// The rows of the larger window whose experts run or are being checked: they keep the
+    /// row kernels past the width where a lone request's calls change to matrix kernels.
+    @TaskLocal static var largerWindowRows: Int?
+
+    /// `body` as the experts of a joint window of `rows` rows run: never sorted, and with more
+    /// than four rows on `largerWindowRows`.
+    static func withExperts<T>(rows: Int, _ body: () throws -> T) rethrows -> T {
+        try $largerWindowRows.withValue(rows > 4 ? rows : nil) {
+            try SwitchGLUSortScope.$minimumAssignments.withValue(Int.max, operation: body)
+        }
     }
 
     static func isMultirowWindow(_ x: MLXArray) -> Bool {

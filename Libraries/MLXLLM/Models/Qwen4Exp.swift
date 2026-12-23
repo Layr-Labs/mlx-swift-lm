@@ -923,7 +923,9 @@ final class Qwen4ExpGatedResidual: Module {
             Qwen4ExpHyperConnectionCompile.isEnabled()
         else { return nil }
         let window = hyper.reshaped(1, hyper.dim(0) * hyper.dim(1), hyper.dim(2))
-        if Qwen4ExpMultirow.asOneWindow(rows: hyper.dim(0), width: hyper.dim(1)) {
+        if window.dim(1) <= 4,
+            Qwen4ExpMultirow.asOneWindow(rows: hyper.dim(0), width: hyper.dim(1))
+        {
             return fusedPlan(window)
         }
         guard let choice = foldedUpmix,
@@ -3913,7 +3915,7 @@ final class Qwen4ExpDecoderLayer: Module {
         }
         if Qwen4ExpMultirow.asOneWindow(rows: x.dim(0), width: x.dim(1)) {
             let rows = x.reshaped([1, -1, x.dim(2)])
-            return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(rows) }
+            return Qwen4ExpMultirow.withExperts(rows: rows.dim(1)) { mlp(rows) }
                 .reshaped(x.shape)
         }
         return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }

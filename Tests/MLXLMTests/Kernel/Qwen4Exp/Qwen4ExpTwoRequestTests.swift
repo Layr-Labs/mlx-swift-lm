@@ -61,7 +61,10 @@ extension KernelTests {
             Qwen4ExpMultirow.$oneWindowOverride.withValue(true) {
                 #expect(Qwen4ExpMultirow.asOneWindow(rows: 2, width: 2))
                 for (rows, width) in [(1, 4), (2, 1), (4, 1), (2, 3), (3, 2)] {
-                    #expect(!Qwen4ExpMultirow.asOneWindow(rows: rows, width: width))
+                    #expect(
+                        Qwen4ExpMultirow.asOneWindow(rows: rows, width: width)
+                            == (rows > 1 && width > 1
+                                && Qwen4ExpMultirow.largerWindows.contains(rows * width)))
                 }
             }
         }
@@ -108,8 +111,8 @@ extension KernelTests {
             return model
         }
 
-        /// Mixers, projections and experts of two requests run as one window give each request
-        /// the bits it gets alone.
+        /// Mixers, projections and experts of several requests run as one window give each
+        /// request the bits it gets alone. With `COHORT_WINDOW_ROWS` larger windows too.
         @Test(.enabled(if: Qwen4ExpHCPrefillNax.available))
         func sharedWindowsKeepEveryRequestsBits() throws {
             typealias Support = Qwen4ExpKernelSupport
@@ -139,7 +142,10 @@ extension KernelTests {
                 eval(out.map(\.1))
                 return out
             }
-            for (requests, width) in [(2, 2)] {
+            let shapes = [(2, 2), (2, 3), (3, 2), (2, 4), (4, 2), (3, 3), (3, 4)].filter {
+                $0.0 * $0.1 == 4 || Qwen4ExpMultirow.largerWindows.contains($0.0 * $0.1)
+            }
+            for (requests, width) in shapes {
                 let tokens = MLXArray.zeros([requests, width], dtype: .int32)
                 for (index, layer) in model.model.layers.enumerated() {
                     let seed = UInt64(100 * requests + 10 * width + index)
@@ -150,8 +156,11 @@ extension KernelTests {
                         .asType(.bfloat16)
                     let shared = Qwen4ExpMultirow.$oneWindowOverride.withValue(true) {
                         model.withVerifyWindow(tokens) {
-                            #expect(Qwen4ExpHCWindow.current?.tokens == 4)
-                            #expect(Qwen4ExpVerifyTile8.window?.rows == 4)
+                            if requests * width == 4 {
+                                #expect(Qwen4ExpHCWindow.current?.tokens == 4)
+                            }
+                            #expect(Qwen4ExpVerifyTile8.window?.rows == requests * width)
+                            #expect(Qwen4ExpVerifyTile8.window?.launches.count == 2)
                             return outputs(layer, hyper, branch, injection)
                         }
                     }

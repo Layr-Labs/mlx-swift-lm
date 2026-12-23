@@ -353,7 +353,7 @@ enum Qwen4ExpRouterGEMV {
     }()
     @TaskLocal static var multiTokenOverride: Bool?
     /// Rows the load-time check covers; wider calls keep `kernel`.
-    static let multiTokenMaxRows = 8
+    static let multiTokenMaxRows = max(8, Qwen4ExpMultirow.largerWindows.max() ?? 0)
     private static let multiTokenLock = NSLock()
     private struct MultiTokenKey: Hashable {
         let dtype: DType

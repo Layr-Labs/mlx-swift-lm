@@ -231,7 +231,8 @@ enum Qwen4ExpMoEDecodeFolds {
     /// Rows the folds serve for this call: `multirowRows` for exact multirow
     /// decode rows, `maxRows` otherwise.
     static func rowLimit(multirow: Bool) -> Int {
-        multirow && multirowFolds ? multirowRows : maxRows
+        multirow && multirowFolds
+            ? multirowRows : max(maxRows, Qwen4ExpMultirow.largerWindowRows ?? 0)
     }
 
     /// Per-fold diagnostic switches under the main one:
@@ -428,6 +429,7 @@ enum Qwen4ExpMoEDecodeFolds {
             let biases = quantized.biases,
             Qwen4ExpAffineQMM.isEnabled(),
             rows < Qwen4ExpAffineQMM.tokenFloor(bits: quantized.bits)
+                || rows == Qwen4ExpMultirow.largerWindowRows
         else { return nil }
         return (quantized.weight, quantized.scales, biases, quantized.bits, quantized.groupSize)
     }

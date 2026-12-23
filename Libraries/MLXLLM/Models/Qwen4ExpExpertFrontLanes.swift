@@ -41,7 +41,7 @@ extension Qwen4ExpExpertFront {
                 && bank.biases.shape == shape
         }
         guard Self.lanesEnabled, Qwen4ExpAffineQMV.isEnabled(), x.ndim == 3,
-            (2 ... 4).contains(x.dim(1)), valid(gate, [512, 16]), valid(up, [512, 16]),
+            Self.widths.contains(x.dim(1)), valid(gate, [512, 16]), valid(up, [512, 16]),
             valid(gateLogit, [1, 32]), valid(routed, [256, 1024, 32])
         else { return nil }
         let rows = x.dim(1)

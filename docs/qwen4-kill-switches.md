@@ -1129,3 +1129,5 @@ All off by default. Each brings a part of the one-request path to several reques
 | `DARKBLOOM_QWEN4_QSA_ROWS_WIDE_BN` | `8` or `16` keys a subtile in the wide index scores of several requests, as `DARKBLOOM_QWEN4_QSA_WIDE_BN` for one. Unset or any other value keeps 32. |
 | `DARKBLOOM_QWEN4_PLANE_HEAD_COHORT` | `1` searches the output head's 4-bit rows for greedy windows of several requests with at most eight rows together. Unset scores the whole head. |
 | `DARKBLOOM_QWEN4_COHORT_ONE_WINDOW` | `1` runs the mixers, projections and experts of a verify window of several requests with at most four rows together as one request's window. Unset keeps the kernels for several requests. |
+| `DARKBLOOM_QWEN4_COHORT_WINDOW_ROWS` | `N` (6 to 12, needs `COHORT_ONE_WINDOW=1`): windows of 6, 8, 9 and 12 rows of several requests, up to `N`, run their experts and 8-bit projections as one window too. Each launch is taken at load only on the bits every row has alone. Unset: four rows. |
+| `DARKBLOOM_QWEN4_COHORT_WINDOW_Q8` | `2`: two output rows a SIMD group in those windows' 8-bit projections instead of four. Same bits. |

@@ -150,7 +150,7 @@ struct Qwen4ExpExpertTail {
     }
 
     func apply(_ xs: MLXArray, front: Qwen4ExpExpertFront.Output) -> MLXArray? {
-        guard (2 ... 4).contains(rows), let plan = Self.lock.withLock({ Self.selected[rows] }),
+        guard Qwen4ExpExpertFront.widths.contains(rows), let plan = Self.lock.withLock({ Self.selected[rows] }),
             Self.allowed, plan.stream == .default,
             validBanks, xs.dtype == .bfloat16, xs.shape == [1, rows, 512],
             front.routed.dtype == .bfloat16, front.routed.shape == [rows * 8, 512],
@@ -250,12 +250,15 @@ struct Qwen4ExpExpertTail {
         }
         var anySB = false
         var anySB20 = false
-        for rows in 2 ... 4 {
-            let plan: Plan? =
-                (try? withError {
-                    _ in try select(
+        for rows in Qwen4ExpExpertFront.widths {
+            func choose() throws -> Plan? {
+                try withError { _ in
+                    try select(
                         blocks, coldBlocks: coldBlocks, sb20Blocks: sb20ColdBlocks, rows: rows)
-                }) ?? nil
+                }
+            }
+            let plan: Plan? =
+                (try? rows > 4 ? Qwen4ExpMultirow.withExperts(rows: rows, choose) : choose()) ?? nil
             if plan?.interleavedSB == true { anySB = true }
             if plan?.sb20i == true { anySB20 = true }
             lock.withLock { selected[rows] = plan }
@@ -302,7 +305,8 @@ struct Qwen4ExpExpertTail {
             } else {
                 y = Qwen4ExpAffineQMV.tryMoETail(
                     sharedX: a[0], shared: shared, routedX: a[1], indices: a[2], routed: routed,
-                    scores: a[3], gate: a[4], rows: rows, topK: 8, rowsAdjacent: true)
+                    scores: a[3], gate: a[4], rows: rows, topK: 8, maxRows: max(7, rows),
+                    rowsAdjacent: true)
             }
             guard let y else { return [] }
             return [y]
@@ -356,7 +360,8 @@ struct Qwen4ExpExpertTail {
             probes.append((0, args, reference))
         }
 
-        let forced = pick(rows: rows)
+        // Wider than one request's windows: the form three and four rows take, on its bits.
+        let forced = pick(rows: rows) ?? (rows > 4 ? .parallelR2 : nil)
         let candidates: [Method] = forced.map { [$0] } ?? [.parallel, .split, .parallelR2, .balanced4]
         var winner: Plan?
         for method in candidates {
@@ -389,7 +394,7 @@ struct Qwen4ExpExpertTail {
         {
             winner = tgp
         }
-        if downSBMode.enabled, !Qwen4ExpPackedScales.decodeEnabled, let won = winner,
+        if rows <= 4, downSBMode.enabled, !Qwen4ExpPackedScales.decodeEnabled, let won = winner,
             let sbPlan = try selectDownSB(
                 problems: problems, probes: probes, coldBlocks: coldBlocks,
                 rows: rows, incumbent: won)

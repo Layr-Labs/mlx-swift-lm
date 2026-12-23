@@ -40,12 +40,15 @@ struct Qwen4ExpExpertFront {
         }
     }
 
+    /// Rows of the windows a load prepares.
+    static let widths = Array(2 ... 4) + Qwen4ExpMultirow.largerWindows
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = Choices()
 
     private func eligible(_ x: MLXArray) -> Bool {
         guard x.ndim == 3, x.dim(0) == 1,
-            x.dim(1) == 1 || (adjacent && (2 ... 4).contains(x.dim(1))),
+            x.dim(1) == 1 || (adjacent && Self.widths.contains(x.dim(1))),
             x.dim(2) == 2048, x.dtype == .bfloat16,
             logits.shape == [1, x.dim(1), 256], logits.dtype == .bfloat16,
             gate.bits == 8, gate.groupSize == 128, gate.weight.shape == [512, 512],
@@ -135,13 +138,16 @@ struct Qwen4ExpExpertFront {
             Qwen4ExpRouteOnce.enabled || Qwen4ExpMoEFrontDedup.enabledByEnvironment
         else { return }
         let banks = [layers[0].mlp, layers[layers.count / 2].mlp, layers[layers.count - 1].mlp]
-        for rows in 2 ... 4 {
-            let best = (try? withError { _ in try select(banks, rows: rows) }) ?? .folded
+        for rows in widths {
+            func choose() throws -> Method { try withError { _ in try select(banks, rows: rows) } }
+            let best =
+                (try? rows > 4 ? Qwen4ExpMultirow.withExperts(rows: rows, choose) : choose())
+                ?? .folded
             choices.methods[rows] = best
             let message = "[qwen4-expert-front] rows=\(rows) selected \(best.rawValue)\n"
             FileHandle.standardError.write(Data(message.utf8))
         }
-        let lanes = (2 ... 4).filter {
+        let lanes = widths.filter {
             switch choices.methods[$0] {
             case .foldedLanes, .separateLanes, .foldedLanesSums, .foldedLanesPrepX,
                 .foldedLanesPacked, .singleDedup: true
