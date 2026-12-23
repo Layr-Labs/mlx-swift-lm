@@ -101,6 +101,8 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
 
     private var keys: MLXArray?
     private var values: MLXArray?
+    /// Calls of `update` so far; a rollback leaves it.
+    package private(set) var appends = 0
     private var capacity: Int
     package private(set) var directWriteFence: MLXArray?
     private var directBackingRealized = false
@@ -291,6 +293,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
 
         keys![.ellipsis, absoluteOffset ..< (absoluteOffset + n), 0...] = newKeys
         values![.ellipsis, absoluteOffset ..< (absoluteOffset + n), 0...] = newValues
+        appends += 1
         absoluteOffset += n
         directBackingRealized = false
         directOffsetNeedsSync = false

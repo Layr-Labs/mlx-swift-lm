@@ -1829,6 +1829,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             return max(0, cacheOffset - roundValidHistoryOffset)
         }
 
+        /// `cacheAppends` when a fold ahead last handed out the caches for submission.
+        var submittedCacheAppends: [Int]?
+        /// The appends to each layer's row; nil where a layer keeps no such row.
+        var cacheAppends: [Int]? {
+            let appends = caches.compactMap {
+                (($0 as? CBv2LayerCache)?.rows.first as? CBv2FullSequenceKV)?.appends
+            }
+            return appends.count == caches.count ? appends : nil
+        }
+        /// `cacheRoots` for a fold ahead, which the engine submits on their own.
+        func handOutCacheRoots() -> [MLXArray] {
+            submittedCacheAppends = cacheAppends
+            return cacheRoots
+        }
+
         /// Legacy B1 caches omit the sidecars from innerState. V2 includes them.
         var cacheRoots: [MLXArray] {
             let roots = caches.flatMap { $0.innerState() }
@@ -4919,7 +4934,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard let state = requestState as? RequestState, !state.isReleased else {
             return []
         }
-        return state.cacheRoots
+        // A full copy's window reads the stored keys from these targets.
+        let submitted =
+            CBv2MTPDraftsSubmittedOnce.active && !state.copiesFullLongWindow
+            && state.cacheAppends.map { $0 == state.submittedCacheAppends } == true
+        return (submitted ? [] : state.cacheRoots)
             + state.backlogHidden + state.backlogTokens
             + [state.targetHiddenFrontier].compactMap { $0 }
             + state.roundTrustedHidden + state.roundTrustedTokens + state.roundRoots
@@ -5249,7 +5268,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 baseOffset: base, width: width, draft: nil, mixed: mixed, residual: residual,
                 cacheOnly: cacheOnly)
             Qwen4ExpPrefoldHeadSkip.record(skipped: true)
-            return (cacheOnly ? [] : [mixed, residual]) + state.cacheRoots
+            return (cacheOnly ? [] : [mixed, residual]) + state.handOutCacheRoots()
         }
         let captureGate = Self.draftWidthGate != nil
         let (draft, confidence) = draftToken(
@@ -5267,7 +5286,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if let confidence {
             state.prefold?.confidence = confidence
         }
-        return [draft, chained] + [confidence].compactMap { $0 } + state.cacheRoots
+        return [draft, chained] + [confidence].compactMap { $0 } + state.handOutCacheRoots()
     }
 
     /// Cohort prefold (`B > 1`): folds all `B` rows' verify windows through the
@@ -5434,7 +5453,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 state.cohortConfidence = nil
                 targets.append(confidence)
             }
-            targets.append(contentsOf: state.cacheRoots)
+            targets.append(contentsOf: state.handOutCacheRoots())
         }
         return targets
     }

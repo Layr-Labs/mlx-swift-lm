@@ -38,15 +38,17 @@ package enum CBv2ThreeRowPrefold {
 /// GPU, also one that was evaluated before. Handed over with the target, the drafter's stored
 /// keys and values are therefore held through all of its layers, and the next draft pass, which
 /// is encoded in that time, copies them whole instead of appending in place. The step's own
-/// submission has them in flight already, so the target's needs none of them.
-enum CBv2MTPDraftsSubmittedOnce {
+/// submission has them in flight already, so the target's needs none of them. The same goes for a
+/// drafter's caches that nothing was appended to since it last handed them out: the second draft
+/// pass is encoded right behind the first step's submission.
+package enum CBv2MTPDraftsSubmittedOnce {
     /// `DARKBLOOM_QWEN4_MTP_DRAFTS_SUBMITTED_ONCE=1`; off unless it is exactly `1`.
     static let environmentKey = "DARKBLOOM_QWEN4_MTP_DRAFTS_SUBMITTED_ONCE"
     static let enabledInProcess =
         ProcessInfo.processInfo.environment[environmentKey] == "1"
     /// Tests only (nil: the process's setting).
     nonisolated(unsafe) static var override: Bool?
-    static var active: Bool { override ?? enabledInProcess }
+    package static var active: Bool { override ?? enabledInProcess }
 }
 
 enum CBv2PrefoldSubmission {
