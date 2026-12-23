@@ -5,6 +5,9 @@
 // Apply benbuschmann's cb073720 activation preparation to cba9deab's packed bank.
 // DARKBLOOM_QWEN4_PACKED_HEAD=0 keeps the original layout.
 // DARKBLOOM_QWEN4_PACKED_HEAD_PREP=0 keeps the original two-way choice.
+// DARKBLOOM_QWEN4_PACKED_HEAD_GROUPS=1 scores windows of several requests, and
+// of one request past four rows, from the same bank (`groupTile`). Off by default;
+// `force` skips the timing at load (never the comparison).
 
 import Cmlx
 import Foundation
@@ -32,6 +35,9 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         if raw == "force" { return (true, true) }
         return (["1", "true", "on", "yes", "auto", "race"].contains(raw), false)
     }
+    /// Rows of all requests together that the group tile serves; none when off.
+    static let groupRows: [Int] = groupMode.enabled ? [4, 6, 8, 9, 12] : []
+    private static let groupMode = envMode("DARKBLOOM_QWEN4_PACKED_HEAD_GROUPS")
     private static let compactMode = envMode("DARKBLOOM_QWEN4_PACKED_HEAD_COMPACT")
     private static let r1Mode = envMode("DARKBLOOM_QWEN4_PACKED_HEAD_R1")
 
@@ -54,6 +60,7 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         let stream: StreamOrDevice
         let payload: MLXArray
         let launches: [Int: Route]
+        let groups: [Int: Route]
     }
 
     private let lock = NSLock()
@@ -73,14 +80,23 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
     }
 
     func apply(_ head: QuantizedLinear, x: MLXArray, biases: MLXArray) -> MLXArray? {
-        guard x.ndim == 3, x.dim(0) == 1, x.dim(2) == 2048, x.dtype == .bfloat16,
+        guard x.ndim == 3, x.dim(2) == 2048, x.dtype == .bfloat16,
             head.bits == 6, head.groupSize == 64, head.globalScale == nil,
-            let bank = lock.withLock({ checked }), let launch = bank.launches[x.dim(1)],
-            bank.stream == .default,
-            Self.identities([head.weight, head.scales, biases]) == bank.identities
+            let bank = lock.withLock({ checked }), bank.stream == .default
         else { return nil }
-        return launch.run(x, bank.payload).first
+        let rows = x.dim(0) * x.dim(1)
+        let own = x.dim(0) == 1 ? bank.launches[rows] : nil
+        guard let launch = own ?? bank.groups[rows],
+            Self.identities([head.weight, head.scales, biases]) == bank.identities,
+            let y = launch.run(x, bank.payload).first
+        else { return nil }
+        if own != nil { return y }
+        CBv2WayCounts.took(.packedHead, rows)
+        return y.reshaped([x.dim(0), x.dim(1), Self.n])
     }
+
+    /// The widths that the group tile serves (tests).
+    var servedGroups: [Int] { lock.withLock { checked?.groups.keys.sorted() ?? [] } }
 
     /// Packed 6-bit payload ready for read-only SLC warming on verify windows
     /// (`rows` in `2...4`), or nil when packed head is inactive for this head.
@@ -247,10 +263,16 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
                     if let chosen { launches[rows] = chosen }
                 }
             }
-            guard !launches.isEmpty else { return nil }
+            var groups: [Int: Route] = [:]
+            for rows in Self.groupRows {
+                groups[rows] = try? withError { probe in
+                    try Self.groupRoute(rows, payload: payload, probe: probe, stock: stock)
+                }
+            }
+            guard !launches.isEmpty || !groups.isEmpty else { return nil }
             return Bank(
                 sources: sources, identities: ids, stream: stream,
-                payload: payload, launches: launches)
+                payload: payload, launches: launches, groups: groups)
         }
         lock.withLock { checked = bank }
         let widths = bank?.launches.keys.sorted() ?? []
@@ -258,6 +280,60 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         let compactW = widths.filter { bank?.launches[$0]?.compact == true }
         FileHandle.standardError.write(
             Data("[qwen4-packed-head] selected widths \(widths), prepared inputs \(prepared), compact \(compactW)\n".utf8))
+        if !Self.groupRows.isEmpty {
+            FileHandle.standardError.write(
+                Data("[qwen4-packed-head] group rows \(servedGroups) of \(Self.groupRows)\n".utf8))
+        }
+    }
+
+    /// The group tile for `rows` window rows, nil unless every logit has the bits
+    /// of that row scored alone and the launch beats the head's present route.
+    private static func groupRoute(
+        _ rows: Int, payload: MLXArray, probe: ErrorBox,
+        stock: (MLXArray, Bool) -> MLXArray?
+    ) throws -> Route? {
+        let route = Route(
+            tile: groupTile.prepare(
+                template: [("T", DType.bfloat16), ("TC", rows), ("N_SIZE", n)],
+                grid: (32, 2, n / 8), threadGroup: (32, 2, 1),
+                outputShapes: [[1, rows, n]], outputDTypes: [.bfloat16]),
+            prep: prep.prepare(
+                grid: (32, 8, rows), threadGroup: (32, 1, 1),
+                outputShapes: [[rows, 8, 288]], outputDTypes: [.float32]))
+        try probe.check()
+        var inputs: [MLXArray] = []
+        for (i, scale) in [Float(0.5), 4, 0.01, 60].enumerated() {
+            let key = MLXRandom.key(UInt64(0x4847_3600 + 16 * rows + i))
+            let x = (MLXRandom.normal([1, rows, 2048], key: key) * scale).asType(.bfloat16)
+            var alone: [MLXArray] = []
+            for row in 0 ..< rows {
+                guard let y = stock(x[0..., row ..< row + 1, 0...], false) else { return nil }
+                alone.append(y)
+            }
+            guard let y = route.run(x, payload).first, y.shape == [1, rows, n],
+                alone.allSatisfy({ $0.shape == [1, 1, n] && $0.dtype == y.dtype })
+            else { return nil }
+            let same = all(
+                y.view(dtype: .uint16) .== concatenated(alone, axis: 1).view(dtype: .uint16))
+            try probe.check()
+            try checkedEval(same)
+            guard same.item(Bool.self) else {
+                FileHandle.standardError.write(
+                    Data("[qwen4-packed-head] group rows \(rows): bits differ, not used\n".utf8))
+                return nil
+            }
+            inputs.append(x)
+        }
+        if groupMode.force { return route }
+        let faster = try Qwen4ExpKernelChoice.preferAlternative(
+            "6-bit head group rows=\(rows)", outputs: 1, trials: 8, cutoff: 0.99
+        ) { alternative, i in
+            let x = inputs[i % inputs.count]
+            if alternative { return route.run(x, payload) }
+            return stock(x, true).map { [$0] } ?? []
+        }
+        try probe.check()
+        return faster ? route : nil
     }
 
     private static let pack = MLXFast.metalKernel(
@@ -339,6 +415,11 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
             ensureRowContiguous: true)
     }()
 
+    private static let groupTile = MLXFast.metalKernel(
+        name: "qwen4_packed_head_group",
+        inputNames: ["x", "bank"], outputNames: ["y"],
+        source: groupTileSource, header: dotHeader, ensureRowContiguous: true)
+
     // Each four-row tile has eight 768-byte payloads, then 512 bytes of factors.
     // One lane's uint4 and ushort4 contain bytes 0...3 and 4...5 for all four rows.
     // Putting the factors last keeps every payload at a 256-byte offset.
@@ -364,6 +445,75 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
           const uint index = (tile * 4 + lane % 4) * 32 + block * 4 + lane / 4;
           base[1536 + block * 16 + lane] = as_type<uint>(ushort2(
               as_type<ushort>(scales[index]), as_type<ushort>(biases[index])));
+        }
+        """
+
+    /// `tileSource` for more window rows than its registers hold (with 32 sums it
+    /// returned wrong logits on an M5 Ultra, with 24 right ones). A window row's inputs are
+    /// loaded (from `prep`) when its turn comes and used for all four output rows,
+    /// and the weights stay in half, which holds every fragment exactly. The terms,
+    /// their order and every rounding are `head_dot`'s.
+    ///
+    /// us a launch on the served head (M5 Ultra), against the head's tile at 4 / 6 /
+    /// 8 / 9 / 12 rows: 384 / 507 / 678 / 768 / 1,152 and 515 / 700 / 940 / 1,040 /
+    /// 1,510; reading the bank alone takes 360. Weights in one flat array instead of
+    /// `half4` cost a fifth more.
+    private static let groupTileSource = """
+        const uint tile = threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const device uint* base = bank + tile * 1664;
+        float result[TC][4] = {};
+        _Pragma("clang loop unroll(disable)")
+        for (int k = 0; k < 8; ++k) {
+          const device uint* p = base + k * 192;
+          const uint4 first = ((const device uint4*)p)[lane];
+          const ushort4 last = ((const device ushort4*)(p + 128))[lane];
+          const uint4 factors = ((const device uint4*)(base + 1536))[k * 4 + lane / 8];
+          half4 w[4][3];
+          float s[4], bias[4];
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 4; ++r) {
+            const uchar4 a = as_type<uchar4>(first[r]);
+            const uchar2 b = as_type<uchar2>(last[r]);
+            w[r][0] = half4(a.x & 0x3f, a.x & 0xc0, a.y & 0x0f, a.y & 0xf0);
+            w[r][1] = half4(a.z & 0x03, a.z & 0xfc, a.w & 0x3f, a.w & 0xc0);
+            w[r][2] = half4(b.x & 0x0f, b.x & 0xf0, b.y & 0x03, b.y & 0xfc);
+            const ushort2 pair = as_type<ushort2>(factors[r]);
+            s[r] = float(as_type<T>(pair.x));
+            bias[r] = float(as_type<T>(pair.y));
+          }
+          _Pragma("clang loop unroll(full)")
+          for (int t = 0; t < TC; ++t) {
+            const device float* terms = x + (t * 8 + k) * 288;
+            const float4 x0 = ((const device float4*)terms)[2 * lane];
+            const float4 x1 = ((const device float4*)terms)[2 * lane + 1];
+            const float sum = terms[256 + lane];
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < 4; ++r) {
+              float accum = 0.0f;
+              accum += w[r][0].x * x0.x;
+              accum += w[r][0].y * x0.y;
+              accum += w[r][0].z * (x0.y * 256.0f);
+              accum += w[r][0].w * x0.z;
+              accum += w[r][1].x * (x0.z * 256.0f);
+              accum += w[r][1].y * x0.w;
+              accum += w[r][1].z * x1.x;
+              accum += w[r][1].w * x1.y;
+              accum += w[r][2].x * (x1.y * 256.0f);
+              accum += w[r][2].y * x1.z;
+              accum += w[r][2].z * (x1.z * 256.0f);
+              accum += w[r][2].w * x1.w;
+              result[t][r] += s[r] * accum + sum * bias[r];
+            }
+          }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int t = 0; t < TC; ++t) {
+          _Pragma("clang loop unroll(full)")
+          for (int r = 0; r < 4; ++r) {
+            const float value = simd_sum(result[t][r]);
+            if (lane == 0) y[t * N_SIZE + tile * 4 + r] = T(value);
+          }
         }
         """
 
