@@ -161,6 +161,24 @@ struct Qwen4ExpExpertTail {
         return run(plan, xs, front.routed, front.ids, front.scores, front.gateLogit)
     }
 
+    /// Whether a load checked this many rows of several requests against each row alone.
+    static func servesJoint(rows: Int) -> Bool {
+        lock.withLock { selected[rows] != nil }
+    }
+
+    /// `runner(nil)` row by row, put together: what each row of a joint window gets alone.
+    private func alone(_ a: [MLXArray]) -> [MLXArray] {
+        let run = Self(shared: shared, routed: routed, rows: 1).runner(nil)
+        var out = [MLXArray]()
+        for t in 0 ..< rows {
+            let (r, slots) = (t ..< t + 1, 8 * t ..< 8 * t + 8)
+            guard let y = run([a[0][0..., r], a[1][slots], a[2][r], a[3][r], a[4][0..., r]]).first
+            else { return [] }
+            out.append(y)
+        }
+        return [concatenated(out, axis: 0)]
+    }
+
     private func run(
         _ plan: Plan, _ xs: MLXArray, _ xr: MLXArray, _ ids: MLXArray,
         _ scores: MLXArray, _ gate: MLXArray
@@ -331,7 +349,8 @@ struct Qwen4ExpExpertTail {
             let problem = Self(shared: shared, routed: banks.down, rows: rows)
             guard problem.validBanks else { return nil }
             let run = problem.runner(nil)
-            guard let reference = run(args).first else { return nil }
+            guard let reference = (rows > 4 ? problem.alone(args) : run(args)).first
+            else { return nil }
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             try checkedEval(reference)
             problems.append(problem)
@@ -355,7 +374,8 @@ struct Qwen4ExpExpertTail {
                 }
                 args[3] = MLXArray(weights).reshaped(rows, 8).asType(.bfloat16)
             }
-            guard let reference = best[0](args).first else { return nil }
+            guard let reference = (rows > 4 ? problems[0].alone(args) : best[0](args)).first
+            else { return nil }
             try checkedEval(reference)
             probes.append((0, args, reference))
         }

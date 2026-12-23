@@ -3919,7 +3919,12 @@ final class Qwen4ExpDecoderLayer: Module {
             }
             return concatenated(rows, axis: 0)
         }
-        if Qwen4ExpMultirow.asOneWindow(rows: x.dim(0), width: x.dim(1)) {
+        let joint = x.dim(0) * x.dim(1)
+        if Qwen4ExpMultirow.asOneWindow(rows: x.dim(0), width: x.dim(1)),
+            joint <= 4
+                || (Qwen4ExpExpertFront.servesJoint(rows: joint)
+                    && Qwen4ExpExpertTail.servesJoint(rows: joint))
+        {
             let rows = x.reshaped([1, -1, x.dim(2)])
             return Qwen4ExpMultirow.withExperts(rows: rows.dim(1)) { mlp(rows) }
                 .reshaped(x.shape)

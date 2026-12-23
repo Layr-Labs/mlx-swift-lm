@@ -122,6 +122,23 @@ struct Qwen4ExpExpertFront {
         return [y.swiglu, y.gateLogit, y.routed, y.ids, y.scores]
     }
 
+    /// What each row of a joint window gets alone: `outputs` row by row, put together.
+    private func aloneOutputs(_ input: MLXArray) -> [MLXArray] {
+        var rows = [[MLXArray]]()
+        for t in 0 ..< input.dim(1) {
+            let r = t ..< t + 1
+            let one = withLogits(logits[0..., r]).outputs(.folded, input[0..., r])
+            guard one.count == 5 else { return [] }
+            rows.append(one)
+        }
+        return (0 ..< 5).map { k in concatenated(rows.map { $0[k] }, axis: k < 2 ? 1 : 0) }
+    }
+
+    /// Whether a load checked this many rows of several requests against each row alone.
+    static func servesJoint(rows: Int) -> Bool {
+        lock.withLock { selected[rows] == .foldedLanes }
+    }
+
     /// The folded kernel uses one launch. The alternatives use two. Measure
     /// the two together, including the cost of the new dependency. Use three
     /// different layer banks to avoid timing repeated reads of a single bank.
@@ -289,7 +306,7 @@ struct Qwen4ExpExpertFront {
             let problem = Self(
                 gate: g, up: u, gateLogit: l, routed: banks.gateUp, logits: logits, adjacent: true)
             guard problem.eligible(x) else { return .folded }
-            let reference = problem.outputs(.folded, x)
+            let reference = rows > 4 ? problem.aloneOutputs(x) : problem.outputs(.folded, x)
             guard reference.count == 5 else { return .folded }
             try checkedEval(reference)
             probes.append((problem, x, reference))
@@ -305,7 +322,7 @@ struct Qwen4ExpExpertFront {
             gate: first.problem.gate, up: first.problem.up, gateLogit: first.problem.gateLogit,
             routed: first.problem.routed,
             logits: MLXArray(ties).reshaped(1, rows, 256).asType(.bfloat16), adjacent: true)
-        let tieReference = tie.outputs(.folded, first.x)
+        let tieReference = rows > 4 ? tie.aloneOutputs(first.x) : tie.outputs(.folded, first.x)
         guard tieReference.count == 5 else { return .folded }
         try checkedEval(tieReference)
         probes.append((tie, first.x, tieReference))
@@ -694,7 +711,7 @@ struct Qwen4ExpExpertFront {
         }
         let logits = MLXArray(values).reshaped(1, rows, 256).asType(.bfloat16)
         let mixed = first.problem.withLogits(logits)
-        let reference = mixed.outputs(.folded, first.x)
+        let reference = rows > 4 ? mixed.aloneOutputs(first.x) : mixed.outputs(.folded, first.x)
         try checkedEval(reference)
         return (mixed, first.x, reference)
     }
