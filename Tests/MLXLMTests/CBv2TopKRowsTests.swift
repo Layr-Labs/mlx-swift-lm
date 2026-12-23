@@ -87,4 +87,57 @@ struct CBv2TopKRowsTests {
         }
         Memory.clearCache()
     }
+
+    /// The filters inside the draw's own launches give each of that draw's outputs.
+    @Test(arguments: [248_320, 151_936, 4_099, 5_000])
+    func filteredDrawGivesTheDrawsOutputs(vocab: Int) throws {
+        #expect(try withError { try CBv2FilteredDraw.selfCheck(vocab: vocab, $0) })
+        Memory.clearCache()
+    }
+
+    /// The verify window's draw with its filters inside, and that it was really taken.
+    @Test func filteredDrawSamplesTheSameTokens() throws {
+        let vocab = 248_320
+        try #require(CBv2TopKRows.verified(vocab: vocab))
+        try #require(CBv2FilteredDraw.verified(vocab: vocab))
+        for seed in 0 ..< 60 {
+            let (b, w) = [(1, 2), (2, 2), (3, 2), (1, 3)][seed % 4]
+            let logits =
+                (MLXRandom.normal([b, w, vocab], key: MLXRandom.key(UInt64(470 + seed)))
+                * [Float(2.2), 6, 0.5][seed % 3])
+                .asType(.bfloat16)
+            let params = (0 ..< b).map { row in
+                var p = CBv2SamplingParams(
+                    temperature: seed % 5 == 4 && row == 0 && b > 1 ? 0 : [1, 0.7][seed % 2])
+                p.topK = [20, 50, 1][(seed + row) % 3]
+                p.topP = [0.95, 0.5, 1][seed % 3]
+                p.minP = [0, 0.05][seed / 2 % 2]
+                p.seed = UInt64(1 + row + seed)
+                return p
+            }
+            let ids = (0 ..< b).map { CBv2RequestID(UInt64($0 + 1)) }
+            func tokens(_ on: Bool) -> [Int32] {
+                let sampler = CBv2DefaultSampler(fallbackSeed: 3)
+                sampler.enableParallelArgMax()
+                sampler.enableTopKFirstDraw(vocabulary: vocab)
+                return CBv2FilteredDraw.$override.withValue(on) {
+                    CBv2TopKRows.$override.withValue(true) {
+                        LogitsPipelineV2.$topKFirstForTesting.withValue(true) {
+                            sampler.mtpVerifySample(
+                                logits: logits, params: params, requestIDs: ids,
+                                stepBases: Array(repeating: 9 + seed, count: b))!
+                                .asArray(Int32.self)
+                        }
+                    }
+                }
+            }
+            let taken = { CBv2WayCounts.bySize(.filteredDraw)[b * w, default: 0] }
+            let start = taken()
+            let today = tokens(false)
+            #expect(taken() == start, "seed \(seed)")
+            #expect(tokens(true) == today, "seed \(seed)")
+            #expect(taken() == start + 1, "seed \(seed)")
+        }
+        Memory.clearCache()
+    }
 }

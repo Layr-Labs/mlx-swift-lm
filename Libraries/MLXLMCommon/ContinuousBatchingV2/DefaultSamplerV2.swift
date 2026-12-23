@@ -120,6 +120,9 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         precondition(configuredIDs.isEmpty, "the top-k-first draw must be chosen before sampling")
         guard CBv2TopKFirstDraw.verified(vocab: vocabulary) else { return }
         if CBv2TopKRows.enabledInProcess { _ = CBv2TopKRows.verified(vocab: vocabulary) }
+        if CBv2FilteredDraw.enabledInProcess {
+            _ = CBv2FilteredDraw.verified(vocab: vocabulary)
+        }
         topKFirstDraw = true
         topKFirstDrawVocabulary = vocabulary
         pipeline?.topKFirstDraw = pipeline?.vocabSize == vocabulary
@@ -733,13 +736,21 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 enabled: LogitsPipelineV2.topKFirstActive),
             !plan.needsFullSort
         else { return nil }
+        let filters = CBv2FilteredDraw.Filters(
+            topK: MLXArray(topKs).reshaped([n, 1]), topP: MLXArray(topPs).reshaped([n, 1]),
+            minP: MLXArray(minPs).reshaped([n, 1]))
+        let greedy = greedyFlags.contains(true) ? MLXArray(greedyFlags) : nil
+        let keys = sampler.verifyKeyWords(rows: noiseRows)
+        if let drawn = CBv2FilteredDraw.draw(
+            x: x, width: plan.width, filters: filters, greedy: greedy, keys: keys)
+        {
+            return drawn
+        }
         let candidates = LogitsPipelineV2.topKFirstRows(
-            x, plan: plan, topK: MLXArray(topKs).reshaped([n, 1]),
-            topP: MLXArray(topPs).reshaped([n, 1]), minP: MLXArray(minPs).reshaped([n, 1]))
+            x, plan: plan, topK: filters.topK, topP: filters.topP, minP: filters.minP)
         return CBv2TopKFirstDraw.draw(
             x: x, sortedIndices: candidates.sortedIndices, keep: candidates.keep,
-            greedy: greedyFlags.contains(true) ? MLXArray(greedyFlags) : nil,
-            keys: sampler.verifyKeyWords(rows: noiseRows))
+            greedy: greedy, keys: keys)
     }
 
     /// The repetition penalty per window position, as stage (2) of
