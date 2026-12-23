@@ -329,6 +329,20 @@ struct Qwen4MultirowEngineTests {
         return (rows, constrainedID)
     }
 
+    /// Rounds of several requests that drafted.
+    private func draftedCohortRounds() -> UInt64 {
+        CBv2WayCounts.bySize(.drafts).values.reduce(0, +)
+    }
+
+    /// Whether a cohort holding a constrained row takes head steps of several
+    /// rows. Drawn at finalize, that row's window isn't folded ahead: its first
+    /// draft is a step of its own and has no probability in time, so a floor for
+    /// the second draft (`DARKBLOOM_QWEN4_MTP_COHORT_SECOND_DRAFT`) ends the round
+    /// there. Drawn in the step it is folded like any other row.
+    private func draftsConstrainedRowsTogether(masksInStep: Bool) -> Bool {
+        masksInStep || Qwen4ExpInlineMTPAssistant.processDraftSettings.secondDraftFloors == nil
+    }
+
     /// Every row of `rows` served alone in plain decode.
     private func tokensAlone(
         _ rows: [CBv2Request], target: Qwen4ExpTextModel
@@ -349,15 +363,19 @@ struct Qwen4MultirowEngineTests {
     /// speculates inside the cohort (its verified columns re-sampled under its
     /// grammar, committed per row), so the cohort keeps drafting with all
     /// three rows, and every row emits exactly the tokens it emits alone in
-    /// plain decode.
-    @Test func testGrammarRowInsideAnMTPCohortMatchesRowsAlone() async throws {
+    /// plain decode. `masksInStep`: drawn inside the step
+    /// (`DARKBLOOM_QWEN4_MTP_GRAMMAR_STEP_MASKS`) or at finalize.
+    @Test(arguments: [false, true])
+    func testGrammarRowInsideAnMTPCohortMatchesRowsAlone(_ masksInStep: Bool) async throws {
         let target = model(budget: 16)
         let (rowsToServe, constrainedID) = grammarCohortRows()
         let expected = try await tokensAlone(rowsToServe, target: target)
         #expect(expected[constrainedID] == PathGrammar().path)
 
         let draftsBefore = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+        let roundsBefore = draftedCohortRounds()
         let together = try engine(target: target, rows: 3, mtp: true, grammar: true)
+        together.loopForTesting.mtp?.stepGrammarForTesting = masksInStep
         together.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
         together.loopForTesting.mtp?.constrainedRowsDraftOnlyAloneForTesting = false
         let streams = try rowsToServe.map { (id: $0.id, stream: try together.submit($0)) }
@@ -376,9 +394,12 @@ struct Qwen4MultirowEngineTests {
         let drafts = Qwen4ExpMTPCohortDraftInvocation.snapshot()
         let calls = drafts.calls - draftsBefore.calls
         let rows = drafts.rows - draftsBefore.rows
-        // Three-row cohort drafts: the constrained row drafted beside its
-        // neighbours instead of holding the cohort plain.
-        #expect(calls > 0 && rows > 2 * calls, "cohort drafts \(calls) rows \(rows)")
+        // The constrained row drafted beside its neighbours instead of holding
+        // the cohort plain, in three-row head steps.
+        #expect(draftedCohortRounds() > roundsBefore)
+        if draftsConstrainedRowsTogether(masksInStep: masksInStep) {
+            #expect(calls > 0 && rows > 2 * calls, "cohort drafts \(calls) rows \(rows)")
+        }
         await together.shutdown()
     }
 
@@ -941,8 +962,9 @@ struct Qwen4MultirowEngineTests {
     /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_PAIR` (the `qwen4_moe` default): a grammar
     /// row also drafts beside one decoding neighbour. The two-row cohort
     /// drafts with both rows, never falls back to `grammar_cohort`, and both
-    /// rows emit exactly their tokens alone.
-    @Test func testGrammarRowDraftsBesideOneNeighbour() async throws {
+    /// rows emit exactly their tokens alone, drawn inside the step or at finalize.
+    @Test(arguments: [false, true])
+    func testGrammarRowDraftsBesideOneNeighbour(_ masksInStep: Bool) async throws {
         typealias A = Qwen4ExpInlineMTPAssistant
         #expect(A.grammarPairApplies(modelType: "qwen4_moe_text", enabled: true))
         #expect(!A.grammarPairApplies(modelType: "qwen4_moe", enabled: false))
@@ -960,6 +982,7 @@ struct Qwen4MultirowEngineTests {
         #expect(expected[constrainedID] == PathGrammar().path)
 
         let draftsBefore = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+        let roundsBefore = draftedCohortRounds()
         let pair = try engine(target: target, rows: 2, mtp: true, grammar: true)
         let mtp = try #require(pair.loopForTesting.mtp)
         #expect(mtp.constrainedRowsDraftOnlyAlone == A.grammarAlone)
@@ -968,6 +991,7 @@ struct Qwen4MultirowEngineTests {
             await pair.shutdown()
             return
         }
+        mtp.stepGrammarForTesting = masksInStep
         mtp.cohortMaximumDraftRowsForTesting = .some(nil)
         let streams = try rowsToServe.map { (id: $0.id, stream: try pair.submit($0)) }
         var actual: [CBv2RequestID: [Int]] = [:]
@@ -986,8 +1010,11 @@ struct Qwen4MultirowEngineTests {
         let drafts = Qwen4ExpMTPCohortDraftInvocation.snapshot()
         let calls = drafts.calls - draftsBefore.calls
         let rows = drafts.rows - draftsBefore.rows
-        // Two-row cohort drafts: the grammar row drafted beside its neighbour.
-        #expect(calls > 0 && rows > calls, "cohort drafts \(calls) rows \(rows)")
+        // The grammar row drafted beside its neighbour, in two-row head steps.
+        #expect(draftedCohortRounds() > roundsBefore)
+        if draftsConstrainedRowsTogether(masksInStep: masksInStep) {
+            #expect(calls > 0 && rows > calls, "cohort drafts \(calls) rows \(rows)")
+        }
         await pair.shutdown()
     }
 
