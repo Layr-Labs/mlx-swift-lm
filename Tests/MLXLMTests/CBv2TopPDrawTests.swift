@@ -105,6 +105,34 @@ struct CBv2TopPDrawTests {
         Memory.clearCache()
     }
 
+    /// The counter names every replayed row of the finished steps.
+    @Test func replaysAreCounted() throws {
+        try #require(CBv2TopPDraw.verified())
+        var p = CBv2SamplingParams(temperature: 0.75)
+        p.topP = 0.95
+        let params = [p, p]
+        let ids = [CBv2RequestID(1), CBv2RequestID(2)]
+        let sampler = CBv2DefaultSampler(fallbackSeed: 3)
+        sampler.enableTopPDraw()
+        func step(_ index: Int) {
+            eval(
+                sampler.sample(
+                    logits: MLXRandom.normal(
+                        [2, Self.vocab], key: MLXRandom.key(UInt64(60 + index))) * 4,
+                    params: params, requestIDs: ids, stepIndex: index, pendingSampledTokens: nil,
+                    rowContext: {
+                        zip(ids, params).map {
+                            CBv2SamplerRow(id: $0, params: $1, promptTokens: [1], outputTokens: [])
+                        }
+                    }))
+        }
+        let before = CBv2WayCounts.bySize(.topPReplay)[2] ?? 0
+        CBv2TopPDraw.$replayForTesting.withValue(true) { for i in 0 ..< 5 { step(i) } }
+        step(5)
+        #expect((CBv2WayCounts.bySize(.topPReplay)[2] ?? 0) - before == 5)
+        Memory.clearCache()
+    }
+
     /// Top-k, min-p and other widths keep today's way.
     @Test func otherRowsKeepTheSort() throws {
         try #require(CBv2TopPDraw.verified())

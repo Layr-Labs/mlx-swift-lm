@@ -91,10 +91,13 @@ public enum CBv2TopPDraw {
     /// load). A failure keeps the full sort.
     static func verified() -> Bool {
         if let known = lock.withLock({ checked }) { return known }
+        let start = DispatchTime.now().uptimeNanoseconds
         let ok = (try? withError { try selfCheck($0) }) ?? false
+        let ms = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
         lock.withLock { checked = ok }
         let result = ok ? "passed" : "FAILED, the full sort stays"
-        FileHandle.standardError.write(Data("[cbv2-topp-draw] load-time check \(result)\n".utf8))
+        FileHandle.standardError.write(
+            Data("[cbv2-topp-draw] load-time check \(result), \(ms) ms\n".utf8))
         return ok
     }
 

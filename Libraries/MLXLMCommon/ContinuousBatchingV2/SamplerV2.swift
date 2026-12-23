@@ -24,6 +24,7 @@
 // `setRows` runs at batch-membership change; `commit` is O(B) host counter
 // bookkeeping (no device work).
 
+import Cmlx
 import Foundation
 import MLX
 import MLXRandom
@@ -57,7 +58,7 @@ public final class SamplerV2 {
     /// (`CBv2ModelCapabilities.parallelArgMaxSampling`). Set once, before the
     /// first `setRows`.
     var parallelArgMax = false
-    /// The last few steps' routes of the top-p draw, not read yet.
+    /// Routes of the top-p draws whose replays aren't counted yet.
     private var topPRoutes: [MLXArray] = []
     /// [B] bool, built once per membership change.
     private var greedyMask: MLXArray?
@@ -140,14 +141,24 @@ public final class SamplerV2 {
         CBv2WayCounts.took(.topPDraw, rows.count)
         let drawn = CBv2TopPDraw.draw(
             x: logits, topP: topP, greedy: greedyMask, keys: keyWords())
-        // Which rows took the replay is read a few steps later, when that
-        // step is long finished, so counting never waits for the GPU.
+        countTopPReplays()
         topPRoutes.append(drawn.route)
-        if topPRoutes.count > 4 {
-            let replayed = topPRoutes.removeFirst().asArray(Int32.self).filter { $0 < 0 }.count
-            if replayed > 0 { CBv2WayCounts.took(.topPReplay, replayed) }
-        }
         return drawn.tokens
+    }
+
+    /// Counts the rows that took the replay in the draws that are finished by
+    /// now. Reads only those, so it never waits for the GPU; the last draws
+    /// before a pause are counted with the next one.
+    private func countTopPReplays() {
+        topPRoutes.removeAll { route in
+            var ready = false
+            guard _mlx_array_is_available(&ready, route.ctx) == 0, ready else { return false }
+            let replayed = route.asArray(Int32.self).filter { $0 < 0 }.count
+            if replayed > 0 { CBv2WayCounts.took(.topPReplay, replayed) }
+            return true
+        }
+        // A draw that was never run never becomes ready; don't hold its graph.
+        if topPRoutes.count > 16 { topPRoutes.removeFirst(topPRoutes.count - 16) }
     }
 
     /// `[rows, 2]` uint32: each row's `MLXRandom.key` words at its current
