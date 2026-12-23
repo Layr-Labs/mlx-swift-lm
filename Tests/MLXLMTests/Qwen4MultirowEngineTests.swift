@@ -167,7 +167,8 @@ struct Qwen4MultirowEngineTests {
         return EngineV2(
             model: adapter, layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),
-            sampler: grammar ? CBv2DefaultSampler() : CBv2GreedySampler(),
+            // One base for every engine: requests without a seed draw alike.
+            sampler: grammar ? CBv2DefaultSampler(fallbackSeed: 4_711) : CBv2GreedySampler(),
             schedulerConfig: .init(
                 maxConcurrentRequests: rows, maxBatchedTokensPerStep: chunk,
                 prefillChunkSize: chunk, maxWaiting: 8, enablePrefixCache: store != nil),
@@ -386,6 +387,7 @@ struct Qwen4MultirowEngineTests {
             let together = try engine(
                 target: target, rows: 3, mtp: true, grammar: true,
                 batchedGrammarVerification: batched)
+            together.loopForTesting.mtp?.stepGrammarForTesting = false   // it previews as well
             together.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
             together.loopForTesting.mtp?.constrainedRowsDraftOnlyAloneForTesting = false
             let streams = try rowsToServe.map {
@@ -848,7 +850,7 @@ struct Qwen4MultirowEngineTests {
         let pair = try engine(target: target, rows: 2, mtp: true, grammar: true)
         let mtp = try #require(pair.loopForTesting.mtp)
         #expect(mtp.constrainedRowsDraftOnlyAlone == A.grammarAlone)
-        #expect(mtp.constrainedRowsMaximumDraftRows == (A.grammarAlone && A.grammarPair ? 2 : 1))
+        #expect(mtp.constrainedRowsMaximumDraftRows == (A.grammarPair ? 2 : 1))
         guard A.grammarAlone, A.grammarPair else {
             await pair.shutdown()
             return
@@ -2620,12 +2622,15 @@ struct Qwen4MultirowEngineTests {
                 expected[request.id] = alone[request.id]?.tokens
             }
             Qwen4ExpSparseBatchOptInvocation.resetForTesting()
+            // With JOINT_KV the requests' writes and copies go together instead.
+            func joint() -> UInt64 { CBv2WayCounts.bySize(.jointWrite).values.reduce(0, +) }
+            let before = joint()
             let together = try await budgetRun(on, depth: depth, rows: requests.count, requests)
             let counters = Qwen4ExpSparseBatchOptInvocation.snapshot()
             print("qwen4 sparse batch opt counters depth \(depth): \(counters)")
             if Qwen4ExpBatchedSparseQSA.architectureVerified {
                 #expect(counters.pipelinedRows > 0)
-                #expect(counters.gatherSlotRows > 0)
+                #expect(counters.gatherSlotRows > 0 || joint() > before)
             }
             for request in requests {
                 #expect(together[request.id]?.finishReason == .length, "\(request.id)")
