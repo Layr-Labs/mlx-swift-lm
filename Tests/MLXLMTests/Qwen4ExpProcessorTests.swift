@@ -1,5 +1,7 @@
 import CoreImage
 import Foundation
+import ImageIO
+import MLX
 import MLXLMCommon
 import XCTest
 
@@ -103,6 +105,154 @@ final class Qwen4ExpProcessorTests: XCTestCase {
             try processor.imageVisualTokens(height: 2000, width: 3000, processing: limited), 1024)
     }
 
+    // MARK: QwenImagePipeline
+
+    /// A JPEG with detail in it, so a wrong pixel shows; a different one for each `seed`.
+    private func photo(width: Int, height: Int, seed: Int) throws -> CIImage {
+        let context = try XCTUnwrap(
+            CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                space: try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        for step in 0 ..< 60 {
+            let value = step * 31 + seed * 17
+            context.setFillColor(
+                red: CGFloat(value % 11) / 10, green: CGFloat(value % 7) / 6,
+                blue: CGFloat(value % 5) / 4, alpha: 1)
+            context.fill(
+                CGRect(
+                    x: value * 53 % width, y: value * 37 % height, width: width / 9 + 1,
+                    height: height / 8 + 1))
+        }
+        let data = NSMutableData()
+        let file = try XCTUnwrap(
+            CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(file, try XCTUnwrap(context.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(file))
+        return try XCTUnwrap(CIImage(data: data as Data))
+    }
+
+    private func photos(_ count: Int, seed: Int = 0) throws -> UserInput {
+        let sizes = [(640, 480), (900, 1200), (333, 512), (1600, 1200), (256, 256)]
+        return UserInput(
+            prompt: "x",
+            images: try (0 ..< count).map {
+                let (width, height) = sizes[$0 % sizes.count]
+                return .ciImage(try photo(width: width, height: height, seed: seed + $0))
+            })
+    }
+
+    private func pipelineProcessor() throws -> Qwen4ExpProcessor {
+        Qwen4ExpProcessor(
+            try JSONDecoder().decode(Qwen4ExpProcessorConfiguration.self, from: data),
+            tokenizer: ImagesTokenFixture())
+    }
+
+    /// Core Image draws a picture another way until its GPU code is compiled, so wait until
+    /// today's path repeats itself.
+    private func settledPixels(_ processor: Qwen4ExpProcessor, _ input: UserInput) async throws
+        -> (input: LMInput, bytes: Data)
+    {
+        var last = Data()
+        for _ in 0 ..< 40 {
+            var same = 0
+            while same < 3 {
+                let made = try await processor.prepare(input: input)
+                let bytes = try XCTUnwrap(made.image).pixels.asData(access: .copy).data
+                guard bytes == last else {
+                    last = bytes
+                    break
+                }
+                same += 1
+                if same == 3 { return (made, bytes) }
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        throw XCTSkip("Core Image never settled")
+    }
+
+    func testPipelinedPixelsGridsAndPromptEqualTodaysBitForBit() async throws {
+        let processor = try pipelineProcessor()
+        for count in [1, 2, 7, 12] {
+            let input = try photos(count)
+            let today = try await settledPixels(processor, input)
+            let before = QwenImagePipeline.counts
+            for _ in 0 ..< 3 {
+                let pieces = try XCTUnwrap(processor.prepareInPieces(input: input))
+                XCTAssertEqual(
+                    pieces.input.text.tokens.asArray(Int.self),
+                    today.input.text.tokens.asArray(Int.self))
+                let frames = try XCTUnwrap(today.input.image?.frames).map { [$0.t, $0.h, $0.w] }
+                XCTAssertEqual(pieces.images.map { [$0.grid.t, $0.grid.h, $0.grid.w] }, frames)
+                XCTAssertEqual(pieces.input.image?.frames?.map { [$0.t, $0.h, $0.w] }, frames)
+                let rows = try concatenated(pieces.images.map { try $0.patchRows() })
+                XCTAssertEqual(rows.asData(access: .copy).data, today.bytes, "\(count) images")
+            }
+            let after = QwenImagePipeline.counts
+            XCTAssertEqual(after.requests - before.requests, 3)
+            XCTAssertEqual(after.rendered - before.rendered, 3 * count)
+            XCTAssertEqual(after.skipped, before.skipped)
+        }
+    }
+
+    func testTwoPipelinedRequestsAtOnceKeepTheirOwnPixels() async throws {
+        let processor = try pipelineProcessor()
+        let inputs = [try photos(7), try photos(5, seed: 40)]
+        var expected: [Data] = []
+        for input in inputs { expected.append(try await settledPixels(processor, input).bytes) }
+        for _ in 0 ..< 5 {
+            let pieces = try inputs.map { try XCTUnwrap(processor.prepareInPieces(input: $0)) }
+            for (index, request) in pieces.enumerated().reversed() {
+                let rows = try concatenated(request.images.map { try $0.patchRows() })
+                XCTAssertEqual(rows.asData(access: .copy).data, expected[index])
+            }
+        }
+    }
+
+    func testImagesOfARequestThatIsGoneAreSkipped() throws {
+        let processor = try pipelineProcessor()
+        let (gone, kept) = (try photos(6), try photos(2, seed: 9))
+        QwenImagePipeline.queue.waitUntilAllOperationsAreFinished()
+        QwenImagePipeline.queue.isSuspended = true
+        defer { QwenImagePipeline.queue.isSuspended = false }
+        let before = QwenImagePipeline.counts
+        var pieces = try processor.prepareInPieces(input: gone)
+        let other = try XCTUnwrap(processor.prepareInPieces(input: kept))
+        XCTAssertEqual(pieces?.images.count, 6)
+        pieces = nil
+        QwenImagePipeline.queue.isSuspended = false
+        for image in other.images { XCTAssertGreaterThan(try image.patchRows().dim(0), 0) }
+        QwenImagePipeline.queue.waitUntilAllOperationsAreFinished()
+        let after = QwenImagePipeline.counts
+        XCTAssertEqual(after.skipped - before.skipped, 6)
+        XCTAssertEqual(after.rendered - before.rendered, 2)
+    }
+
+    func testAVeryLargePictureIsDecodedAlone() async throws {
+        let processor = try pipelineProcessor()
+        var input = UserInput(
+            prompt: "x",
+            images: [
+                .ciImage(try photo(width: 640, height: 480, seed: 1)),
+                .ciImage(try photo(width: 5000, height: 3300, seed: 2)),
+                .ciImage(try photo(width: 480, height: 640, seed: 3)),
+            ])
+        input.processing.maxPixels = 1280 * 32 * 32
+        let today = try await settledPixels(processor, input)
+        let before = QwenImagePipeline.counts
+        let pieces = try XCTUnwrap(processor.prepareInPieces(input: input))
+        let rows = try concatenated(pieces.images.map { try $0.patchRows() })
+        XCTAssertEqual(rows.asData(access: .copy).data, today.bytes)
+        XCTAssertEqual(QwenImagePipeline.counts.alone - before.alone, 1)
+    }
+
+    func testOnlyRequestsWithStillImagesAreTakenApart() throws {
+        let processor = try pipelineProcessor()
+        XCTAssertNil(try processor.prepareInPieces(input: UserInput(prompt: "x")))
+        XCTAssertFalse(QwenImagePipeline.enabled, "off by default")
+        XCTAssertTrue(QwenImagePipeline.$override.withValue(true) { QwenImagePipeline.enabled })
+    }
+
     func testMalformedSettingsFailClosed() throws {
         for (key, value): (String, Any) in [
             ("image_std", [0.5, 0.0, 0.5]),
@@ -116,6 +266,28 @@ final class Qwen4ExpProcessorTests: XCTestCase {
                     Qwen4ExpProcessorConfiguration.self,
                     from: JSONSerialization.data(withJSONObject: raw)))
         }
+    }
+}
+
+/// One placeholder block per image of the message.
+private struct ImagesTokenFixture: MLXLMCommon.Tokenizer {
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        [1] + Array(repeating: 7, count: text.components(separatedBy: "<|image_pad|>").count - 1)
+            + [2]
+    }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        let images = messages.flatMap { ($0["content"] as? [[String: any Sendable]]) ?? [] }
+            .filter { $0["type"] as? String == "image" }.count
+        return [9] + (0 ..< images).flatMap { _ in [1, 7, 2] } + [8]
     }
 }
 

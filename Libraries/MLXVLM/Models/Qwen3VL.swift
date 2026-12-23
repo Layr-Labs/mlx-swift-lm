@@ -148,7 +148,11 @@ public struct Qwen3VLProcessor: UserInputProcessor {
     func prepareInPieces(input: UserInput) throws -> QwenImagePieces {
         let images = QwenImagePipeline.start(
             try input.images.map {
-                try mediaProcessor.resized($0.asCIImage(), processing: input.processing)
+                let source = try $0.asCIImage()
+                let made = try mediaProcessor.resized(source, processing: input.processing)
+                return (
+                    made.image, made.grid, Int(source.extent.width * source.extent.height)
+                )
             }, patch: config)
         let messages = Qwen3VLMessageGenerator().generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
