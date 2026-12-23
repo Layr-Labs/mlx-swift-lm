@@ -1876,6 +1876,90 @@ struct Qwen4MultirowEngineTests {
         expectTokens(together, expected, "budget, together")
     }
 
+    /// The index side in one launch (`Qwen4ExpJointIndex`): text and image rows
+    /// past the indexer budget, and rows that cross it, alone and together,
+    /// with zero to three drafts and the rollbacks they bring, keep the tokens
+    /// of the separate launches. Run it with `DARKBLOOM_QWEN4_QSA_QK_KERNEL=0`
+    /// too: each row then rotates its own queries and keys after this launch.
+    @Test(arguments: [0, 1, 2, 3])
+    func testJointIndexKeepsRowsAloneTokens(depth: Int) async throws {
+        let target = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(true) {
+            productionAttentionModel()
+        }
+        target.prepareSparseRowsSelfChecks()
+        let attentions = target.model.layers.compactMap(\.selfAttn)
+        let texts = Self.budgetRequests([(2_100, 60), (2_301, 60), (2_030, 80), (2_063, 50)])
+        let images = [
+            imageRequest(
+                841, length: 2_110, spans: [10 ..< 700, 720 ..< 2_095], delta: -900, maxTokens: 60,
+                target: target),
+            imageRequest(
+                842, length: 2_302, spans: [5 ..< 1_200], delta: -700, maxTokens: 50,
+                target: target),
+            imageRequest(
+                843, length: 2_035, spans: [3 ..< 90, 100 ..< 2_020], delta: -1_100, maxTokens: 70,
+                target: target),
+        ]
+        func run(_ batch: [CBv2Request], together: Bool) async throws -> [CBv2RequestID: [Int]] {
+            var tokens: [CBv2RequestID: [Int]] = [:]
+            for group in together ? [batch] : batch.map({ [$0] }) {
+                if group.contains(where: { request in images.contains { $0.id == request.id } }) {
+                    let run = try await imageRun(
+                        target, groups: [group], rows: group.count, drafts: depth > 0,
+                        maximumSequence: 2560)
+                    for request in group {
+                        let output = try #require(run.outputs[request.id])
+                        #expect(output.finishReason == .length, "\(request.id)")
+                        tokens[request.id] = output.tokens
+                    }
+                    continue
+                }
+                let engine = try engine(
+                    target: target, rows: group.count, mtp: depth > 0, maximumSequence: 2560)
+                if depth > 0, let driver = engine.loopForTesting.mtp {
+                    driver.planDepthLimitForTesting = { _ in depth }
+                }
+                let streams = try group.map { (id: $0.id, stream: try engine.submit($0)) }
+                for item in streams {
+                    let output = await cbv2SchedCollect(item.stream, timeoutSeconds: 300)
+                    #expect(output.finishReason == .length, "\(item.id)")
+                    tokens[item.id] = output.tokens
+                }
+                await engine.shutdown()
+            }
+            return tokens
+        }
+        let groups = [
+            Array(texts[0 ..< 3]), texts, Array(images[0 ..< 2]), images, [texts[0], images[1]],
+        ]
+        let expected = try await run(texts + images, together: false)
+        for attention in attentions {
+            let index = try #require(Qwen4ExpJointIndex(attention))
+            #expect(index.matchesOps(attention))
+            attention.jointIndex = index
+        }
+        let before = Qwen4ExpJointIndexInvocation.snapshot()
+        let alone = try await run(texts + images, together: false)
+        #expect(alone == expected)
+        let between = Qwen4ExpJointIndexInvocation.snapshot()
+        #expect(between[1] > before[1])
+        for group in groups {
+            for (id, tokens) in try await run(group, together: true) {
+                #expect(tokens == expected[id], "group of \(group.count), \(id)")
+            }
+        }
+        let after = Qwen4ExpJointIndexInvocation.snapshot()
+        print("qwen4 joint index depth \(depth): \(before) -> \(between) -> \(after)")
+        // Drafted windows of several requests are joined only with
+        // `DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH=1`.
+        if Qwen4ExpBatchedSparseQSA.architectureVerified {
+            let joined = zip(after, between).map { $0 - $1 }
+            if depth == 0 || attentions.contains(where: \.batchedSparseVerify) {
+                for requests in 2 ... 4 { #expect(joined[requests] > 0) }
+            }
+        }
+    }
+
     /// Only an exact multirow target takes it, and only with the switch on.
     /// Drafting alone only is asked for, or follows from the shared path being off.
     @Test func testImageRequestsNeedAnExactMultirowTarget() throws {

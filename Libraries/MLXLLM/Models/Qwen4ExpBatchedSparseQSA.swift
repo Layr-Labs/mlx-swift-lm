@@ -221,6 +221,22 @@ enum Qwen4ExpBatchedSparseQSA {
         let score3Bank: ObjectIdentifier?
         private(set) var entries: [Entry] = []
         private(set) var kind: Kind?
+        /// Every row's window as the call built it, before it was cut into rows:
+        /// `[B, H, L, D]` queries, keys and values, `[B, 4, L, 128]` index queries.
+        struct Whole {
+            let queries: MLXArray
+            let keys: MLXArray
+            let values: MLXArray
+            let indexQueries: MLXArray
+        }
+        /// Set where the rows' index windows were appended together. Saves the
+        /// copies that would join the rows' parts again; read only when every row
+        /// of the call deferred.
+        var whole: Whole?
+        private var wholeWindow: Whole? {
+            entries.count == rows && entries.enumerated().allSatisfy { $0.offset == $0.element.row }
+                ? whole : nil
+        }
 
         init(
             rows: Int, width: Int = 1, selects: Bool = false, wide: Bool = false,
@@ -285,7 +301,8 @@ enum Qwen4ExpBatchedSparseQSA {
                     && entries[1].row == 1 && entries[2].row == 2 ? longBank : nil,
                 bitmap: bitmap,
                 score3Bank: entries.count == 3 && entries[0].row == 0
-                    && entries[1].row == 1 && entries[2].row == 2 ? score3Bank : nil
+                    && entries[1].row == 1 && entries[2].row == 2 ? score3Bank : nil,
+                joined: wholeWindow?.indexQueries
             ).selected
             if let gather, entries.count == 3,
                 entries.enumerated().allSatisfy({ $0.offset == $0.element.row
@@ -298,7 +315,8 @@ enum Qwen4ExpBatchedSparseQSA {
             if entries.count > 1, batch.blockPlan == nil,
                 PagedLayerCache.qwen4UpdateAndGatherSelectedBlocks(
                     together: writes.map(\.cache), keys: writes.map(\.keys),
-                    values: writes.map(\.values), selected: selected,
+                    values: writes.map(\.values),
+                    joined: wholeWindow.map { ($0.keys, $0.values) }, selected: selected,
                     offsets: entries.map(\.offset), into: batch)
             {
                 guard batch.count == entries.count * width else { return nil }
@@ -369,7 +387,10 @@ enum Qwen4ExpBatchedSparseQSA {
             guard let gathered = batch.gathered() else { return (rows, nil) }
             precondition(gathered.keys.dim(0) == totalQueries)
             let queries: MLXArray
-            if width == 1 {
+            if let whole = wholeWindow {
+                queries = whole.queries.transposed(0, 2, 1, 3).reshaped(
+                    [totalQueries, whole.queries.dim(1), 1, Qwen4ExpBatchedSparseQSA.headDim])
+            } else if width == 1 {
                 queries = concatenated(entries.map(\.queries), axis: 0)
             } else {
                 queries = concatenated(

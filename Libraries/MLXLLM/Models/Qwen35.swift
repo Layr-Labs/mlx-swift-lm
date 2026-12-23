@@ -2037,6 +2037,9 @@ final class Qwen35MRoPE {
         defaultInvFreq.map { ($0, rotaryDim) }
     }
 
+    /// The position plane that owns each frequency, `[rotaryDim / 2]` int32.
+    var planeOfFrequency: MLXArray { mropeIndices.reshaped([-1]) }
+
     private func axis(forFrequency index: Int, frequencyCount: Int) -> Int {
         for (axis, offset) in [(1, 1), (2, 2)] {
             let length = min(sections[axis] * 3, frequencyCount)

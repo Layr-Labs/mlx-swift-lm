@@ -226,7 +226,7 @@ enum Qwen4ExpBatchedSparseSelect {
     /// carry the total block count.
     static func operands(
         indexQueries: [MLXArray], pooled: [MLXArray], maskQOffsets: [Int],
-        overlays: [Qwen4ExpBatchedRowOverlay?]? = nil
+        overlays: [Qwen4ExpBatchedRowOverlay?]? = nil, joined: MLXArray? = nil
     ) -> Operands {
         let rows = indexQueries.count
         guard let bindings = bindingClass(rows: rows), pooled.count == rows,
@@ -239,8 +239,11 @@ enum Qwen4ExpBatchedSparseSelect {
                 && indexQueries.allSatisfy { $0.shape == [1, queryTokens, heads, headDim] },
             "Qwen4 batched sparse select: mismatched query shapes")
         let dtype = Qwen4ExpNativeSparseGQA.activationType(indexQueries[0].dtype)
-        let queries = concatenated(
-            indexQueries.map { $0.transposed(0, 2, 1, 3).asType(dtype) }, axis: 0)
+        precondition(joined.map { $0.shape == [rows, heads, queryTokens, headDim] } ?? true)
+        let queries =
+            joined?.asType(dtype)
+            ?? concatenated(
+                indexQueries.map { $0.transposed(0, 2, 1, 3).asType(dtype) }, axis: 0)
         let baseKeys = pooled.map { $0.reshaped([1, 1, $0.dim(1), headDim]).asType(dtype) }
         guard let overlays else {
             var keys = baseKeys
@@ -309,11 +312,11 @@ enum Qwen4ExpBatchedSparseSelect {
         indexQueries: [MLXArray], pooled: [MLXArray], maskQOffsets: [Int], wide: Bool = false,
         wideAdaptive: Bool = false, overlays: [Qwen4ExpBatchedRowOverlay?]? = nil,
         batchedHeadpack: Int? = nil, keyMajorBank: Int? = nil, longBank: ObjectIdentifier? = nil,
-        bitmap: Bool = false, score3Bank: ObjectIdentifier? = nil
+        bitmap: Bool = false, score3Bank: ObjectIdentifier? = nil, joined: MLXArray? = nil
     ) -> (scores: MLXArray, selected: MLXArray) {
         select(
             operands(indexQueries: indexQueries, pooled: pooled, maskQOffsets: maskQOffsets,
-                     overlays: overlays),
+                     overlays: overlays, joined: joined),
             wide: wide, wideAdaptive: wideAdaptive, batchedHeadpack: batchedHeadpack,
             keyMajorBank: keyMajorBank,
             longBank: longBank, bitmap: bitmap, score3Bank: score3Bank)

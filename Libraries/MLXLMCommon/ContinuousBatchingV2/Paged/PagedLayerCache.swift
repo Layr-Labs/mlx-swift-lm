@@ -1198,12 +1198,13 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// layer's window at once (`PagedJointSelectedGather`): the same checks,
     /// reservations and advances in the same order, then one write and one
     /// gather. `selected` is `[1, requests * W, 512]`, `batch` empty and exactly
-    /// as large. False, with nothing changed, where the requests must take
+    /// as large; `joined` are the arrays `keys` and `values` were cut from. False, with nothing changed, where the requests must take
     /// their own launches. After the first reservation there is no way back:
     /// either every request's slots are filled or a fault is recorded here, and
     /// the engine rejects the step, as after a refused `write`.
     public static func qwen4UpdateAndGatherSelectedBlocks(
         together caches: [PagedLayerCache], keys: [MLXArray], values: [MLXArray],
+        joined: (keys: MLXArray, values: MLXArray)? = nil,
         selected: MLXArray, offsets: [Int], into batch: PagedSelectedBlockBatch
     ) -> Bool {
         guard PagedJointSelectedGather.active, let first = caches.first,
@@ -1218,6 +1219,9 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         guard batch.capacity == caches.count * width,
             PagedJointSelectedGather.accepts(group: group), !pool.usesStepOwnedAttention,
             !pool.writeValidation.isFaulted,
+            joined.map({ [$0.keys, $0.values] })?.allSatisfy({
+                $0.shape == [caches.count, 2, width, 256] && $0.dtype == groupKey.dtype
+            }) ?? true,
             Set(caches.map { ObjectIdentifier($0.pagedRows[0]) }).count == caches.count,
             caches.indices.allSatisfy({ index in
                 let cache = caches[index]
@@ -1253,8 +1257,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             cache.advancePositionOffsets(by: width)
         }
         PagedBoundRowsTransfer.write(
-            group: group, slots: slots, keys: concatenated(keys, axis: 0),
-            values: concatenated(values, axis: 0))
+            group: group, slots: slots, keys: joined?.keys ?? concatenated(keys, axis: 0),
+            values: joined?.values ?? concatenated(values, axis: 0))
         let requests = caches.enumerated().map { index, cache in
             cache.pagedRows[0].jointGatherRequest(
                 offset: offsets[index], keyTokens: offsets[index] + width)

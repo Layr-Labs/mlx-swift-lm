@@ -1333,6 +1333,9 @@ final class Qwen4ExpAttention: Module {
     let ropeBase: Float
     /// Exact multirow dense rows' index history, one bank per layer.
     private let indexRowBatch = Qwen4ExpIndexRowBatch()
+    /// The index side of every request's sparse window in one launch; nil keeps
+    /// the separate ones (`Qwen4ExpJointIndex.install`, at load).
+    var jointIndex: Qwen4ExpJointIndex?
     /// Sparse windows of at most eight query rows select their blocks with
     /// `Qwen4ExpDecodeSelector` (`qwen4_moe`).
     let decodeSelector: Bool
@@ -1818,6 +1821,25 @@ final class Qwen4ExpAttention: Module {
                 // `scope.finish` below.
                 rows = split
             } else {
+                let ownPositions = (0 ..< B).map {
+                    Qwen4ExpBatchedQSA.positions(positionIds, row: $0, batch: B, length: L)
+                }
+                let joint =
+                    sparseRows?.selects == true
+                        && (sharedPositions != nil || ownPositions.allSatisfy { $0 == nil })
+                    // MLX encodes a launch as late as its readers allow: the q/k norm
+                    // would run beside the block selection and the K/V write after it.
+                    // Ordered before the index launch, both run beside other launches.
+                    ? appendIndexTogether(
+                        scope.caches,
+                        projected: depends(input: indexProjection, dependencies: [keys]),
+                        positions: sharedPositions, length: L) : nil
+                // Only rotated rows: without `prepared` each row's own call rotates its
+                // queries and keys, and these would still be the projected ones.
+                if let joint, prepared != nil {
+                    sparseRows?.whole = .init(
+                        queries: queries, keys: keys, values: values, indexQueries: joint)
+                }
                 for row in 0 ..< B {
                     let slice = row ..< row + 1
                     rows.append(
@@ -1825,10 +1847,10 @@ final class Qwen4ExpAttention: Module {
                             attendProjected(
                                 x[slice], queries: queries[slice], keys: keys[slice],
                                 values: values[slice], cache: scope.caches[row],
-                                positionIds: Qwen4ExpBatchedQSA.positions(
-                                    positionIds, row: row, batch: B, length: L),
+                                positionIds: ownPositions[row],
                                 indexProjection: indexProjection[slice], batchedRow: true,
-                                roped: prepared != nil)
+                                roped: prepared != nil,
+                                appendedIndex: joint?[slice].transposed(0, 2, 1, 3))
                         })
                 }
             }
@@ -2189,14 +2211,15 @@ final class Qwen4ExpAttention: Module {
         _ x: MLXArray, queries inputQueries: MLXArray, keys inputKeys: MLXArray,
         values: MLXArray, cache: any CBv2AttendingLayerCache,
         positionIds: MLXArray?, indexProjection: MLXArray? = nil,
-        batchedRow: Bool = false, roped: Bool = false
+        batchedRow: Bool = false, roped: Bool = false, appendedIndex: MLXArray? = nil
     ) -> MLXArray {
         var unusedGated = false
         var unusedTail = 0
         return attendProjectedImpl(
             x, queries: inputQueries, keys: inputKeys, values: values,
             cache: cache, positionIds: positionIds, indexProjection: indexProjection,
-            batchedRow: batchedRow, roped: roped, alreadyGated: &unusedGated,
+            batchedRow: batchedRow, roped: roped, appendedIndex: appendedIndex,
+            alreadyGated: &unusedGated,
             tailAttendedRows: &unusedTail)
     }
 
@@ -2207,7 +2230,7 @@ final class Qwen4ExpAttention: Module {
         rawIndexKeys: MLXArray? = nil, skipIndexQueries: Bool = false,
         batchedRow: Bool = false, roped: Bool = false,
         fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil,
-        sparseGate: MLXArray? = nil,
+        sparseGate: MLXArray? = nil, appendedIndex: MLXArray? = nil,
         alreadyGated: inout Bool,
         tailQueryRows: Int = 0, historyTailRows: Int = 0, tailAttendedRows: inout Int
     ) -> MLXArray {
@@ -2251,7 +2274,20 @@ final class Qwen4ExpAttention: Module {
         let (indexerReady, indexQueries) = Qwen4ExpDecodeProfile.substage(
             "qsa.index",
             {
-                updateIndexer(
+                // `appendedIndex`: a joint launch appended this window already.
+                if let queries = appendedIndex { return (true, queries) }
+                if jointIndex != nil, !batchedRow, needsSparse, !skipIndexQueries,
+                    let gatheredCache, positionIds == nil || textPositions != nil,
+                    let queries = appendIndexTogether(
+                        [gatheredCache],
+                        projected: indexProjection
+                            ?? qwen4Linear(indexer.indexQKProj, x).reshaped(
+                                B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim),
+                        positions: textPositions, length: L)
+                {
+                    return (true, queries.transposed(0, 2, 1, 3))
+                }
+                return updateIndexer(
                     hidden: x, cache: gatheredCache, offset: offset,
                     positionIds: positionIds, textPositions: textPositions, length: L,
                     indexProjection: indexProjection, rawIndexKeys: rawIndexKeys,
@@ -2980,6 +3016,29 @@ final class Qwen4ExpAttention: Module {
     /// this window (`updateIndexer` builds them after its frontier checks;
     /// exact multirow rows pass their slice of the cohort's).
     typealias IndexerWindow = (queries: MLXArray?, rawKeys: MLXArray, positions: MLXArray)
+
+    /// The index windows of `caches`' requests in one launch
+    /// (`Qwen4ExpJointIndex`), with `updateIndexer`'s bookkeeping for each: the
+    /// queries `[requests, 4, L, 128]`. Nil, before any change, where the layer
+    /// has no such launch or a request needs `updateIndexer`.
+    private func appendIndexTogether(
+        _ caches: [any CBv2Qwen4GatheredCache], projected: MLXArray?, positions: MLXArray?,
+        length: Int
+    ) -> MLXArray? {
+        guard let jointIndex, let projected else { return nil }
+        let layers = caches.compactMap { $0 as? PagedLayerCache }
+        let offsets = layers.map(\.offset)
+        guard layers.count == caches.count,
+            offsets.allSatisfy({ windowNeedsSparseAttention(offset: $0, length: length) }),
+            let queries = jointIndex.append(
+                caches: layers, offsets: offsets, projected: projected, positions: positions)
+        else { return nil }
+        for layer in layers {
+            if asyncIndexerRelease { layer.qwen4AsyncIndexerRelease = true }
+            indexRowBatch.forget(layer)
+        }
+        return queries
+    }
 
     private func updateIndexer(
         hidden: MLXArray, cache: CBv2Qwen4GatheredCache?, offset: Int,
@@ -6215,6 +6274,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         Qwen4ExpQSAQKLanes.preCheck(firstAttention)
         Qwen4ExpQSAQKKernel.preCheckPair(firstAttention)
         Qwen4ExpPooledKeyKernel.preCheck(firstAttention)
+        Qwen4ExpJointIndex.install(model.layers.compactMap(\.selfAttn))
         if Qwen4ExpDecodePV.gateFusionEnabledInProcess,
             configuration.modelType.hasPrefix("qwen4_moe")
         {
