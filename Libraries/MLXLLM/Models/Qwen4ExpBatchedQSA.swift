@@ -220,6 +220,17 @@ public enum Qwen4ExpMultirow {
     nonisolated(unsafe) static var mixedDenseRowsForTesting: Bool?
     static var mixedDenseRows: Bool { mixedDenseRowsForTesting ?? mixedDenseRowsByEnvironment }
 
+    /// The rows past the QSA budget of a batch that also holds rows below it take the launches of
+    /// a batch of their own (`Qwen4ExpAttention.attendLongRows`): one index window, one
+    /// selection, one K/V write and one attention, where each went alone because one short
+    /// request was there. Off unless `DARKBLOOM_QWEN4_MIXED_LONG_ROWS=1`.
+    static let mixedLongRowsByEnvironment =
+        Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_MIXED_LONG_ROWS"] == "1"
+    /// Tests only (nil: the environment's choice). A static, not a task
+    /// local: the engine runs the forward on its own queue.
+    nonisolated(unsafe) static var mixedLongRowsForTesting: Bool?
+    static var mixedLongRows: Bool { mixedLongRowsForTesting ?? mixedLongRowsByEnvironment }
+
     /// Decode-shaped multirow input `[B, 1, ...]` with `2 ... maximumRows` rows.
     static func isMultirowDecode(_ x: MLXArray) -> Bool {
         x.ndim >= 2 && x.dim(1) == 1 && (2 ... maximumRows).contains(x.dim(0))

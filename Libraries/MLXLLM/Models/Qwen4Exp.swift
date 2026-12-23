@@ -1797,18 +1797,7 @@ final class Qwen4ExpAttention: Module {
             // Decode and MTP verify rows (L = 1 ... 6) past the budget defer
             // their attention to one batched launch pair
             // (`Qwen4ExpBatchedSparseQSA`, this call's collector).
-            let sparseRows =
-                batchedSparseRows
-                    && Qwen4ExpBatchedSparseQSA.batches(width: L, verify: batchedSparseVerify)
-                    && maximumBatchRows == Qwen4ExpMultirow.maximumRows
-                ? Qwen4ExpBatchedSparseQSA.Collector(
-                    rows: B, width: L, selects: batchedSparseSelect, wide: wideSparseSelect,
-                    longBank: Qwen4ExpLongTopK.arm == nil ? nil : ObjectIdentifier(self),
-                    score3Bank: Qwen4ExpScore3.enabled && !wideSparseSelect ? ObjectIdentifier(self) : nil,
-                    optimizations: sparseBatchOptimizations,
-                    headpack: batchedHeadpackVariant, overlayBatch: overlayBatchActive,
-                    qsaGQA8Depad: qsaGQA8Depad,
-                    keyMajorBank: keyMajorBank, bitmap: bitmapSelection, gather: blockGather) : nil
+            let sparseRows = sparseCollector(rows: B, width: L)
             let sharedPositions = prepared == nil ? nil : rowPositions?.positions
             if let dense = attendRowsDense(
                 x, queries: queries, keys: keys, values: values, bank: cache,
@@ -1825,6 +1814,12 @@ final class Qwen4ExpAttention: Module {
                 // The bank itself attended no row: its offsets advance once in
                 // `scope.finish` below.
                 rows = split
+            } else if let mixed = attendRowsMixed(
+                x, queries: queries, keys: keys, values: values, scope: scope,
+                positionIds: positionIds, indexProjection: indexProjection,
+                roped: prepared != nil, sharedPositions: sharedPositions)
+            {
+                rows = mixed
             } else {
                 let ownPositions = (0 ..< B).map {
                     Qwen4ExpBatchedQSA.positions(positionIds, row: $0, batch: B, length: L)
@@ -2098,6 +2093,69 @@ final class Qwen4ExpAttention: Module {
         return (which(own, queries, text.queries), which(own, keys, text.keys))
     }
 
+    /// The collector of `rows` sparse rows of a multirow call, nil where each attends alone.
+    private func sparseCollector(rows: Int, width: Int) -> Qwen4ExpBatchedSparseQSA.Collector? {
+        guard batchedSparseRows,
+            Qwen4ExpBatchedSparseQSA.batches(width: width, verify: batchedSparseVerify),
+            maximumBatchRows == Qwen4ExpMultirow.maximumRows
+        else { return nil }
+        return Qwen4ExpBatchedSparseQSA.Collector(
+            rows: rows, width: width, selects: batchedSparseSelect, wide: wideSparseSelect,
+            longBank: Qwen4ExpLongTopK.arm == nil ? nil : ObjectIdentifier(self),
+            score3Bank: Qwen4ExpScore3.enabled && !wideSparseSelect ? ObjectIdentifier(self) : nil,
+            optimizations: sparseBatchOptimizations,
+            headpack: batchedHeadpackVariant, overlayBatch: overlayBatchActive,
+            qsaGQA8Depad: qsaGQA8Depad,
+            keyMajorBank: keyMajorBank, bitmap: bitmapSelection, gather: blockGather)
+    }
+
+    /// The rows `long` of a mixed batch, all past the QSA budget, as a joint window of their
+    /// own (`Qwen4ExpMultirow.mixedLongRows`): the launches of a batch that holds nobody else,
+    /// so every row keeps its bits. Their `[1, L, H]` outputs in the order of `long`.
+    private func attendLongRows(
+        _ long: [Int], into collector: Qwen4ExpBatchedSparseQSA.Collector, _ x: MLXArray,
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scope: CBv2Qwen4BatchScope,
+        positionIds: MLXArray?, indexProjection: MLXArray, roped: Bool, sharedPositions: MLXArray?
+    ) -> [MLXArray] {
+        let B = x.dim(0)
+        let L = x.dim(1)
+        let adjacent = long[long.count - 1] - long[0] == long.count - 1
+        func part(_ rows: MLXArray) -> MLXArray {
+            adjacent
+                ? rows[long[0] ..< long[0] + long.count] : rows[MLXArray(long.map { Int32($0) })]
+        }
+        let ownPositions = long.map {
+            Qwen4ExpBatchedQSA.positions(positionIds, row: $0, batch: B, length: L)
+        }
+        let joint =
+            sharedPositions != nil || ownPositions.allSatisfy { $0 == nil }
+            ? appendIndexTogether(
+                long.map { scope.caches[$0] },
+                projected: depends(input: part(indexProjection), dependencies: [keys]),
+                positions: sharedPositions.map(part), length: L) : nil
+        if let joint, roped, long.count > 1 {
+            collector.whole = .init(
+                queries: part(queries), keys: part(keys), values: part(values),
+                indexQueries: joint)
+        }
+        let rows = long.enumerated().map { index, row in
+            deferringSparse(collector, row: index) {
+                attendProjected(
+                    x[row ..< row + 1], queries: queries[row ..< row + 1],
+                    keys: keys[row ..< row + 1], values: values[row ..< row + 1],
+                    cache: scope.caches[row], positionIds: ownPositions[index],
+                    indexProjection: indexProjection[row ..< row + 1], batchedRow: true,
+                    roped: roped,
+                    appendedIndex: joint?[index ..< index + 1].transposed(0, 2, 1, 3))
+            }
+        }
+        CBv2WayCounts.took(.mixedLongRows, long.count)
+        // Where every row deferred, only the whole holds their attention.
+        let resolved = collector.resolve(rows: rows, dtype: x.dtype)
+        return resolved.whole.map { whole in long.indices.map { whole[$0 ..< $0 + 1] } }
+            ?? resolved.rows
+    }
+
     /// A multirow call's one-row attention of `row`; under `sparseRows` a
     /// sparse decode row defers its attention to that collector.
     private func deferringSparse(
@@ -2182,6 +2240,16 @@ final class Qwen4ExpAttention: Module {
             Qwen4ExpMixedDenseRowsInvocation.record(.denseDeclined)
             return nil
         }
+        var long: IndexingIterator<[MLXArray]>?
+        if Qwen4ExpMultirow.mixedLongRows,
+            let collector = sparseCollector(rows: B - dense.count, width: L), collector.selects
+        {
+            long = attendLongRows(
+                (0 ..< B).filter { !dense.contains($0) }, into: collector, x, queries: queries,
+                keys: keys, values: values, scope: scope, positionIds: positionIds,
+                indexProjection: indexProjection, roped: roped, sharedPositions: sharedPositions
+            ).makeIterator()
+        }
         var outputs: [MLXArray] = []
         outputs.reserveCapacity(B)
         var next = 0
@@ -2191,6 +2259,10 @@ final class Qwen4ExpAttention: Module {
                     together.bankAttended
                         ? together.rows[0][next ..< next + 1] : together.rows[next])
                 next += 1
+                continue
+            }
+            if let output = long?.next() {
+                outputs.append(output)
                 continue
             }
             let slice = row ..< row + 1
@@ -2207,6 +2279,44 @@ final class Qwen4ExpAttention: Module {
         }
         Qwen4ExpMixedDenseRowsInvocation.record(dense: dense.count, alone: B - dense.count)
         return outputs
+    }
+
+    /// A mixed multirow batch `attendRowsSplit` leaves: one row below the QSA budget beside rows
+    /// past it. It attends alone, the others in their joint window (`attendLongRows`), instead of
+    /// every row alone. Nil, before any state changes, where the batch isn't mixed.
+    private func attendRowsMixed(
+        _ x: MLXArray, queries: MLXArray, keys: MLXArray, values: MLXArray,
+        scope: CBv2Qwen4BatchScope, positionIds: MLXArray?, indexProjection: MLXArray,
+        roped: Bool, sharedPositions: MLXArray?
+    ) -> [MLXArray]? {
+        guard Qwen4ExpMultirow.mixedLongRows else { return nil }
+        let B = x.dim(0)
+        let L = x.dim(1)
+        let long = (0 ..< B).filter {
+            windowNeedsSparseAttention(
+                offset: (scope.caches[$0] as? KVCache)?.offset ?? 0, length: L)
+        }
+        guard !long.isEmpty, long.count < B,
+            let collector = sparseCollector(rows: long.count, width: L), collector.selects
+        else { return nil }
+        // The short rows' writes come first: they wait for nothing, the long rows' for their
+        // selection.
+        var rows: [Int: MLXArray] = [:]
+        for row in 0 ..< B where !long.contains(row) {
+            let slice = row ..< row + 1
+            rows[row] = attendProjected(
+                x[slice], queries: queries[slice], keys: keys[slice], values: values[slice],
+                cache: scope.caches[row],
+                positionIds: Qwen4ExpBatchedQSA.positions(
+                    positionIds, row: row, batch: B, length: L),
+                indexProjection: indexProjection[slice], batchedRow: true, roped: roped)
+        }
+        let attended = attendLongRows(
+            long, into: collector, x, queries: queries, keys: keys, values: values, scope: scope,
+            positionIds: positionIds, indexProjection: indexProjection, roped: roped,
+            sharedPositions: sharedPositions)
+        for (row, output) in zip(long, attended) { rows[row] = output }
+        return (0 ..< B).map { rows[$0]! }
     }
 
     /// The original singleton attention arithmetic, after projection. A

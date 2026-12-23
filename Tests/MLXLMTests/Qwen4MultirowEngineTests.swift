@@ -2059,6 +2059,106 @@ struct Qwen4MultirowEngineTests {
         }
     }
 
+    /// The rows past the indexer budget keep their joint window beside rows below it
+    /// (`Qwen4ExpMultirow.mixedLongRows`): one and two long rows beside one and two short ones,
+    /// texts and images, in every order, and rows that cross the budget while they answer.
+    /// Every row emits its tokens alone with the switch on and off.
+    @Test(arguments: [0, 1, 2, 3])
+    func testLongRowsKeepTheirJointWindowBesideShortOnes(depth: Int) async throws {
+        let target = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(true) {
+            productionAttentionModel()
+        }
+        target.prepareSparseRowsSelfChecks()
+        let seeded = CBv2SamplingParams(temperature: 0.8, topP: 0.95, topK: 20, seed: 77)
+        let long = [
+            textRequest(861, length: 2_100, maxTokens: 60),
+            textRequest(862, length: 2_301, maxTokens: 60, sampling: seeded),
+            imageRequest(
+                863, length: 2_110, spans: [10 ..< 700, 720 ..< 2_095], delta: -900, maxTokens: 60,
+                target: target),
+            imageRequest(
+                864, length: 2_302, spans: [5 ..< 1_200], delta: -700, maxTokens: 60,
+                sampling: seeded, target: target),
+        ]
+        let short = [
+            textRequest(871, length: 300, maxTokens: 90),
+            textRequest(872, length: 41, maxTokens: 90, sampling: seeded),
+            imageRequest(
+                873, length: 1_200, spans: [3 ..< 90, 100 ..< 1_100], delta: -600, maxTokens: 90,
+                target: target),
+        ]
+        let crossing = [
+            textRequest(881, length: 2_020, maxTokens: 90),
+            imageRequest(
+                882, length: 2_031, spans: [3 ..< 90, 100 ..< 2_020], delta: -1_100, maxTokens: 90,
+                target: target),
+        ]
+        func run(_ batch: [CBv2Request]) async throws -> [CBv2RequestID: [Int]] {
+            let engine = try imageEngine(
+                target, rows: batch.count, drafts: depth > 0, onlyAlone: false,
+                maximumSequence: 2_560)
+            engine.loopForTesting.qwen4DecodeTextPositionsActive = true
+            engine.loopForTesting.mtp?.planDepthLimitForTesting = { _ in depth }
+            let streams = try batch.map { (id: $0.id, stream: try engine.submit($0)) }
+            var tokens: [CBv2RequestID: [Int]] = [:]
+            for item in streams {
+                let output = await cbv2SchedCollect(item.stream, timeoutSeconds: 300)
+                #expect(output.finishReason == .length, "\(item.id)")
+                tokens[item.id] = output.tokens
+            }
+            await engine.shutdown()
+            return tokens
+        }
+        let groups = [
+            [long[0], short[0]], [short[1], long[3]], [long[2], crossing[0]],
+            [long[2], long[3], short[0]], [long[0], short[2], long[3]], [short[1], long[0], long[1]],
+            [long[2], long[3], crossing[0]], [long[0], long[2], crossing[1]],
+            [long[2], short[0], short[1]], [short[0], long[1], short[2]],
+            [crossing[0], long[3], crossing[1]], [long[2], short[1], long[3], short[2]],
+        ]
+        defer { Qwen4ExpMultirow.mixedLongRowsForTesting = nil }
+        Qwen4ExpMultirow.mixedLongRowsForTesting = false
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in long + short + crossing {
+            expected[request.id] = try await run([request])[request.id]
+        }
+        for attention in target.model.layers.compactMap(\.selfAttn) {
+            let index = try #require(Qwen4ExpJointIndex(attention))
+            #expect(index.matchesOps(attention))
+            attention.jointIndex = index
+        }
+        func check(_ label: String) async throws -> [Int: UInt64] {
+            let before = CBv2WayCounts.bySize(.mixedLongRows)
+            for (number, group) in groups.enumerated() {
+                for (id, tokens) in try await run(group) {
+                    #expect(tokens == expected[id], "\(label), depth \(depth), group \(number), \(id)")
+                }
+            }
+            return CBv2WayCounts.bySize(.mixedLongRows).merging(before) { $0 - $1 }
+        }
+        #expect(try await check("off").values.allSatisfy { $0 == 0 })
+        Qwen4ExpMultirow.mixedLongRowsForTesting = true
+        let joint = Qwen4ExpJointIndexInvocation.snapshot()
+        let taken = try await check("on")
+        // Once more with segments like the app's: with `CACHE_ATTENTION` the long rows then
+        // read their selected rows from the pages.
+        let large = try await Self.$segmentBytes.withValue(16 << 20) {
+            try await check("on, large segments")
+        }
+        print("qwen4 mixed long rows depth \(depth): \(taken), large segments \(large)")
+        // Drafted windows of several requests are joined only with
+        // `DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH=1`.
+        let attentions = target.model.layers.compactMap(\.selfAttn)
+        if Qwen4ExpBatchedSparseQSA.architectureVerified,
+            depth == 0 || attentions.contains(where: \.batchedSparseVerify)
+        {
+            for requests in 1 ... 2 {
+                #expect(taken[requests, default: 0] > 0 && large[requests, default: 0] > 0)
+                #expect(Qwen4ExpJointIndexInvocation.snapshot()[requests] > joint[requests])
+            }
+        }
+    }
+
     /// Only an exact multirow target takes it, and only with the switch on.
     /// Drafting alone only is asked for, or follows from the shared path being off.
     @Test func testImageRequestsNeedAnExactMultirowTarget() throws {

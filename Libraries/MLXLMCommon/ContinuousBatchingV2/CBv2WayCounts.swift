@@ -11,7 +11,7 @@ public enum CBv2WayCounts {
         case experts, mixers, head, draw, draftLists, drafts, stepMasks, jointWrite, jointCopy
         case splitCopy
         case jointIndex, hostIntegers, cacheAttention, finalMixer
-        case imagePipeline, visionLayout
+        case imagePipeline, visionLayout, mixedLongRows
 
         var label: String {
             switch self {
@@ -31,6 +31,7 @@ public enum CBv2WayCounts {
             case .finalMixer: "final-mixer(rows)"
             case .imagePipeline: "image-pipeline(images)"
             case .visionLayout: "vision-layout(images)"
+            case .mixedLongRows: "mixed-long(requests)"
             }
         }
     }
