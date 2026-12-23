@@ -143,6 +143,28 @@ public struct Qwen3VLProcessor: UserInputProcessor {
             fps: fps, minFrames: min(minFrames, maxFrames), maxFrames: maxFrames)
     }
 
+    /// `prepareSingleBlock` of a request with still images only, without waiting for their pixels
+    /// (`QwenImagePipeline`): they are decoded and resized while the prompt is built.
+    func prepareInPieces(input: UserInput) throws -> QwenImagePieces {
+        let images = QwenImagePipeline.start(
+            try input.images.map {
+                try mediaProcessor.resized($0.asCIImage(), processing: input.processing)
+            }, patch: config)
+        let messages = Qwen3VLMessageGenerator().generate(
+            from: input.removingSpecialTokenLabels(using: tokenizer))
+        let promptTokens = try QwenVL.replacePaddingTokens(
+            in: tokenizer.applyChatTemplate(
+                messages: messages, tools: input.tools, additionalContext: input.additionalContext),
+            frames: images.map(\.grid), paddingToken: "<|image_pad|>",
+            mergeSize: config.mergeSize, tokenizer: tokenizer)
+        let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
+        return QwenImagePieces(
+            input: LMInput(
+                text: .init(tokens: promptArray, mask: ones(like: promptArray).asType(.int8)),
+                image: .init(pixels: MLXArray([Float]()), frames: images.map(\.grid))),
+            images: images)
+    }
+
     /// Text and images, and in the single-block layout each clip as one vision block.
     private func prepareSingleBlock(input: UserInput) async throws -> LMInput {
         let messages = Qwen3VLMessageGenerator().generate(

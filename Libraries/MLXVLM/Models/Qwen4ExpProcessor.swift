@@ -63,6 +63,13 @@ public struct Qwen4ExpProcessor: UserInputProcessor {
         try imageProcessor.imageVisualTokens(height: height, width: width, processing: processing)
     }
 
+    /// `prepare(input:)` for a request with still images and no video, its pixels still on their
+    /// way (`QwenImagePipeline`); nil for any other request.
+    public func prepareInPieces(input: UserInput) throws -> QwenImagePieces? {
+        guard input.videos.isEmpty, !input.images.isEmpty else { return nil }
+        return try imageProcessor.prepareInPieces(input: input)
+    }
+
     public func prepare(input: UserInput) async throws -> LMInput {
         guard !input.videos.isEmpty else { return try await imageProcessor.prepare(input: input) }
         guard let videoConfig else {

@@ -184,6 +184,20 @@ public enum MediaProcessing {
     ///   - colorSpace: Optional color space for rendering
     /// - Returns: The MLXArray representation of the image
     public static func asMLXArray(_ image: CIImage, colorSpace: CGColorSpace? = nil) -> MLXArray {
+        planar(bitmap(image, colorSpace: colorSpace))
+    }
+
+    /// An image rendered to interleaved RGBA float32, rows top down.
+    struct Bitmap: Sendable {
+        let data: Data
+        let width: Int
+        let height: Int
+    }
+
+    /// `asMLXArray`'s Core Image half. Safe from several threads at once: a `CIContext` is.
+    static func bitmap(
+        _ image: CIImage, colorSpace: CGColorSpace? = nil, clearsCaches: Bool = true
+    ) -> Bitmap {
         let size = image.extent.size
         let w = Int(size.width.rounded())
         let h = Int(size.height.rounded())
@@ -200,10 +214,17 @@ public enum MediaProcessing {
             context.render(
                 image, toBitmap: ptr.baseAddress!, rowBytes: bytesPerRow, bounds: image.extent,
                 format: format, colorSpace: colorSpace)
-            context.clearCaches()
+            if clearsCaches { context.clearCaches() }
         }
+        return Bitmap(data: data, width: w, height: h)
+    }
 
-        var array = MLXArray(data, [h, w, 4], type: Float32.self)
+    static func clearCaches() { context.clearCaches() }
+
+    /// `asMLXArray`'s MLX half.
+    static func planar(_ bitmap: Bitmap) -> MLXArray {
+        let (w, h) = (bitmap.width, bitmap.height)
+        var array = MLXArray(bitmap.data, [h, w, 4], type: Float32.self)
 
         // Drop 4th channel
         array = array[0..., 0..., ..<3]

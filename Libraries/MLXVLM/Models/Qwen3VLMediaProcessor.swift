@@ -277,6 +277,18 @@ public struct Qwen3VLMediaProcessor {
             temporalPatchSize: config.temporalPatchSize)
     }
 
+    /// One still image up to its rendering, as `preprocess(images:processing:)` builds it, and
+    /// its grid.
+    func resized(_ image: CIImage, processing: UserInput.Processing?) throws -> (
+        image: CIImage, grid: THW
+    ) {
+        let applied = MediaProcessing.apply(image, processing: processing)
+        let size = try checkedSize(applied.extent.size)
+        let grid = try imageGrid(height: size.height, width: size.width, processing: processing)
+        let target = CGSize(width: grid.w * config.patchSize, height: grid.h * config.patchSize)
+        return (preprocess(image: applied, resizedSize: target), grid)
+    }
+
     /// Exact full-clip sampling/preprocessing of the single-block layout
     /// (`Qwen3VLProcessor.VideoLayout.singleBlock`). One complete T×H×W grid is
     /// retained; temporal attention must not become unrelated still-image invocations.
