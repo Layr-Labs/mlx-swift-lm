@@ -35,7 +35,7 @@ extension KernelTests {
             try Qwen4ExpHCCohort.$override.withValue(true) {
                 Qwen4ExpHCCohort.prepare(mixers)
                 for mixer in mixers {
-                    #expect(mixer.cohort?.launches.keys.sorted() == Qwen4ExpHCCohort.widths)
+                    #expect(mixer.cohort?.launches.keys.sorted() == Qwen4ExpHCCohort.checked())
                 }
                 for (requests, width) in [(3, 2), (2, 3), (4, 2), (2, 4), (3, 3), (3, 4), (4, 3)] {
                     let tokens = MLXArray.zeros([requests, width], dtype: .int32)
@@ -46,11 +46,13 @@ extension KernelTests {
                         let injection =
                             (sigmoid(Support.input([requests, width, 4], seed: seed + 2)) * 2)
                             .asType(.bfloat16)
+                        let served = Qwen4ExpHCCohort.servedByRows[requests * width] ?? 0
                         let direct = try #require(
                             mixer.cohort?.apply(
                                 mixer, hyper: hyper, branch: branch, inject: injection))
                         let shared = mixer.injectThenProject(
                             branch: branch, hyper: hyper, injection: injection)
+                        #expect((Qwen4ExpHCCohort.servedByRows[requests * width] ?? 0) >= served + 2)
                         eval(direct.0, direct.1, direct.2, shared.0, shared.1, shared.2)
                         for (a, b) in [(direct.0, shared.0), (direct.1, shared.1), (direct.2, shared.2)] {
                             #expect(Support.bitPatterns(a) == Support.bitPatterns(b))

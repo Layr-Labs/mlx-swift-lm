@@ -25,6 +25,11 @@ enum Qwen4ExpHCCohort {
     @TaskLocal static var override: Bool?
     static var enabled: Bool { override ?? enabledInProcess }
 
+    private static let countLock = NSLock()
+    nonisolated(unsafe) private static var counts: [Int: Int] = [:]
+    /// Mixers that served requests with these launches, by joint rows. A load's checks don't count.
+    static var servedByRows: [Int: Int] { countLock.withLock { counts } }
+
     /// Three requests with one to three drafts each, and two or four with
     /// three or one.
     static let widths = [6, 8, 9, 12]
@@ -145,6 +150,7 @@ enum Qwen4ExpHCCohort {
                     inject: inject.reshaped(1, rows, -1), norm: mixer.hcNorm.weight, eps: eps,
                     inverse: inverse, down: down, injection: injection, up: up)
             else { return nil }
+            countLock.withLock { counts[rows, default: 0] += 1 }
             return (
                 out.0.reshaped(batch, width, -1), out.1.reshaped(batch, width, -1),
                 out.2.reshaped(batch, width, -1)
