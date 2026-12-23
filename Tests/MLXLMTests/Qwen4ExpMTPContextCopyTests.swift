@@ -47,6 +47,32 @@ struct Qwen4ExpMTPContextCopyTests {
         #expect(copy.propose(limit: 4).isEmpty)
     }
 
+    /// A request with pictures is first observed at its answer: only an index
+    /// that may start there fills, and it serves steps of its own alone.
+    @Test func anAnswersIndexStartsWhereTheAnswerDoes() {
+        let prompt = 5_000
+        let before = Qwen4ExpMTPContextCopy()
+        before.record(Self.history[...], startingAt: prompt)
+        #expect(before.count == 0)
+        let copy = Qwen4ExpMTPContextCopy(startsAtAnswer: true)
+        copy.record(Self.history.prefix(30), startingAt: prompt)
+        copy.record(Self.history[29...], startingAt: prompt + 29)
+        #expect(copy.count == Self.history.count && copy.answerOnly)
+        let step = copy.proposeStep(limit: 6, enter: 6)
+        #expect(step.drafts == Array(114 ..< 120) && step.length == 14)
+        #expect(copy.proposeStep(limit: 6, enter: 15).drafts.isEmpty)
+        // A gap still waits for the missing positions.
+        copy.record([1, 2][...], startingAt: prompt + Self.history.count + 3)
+        #expect(copy.count == Self.history.count)
+        // Observed from position 0 the index is the usual one.
+        let text = Qwen4ExpMTPContextCopy(startsAtAnswer: true)
+        text.record(Self.history[...], startingAt: 0)
+        #expect(!text.answerOnly && text.propose(limit: 4) == [114, 115, 116, 117])
+        // An earlier start than the first one begins again there.
+        copy.record(Self.history[...], startingAt: 0)
+        #expect(!copy.answerOnly && copy.propose(limit: 4) == [114, 115, 116, 117])
+    }
+
     @Test func pausesAfterRepeatedMisses() {
         let copy = Qwen4ExpMTPContextCopy()
         copy.record(Self.history[...], startingAt: 0)

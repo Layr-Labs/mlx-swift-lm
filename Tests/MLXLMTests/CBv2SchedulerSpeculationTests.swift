@@ -73,6 +73,29 @@ final class CBv2SchedulerSpeculationTests: XCTestCase {
         return request
     }
 
+    // MARK: A step of one row's own
+
+    /// `decodeStepOwner`: the step takes that row alone, and its neighbours are
+    /// planned next time exactly as if the step had not been.
+    func testAStepOfOneRowsOwnLeavesItsNeighboursUntouched() throws {
+        let scheduler = makeScheduler()
+        let rows = try (0 ..< 3).map { try decodeReadyRow(scheduler, prompt: Array(0 ..< (5 + $0))) }
+        scheduler.speculationPlanner = { $0.id == rows[1].id ? 6 : 1 }
+        let before = rows.map { scheduler.record(for: $0.id)!.numComputedTokens }
+        scheduler.decodeStepOwner = rows[1].id
+        let own = scheduler.plan()
+        XCTAssertEqual(own.assignments.map(\.id), [rows[1].id])
+        XCTAssertEqual(own.assignments.map(\.numTokens), [7])
+        for index in [0, 2] {
+            let rec = scheduler.record(for: rows[index].id)!
+            XCTAssertEqual(rec.numComputedTokens, before[index])
+            XCTAssertTrue(rec.isDecodeReady)
+        }
+        scheduler.decodeStepOwner = nil
+        let shared = scheduler.plan()
+        XCTAssertTrue(Set(shared.assignments.map(\.id)).isSuperset(of: [rows[0].id, rows[2].id]))
+    }
+
     // MARK: Planner eligibility
 
     func testPlannerAppliesOnlyToDecodeReadyRows() throws {
