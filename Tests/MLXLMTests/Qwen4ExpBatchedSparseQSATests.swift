@@ -885,24 +885,27 @@ struct Qwen4ExpBatchedSparseQSATests {
                 Qwen4ExpWideSelect.preCheck(dtypes: [.bfloat16], verify: true, adaptiveGrid: true),
             ] { #expect(check.failed == 0) }
             try PagedJointSelectedGather.$override.withValue(true) {
-                try Qwen4ExpHostIndexIntegers.$override.withValue(true) {
-                    for (rows, offsets) in [
-                        (2, [2_055, 3_102]), (3, [2_100, 3_205, 2_055]),
-                        (4, [2_055, 3_103, 2_560, 2_821]),
-                    ] {
-                        for width in 1 ... 4 {
-                            for (flags, segment) in [
-                                (.all, 4), (.pipelined, 64), (.all, 1),
-                            ] as [(Qwen4ExpSparseBatchOptimizations.Flags, Int)] {
-                                let before = PagedJointSelectedGather.jointCalls
-                                try checkOptimizedCollector(
-                                    rows: rows, width: width, selects: true, optimizations: flags,
-                                    offsets: offsets, jointKV: true, segmentBytes: segment << 20)
-                                // 1 MB segments hold 256 tokens: more than one launch binds,
-                                // so each request keeps its own gather.
-                                #expect(
-                                    PagedJointSelectedGather.jointCalls
-                                        == before + (segment > 1 ? 1 : 0))
+                // With CACHE_ATTENTION in the environment nothing would be copied.
+                try Qwen4ExpCacheAttention.$override.withValue(false) {
+                    try Qwen4ExpHostIndexIntegers.$override.withValue(true) {
+                        for (rows, offsets) in [
+                            (2, [2_055, 3_102]), (3, [2_100, 3_205, 2_055]),
+                            (4, [2_055, 3_103, 2_560, 2_821]),
+                        ] {
+                            for width in 1 ... 4 {
+                                for (flags, segment) in [
+                                    (.all, 4), (.pipelined, 64), (.all, 1),
+                                ] as [(Qwen4ExpSparseBatchOptimizations.Flags, Int)] {
+                                    let before = PagedJointSelectedGather.jointCalls
+                                    try checkOptimizedCollector(
+                                        rows: rows, width: width, selects: true, optimizations: flags,
+                                        offsets: offsets, jointKV: true, segmentBytes: segment << 20)
+                                    // 1 MB segments hold 256 tokens: more than one launch binds,
+                                    // so each request keeps its own gather.
+                                    #expect(
+                                        PagedJointSelectedGather.jointCalls
+                                            == before + (segment > 1 ? 1 : 0))
+                                }
                             }
                         }
                     }

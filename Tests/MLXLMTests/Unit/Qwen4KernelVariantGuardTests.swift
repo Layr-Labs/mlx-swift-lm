@@ -600,9 +600,14 @@ extension UnitTests {
                     owner: "DECODE", relies: [valuePartitions])),
             Entry(
                 "Qwen4ExpCacheAttention.swift",
-                ["DC = min(64, Rows.headDim / partitions)", "OPARTS = partitions", #"\(bindings)"#],
+                [
+                    "DC = min(64, Rows.headDim / partitions)", "OPARTS = partitions",
+                    #"\(bindings)"#, #"\(cases)"#, #"\(position)"#,
+                    #"\(row(bindings: bindings, segment: segment, start: start, position: "selected_pos[k]", values: false))"#,
+                ],
                 .bounded(
-                    variants: "8, 16, 32", "the value partitions; always eight segments",
+                    variants: "8, 16, 32",
+                    "the value partitions; always eight segments; the position is one of two texts",
                     owner: "OP3",
                     relies: [
                         valuePartitions, ("PagedJointPages.swift", "static let segmentLimit = 8"),
