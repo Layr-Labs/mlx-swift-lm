@@ -99,7 +99,6 @@ package struct Qwen4ExpKernelTable: Equatable, Sendable {
         "6-bit head group rows=4": true,
         "6-bit head group rows=6": true,
         "6-bit head group rows=8": true,
-        "6-bit head group rows=9": true,
         "hc fold opt T=1 RPT=2 PFW": true,
         "hc fold opt T=2 RPT=4 guard": true,
         "hc up tail 16k vs late": true,

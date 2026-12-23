@@ -88,7 +88,7 @@ extension UnitTests {
                     "6-bit head rows=1",  // level over 14 loads
                     // Not timed there; `DARKBLOOM_QWEN4_PACKED_HEAD_GROUPS` is an M5 Ultra switch.
                     "6-bit head group rows=4", "6-bit head group rows=6",
-                    "6-bit head group rows=8", "6-bit head group rows=9",
+                    "6-bit head group rows=8",
                     "draft Q4 tail=true confidence=false",  // slower, a shared entry
                     "draft Q4 tail=true confidence=true",  // slower, a shared entry
                 ])

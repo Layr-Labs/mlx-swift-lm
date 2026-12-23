@@ -38,8 +38,9 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
     /// Rows of all requests together that the group tile serves; none when off.
     static let groupRows: [Int] = groupMode.enabled ? groupWidths : []
     /// Not 12: in the app it took 1.8 times the present time in 11 of 12 launches and the
-    /// same in one.
-    static let groupWidths = [4, 6, 8, 9]
+    /// same in one. Not 9 yet: only three requests with two drafts each reach it, which the
+    /// served weights never give them, so the app has not shown it.
+    static let groupWidths = [4, 6, 8]
     /// The choice's name in `Qwen4ExpKernelTable`, which a listed GPU never times: a width
     /// without an entry there never serves on it.
     static func groupChoice(rows: Int) -> String { "6-bit head group rows=\(rows)" }

@@ -964,7 +964,7 @@ reapply a value at launch.
 | `DARKBLOOM_QWEN4_ONE_GROUP_R4` | Group four rows. | [Qwen4ExpExpertFrontLanes](../Libraries/MLXLLM/Models/Qwen4ExpExpertFrontLanes.swift#L102) |
 | `DARKBLOOM_QWEN4_PACKED_HEAD` | Use packed head weights. | [Qwen4ExpPackedHead](../Libraries/MLXLLM/Models/Qwen4ExpPackedHead.swift#L21) |
 | `DARKBLOOM_QWEN4_PACKED_HEAD_COMPACT` | Compact the packed head. | [Qwen4ExpPackedHead](../Libraries/MLXLLM/Models/Qwen4ExpPackedHead.swift#L47) |
-| `DARKBLOOM_QWEN4_PACKED_HEAD_GROUPS` | Score windows of several requests from the packed head (off by default; `1`, on an M5 Ultra for 4, 6, 8 and 9 rows by its kernel table; `force` asks neither the table nor the timing at load). | [Qwen4ExpPackedHead](../Libraries/MLXLLM/Models/Qwen4ExpPackedHead.swift#L46) |
+| `DARKBLOOM_QWEN4_PACKED_HEAD_GROUPS` | Score windows of several requests from the packed head (off by default; `1`, on an M5 Ultra for 4, 6 and 8 rows by its kernel table; `force` asks neither the table nor the timing at load). | [Qwen4ExpPackedHead](../Libraries/MLXLLM/Models/Qwen4ExpPackedHead.swift#L46) |
 | `DARKBLOOM_QWEN4_PACKED_HEAD_PREP` | Prepare the packed head. | [Qwen4ExpPackedHead](../Libraries/MLXLLM/Models/Qwen4ExpPackedHead.swift#L27) |
 | `DARKBLOOM_QWEN4_PACKED_HEAD_R1` | Select the single-row packed head. | [Qwen4ExpPackedHead](../Libraries/MLXLLM/Models/Qwen4ExpPackedHead.swift#L48) |
 | `DARKBLOOM_QWEN4_PACKED_SCALES` | Pack scales. | [Qwen4ExpPackedScales](../Libraries/MLXLLM/Models/Qwen4ExpPackedScales.swift#L71) |

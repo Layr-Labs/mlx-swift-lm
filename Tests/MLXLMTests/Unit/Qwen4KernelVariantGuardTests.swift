@@ -648,9 +648,9 @@ extension UnitTests {
             Entry(
                 "Qwen4ExpPackedHead.swift", ["TC = rows"],
                 .bounded(
-                    variants: "4, 6, 8, 9", "the group head's row counts, all built at load",
+                    variants: "4, 6, 8", "the group head's row counts, all built at load",
                     owner: "TC",
-                    relies: [("Qwen4ExpPackedHead.swift", "static let groupWidths = [4, 6, 8, 9]")])),
+                    relies: [("Qwen4ExpPackedHead.swift", "static let groupWidths = [4, 6, 8]")])),
             Entry(
                 "Qwen4ExpBatchedSparseSelect.swift", [#"\(bindings)"#, #"\(select)"#],
                 .bounded(

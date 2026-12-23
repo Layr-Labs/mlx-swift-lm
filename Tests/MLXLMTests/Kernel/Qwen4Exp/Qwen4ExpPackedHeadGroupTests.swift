@@ -39,7 +39,7 @@ extension KernelTests {
             #expect(packed.servedGroups == Qwen4ExpPackedHead.groupWidths)
             let biases = try #require(head.biases)
             for (index, shape) in [
-                [2, 2], [3, 2], [2, 3], [1, 6], [4, 2], [1, 8], [3, 3], [1, 9],
+                [2, 2], [3, 2], [2, 3], [1, 6], [4, 2], [1, 8],
             ].enumerated() {
                 let rows = shape[0] * shape[1]
                 let before = CBv2WayCounts.bySize(.packedHead)[rows] ?? 0
@@ -70,7 +70,7 @@ extension KernelTests {
                 #expect(CBv2WayCounts.bySize(.packedHead)[rows] == before + 3)
             }
             // A width without a tile keeps the head's present route.
-            for shape in [[1, 5, 2048], [4, 3, 2048]] {
+            for shape in [[1, 5, 2048], [3, 3, 2048], [4, 3, 2048]] {
                 let x = MLXArray.zeros(shape, dtype: .bfloat16)
                 #expect(packed.apply(head, x: x, biases: biases) == nil, "\(shape)")
             }
