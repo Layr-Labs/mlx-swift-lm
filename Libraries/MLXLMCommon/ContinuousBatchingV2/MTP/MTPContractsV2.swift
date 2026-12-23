@@ -1015,6 +1015,14 @@ public struct CBv2MTPConfig: Sendable {
     /// Opt-in grammar-aware target-prefix verification. Unset/off preserves
     /// target-only constrained rows. Enabled by `DARKBLOOM_CBV2_MTP_GRAMMAR=1`.
     public var constrainedSpeculation: Bool
+    /// With `constrainedSpeculation`: only rows whose constraint has a pure preview
+    /// (`CBv2TokenConstraint.allowsSpeculativeGrammarPreview`) take part, so that their masks
+    /// can be drawn in the step; any other constrained row stays target-only. Default false.
+    public var constrainedSpeculationNeedsPreview = false
+    /// With `constrainedSpeculation`: a constrained row that decodes alone stays target-only
+    /// and drafts from two decode rows on. A target whose lone plain step and verify step
+    /// round differently then writes a lone constrained answer as before. Default false.
+    public var constrainedRowsDraftOnlyInCompany = false
     public static var envConstrainedSpeculation: Bool {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GRAMMAR"]
         return value.map { ["1", "true", "yes", "on"].contains($0.lowercased()) } ?? false

@@ -396,3 +396,19 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
         return out
     }
 }
+
+/// Constrained rows are drawn inside the verify step, from masks along the round's drafts,
+/// where grammar-aware MTP takes them. `DARKBLOOM_GEMMA4_MTP_GRAMMAR_STEP_MASKS=0` samples
+/// them at finalize instead, one host read per verified position. Read once per process.
+extension Gemma4CBv2MTPDrafter: CBv2MTPStepGrammarSource {
+    static let grammarStepMasksKey = "DARKBLOOM_GEMMA4_MTP_GRAMMAR_STEP_MASKS"
+    static let grammarStepMasks: Bool = grammarStepMasks(
+        environment: ProcessInfo.processInfo.environment)
+    static func grammarStepMasks(environment: [String: String]) -> Bool {
+        let raw = environment[grammarStepMasksKey]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "no", "off"].contains(raw ?? "")
+    }
+
+    public var masksGrammarInStep: Bool { Self.grammarStepMasks }
+}

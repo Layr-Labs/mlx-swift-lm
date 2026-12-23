@@ -25,6 +25,13 @@ extension EngineLoopV2 {
             && (nativeShutdownState == nil || nativeConstrainedMTPVerification)
     }
 
+    /// Whether grammar-aware MTP verifies `constraint`'s rows.
+    func grammarMTPTakes(_ constraint: any CBv2TokenConstraint) -> Bool {
+        grammarMTPEnabled
+            && (mtp?.config.constrainedSpeculationNeedsPreview != true
+                || constraint.allowsSpeculativeGrammarPreview)
+    }
+
     /// Mask each committed position with the ordinary sampler. `nextState`
     /// may intern states, so discarded drafts must never advance it. Returned
     /// tokens have already been confirmed and must commit even before an error.

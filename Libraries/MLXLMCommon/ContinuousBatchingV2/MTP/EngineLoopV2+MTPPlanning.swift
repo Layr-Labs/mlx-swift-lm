@@ -23,7 +23,7 @@ extension EngineLoopV2 {
     /// bias keep their gates.
     func mtpBasicEligible(_ rec: CBv2ScheduledRequest) -> Bool {
         mtpPlanHistoryEligible(rec)
-            && (rec.request.tokenConstraint == nil || grammarMTPEnabled
+            && (rec.request.tokenConstraint.map(grammarMTPTakes) ?? true
                 || mtpFreeSpan(rec) != nil)
     }
 
@@ -71,7 +71,7 @@ extension EngineLoopV2 {
             // A reasoning budget keeps the whole request target-only: no drafts
             // and no assistant history.
             reasoningBudget: rec.request.reasoningBudget != nil,
-            constraintEligible: rec.request.tokenConstraint == nil || grammarMTPEnabled
+            constraintEligible: rec.request.tokenConstraint.map(grammarMTPTakes) ?? true
                 || mtpSpanConstraint(rec) != nil,
             samplingEligible: sampling.temperature == 0
                 || (mtp?.targetPrefixAcceptance == true && sampler.supportsMTPTargetPrefix),
@@ -436,9 +436,14 @@ extension EngineLoopV2 {
     /// grammar-aware MTP is off and that row is ineligible. The depth controller then sees
     /// the same ineligible plan (no offered or exploration depth, no cost or
     /// cadence sample, its window cancelled), so the cohort's rows find the
-    /// controller as a target-only cohort would have left it.
+    /// controller as a target-only cohort would have left it. So does a lone
+    /// grammar-verified row under `constrainedRowsDraftOnlyInCompany`.
     private func mtpGrammarCohortHoldsPlain(_ rows: [CBv2ScheduledRequest]) -> Bool {
-        guard let mtp, mtp.constrainedRowsDraftOnlyAlone, grammarMTPEnabled,
+        guard let mtp, grammarMTPEnabled else { return false }
+        if rows.count == 1, mtp.config.constrainedRowsDraftOnlyInCompany {
+            return mtpGrammarVerifiedRow(rows[0])
+        }
+        guard mtp.constrainedRowsDraftOnlyAlone,
             rows.count > mtp.constrainedRowsMaximumDraftRows
         else { return false }
         return rows.contains(where: mtpGrammarVerifiedRow)

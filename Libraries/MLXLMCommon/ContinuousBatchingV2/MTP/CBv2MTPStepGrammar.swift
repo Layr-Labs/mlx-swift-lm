@@ -13,7 +13,7 @@ import MLX
 /// span's positions. The window's target tokens are then the constrained draws
 /// themselves, at any temperature: the next drafts can be folded in behind them
 /// and no position is sampled in a launch of its own at finalize.
-public protocol CBv2MTPStepGrammarSource: CBv2MTPRequestStatefulDrafter {
+public protocol CBv2MTPStepGrammarSource: CBv2MTPDrafter {
     /// False samples constrained rows at finalize.
     var masksGrammarInStep: Bool { get }
 }

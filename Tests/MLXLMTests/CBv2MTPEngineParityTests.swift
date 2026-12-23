@@ -581,6 +581,100 @@ private final class CBv2MTPMixedScriptedDrafter: CBv2MTPDrafter {
     }
 }
 
+/// How `CBv2StepMaskDrafter` guesses the tokens each request writes alone.
+enum CBv2ScriptedGuess: CaseIterable, Sendable { case right, wrong, random, mixed }
+
+/// A drafter without request state, as Gemma's, whose target masks constrained rows in the
+/// step. Requests are told apart by their prompt lengths, which must lie farther apart than
+/// their answers are long.
+private final class CBv2StepMaskDrafter: CBv2MTPStepGrammarSource {
+    private final class Cursor: CBv2MTPPreparedCapture {
+        let rows: [(plan: Int, start: Int)]
+        var step = 0
+        init(_ rows: [(plan: Int, start: Int)]) { self.rows = rows }
+    }
+    let mtpTargetIdentity: ObjectIdentifier?
+    let masksGrammarInStep: Bool
+    let commitsAcceptedPrefixPerRow: Bool
+    var supportsTargetPrefixAcceptance: Bool { true }
+    private let answers: [[Int]]
+    private let promptLengths: [Int]
+    private let guess: CBv2ScriptedGuess
+
+    init(
+        target: Gemma4TextModel, answers: [[Int]], promptLengths: [Int], guess: CBv2ScriptedGuess,
+        inStep: Bool, perRow: Bool
+    ) {
+        mtpTargetIdentity = ObjectIdentifier(target)
+        self.answers = answers
+        self.promptLengths = promptLengths
+        self.guess = guess
+        masksGrammarInStep = inStep
+        commitsAcceptedPrefixPerRow = perRow
+    }
+
+    func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
+        Cursor(
+            rows.map { row in
+                let plan = promptLengths.indices.last { promptLengths[$0] <= row.anchor + 1 }!
+                return (plan, row.anchor - promptLengths[plan] + 1)
+            })
+    }
+
+    func draftStep(
+        tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture
+    ) -> (tokens: MLXArray, hidden: MLXArray) {
+        let cursor = prepared as! Cursor
+        defer { cursor.step += 1 }
+        let drafts = cursor.rows.map { row -> Int32 in
+            let index = row.start + cursor.step
+            let answer = answers[row.plan]
+            let right = answer.indices.contains(index) ? answer[index] : 1
+            let any = (index * 97 + row.plan * 31 + 13) % 255 + 1
+            return switch guess {
+            case .right: Int32(right)
+            case .wrong: Int32(right % 255 + 1)
+            case .random: Int32(any)
+            case .mixed: Int32(index % 3 == 2 ? any : right)
+            }
+        }
+        return (MLXArray(drafts), hidden)
+    }
+}
+
+/// Refuses about a quarter of the vocabulary at every position; nothing is allowed at
+/// `deadState`. `previews` false: no pure preview, as most tool grammars.
+private final class CBv2QuarterConstraint: CBv2TokenConstraint, Sendable {
+    let mode: CBv2TokenConstraintMode = .required
+    let initialState = 0
+    let fallbackTokenID = 0
+    let maxTokens = 12
+    let deadState: Int?
+    let previews: Bool
+
+    init(deadState: Int? = nil, previews: Bool = true) {
+        self.deadState = deadState
+        self.previews = previews
+    }
+
+    private func admits(_ token: Int, _ state: Int) -> Bool {
+        state != deadState && (1 ..< 256).contains(token) && (token * 5 + state) % 4 != 1
+    }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        remainingTokens > 0 ? (0 ..< 256).filter { admits($0, state) } : []
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? { admits(tokenID, state) ? state + 1 : nil }
+    var allowsSpeculativeGrammarPreview: Bool { previews }
+    func previewNextState(state: Int, tokenID: Int) -> Int? {
+        previews ? nextState(state: state, tokenID: tokenID) : nil
+    }
+    func maskCacheKey(state: Int, remainingTokens: Int) -> Int? {
+        remainingTokens > 0 && state != deadState ? state % 4 : nil
+    }
+}
+
 @Suite("CBv2MTPEngineParity", .serialized)
 struct CBv2MTPEngineParityTests {
     private let vocabSize = 256
@@ -677,7 +771,8 @@ struct CBv2MTPEngineParityTests {
         sampler: CBv2StepSampler = CBv2DefaultSampler(),
         verificationMode: CBv2MTPVerificationMode = .serialTarget,
         maxAutomaticRectangularTokens: Int = 8,
-        constrainedSpeculation: Bool = false,
+        constrainedSpeculation: Bool = false, needsPreview: Bool = false,
+        needsCompany: Bool = false,
         batchedGrammarVerification: Bool = false,
         coupledProposals: Bool = false,
         requestProbeDepth: Int? = nil,
@@ -687,7 +782,7 @@ struct CBv2MTPEngineParityTests {
         let kinds = target.cbv2LayerKinds
         let depth = fixedDepth ?? adaptiveMaxDepth ?? k
         // A request-probe engine is adaptive (no fixed depth) up to `adaptiveMaxDepth ?? k`.
-        let mtpConfig = CBv2MTPConfig(
+        var mtpConfig = CBv2MTPConfig(
             enabled: drafter != nil, maxDraftTokens: depth,
             maxSpeculativeBatch: maxSpeculativeBatch,
             fixedDraftTokens: requestProbeDepth == nil ? depth : nil,
@@ -698,6 +793,8 @@ struct CBv2MTPEngineParityTests {
             coupledProposals: coupledProposals,
             requestProbeDepth: requestProbeDepth,
             probedDraftTokensByDecodeRows: probedDepths)
+        mtpConfig.constrainedSpeculationNeedsPreview = needsPreview
+        mtpConfig.constrainedRowsDraftOnlyInCompany = needsCompany
         return EngineV2(
             model: CBv2SteppableLanguageModelAdapter(target),
             layerKinds: kinds,
@@ -752,6 +849,130 @@ struct CBv2MTPEngineParityTests {
             #expect(
                 metrics.perPositionAccepted[position]
                     <= metrics.perPositionAccepted[position - 1])
+        }
+    }
+
+    /// One to four requests on a drafter without request state: two under a grammar, one of
+    /// which runs dry, one without and one under a grammar again. With the masks in the step or
+    /// at finalize, one width for all rows or each its own, whatever the drafts are: the tokens
+    /// and finish reasons of each request alone in plain decode.
+    @Test(arguments: CBv2ScriptedGuess.allCases, [Float(0), 1])
+    func stepMasksNeedNoRequestState(_ guess: CBv2ScriptedGuess, _ temperature: Float)
+        async throws
+    {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let lengths = [5, 25, 45, 65]
+        func item(_ index: Int) -> CBv2Request {
+            var item = request(
+                id: UInt64(8100 + index),
+                prompt: (0 ..< lengths[index]).map { 1 + ($0 * 7 + index) % 200 }, maxTokens: 12)
+            item.sampling = .init(
+                temperature: temperature, topP: 0.95, topK: temperature > 0 ? 40 : 0,
+                seed: UInt64(70 + index))
+            item.stopTokens = [0]
+            item.tokenConstraint =
+                index == 2 ? nil : CBv2QuarterConstraint(deadState: index == 1 ? 7 : nil)
+            return item
+        }
+        var expected: [CBv2SchedCollected] = []
+        for index in lengths.indices {
+            let alone = makeEngine(target: fixture.target, drafter: nil, maxConcurrent: 1)
+            expected.append(try await run(alone, item(index)))
+            await alone.shutdown()
+        }
+        for rows in 1 ... 4 {
+            for (inStep, perRow) in [(true, true), (true, false), (false, true)] {
+                let engine = makeEngine(
+                    target: fixture.target,
+                    drafter: CBv2StepMaskDrafter(
+                        target: fixture.target, answers: expected.map(\.tokens),
+                        promptLengths: lengths, guess: guess, inStep: inStep, perRow: perRow),
+                    verificationMode: .rectangular, constrainedSpeculation: true,
+                    needsPreview: true)
+                let streams = try (0 ..< rows).map { try engine.submit(item($0)) }
+                for (index, stream) in streams.enumerated() {
+                    let actual = await cbv2SchedCollect(stream)
+                    let label = "\(rows) rows, request \(index), in step \(inStep)"
+                    #expect(actual.tokens == expected[index].tokens, "\(label)")
+                    #expect(actual.finishReason == expected[index].finishReason, "\(label)")
+                }
+                let metrics = try #require(engine.mtpMetricsSnapshot())
+                await engine.shutdown()
+                #expect(metrics.rounds > 0)
+                if guess == .right { #expect(metrics.acceptedTokens > 0) }
+                let drawn = metrics.controllerFallbacks["grammar_drawn_in_step"] ?? 0
+                #expect(inStep ? drawn > 0 : drawn == 0)
+            }
+        }
+    }
+
+    /// `constrainedRowsDraftOnlyInCompany`: a lone row under a grammar never drafts; beside
+    /// another row it does, and stops when that row has left. A lone free row drafts as ever.
+    @Test func aLoneGrammarRowWaitsForCompany() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        func item(_ index: Int, constrained: Bool = true, maxTokens: Int = 12) -> CBv2Request {
+            var item = request(
+                id: UInt64(8300 + index), prompt: (0 ..< 5 + 20 * index).map { 1 + ($0 * 7 + index) % 200 },
+                maxTokens: maxTokens)
+            item.stopTokens = [0]
+            item.tokenConstraint = constrained ? CBv2QuarterConstraint() : nil
+            return item
+        }
+        func drafted(_ items: [CBv2Request]) async throws -> Int {
+            var expected: [CBv2SchedCollected] = []
+            for item in items {
+                let alone = makeEngine(target: fixture.target, drafter: nil, maxConcurrent: 1)
+                expected.append(try await run(alone, item))
+                await alone.shutdown()
+            }
+            let engine = makeEngine(
+                target: fixture.target,
+                drafter: CBv2StepMaskDrafter(
+                    target: fixture.target, answers: expected.map(\.tokens),
+                    promptLengths: items.map(\.promptTokens.count), guess: .right, inStep: true, perRow: true),
+                verificationMode: .rectangular, constrainedSpeculation: true, needsPreview: true,
+                needsCompany: true)
+            let streams = try items.map { try engine.submit($0) }
+            for (index, stream) in streams.enumerated() {
+                let actual = await cbv2SchedCollect(stream)
+                #expect(actual.tokens == expected[index].tokens)
+                #expect(actual.finishReason == expected[index].finishReason)
+            }
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            await engine.shutdown()
+            return metrics.draftedTokens
+        }
+        #expect(try await drafted([item(0)]) == 0)
+        #expect(try await drafted([item(0, constrained: false)]) > 0)
+        let pair = try await drafted([item(0), item(1)])
+        let uneven = try await drafted([item(0, maxTokens: 5), item(1)])
+        #expect(pair > 0 && uneven > 0 && uneven < pair)
+    }
+
+    /// `constrainedSpeculationNeedsPreview`: a grammar without a pure preview keeps its row,
+    /// and so the rows beside it, target-only; one with it drafts.
+    @Test func onlyGrammarsWithAPreviewDraft() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        for previews in [true, false] {
+            for needed in [true, false] {
+                var item = request(id: 8200, prompt: [3, 7, 11, 19, 23], maxTokens: 12)
+                item.stopTokens = [0]
+                item.tokenConstraint = CBv2QuarterConstraint(previews: previews)
+                let oracle = makeEngine(target: fixture.target, drafter: nil)
+                let expected = try await run(oracle, item)
+                await oracle.shutdown()
+                let engine = makeEngine(
+                    target: fixture.target, drafter: try realDrafter(fixture),
+                    verificationMode: .rectangular, constrainedSpeculation: true,
+                    needsPreview: needed)
+                let actual = try await run(engine, item)
+                let metrics = try #require(engine.mtpMetricsSnapshot())
+                await engine.shutdown()
+                #expect(actual.tokens == expected.tokens)
+                #expect((metrics.draftedTokens > 0) == (previews || !needed))
+                let drawn = metrics.controllerFallbacks["grammar_drawn_in_step"] ?? 0
+                #expect((drawn > 0) == previews)
+            }
         }
     }
 
