@@ -6,6 +6,31 @@ import Testing
 
 @testable import MLXLMCommon
 
+/// Allows a set of its own in every state, from one word to all but one.
+private final class SetsConstraint: CBv2TokenConstraint, @unchecked Sendable {
+    static let sizes = [3, 60, 1, 2_500, 60_000, CBv2TopPDraw.vocabulary - 1]
+    let mode: CBv2TokenConstraintMode = .required
+    let maxTokens = 64
+    let fallbackTokenID = 0
+    let initialState: Int
+    let allowsSpeculativeGrammarPreview = true
+
+    init(from state: Int) { initialState = state }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        (0 ..< Self.sizes[state % Self.sizes.count])
+            .map { ($0 * 40_503 + 17 * state + 5) % CBv2TopPDraw.vocabulary }.sorted()
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        allowedTokenIDs(state: state, remainingTokens: 1).contains(tokenID) ? state + 1 : nil
+    }
+
+    func previewNextState(state: Int, tokenID: Int) -> Int? {
+        nextState(state: state, tokenID: tokenID)
+    }
+}
+
 /// The top-p draw without the sort gives every token that the full sort and the
 /// masked draw give, on its own and through the sampler.
 @Suite("CBv2 top-p draw", .serialized)
@@ -170,6 +195,7 @@ struct CBv2TopPDrawTests {
         let sort = CBv2DefaultSampler(fallbackSeed: 9), draw = CBv2DefaultSampler(fallbackSeed: 9)
         draw.enableTopPDraw(steps: false, windows: true)
         #expect(!draw.topPDraw && draw.topPVerify && !sort.topPVerify)
+        var penalized = false
         for round in 0 ..< (replay ? 6 : 24) {
             let b = 1 + round % 4, w = 1 + (round / 4) % 4
             let kinds = CBv2TopPDraw.probes(seed: UInt64(31_000 + 100 * round))
@@ -181,29 +207,124 @@ struct CBv2TopPDrawTests {
                 var p = CBv2SamplingParams(
                     temperature: [0.75, 1, 0, 1.3][(r + round) % 4], seed: UInt64(70 + r))
                 p.topP = [0.95, 0.9, 0.5, 1][(r + round / 2) % 4]
-                if r == 1 { p.presencePenalty = 0.4 }
+                if r == 1 {
+                    p.presencePenalty = 1.5
+                    p.frequencyPenalty = 0.5
+                }
+                if r == 3 { p.repetitionPenalty = 1.4 }
                 if r == 2 { p.logitBias = [5: 3, 900: -100] }
                 return p
             }
             // At least one row that draws with top-p, or there is nothing to replace.
             guard params.contains(where: { $0.temperature > 0 && $0.topP < 1 }) else { continue }
-            let ids = (0 ..< b).map { CBv2RequestID(UInt64(400 + $0)) }
+            let ids = (0 ..< b).map { CBv2RequestID(UInt64(400 + 10 * round + $0)) }
             let bases = (0 ..< b).map { 3 + 40 * $0 }
+            // The words drawn without penalties are the history, so penalties hit likely words.
+            let free = try #require(
+                sort.mtpVerifySample(
+                    logits: logits, params: params, requestIDs: ids, stepBases: bases)
+            ).asArray(Int32.self)
+            let history = (0 ..< b).map { r in (0 ..< w).map { Int(free[r * w + $0]) } }
+            let penalties = CBv2MTPVerifyPenalties(
+                outputTokens: history.map { $0[...] },
+                drafts: w > 1
+                    ? MLXArray((0 ..< b).flatMap { history[$0].dropLast().map(Int32.init) })
+                        .reshaped([b, w - 1]) : nil,
+                promptTokens: history.map { $0[...] })
             let before = total()
             let want = try #require(
                 sort.mtpVerifySample(
-                    logits: logits, params: params, requestIDs: ids, stepBases: bases))
+                    logits: logits, params: params, requestIDs: ids, stepBases: bases,
+                    penalties: penalties))
             #expect(total() == before)
+            penalized = penalized || want.asArray(Int32.self) != free
             let got = try #require(
                 CBv2TopPDraw.$replayForTesting.withValue(replay) {
                     draw.mtpVerifySample(
-                        logits: logits, params: params, requestIDs: ids, stepBases: bases)
+                        logits: logits, params: params, requestIDs: ids, stepBases: bases,
+                        penalties: penalties)
                 })
             #expect(total() == before + 1)
             eval(want, got)
             #expect(got.shape == [b, w] && got.dtype == want.dtype)
             #expect(got.asArray(Int32.self) == want.asArray(Int32.self), "round \(round)")
         }
+        #expect(penalized)
+        Memory.clearCache()
+    }
+
+    /// Windows a grammar has masked (`maskVerifyWindow`), with one word to all but one allowed,
+    /// beside rows without a grammar: the full sort's tokens, and only allowed ones.
+    @Test(arguments: [false, true])
+    func maskedVerifyWindowsKeepTheirTokens(replay: Bool) throws {
+        try #require(CBv2TopPDraw.verified())
+        func total() -> UInt64 { CBv2WayCounts.bySize(.topPVerify).values.reduce(0, +) }
+        let sort = CBv2DefaultSampler(fallbackSeed: 9), draw = CBv2DefaultSampler(fallbackSeed: 9)
+        draw.enableTopPDraw(steps: false, windows: true)
+        let finite = [0, 1, 2, 3, 4, 5, 11]
+        var checked = 0, forbidden = 0
+        for round in 0 ..< (replay ? 6 : 24) {
+            let b = 1 + round % 4, w = 1 + (round / 4 + round) % 4
+            let kinds = CBv2TopPDraw.probes(seed: UInt64(47_000 + 100 * round))
+            let logits = concatenated(
+                (0 ..< b * w).map { i in
+                    let kind = finite[(i * 3 + round) % finite.count]
+                    return kinds[kind ..< kind + 1]
+                }, axis: 0
+            ).reshaped([b, w, Self.vocab]).asType(.bfloat16)
+            let params = (0 ..< b).map { r -> CBv2SamplingParams in
+                var p = CBv2SamplingParams(
+                    temperature: [0.75, 1, 1.3, 0][(r + round) % 4], seed: UInt64(170 + r))
+                p.topP = [0.95, 0.9, 0.5][(r + round) % 3]
+                return p
+            }
+            guard params.contains(where: { $0.temperature > 0 }) else { continue }
+            let ids = (0 ..< b).map { CBv2RequestID(UInt64(2_000 + 10 * round + $0)) }
+            // Every third row has no grammar; the last row of a full group keeps one mask.
+            let rules = (0 ..< b).map { ($0 + round) % 3 == 2 ? nil : SetsConstraint(from: $0 + round) }
+            let spans = Set(b == 4 && rules[3] != nil ? [ids[3]] : [])
+            func allowed(_ r: Int, _ j: Int) -> [Int]? {
+                rules[r].map {
+                    $0.allowedTokenIDs(
+                        state: $0.initialState + (spans.contains(ids[r]) ? 0 : j), remainingTokens: 1)
+                }
+            }
+            let drafts = (0 ..< b).map { r in
+                (0 ..< w - 1).map { j in allowed(r, j).map { $0[$0.count / 2] } ?? 7 }
+            }
+            let rows = (0 ..< b).map {
+                CBv2SamplerRow(
+                    id: ids[$0], params: params[$0], promptTokens: [1], tokenConstraint: rules[$0])
+            }
+            let masked = try #require(
+                sort.maskVerifyWindow(logits, rows: rows, spans: spans, drafts: drafts))
+            #expect(masked.failures.values.allSatisfy { $0.allSatisfy { $0 == nil } })
+            let bases = (0 ..< b).map { 3 + 40 * $0 }
+            func tokens(_ sampler: CBv2DefaultSampler, _ x: MLXArray) throws -> [Int32] {
+                try #require(
+                    sampler.mtpVerifySample(
+                        logits: x, params: params, requestIDs: ids, stepBases: bases)
+                ).asArray(Int32.self)
+            }
+            let free = try tokens(sort, logits), want = try tokens(sort, masked.logits)
+            let before = total()
+            let got = try CBv2TopPDraw.$replayForTesting.withValue(replay) {
+                try tokens(draw, masked.logits)
+            }
+            #expect(total() == before + 1)
+            #expect(got == want, "round \(round)")
+            for r in 0 ..< b {
+                for j in 0 ..< w {
+                    guard let set = allowed(r, j).map(Set.init) else { continue }
+                    checked += 1
+                    #expect(set.contains(Int(got[r * w + j])), "round \(round), row \(r), word \(j)")
+                    if !set.contains(Int(free[r * w + j])) { forbidden += 1 }
+                }
+            }
+        }
+        // The masks took away words that would have been drawn.
+        #expect(forbidden > checked / 4)
+        print("cbv2 top-p draw: \(checked) masked words, \(forbidden) forbidden without the mask, forced \(replay)")
         Memory.clearCache()
     }
 
