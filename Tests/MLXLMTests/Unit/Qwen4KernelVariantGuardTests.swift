@@ -646,6 +646,12 @@ extension UnitTests {
                         ("Qwen4ExpSelectTiles.swift", #"count: "row_blocks[row]")"#),
                     ])),
             Entry(
+                "Qwen4ExpPackedHead.swift", ["TC = rows"],
+                .bounded(
+                    variants: "4, 6, 8, 9", "the group head's row counts, all built at load",
+                    owner: "TC",
+                    relies: [("Qwen4ExpPackedHead.swift", "static let groupWidths = [4, 6, 8, 9]")])),
+            Entry(
                 "Qwen4ExpBatchedSparseSelect.swift", [#"\(bindings)"#, #"\(select)"#],
                 .bounded(
                     variants: "1, 2, 4, 8", "the rows' binding class (stage B's score kernel)",
