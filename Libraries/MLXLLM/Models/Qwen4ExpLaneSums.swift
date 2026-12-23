@@ -92,8 +92,7 @@ enum Qwen4ExpLaneSums {
         };
         template <int N>
         inline float qwen4_lane_sum(const thread float* v, uint lane) {
-          static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 16 || N == 32,
-                        "lane sums: N a power of two <= 32");
+          static_assert(N == 1 || N == 2 || N == 4 || N == 8 || N == 16, "lane sums: N a power of two <= 16");
           return Qwen4LaneHalve<N, 1>::run(v, lane);
         }
 
