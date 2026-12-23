@@ -69,6 +69,121 @@ enum Qwen4ExpFinalHCFused {
         return out.1
     }
 
+    // MARK: Rows of several requests
+
+    /// `DARKBLOOM_QWEN4_FINAL_HC_ROWS=1`: the final mixer of two to four
+    /// requests' decode or verify rows runs them as one window, in the two
+    /// launches a lone request takes. Row by row it ran the canonical chain,
+    /// about thirty small launches in ten steps that wait for each other, once
+    /// for the target and once for every draft. The mixer looks at no other
+    /// row; `preCheckRows` compares each width with the rows alone at load.
+    static let rowsRequested =
+        Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_FINAL_HC_ROWS"] == "1"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var rowsOverride: Bool?
+    /// Token rows of a group: up to four requests, up to four tokens each.
+    static let rowWidths = [2, 3, 4, 6, 8, 9, 12]
+
+    nonisolated(unsafe) private static var verifiedRows: [ObjectIdentifier: Swift.Set<Int>] = [:]
+    nonisolated(unsafe) private static var served = 0
+    /// Final mixers of several requests run as one window (graph-path evidence).
+    static var servedRows: Int { lock.withLock { served } }
+
+    private static func rowPlan(
+        _ mixer: Qwen4ExpGatedResidual, _ window: MLXArray, zeroInject: QuantizedLinear
+    ) -> Qwen4ExpHCFused.Plan? {
+        Qwen4ExpHCFused.plan(
+            hyper: window, norm: mixer.hcNorm, down: mixer.inputMixWeightDown,
+            injection: zeroInject, up: mixer.inputMixWeightUp, hcCount: mixer.hcCount,
+            hiddenSize: mixer.hiddenSize, foldedRows: true, wideSplit: mixer.wideSplit,
+            actOnce: mixer.hcActOnce, fold: mixer.hcFold, foldRPT8: mixer.hcFoldRPT8)
+    }
+
+    /// `(residual, mixed)` of `hyper` `[B, T, W]` with several requests' rows,
+    /// `pending` the last block's branch and injection; nil where a width is
+    /// not checked, so the rows run alone.
+    static func applyRows(
+        _ mixer: Qwen4ExpGatedResidual, _ hyper: MLXArray,
+        pending: (branch: MLXArray, injection: MLXArray)? = nil
+    ) -> (residual: MLXArray, mixed: MLXArray)? {
+        guard rowsOverride ?? rowsRequested, hyper.ndim == 3, hyper.dim(0) > 1,
+            let zeroInject = verifiedInject(for: mixer)
+        else { return nil }
+        let (requests, tokens) = (hyper.dim(0), hyper.dim(1))
+        let rows = requests * tokens
+        guard lock.withLock({ verifiedRows[ObjectIdentifier(mixer)]?.contains(rows) }) == true
+        else { return nil }
+        let window = hyper.reshaped(1, rows, hyper.dim(2))
+        guard let plan = rowPlan(mixer, window, zeroInject: zeroInject),
+            let out = Qwen4ExpHCFused.apply(
+                plan, hyper: window,
+                pending: pending.map {
+                    ($0.branch.reshaped(1, rows, -1), $0.injection.reshaped(1, rows, -1))
+                }, norm: mixer.hcNorm, down: mixer.inputMixWeightDown, injection: zeroInject)
+        else { return nil }
+        lock.withLock { served += 1 }
+        return (
+            out.0.reshaped(requests, tokens, -1), out.1.reshaped(requests, tokens, -1)
+        )
+    }
+
+    /// Every width against the rows' own canonical mixers, with and without the
+    /// last block's pending injection.
+    @discardableResult
+    static func preCheckRows(_ mixer: Qwen4ExpGatedResidual) -> Swift.Set<Int> {
+        guard rowsOverride ?? rowsRequested, let zeroInject = verifiedInject(for: mixer) else {
+            return []
+        }
+        let width = mixer.hcCount * mixer.hiddenSize
+        var good: Swift.Set<Int> = []
+        for rows in rowWidths {
+            let same = (try? withError { fault -> Bool in
+                func random(_ size: Int, _ salt: Int, _ scale: Float) -> MLXArray {
+                    let key = MLXRandom.key(UInt64(0x4648_5230 + 8 * rows + salt))
+                    return (MLXRandom.normal([1, rows, size], key: key) * scale).asType(.bfloat16)
+                }
+                let hyper = random(width, 0, 1.3)
+                let branch = random(mixer.hiddenSize, 1, 0.8)
+                let injection = random(mixer.hcCount, 2, 0.6)
+                guard let plan = rowPlan(mixer, hyper, zeroInject: zeroInject) else { return false }
+                var checks: [MLXArray] = []
+                for pending in [nil, (branch, injection)] as [(MLXArray, MLXArray)?] {
+                    guard
+                        let out = Qwen4ExpHCFused.apply(
+                            plan, hyper: hyper, pending: pending, norm: mixer.hcNorm,
+                            down: mixer.inputMixWeightDown, injection: zeroInject)
+                    else { return false }
+                    for row in 0 ..< rows {
+                        let r = row ..< row + 1
+                        var alone = hyper[0..., r]
+                        if let pending {
+                            let weighted =
+                                pending.0[0..., r].expandedDimensions(axis: -2)
+                                * pending.1[0..., r].expandedDimensions(axis: -1)
+                            alone = Qwen4ExpActivation.keep(
+                                alone + weighted.reshaped(alone.shape))
+                        }
+                        for (a, b) in [
+                            (out.0[0..., r], alone),
+                            (out.1[0..., r], mixer.projectCanonical(alone).mixed),
+                        ] {
+                            guard a.shape == b.shape, a.dtype == b.dtype else { return false }
+                            checks.append(all(a.view(dtype: .uint16) .== b.view(dtype: .uint16)))
+                        }
+                    }
+                }
+                try fault.check()
+                try checkedEval(checks)
+                return checks.allSatisfy { $0.item(Bool.self) }
+            }) ?? false
+            if same { good.insert(rows) }
+        }
+        lock.withLock { verifiedRows[ObjectIdentifier(mixer)] = good }
+        FileHandle.standardError.write(
+            Data("[qwen4-final-hc] rows of several requests as one window: \(good.sorted())\n".utf8))
+        return good
+    }
+
     @discardableResult
     static func preCheck(_ mixer: Qwen4ExpGatedResidual) -> Bool {
         guard enabledByEnvironment, Device.defaultDevice().deviceType == .gpu,
@@ -148,6 +263,7 @@ enum Qwen4ExpFinalHCFused {
             lock.withLock {
                 verified[id] = Entry(downPtr: dPtr, upPtr: uPtr, zeroInject: zeroInject)
             }
+            preCheckRows(mixer)
         }
         FileHandle.standardError.write(
             Data(

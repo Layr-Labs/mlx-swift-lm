@@ -182,6 +182,10 @@ final class Qwen4ExpMTPModule: Module {
         branch: MLXArray, hyper: MLXArray, injection: MLXArray
     ) -> (mixed: MLXArray, residual: MLXArray)? {
         let m = hyperConnectionMixer
+        if hyper.dim(0) > 1 {
+            return Qwen4ExpFinalHCFused.applyRows(m, hyper, pending: (branch, injection))
+                .map { ($0.mixed, $0.residual) }
+        }
         guard let z = Qwen4ExpFinalHCFused.verifiedInject(for: m),
             let plan = Qwen4ExpHCFused.plan(
                 hyper: hyper, norm: m.hcNorm, down: m.inputMixWeightDown, injection: z,

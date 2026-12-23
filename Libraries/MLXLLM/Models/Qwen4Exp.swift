@@ -714,6 +714,11 @@ final class Qwen4ExpGatedResidual: Module {
         {
             return fast
         }
+        if !useCombine, foldsRows(hyperInput),
+            let rows = Qwen4ExpFinalHCFused.applyRows(self, hyperInput)
+        {
+            return rows.mixed
+        }
         return project(hyperInput).mixed
     }
 
