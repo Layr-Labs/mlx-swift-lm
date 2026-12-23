@@ -44,6 +44,46 @@ extension KernelTests {
             #expect(!Qwen4ExpDecodePV.covers(valueTile: 8, partitions: 32, compactKV: false))
         }
 
+        /// `Qwen4ExpAttentionPlaces` for one request: the load check and the whole
+        /// attention call against today's kernels, with the way taken.
+        @Test
+        func valuePlacesKeepTheCompactAttentionBytes() throws {
+            Qwen4ExpAttentionPlaces.resetForTesting()
+            #expect(Qwen4ExpAttentionPlaces.checkAlone())
+            let slots = Qwen4ExpCompactQSA.slotsPerQuery
+            for (count, width) in [(2_053, 1), (2_300, 2), (6_143, 3), (30_002, 4)] {
+                let offset = count - width, seed = UInt64(8_800 + count)
+                let queries = MLXRandom.normal([1, 16, width, 256], key: MLXRandom.key(seed))
+                    .asType(.bfloat16)
+                let keys = MLXRandom.normal(
+                    [1, 2, width * slots, 256], key: MLXRandom.key(seed + 1)
+                ).asType(.bfloat16)
+                let values = MLXRandom.normal(
+                    [1, 2, width * slots, 256], key: MLXRandom.key(seed + 2)
+                ).asType(.bfloat16)
+                let blocks = (0 ..< width).flatMap { row -> [Int32] in
+                    (0 ..< 512).map { Int32($0 * ((offset + row + 1) / 4) / 512) }
+                }
+                func attend(_ places: Bool) throws -> [UInt8] {
+                    try Qwen4ExpAttentionPlaces.$override.withValue(places) {
+                        Self.bytes(
+                            try #require(
+                                Qwen4ExpNativeSparseGQA.attend(
+                                    queries: queries, keys: keys, values: values,
+                                    selectedBlocks: MLXArray(blocks, [1, width, 512]),
+                                    qOffset: offset, compactLogicalKeyTokens: count,
+                                    parallelScores: true, parallelValuePartitions: 32,
+                                    parallelFullKV: false, decodeCore: true, decodeQK: true)))
+                    }
+                }
+                let before = Qwen4ExpAttentionPlaces.calls.alone
+                let today = try attend(false)
+                #expect(Qwen4ExpAttentionPlaces.calls.alone == before)
+                #expect(try attend(true) == today, "\(count) tokens, \(width) rows")
+                #expect(Qwen4ExpAttentionPlaces.calls.alone == before + 1)
+            }
+        }
+
         static func bytes(_ a: MLXArray) -> [UInt8] {
             eval(a)
             return [UInt8](a.asData(access: .copy).data)

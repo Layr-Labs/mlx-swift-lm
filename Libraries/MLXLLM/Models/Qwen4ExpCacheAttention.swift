@@ -55,7 +55,7 @@ enum Qwen4ExpCacheAttention {
 
     // MARK: Kernels
 
-    private static func edit(_ source: String, _ changes: [(String, String)]) -> String {
+    static func edit(_ source: String, _ changes: [(String, String)]) -> String {
         changes.reduce(source) { text, change in
             precondition(
                 text.components(separatedBy: change.0).count == 2,
@@ -210,26 +210,28 @@ enum Qwen4ExpCacheAttention {
             ])
     }
 
+    /// The inputs both kernels take after their own.
+    static let pageInputs =
+        (0 ..< PagedJointPages.segmentLimit).map { "segment\($0)" }
+        + (0 ..< PagedJointPages.maximumRequests).map { "table\($0)" }
+        + ["bounds", "value_offsets", "layout"]
+
     private static func kernels(gqa: Int, depad: Bool) -> Kernels {
         let key = Key(gqa: gqa, depad: depad), bindings = PagedJointPages.segmentLimit
         return lock.withLock {
             if let cached = kernels[key] { return cached }
             let suffix = "_gqa\(gqa)" + (depad ? "_depad" : "")
-            let pages =
-                (0 ..< bindings).map { "segment\($0)" }
-                + (0 ..< PagedJointPages.maximumRequests).map { "table\($0)" }
-                + ["bounds", "value_offsets", "layout"]
             let made = Kernels(
                 scores: MLXFast.metalKernel(
                     name: "qwen4_qsa_scores_pages" + suffix + Qwen4ExpShortCode.suffix,
-                    inputNames: ["queries", "selected", "q_offset", "written"] + pages,
+                    inputNames: ["queries", "selected", "q_offset", "written"] + pageInputs,
                     outputNames: ["output"],
                     source: scoresSource(gqa: gqa, depad: depad, bindings: bindings),
                     header: Qwen4ExpShortCode.header(qwen4SparseGQASteelHeader),
                     ensureRowContiguous: true),
                 values: MLXFast.metalKernel(
                     name: "qwen4_qsa_values_pages" + suffix,
-                    inputNames: ["selected", "q_offset", "score_bank", "written"] + pages,
+                    inputNames: ["selected", "q_offset", "score_bank", "written"] + pageInputs,
                     outputNames: ["output", "fence"],
                     source: valuesSource(gqa: gqa, depad: depad, bindings: bindings),
                     header: qwen4SparseGQASteelHeader, ensureRowContiguous: true))
@@ -242,10 +244,11 @@ enum Qwen4ExpCacheAttention {
 
     /// `Rows.attendRows(pipelined: true)` with the pages in place of the copy. The
     /// scores follow the joint write, the values follow the scores, and the next
-    /// write of the group follows the values.
+    /// write of the group follows the values. `places` (tests and checks; nil: where
+    /// active) takes `Qwen4ExpAttentionPlaces`' kernels.
     static func attend(
         queries: MLXArray, blocks: MLXArray, offsets: MLXArray, pages: PagedJointPages,
-        gqa: Int, partitions: Int, depad: Bool
+        gqa: Int, partitions: Int, depad: Bool, places: Bool? = nil
     ) -> MLXArray {
         let rows = queries.dim(0)
         let heads = gqa * Rows.kvHeads
@@ -260,7 +263,19 @@ enum Qwen4ExpCacheAttention {
         let warps = hPad / 8
         let bankRow = Rows.scoreRowElementsFor(gqa: gqa, depad: active)
         precondition(pages.storage.count == PagedJointPages.segmentLimit)
-        let kernels = kernels(gqa: gqa, depad: active)
+        let places =
+            places
+            ?? Qwen4ExpAttentionPlaces.active(gqa: gqa, partitions: partitions, depad: active)
+        precondition(
+            !places
+                || Qwen4ExpAttentionPlaces.covers(
+                    gqa: gqa, partitions: partitions, depad: active))
+        let kernels =
+            places
+            ? Kernels(
+                scores: Qwen4ExpAttentionPlaces.scoresKernel,
+                values: Qwen4ExpAttentionPlaces.valuesKernel)
+            : kernels(gqa: gqa, depad: active)
         var from: [MLXArray] = pages.storage
         from += pages.tables
         from += [pages.bounds, pages.valueOffsets, pages.layout]
@@ -282,10 +297,12 @@ enum Qwen4ExpCacheAttention {
         let shape = [rows, heads, 1, Rows.headDim]
         let out = kernels.values(
             valueInputs + from, template: valueTemplate,
-            grid: (rows * 32, rowGroups, partitions), threadGroup: (32, warps, 1),
+            grid: (rows * 32, places ? Rows.kvHeads : rowGroups, partitions),
+            threadGroup: (32, places ? 1 : warps, 1),
             outputShapes: [shape, [1]], outputDTypes: [queries.dtype, .int32])
         pages.finished(out[1])
         lock.withLock { attended += 1 }
+        if places { Qwen4ExpAttentionPlaces.record(alone: false, rows: rows) }
         return out[0]
     }
 
@@ -321,7 +338,8 @@ enum Qwen4ExpCacheAttention {
     }
 
     static func probe(
-        _ kind: Rows.Kind, requests: Int, width: Int, bindings: Int, fault: ErrorBox
+        _ kind: Rows.Kind, requests: Int, width: Int, bindings: Int, fault: ErrorBox,
+        places: Bool = false
     ) throws -> Bool {
         // A segment's first page is reserved, so page `lower + 1` is its first.
         let perSegment = 5, slots = Qwen4ExpCompactQSA.slotsPerQuery
@@ -393,7 +411,7 @@ enum Qwen4ExpCacheAttention {
             written: MLXArray([Int32(0)]), finish: { fence = $0 })
         let got = attend(
             queries: queries, blocks: blockArray, offsets: offsetArray, pages: pages, gqa: kind.gqa,
-            partitions: kind.partitions, depad: kind.depad)
+            partitions: kind.partitions, depad: kind.depad, places: places)
         guard let fence else { return false }
         eval(got, want, fence)
         try fault.check()

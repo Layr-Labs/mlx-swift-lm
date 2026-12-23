@@ -938,6 +938,11 @@ struct Qwen4ExpBatchedSparseQSATests {
             let kinds = Batched.pipelinedKinds
             #expect(kinds.contains { $0.depad } && kinds.contains { !$0.depad })
             for kind in kinds { #expect(Qwen4ExpCacheAttention.check(kind), "\(kind)") }
+            Qwen4ExpAttentionPlaces.resetForTesting()
+            for kind in kinds {
+                let covered = kind.partitions == 32 && !kind.depad
+                #expect(Qwen4ExpAttentionPlaces.check(kind) == covered, "\(kind)")
+            }
             try PagedJointSelectedGather.$override.withValue(true) {
                 try Qwen4ExpCacheAttention.$override.withValue(true) {
                     for (rows, offsets) in [
@@ -948,6 +953,17 @@ struct Qwen4ExpBatchedSparseQSATests {
                             for (flags, segment) in [
                                 (.all, 8), (.pipelined, 64), (.all, 1),
                             ] as [(Qwen4ExpSparseBatchOptimizations.Flags, Int)] {
+                                for places in [true, false] {
+                                    let taken = Qwen4ExpAttentionPlaces.calls.pages
+                                    try Qwen4ExpAttentionPlaces.$override.withValue(places) {
+                                        try checkOptimizedCollector(
+                                            rows: rows, width: width, selects: true,
+                                            optimizations: flags, offsets: offsets, jointKV: true,
+                                            segmentBytes: segment << 20)
+                                    }
+                                    let wanted = places && segment > 1 ? 1 : 0
+                                    #expect(Qwen4ExpAttentionPlaces.calls.pages == taken + wanted)
+                                }
                                 let before = Qwen4ExpCacheAttention.calls
                                 try checkOptimizedCollector(
                                     rows: rows, width: width, selects: true, optimizations: flags,

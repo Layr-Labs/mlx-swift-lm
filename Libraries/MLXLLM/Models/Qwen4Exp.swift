@@ -2958,7 +2958,10 @@ final class Qwen4ExpAttention: Module {
         if PagedJointSelectedGather.requested, PagedJointSelectedGather.check(),
             Qwen4ExpCacheAttention.requested
         {
-            for kind in Qwen4ExpBatchedSparseQSA.pipelinedKinds { Qwen4ExpCacheAttention.check(kind) }
+            for kind in Qwen4ExpBatchedSparseQSA.pipelinedKinds {
+                Qwen4ExpCacheAttention.check(kind)
+                if Qwen4ExpAttentionPlaces.requested { Qwen4ExpAttentionPlaces.check(kind) }
+            }
         }
         guard batchedSparseSelect else { return rows }
         let select = Qwen4ExpBatchedSparseSelect.preCheck(
@@ -6401,6 +6404,9 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             _ = Qwen4ExpDecodePV.preCheckGate(
                 gqa: 8, dtype: Qwen4ExpActivation.hiddenDType(from: model.embedTokens),
                 depad: firstAttention?.qsaGQA8Depad ?? false)
+        }
+        if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpAttentionPlaces.requested {
+            Qwen4ExpAttentionPlaces.checkAlone()
         }
         if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpIndexCapacity.inPlaceEnabled {
             _ = Qwen4ExpIndexCapacity.preCheckInPlace()

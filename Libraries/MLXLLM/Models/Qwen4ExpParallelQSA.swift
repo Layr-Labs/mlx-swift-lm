@@ -143,6 +143,20 @@ enum Qwen4ExpParallelQSA {
             ("T", dtype), ("BK", 64),
             ("COMPACT_KV", compactKV), ("STRIDED_KV", false),
         ]
+        // The same two launches with the values' work done once; not where the gate joins
+        // the values, whose kernel expects today's bank.
+        if pipelinedScores, pipelinedValues, compactKV, valueTile == 8, scoresDimChunk == 64,
+            tuned?.useTilePosValues != true,
+            gate == nil || !Qwen4ExpDecodePV.gateFusionReady(gqa: gqa, dtype: dtype),
+            Qwen4ExpAttentionPlaces.activeAlone(
+                gqa: gqa, partitions: partitions, depad: depadActive, dtype: dtype)
+        {
+            let output = Qwen4ExpAttentionPlaces.attendAlone(
+                inputs: inputs, queryTokens: queryTokens, outputShape: outputShape, dtype: dtype)
+            Qwen4ExpAttentionPlaces.record(alone: true, rows: queryTokens)
+            Qwen4ExpParallelQSAInvocation.record(width: queryTokens, partitions: partitions)
+            return (output, false)
+        }
         // `Qwen4ExpDecodePV.scoresSource`: the same scores, pipelined.
         let bank: MLXArray
         if pipelinedScores && compactKV {

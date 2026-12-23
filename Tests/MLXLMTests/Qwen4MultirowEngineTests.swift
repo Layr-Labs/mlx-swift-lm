@@ -2134,6 +2134,7 @@ struct Qwen4MultirowEngineTests {
         // Once more with segments like the app's: with `CACHE_ATTENTION` the groups then
         // read their selected rows from the pages.
         let pagesBefore = Qwen4ExpCacheAttention.calls
+        let placesBefore = Qwen4ExpAttentionPlaces.calls.pages
         try await Self.$segmentBytes.withValue(16 << 20) {
             for group in groups {
                 for (id, tokens) in try await run(group, together: true) {
@@ -2145,7 +2146,11 @@ struct Qwen4MultirowEngineTests {
         if Qwen4ExpCacheAttention.requested, Qwen4ExpBatchedSparseQSA.architectureVerified {
             #expect(pages > 0)
         }
-        print("qwen4 cache attention depth \(depth): \(pages) calls from the pages")
+        let places = Qwen4ExpAttentionPlaces.calls.pages - placesBefore
+        if Qwen4ExpAttentionPlaces.requested, pages > 0 { #expect(places > 0) }
+        print(
+            "qwen4 cache attention depth \(depth): \(pages) calls from the pages, "
+                + "\(places) with their places")
         let after = Qwen4ExpJointIndexInvocation.snapshot()
         print("qwen4 joint index depth \(depth): \(before) -> \(between) -> \(after)")
         // Drafted windows of several requests are joined only with
