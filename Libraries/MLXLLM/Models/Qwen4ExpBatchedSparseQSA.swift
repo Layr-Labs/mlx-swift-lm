@@ -196,6 +196,8 @@ enum Qwen4ExpBatchedSparseQSA {
         /// Query columns per row (`L`, 1 for decode or 2 ... 6 for MTP verify).
         let width: Int
         let batch: PagedSelectedBlockBatch
+        /// The pages the attention reads itself, in place of `batch`'s rows.
+        private var pages: PagedJointPages?
         /// Stage B (`Qwen4ExpBatchedSparseSelect`): rows defer before their
         /// selection; `resolve` selects every row in one launch pair, then
         /// writes and gathers each row in row order.
@@ -278,6 +280,24 @@ enum Qwen4ExpBatchedSparseQSA {
             entries.append(entry)
         }
 
+        /// Whether the rows' kind runs the pipelined kernels.
+        private var pipelined: Bool {
+            guard let kind else { return false }
+            return optimizations.contains(.pipelined)
+                && Qwen4ExpBatchedSparseQSA.pipelinedPartitions.contains(kind.partitions)
+                && Qwen4ExpDecodePV.covers(
+                    valueTile: min(64, Qwen4ExpBatchedSparseQSA.headDim / kind.partitions),
+                    partitions: kind.partitions, compactKV: true)
+                && Qwen4ExpBatchedSparseQSA.pipelinedVerdict(kind) == true
+        }
+
+        /// Whether the attention can read the pages itself (`Qwen4ExpCacheAttention`).
+        private var readsPages: Bool {
+            guard let kind else { return false }
+            return pipelined && Qwen4ExpCacheAttention.active(kind)
+                && entries.allSatisfy { $0.queries.dtype == .bfloat16 }
+        }
+
         /// Stage B: every deferred row's blocks in one score and one top-k
         /// launch, then each row's K/V write and selected-row gather into
         /// `batch`, in row order (each the same write and gather as its own
@@ -317,9 +337,10 @@ enum Qwen4ExpBatchedSparseQSA {
                     together: writes.map(\.cache), keys: writes.map(\.keys),
                     values: writes.map(\.values),
                     joined: wholeWindow.map { ($0.keys, $0.values) }, selected: selected,
-                    offsets: entries.map(\.offset), into: batch)
+                    offsets: entries.map(\.offset), into: batch,
+                    reading: readsPages ? { self.pages = $0 } : nil)
             {
-                guard batch.count == entries.count * width else { return nil }
+                guard pages != nil || batch.count == entries.count * width else { return nil }
                 // As below, once every row's KV frontier is in place.
                 for write in writes
                 where !write.cache.qwen4HasWriteFault && write.cache.rows.count == 1 {
@@ -384,8 +405,9 @@ enum Qwen4ExpBatchedSparseQSA {
                     },
                     axis: 0)
             }
-            guard let gathered = batch.gathered() else { return (rows, nil) }
-            precondition(gathered.keys.dim(0) == totalQueries)
+            let gathered = pages == nil ? batch.gathered() : nil
+            guard pages != nil || gathered != nil else { return (rows, nil) }
+            precondition(gathered.map { $0.keys.dim(0) == totalQueries } ?? true)
             let queries: MLXArray
             if let whole = wholeWindow {
                 queries = whole.queries.transposed(0, 2, 1, 3).reshaped(
@@ -407,20 +429,21 @@ enum Qwen4ExpBatchedSparseQSA {
                     }
                 }, [totalQueries, 2])
             let partitions = kind.partitions
-            let pipelined =
-                optimizations.contains(.pipelined)
-                && Qwen4ExpBatchedSparseQSA.pipelinedPartitions.contains(partitions)
-                && Qwen4ExpDecodePV.covers(
-                    valueTile: min(64, Qwen4ExpBatchedSparseQSA.headDim / partitions),
-                    partitions: partitions, compactKV: true)
-                && Qwen4ExpBatchedSparseQSA.pipelinedVerdict(kind) == true
+            let pipelined = pipelined
             if pipelined {
                 Qwen4ExpSparseBatchOptInvocation.recordPipelined(rows: totalQueries)
             }
-            let attended = Qwen4ExpBatchedSparseQSA.attendRows(
-                queries: queries, keys: gathered.keys, values: gathered.values, blocks: blocks,
-                offsets: offsets, gqa: kind.gqa, partitions: partitions, pipelined: pipelined,
-                qsaGQA8Depad: qsaGQA8Depad)
+            let attended: MLXArray
+            if let pages {
+                attended = Qwen4ExpCacheAttention.attend(
+                    queries: queries, blocks: blocks, offsets: offsets, pages: pages, gqa: kind.gqa,
+                    partitions: partitions, depad: qsaGQA8Depad)
+            } else {
+                attended = Qwen4ExpBatchedSparseQSA.attendRows(
+                    queries: queries, keys: gathered!.keys, values: gathered!.values, blocks: blocks,
+                    offsets: offsets, gqa: kind.gqa, partitions: partitions, pipelined: pipelined,
+                    qsaGQA8Depad: qsaGQA8Depad)
+            }
             let flat = attended.transposed(0, 2, 1, 3).reshaped(entries.count, width, -1)
                 .asType(dtype)
             for _ in entries {
@@ -935,6 +958,10 @@ enum Qwen4ExpBatchedSparseQSA {
 
     /// A kind's pipelined-kernel verdict (nil: not checked; the rows keep the
     /// unpipelined batched kernels).
+    static var pipelinedKinds: [Kind] {
+        lock.withLock { pipelinedVerdicts.filter(\.value).map(\.key) }
+    }
+
     static func pipelinedVerdict(_ kind: Kind) -> Bool? {
         lock.withLock { pipelinedVerdicts[kind] }
     }

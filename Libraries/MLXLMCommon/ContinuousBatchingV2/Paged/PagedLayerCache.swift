@@ -1202,10 +1202,11 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
     /// their own launches. After the first reservation there is no way back:
     /// either every request's slots are filled or a fault is recorded here, and
     /// the engine rejects the step, as after a refused `write`.
-    public static func qwen4UpdateAndGatherSelectedBlocks(
+    package static func qwen4UpdateAndGatherSelectedBlocks(
         together caches: [PagedLayerCache], keys: [MLXArray], values: [MLXArray],
         joined: (keys: MLXArray, values: MLXArray)? = nil,
-        selected: MLXArray, offsets: [Int], into batch: PagedSelectedBlockBatch
+        selected: MLXArray, offsets: [Int], into batch: PagedSelectedBlockBatch,
+        reading: ((PagedJointPages) -> Void)? = nil
     ) -> Bool {
         guard PagedJointSelectedGather.active, let first = caches.first,
             (2 ... PagedJointSelectedGather.maximumRequests).contains(caches.count),
@@ -1263,6 +1264,13 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         let requests = caches.enumerated().map { index, cache in
             cache.pagedRows[0].jointGatherRequest(
                 offset: offsets[index], keyTokens: offsets[index] + width)
+        }
+        if let reading,
+            let pages = PagedJointSelectedGather.pages(
+                group: group, requests: requests, width: width)
+        {
+            reading(pages)
+            return true
         }
         if let rows = PagedJointSelectedGather.gather(
             group: group, requests: requests, selected: selected, width: width)

@@ -2845,7 +2845,11 @@ final class Qwen4ExpAttention: Module {
         let rows = Qwen4ExpBatchedSparseQSA.preCheck(
             gqa: attentionHeads / kvHeads, dtypes: [dtype], verify: batchedSparseVerify,
             optimizations: sparseBatchOptimizations, depad: qsaGQA8Depad)
-        if PagedJointSelectedGather.requested { PagedJointSelectedGather.check() }
+        if PagedJointSelectedGather.requested, PagedJointSelectedGather.check(),
+            Qwen4ExpCacheAttention.requested
+        {
+            for kind in Qwen4ExpBatchedSparseQSA.pipelinedKinds { Qwen4ExpCacheAttention.check(kind) }
+        }
         guard batchedSparseSelect else { return rows }
         let select = Qwen4ExpBatchedSparseSelect.preCheck(
             dtypes: [dtype], verify: batchedSparseVerify)

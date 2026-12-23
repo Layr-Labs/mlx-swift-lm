@@ -915,6 +915,47 @@ struct Qwen4ExpBatchedSparseQSATests {
     /// requested partition's, B=3 L=1 batched rows keep the per-row bits with
     /// that partition and record its activation, and an unchecked candidate
     /// falls back to the base 32 partitions with no activation counter.
+    /// Keys and values read straight from the pages: the same rows with the same
+    /// bits as each request alone, and a fence that orders the next write.
+    @Test func cacheAttentionCollectorMatchesPerRowBits() throws {
+        try Batched.$architectureOverride.withValue("applegpu_g17d") {
+            Batched.resetVerdictsForTesting()
+            Qwen4ExpBatchedSparseSelect.resetVerdictsForTesting()
+            Qwen4ExpWideSelect.resetVerdictsForTesting()
+            PagedJointSelectedGather.resetForTesting()
+            Qwen4ExpCacheAttention.resetForTesting()
+            #expect(PagedJointSelectedGather.check())
+            for check in [
+                Batched.preCheck(gqa: 8, dtypes: [.bfloat16], verify: true, optimizations: .all),
+                Batched.preCheck(
+                    gqa: 8, dtypes: [.bfloat16], verify: true, optimizations: .all, depad: true),
+                Qwen4ExpBatchedSparseSelect.preCheck(dtypes: [.bfloat16], verify: true),
+                Qwen4ExpWideSelect.preCheck(dtypes: [.bfloat16], verify: true, adaptiveGrid: true),
+            ] { #expect(check.failed == 0) }
+            let kinds = Batched.pipelinedKinds
+            #expect(kinds.contains { $0.depad } && kinds.contains { !$0.depad })
+            for kind in kinds { #expect(Qwen4ExpCacheAttention.check(kind), "\(kind)") }
+            try PagedJointSelectedGather.$override.withValue(true) {
+                try Qwen4ExpCacheAttention.$override.withValue(true) {
+                    for (rows, offsets) in [
+                        (2, [2_055, 3_102]), (3, [2_100, 3_205, 2_055]),
+                        (4, [2_055, 3_103, 2_560, 2_821]),
+                    ] {
+                        for width in 1 ... 4 {
+                            for flags: Qwen4ExpSparseBatchOptimizations.Flags in [.all, .pipelined] {
+                                let before = Qwen4ExpCacheAttention.calls
+                                try checkOptimizedCollector(
+                                    rows: rows, width: width, selects: true, optimizations: flags,
+                                    offsets: offsets, jointKV: true)
+                                #expect(Qwen4ExpCacheAttention.calls == before + 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Test func b3DecodePartitionOverridesKeepOneRowBitsAndFallBackWhenUnchecked() throws {
         try Batched.$architectureOverride.withValue("applegpu_g17d") {
             Qwen4ExpBatchedSparseSelect.resetVerdictsForTesting()
