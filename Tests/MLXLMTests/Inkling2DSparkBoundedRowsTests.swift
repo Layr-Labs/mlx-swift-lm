@@ -217,12 +217,23 @@ struct Inkling2DSparkBoundedRowsTests {
             }()
             Stream.gpu.synchronize()
             Memory.clearCache()
-            Memory.peakMemory = 0
+            var peak = 0
+            var notes = ["checkpoint=\(Memory.activeMemory - before)"]
+            func phase(_ name: String, _ body: () throws -> Void) rethrows {
+                Memory.peakMemory = 0
+                try body()
+                let reached = Memory.peakMemory - before
+                Stream.gpu.synchronize()
+                notes.append("\(name)=\(reached) then \(Memory.activeMemory - before)")
+                peak = max(peak, reached)
+            }
             let state = try #require(drafter.restorePrefixCheckpoint(checkpoint))
-            try drafter.configureRequestState(state, maximumSequenceLength: prompt + 256)
-            Self.feed(drafter, state, prompt - boundary)
-            for _ in 0 ..< 3 { Self.round(drafter, [state]) }
-            let peak = Memory.peakMemory - before
+            try phase("configure") {
+                try drafter.configureRequestState(state, maximumSequenceLength: prompt + 256)
+            }
+            phase("write") { Self.feed(drafter, state, prompt - boundary) }
+            for _ in 0 ..< 3 { phase("round") { Self.round(drafter, [state]) } }
+            print("[ink-price] restored: \(notes.joined(separator: ", "))")
             let charged = try #require(price.bytes(forTokens: prompt + 256))
             print("[ink-price] restored=\(boundary) peak=\(peak) charged=\(charged)")
             #expect(peak <= charged)
