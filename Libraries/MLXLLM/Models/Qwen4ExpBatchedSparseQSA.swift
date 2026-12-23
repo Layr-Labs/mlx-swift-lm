@@ -341,7 +341,7 @@ enum Qwen4ExpBatchedSparseQSA {
             let blocks: MLXArray
             if selects {
                 guard let selected = selectWriteAndGather() else { return (rows, nil) }
-                blocks = selected.asType(.uint32).reshaped(
+                blocks = Qwen4ExpHostIndexIntegers.unsigned(selected).reshaped(
                     [totalQueries, 1, 1, Qwen4ExpBatchedSparseQSA.blockBudget])
             } else {
                 blocks = concatenated(

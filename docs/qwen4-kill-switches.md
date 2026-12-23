@@ -606,6 +606,7 @@ are distinct from serving dispatch.
 | `DARKBLOOM_QWEN4_DECODE_MOE_SB20` | off | `1` on M5 Ultra for two to four single-window decode rows. Excludes multirow verify. |
 | `DARKBLOOM_QWEN4_SPARSE_BATCH_OPT` | off | `0`, `false`, `no`, `off`, empty or unset = off. `1`, `true`, `yes`, `on` or `all` = every W15 part. a comma or `+` list of `pipe`, `wide`, `parts`, `gather`, `verify` = those W15 parts. `b3parts16` or `b3parts8` (outside `all`. both together = off) = the B=3 decode partition screening override. any unknown token = off |
 | `DARKBLOOM_QWEN4_SELECTED_KV_VIEWS` | off | exactly `1` hands the gathered keys and values of a sparse attention layer on as views of one array instead of copying each half (about 6 MB each for three verify rows). Same bytes. |
+| `DARKBLOOM_QWEN4_HOST_INDEX_INTEGERS` | off | exactly `1` builds the position ramps of index appends and the block counts of a verify window on the host instead of the GPU, up to 16 rows. Integers only: the same selected blocks. |
 | `DARKBLOOM_QWEN4_PFMOE_REG_FAST_WIDE` | off | on word (`1`, `true`, `on`, `yes`, `force`, `auto`, `race`) with `DARKBLOOM_QWEN4_PFMOE` not off enables. absent/off/unknown disables |
 | `DARKBLOOM_QWEN4_MULTIROW_MOE_PER_ROW` | off | An on word routes multirow verification through one expert call per row. |
 | `DARKBLOOM_QWEN4_QSA_COMPACT_VERIFY_TILE78` | off | An on word tiles eligible seven- and eight-token verification windows. |

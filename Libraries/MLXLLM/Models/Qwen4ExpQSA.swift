@@ -177,6 +177,10 @@ public enum Qwen4ExpTextPositions {
     }
 
     public static func synthesized(offset: Int, length: Int) -> MLXArray {
+        if Qwen4ExpHostIndexIntegers.active, length <= Qwen4ExpHostIndexIntegers.maximumRows {
+            return Qwen4ExpHostIndexIntegers.ramp(offset: offset, length: length)
+                .reshaped([1, length])
+        }
         guard sharedRamp else {
             return MLXArray.arange(offset, offset + length, dtype: .int32).reshaped([1, length])
         }
@@ -197,6 +201,56 @@ public enum Qwen4ExpTextPositions {
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_CBV2_SHARED_INDEX_RAMP"] == "1"
     private static let rampLock = NSLock()
     nonisolated(unsafe) private static var ramp: (offset: Int, length: Int, array: MLXArray)?
+}
+
+/// Integers of a decode or verify window that follow from its position alone.
+///
+/// The index appends and the block selection built them on the GPU in each of
+/// the ten sparse attention layers: a ramp per request (the shared one above
+/// holds a single entry, so several requests displace each other's) and, for a
+/// verify window, the blocks completed at each row and the choice between the
+/// top-k and `0 ..< budget`, which stood between the selection and the gather
+/// that waits for it. The host knows them, so they need no launch. Integers
+/// only: the selected blocks are the same.
+///
+/// Off unless `DARKBLOOM_QWEN4_HOST_INDEX_INTEGERS=1`.
+enum Qwen4ExpHostIndexIntegers {
+    static let requested =
+        Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_HOST_INDEX_INTEGERS"] == "1"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var override: Bool?
+    static var active: Bool { override ?? requested }
+
+    /// Decode and verify windows; prompt pieces keep their launches.
+    static let maximumRows = 16
+    /// One a request of the largest group, twice: the text and the draft window.
+    private static let ramps = 16
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var kept: [(offset: Int, array: MLXArray)] = []
+
+    /// `offset ..< offset + length`, shared by the layers of a forward.
+    static func ramp(offset: Int, length: Int) -> MLXArray {
+        lock.withLock {
+            if let hit = kept.first(where: { $0.offset == offset && $0.array.dim(0) == length }) {
+                return hit.array
+            }
+            let array = MLXArray((offset ..< offset + length).map(Int32.init))
+            if kept.count == ramps { kept.removeFirst() }
+            kept.append((offset, array))
+            return array
+        }
+    }
+
+    /// Selected blocks as the attention kernels take them: the same bits.
+    static func unsigned(_ blocks: MLXArray) -> MLXArray {
+        active && blocks.dtype == .int32 ? blocks.view(dtype: .uint32) : blocks.asType(.uint32)
+    }
+
+    /// Whether every row of a window that ends at `keyTokens` has more completed
+    /// blocks than the budget: each then takes its own top-k.
+    static func allPastBudget(keyTokens: Int, rows: Int, ratio: Int, budget: Int) -> Bool {
+        (keyTokens - rows + 1) / ratio > budget
+    }
 }
 
 enum Qwen4ExpGatheredQSA {
@@ -928,6 +982,12 @@ enum Qwen4ExpGatheredQSA {
                 let ascending = Qwen4ExpDecodeSelector.ascendingTopK(
                     blockScores, v2: selectorV2, modelType: modelType)
             {
+                if Qwen4ExpHostIndexIntegers.active,
+                    Qwen4ExpHostIndexIntegers.allPastBudget(
+                        keyTokens: keyTokens, rows: queryTokens, ratio: ratio, budget: blockBudget)
+                {
+                    return ascending.asType(.int32)
+                }
                 return MLX.where(
                     (completeCounts .<= Int32(blockBudget)).reshaped([1, queryTokens, 1]),
                     selectedBlockRows, ascending)

@@ -347,6 +347,38 @@ extension KernelTests {
             }
         }
 
+        /// Integers from the host: the ramps of several requests side by side,
+        /// the budget rule row by row, and blocks read as unsigned.
+        @Test
+        func hostIndexIntegersAreTheGPUs() {
+            typealias Host = Qwen4ExpHostIndexIntegers
+            for step in 0 ..< 40 {
+                for request in 0 ..< 3 {
+                    for length in [1, 2, 3, 16, 17] {
+                        let offset = 1_000 * request + 2 * step
+                        let today = Qwen4ExpTextPositions.synthesized(
+                            offset: offset, length: length)
+                        let host = Host.$override.withValue(true) {
+                            Qwen4ExpTextPositions.synthesized(offset: offset, length: length)
+                        }
+                        #expect(host.shape == [1, length] && host.dtype == .int32)
+                        #expect(host.asArray(Int32.self) == today.asArray(Int32.self))
+                    }
+                }
+            }
+            for rows in 1 ... 6 {
+                for keyTokens in 2_040 ... 2_070 {
+                    let all = (0 ..< rows).allSatisfy { (keyTokens - rows + $0 + 1) / 4 > 512 }
+                    #expect(
+                        Host.allPastBudget(keyTokens: keyTokens, rows: rows, ratio: 4, budget: 512)
+                            == all)
+                }
+            }
+            let blocks = MLXArray([0, 7, 98_303] as [Int32], [1, 1, 3])
+            let unsigned = Host.$override.withValue(true) { Host.unsigned(blocks) }
+            #expect(unsigned.dtype == .uint32 && unsigned.asArray(UInt32.self) == [0, 7, 98_303])
+        }
+
         /// The verify selector (2 ... 6 query rows) around the budget
         /// crossover, where some rows still keep `0 ..< 512` and the others
         /// their top-k, and well past it.
@@ -371,6 +403,11 @@ extension KernelTests {
                     #expect(Support.isEqual(select(true, v2: true), today))
                     #expect(
                         Support.isEqual(narrow, today), "width=\(width) keyTokens=\(keyTokens)")
+                    // The block counts from the host, where every row is past the budget.
+                    let host = Qwen4ExpHostIndexIntegers.$override.withValue(true) {
+                        select(true, v2: true)
+                    }
+                    #expect(host.dtype == .int32 && Support.isEqual(host, today))
                 }
                 Memory.clearCache()
             }
