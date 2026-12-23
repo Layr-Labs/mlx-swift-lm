@@ -119,6 +119,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
     public func enableTopKFirstDraw(vocabulary: Int) {
         precondition(configuredIDs.isEmpty, "the top-k-first draw must be chosen before sampling")
         guard CBv2TopKFirstDraw.verified(vocab: vocabulary) else { return }
+        if CBv2TopKRows.enabledInProcess { _ = CBv2TopKRows.verified(vocab: vocabulary) }
         topKFirstDraw = true
         topKFirstDrawVocabulary = vocabulary
         pipeline?.topKFirstDraw = pipeline?.vocabSize == vocabulary

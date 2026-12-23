@@ -669,11 +669,17 @@ public final class LogitsPipelineV2 {
     ) -> TopKFirstRows {
         precondition(!plan.needsFullSort, "the top-k-first draw takes no full-sort row")
         let width = plan.width
-        let candidates = argPartition(-logits, kth: width - 1, axis: -1)[0..., ..<width]
-        let candidateLogits = takeAlong(logits, candidates, axis: -1)
-        let order = argSort(-candidateLogits, axis: -1)
-        let sortedIndices = takeAlong(candidates, order, axis: -1)
-        let sortedLogits = takeAlong(candidateLogits, order, axis: -1)
+        let sortedIndices: MLXArray
+        let sortedLogits: MLXArray
+        if let best = CBv2TopKRows.select(logits, k: width) {
+            (sortedIndices, sortedLogits) = best
+        } else {
+            let candidates = argPartition(-logits, kth: width - 1, axis: -1)[0..., ..<width]
+            let candidateLogits = takeAlong(logits, candidates, axis: -1)
+            let order = argSort(-candidateLogits, axis: -1)
+            sortedIndices = takeAlong(candidates, order, axis: -1)
+            sortedLogits = takeAlong(candidateLogits, order, axis: -1)
+        }
         let probs = exp(sortedLogits - logSumExp(logits, axis: -1, keepDims: true))
         let keep = topKFirstKept(
             probs: probs, ranks: ranks(width), topK: topK, topP: topP, minP: minP)
