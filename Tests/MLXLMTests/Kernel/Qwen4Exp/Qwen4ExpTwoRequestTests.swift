@@ -187,9 +187,10 @@ extension KernelTests {
             typealias Head = Qwen4ExpHeadRoundingTests
             let head = Head.madeUpHead()
             let limit = Head.limit
-            let labels = [2, 3, 4].flatMap { rows in
-                ["", " f16", " fp16", " fp16+f16"].map { "plane head v3\($0) rows=\(rows)" }
-            }
+            let labels =
+                [2, 3, 4].flatMap { rows in
+                    ["", " f16", " fp16", " fp16+f16"].map { "plane head v3\($0) rows=\(rows)" }
+                } + ["plane head pair8 nax vs 2x4"]
             let table = Qwen4ExpKernelTable(
                 choices: Dictionary(uniqueKeysWithValues: labels.map { ($0, true) }), complete: true
             )
@@ -200,7 +201,11 @@ extension KernelTests {
                 }
             }
             // Inputs along a row of the head, as a trained model's are: one clear winner each.
-            for (requests, width) in [(2, 2), (3, 2), (2, 3), (4, 2), (2, 4), (5, 1)] {
+            let shapes = [(2, 2), (3, 2), (2, 3), (4, 2), (2, 4), (5, 1), (3, 3), (3, 4)].filter {
+                $0.0 * $0.1 <= max(8, Qwen4ExpMultirow.largerWindows.max() ?? 0)
+            }
+            #expect(plane.served.pair8 == Qwen4ExpPlaneHead.pair8Enabled)
+            for (requests, width) in shapes {
                 let count = requests * width
                 for seed in 0 ..< 4 {
                     let some = MLXArray(

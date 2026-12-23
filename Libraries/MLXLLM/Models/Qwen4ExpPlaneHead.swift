@@ -405,22 +405,57 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         return (out[0], out[1])
     }
 
-    /// Two to eight rows in windows of two to four: nil where one of them must run the full head.
+    /// Rows of several requests in windows of two to four; with `Qwen4ExpMultirow.largerWindows`
+    /// five or more take the eight-row search first, which reads the planes once. nil where one
+    /// of the windows must run the full head.
     func pickCohort(_ linear: Linear?, x: MLXArray, limit: Int, seedTokens: MLXArray)
         -> (tokens: MLXArray, nonFinite: MLXArray)?
     {
         let rows = x.dim(1)
-        guard (2 ... 8).contains(rows) else { return nil }
+        guard rows >= 2, rows <= max(8, Qwen4ExpMultirow.largerWindows.max() ?? 0) else { return nil }
         if rows <= 4 { return pick(linear, x: x, limit: limit, seedTokens: seedTokens) }
-        let first = (rows + 1) / 2
+        var found: [(tokens: MLXArray, nonFinite: MLXArray)] = []
+        var start = 0
+        if !Qwen4ExpMultirow.largerWindows.isEmpty, admitPair8(limit: limit),
+            let pair = pickEight(linear, x: x, limit: limit, seedTokens: seedTokens)
+        {
+            found.append(pair)
+            start = min(rows, 8)
+        }
+        while start < rows {
+            let windows = (rows - start + 3) / 4
+            let end = start + (rows - start + windows - 1) / windows
+            // A single row is searched twice: the narrowest window has two.
+            let row = (start ..< end).count == 1 ? [start, start] : Array(start ..< end)
+            let at = MLXArray(row.map(Int32.init))
+            guard
+                let one = pick(
+                    linear, x: take(x, at, axis: 1), limit: limit,
+                    seedTokens: take(seedTokens, at, axis: 0))
+            else { return nil }
+            found.append((one.tokens[..<(end - start)], one.nonFinite[..<(end - start)]))
+            start = end
+        }
+        if found.count == 1 { return found[0] }
+        return (concatenated(found.map(\.tokens)), concatenated(found.map(\.nonFinite)))
+    }
+
+    /// The first five to eight rows in the eight-row search, the last one repeated.
+    private func pickEight(_ linear: Linear?, x: MLXArray, limit: Int, seedTokens: MLXArray)
+        -> (tokens: MLXArray, nonFinite: MLXArray)?
+    {
+        let rows = min(x.dim(1), 8)
+        func eight(_ range: Range<Int>) -> MLXArray {
+            MLXArray(range.map { Int32(min($0, rows - 1)) })
+        }
         guard
-            let a = pick(
-                linear, x: x[0..., ..<first], limit: limit, seedTokens: seedTokens[..<first]),
-            let b = pick(
-                linear, x: x[0..., first...], limit: limit, seedTokens: seedTokens[first...])
+            let pair = pickPair8(
+                linear, a: take(x, eight(0 ..< 4), axis: 1), b: take(x, eight(4 ..< 8), axis: 1),
+                limit: limit, seedTokens: take(seedTokens, eight(0 ..< 8), axis: 0))
         else { return nil }
         return (
-            concatenated([a.tokens, b.tokens]), concatenated([a.nonFinite, b.nonFinite])
+            concatenated([pair.a.tokens, pair.b.tokens])[..<rows],
+            concatenated([pair.a.nonFinite, pair.b.nonFinite])[..<rows]
         )
     }
 
