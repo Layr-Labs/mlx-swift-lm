@@ -2741,12 +2741,12 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
 
     func testQwen4PooledKeyKernelSwitch() {
         let key = "DARKBLOOM_QWEN4_QSA_POOLED_KEY_KERNEL"
-        for value in [nil, "", "1", "on", "other"] {
-            XCTAssertTrue(
+        for value in [nil, "", "0", "off", "other"] {
+            XCTAssertFalse(
                 Qwen4ExpPooledKeyKernel.enabled(environment: value.map { [key: $0] } ?? [:]))
         }
-        for value in ["0", " Off ", "false", "no"] {
-            XCTAssertFalse(Qwen4ExpPooledKeyKernel.enabled(environment: [key: value]))
+        for value in ["1", " On ", "true", "yes"] {
+            XCTAssertTrue(Qwen4ExpPooledKeyKernel.enabled(environment: [key: value]))
         }
     }
 

@@ -12,13 +12,13 @@ import MLXLMCommon
 /// values and one to four blocks; prompts keep the op chain. Compared with it
 /// at load on the model's own norm.
 enum Qwen4ExpPooledKeyKernel {
-    /// Default on; `0`, `false`, `no` or `off` keeps the op chain.
+    /// `1`, `true`, `yes` or `on` takes the kernel; anything else keeps the op chain.
     static let environmentKey = "DARKBLOOM_QWEN4_QSA_POOLED_KEY_KERNEL"
 
     static func enabled(environment: [String: String]) -> Bool {
         let raw = environment[environmentKey]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !["0", "false", "no", "off"].contains(raw ?? "")
+        return ["1", "true", "yes", "on"].contains(raw ?? "")
     }
 
     static let enabledByEnvironment = enabled(environment: Qwen4ExpEnvironment.snapshot)
