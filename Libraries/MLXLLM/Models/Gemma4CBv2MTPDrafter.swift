@@ -277,14 +277,14 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     /// large dense banks with another kernel, which rounds differently from the
     /// plain steps of the same requests. The target also sorts its rows by expert
     /// there: with 128 experts the same bits, but more launches. On, windows of 8
-    /// to 12 rows stay with the programs of smaller ones. Read once per process.
+    /// to 11 rows stay with the programs of smaller ones. Read once per process.
     static let wideWindowsKey = "DARKBLOOM_GEMMA4_MTP_WIDE_WINDOWS"
     private static let wideWindowsInProcess =
         ProcessInfo.processInfo.environment[wideWindowsKey] == "1"
 
-    /// 12 rows with 8 experts each stay unsorted.
+    /// 11 rows with 8 experts each stay unsorted.
     public var verifySortMinimumAssignments: Int? {
-        (wideWindowsOverride ?? groupRounds?.wideWindows ?? Self.wideWindowsInProcess) ? 97 : nil
+        (wideWindowsOverride ?? groupRounds?.wideWindows ?? Self.wideWindowsInProcess) ? 89 : nil
     }
 
     // MARK: - Drafts behind the running round

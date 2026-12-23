@@ -59,15 +59,16 @@ enum Gemma4BatchDecodeProjection {
         return result
     }
 
-    /// A verify window of 8 to 12 rows whose drafter keeps it on the programs of
+    /// A verify window of 8 to 11 rows whose drafter keeps it on the programs of
     /// smaller steps (`Gemma4CBv2MTPDrafter.wideWindowsKey`; its sort scope marks
     /// the window). From 8 rows on MLX takes a matrix kernel for large outputs,
     /// which rounds differently from the row kernel of 2 to 7 rows. It does so
     /// for two-dimensional weights only: a view with a leading dimension keeps
-    /// the row kernel, whose bits do not depend on the number of rows.
+    /// the row kernel, whose bits do not depend on the number of rows. With 12
+    /// rows and more than 4,096 outputs an M5 Ultra leaves it for such a view too.
     private static func wideWindow(_ linear: Linear, _ input: MLXArray) -> MLXArray? {
         guard SwitchGLUSortScope.minimumAssignments != nil, input.ndim == 3,
-            (8 ... 12).contains(input.dim(0) * input.dim(1)),
+            (8 ... 11).contains(input.dim(0) * input.dim(1)),
             type(of: linear) == QuantizedLinear.self,
             let packed = linear as? QuantizedLinear, packed.globalScale == nil,
             supports(

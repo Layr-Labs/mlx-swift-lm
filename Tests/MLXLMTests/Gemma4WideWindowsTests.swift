@@ -9,13 +9,13 @@ import Testing
 @testable import MLXLLM
 @testable import MLXLMCommon
 
-/// `DARKBLOOM_GEMMA4_MTP_WIDE_WINDOWS`: a verify window of 8 to 12 rows gives
+/// `DARKBLOOM_GEMMA4_MTP_WIDE_WINDOWS`: a verify window of 8 to 11 rows gives
 /// each row the bits it has in a step of 2 to 7 rows, in Gemma 4's dense banks
 /// (their real sizes) and in its routed experts.
 @Suite("Gemma 4 wide verify windows", .serialized)
 struct Gemma4WideWindowsTests {
     /// Requests x positions of the windows a depth table could ask for.
-    static let windows = [(4, 2), (2, 4), (3, 3), (5, 2), (4, 3)]
+    static let windows = [(4, 2), (2, 4), (3, 3), (5, 2), (11, 1)]
 
     private func same(_ a: MLXArray, _ b: MLXArray) -> Bool {
         eval(a, b)
@@ -52,7 +52,7 @@ struct Gemma4WideWindowsTests {
         for (index, (requests, positions)) in Self.windows.enumerated() {
             let count = requests * positions
             let x = rows(count, inputs, UInt64(40 + index))
-            let window = SwitchGLUSortScope.$minimumAssignments.withValue(97) {
+            let window = SwitchGLUSortScope.$minimumAssignments.withValue(89) {
                 Gemma4BatchDecodeProjection.linear(bank, x.reshaped(requests, positions, inputs))
             }
             #expect(window.shape == [requests, positions, outputs])
@@ -61,11 +61,17 @@ struct Gemma4WideWindowsTests {
                 same(window.reshaped(count, 1, outputs), steps),
                 "\(inputs) to \(outputs), \(requests) x \(positions)")
         }
-        // Without a scope and below 8 rows the call is the module's own.
+        // Twelve rows are not claimed: the call is the module's own there, and
+        // without a scope or below 8 rows.
+        let twelve = rows(12, inputs, 59).reshaped(4, 3, inputs)
+        let own = SwitchGLUSortScope.$minimumAssignments.withValue(89) {
+            Gemma4BatchDecodeProjection.linear(bank, twelve)
+        }
+        #expect(same(own, bank(twelve)))
         let x = rows(8, inputs, 60).reshaped(4, 2, inputs)
         #expect(same(Gemma4BatchDecodeProjection.linear(bank, x), bank(x)))
         let small = rows(6, inputs, 61).reshaped(2, 3, inputs)
-        let scoped = SwitchGLUSortScope.$minimumAssignments.withValue(97) {
+        let scoped = SwitchGLUSortScope.$minimumAssignments.withValue(89) {
             Gemma4BatchDecodeProjection.linear(bank, small)
         }
         #expect(same(scoped, bank(small)))
@@ -91,7 +97,7 @@ struct Gemma4WideWindowsTests {
                 MLXRandom.normal([count, 1, 32], key: MLXRandom.key(UInt64(90 + index))), kth: 8,
                 axis: -1)[.ellipsis, ..<8].asType(.uint32)
             func run(_ x: MLXArray, _ picks: MLXArray) -> MLXArray { experts(x, picks) }
-            let window = SwitchGLUSortScope.$minimumAssignments.withValue(97) {
+            let window = SwitchGLUSortScope.$minimumAssignments.withValue(89) {
                 run(x.reshaped(requests, positions, 2816), picks.reshaped(requests, positions, 8))
             }
             var parts: [MLXArray] = []
@@ -104,10 +110,10 @@ struct Gemma4WideWindowsTests {
         }
     }
 
-    /// Off unless asked for; the scope ends where 12 rows of 8 experts end.
+    /// Off unless asked for; the scope ends where 11 rows of 8 experts end.
     @Test func theDrafterAsksForItOnlyWhenOn() throws {
-        SwitchGLUSortScope.$minimumAssignments.withValue(97) {
-            #expect(!SwitchGLU.sorts(assignments: 96) && SwitchGLU.sorts(assignments: 104))
+        SwitchGLUSortScope.$minimumAssignments.withValue(89) {
+            #expect(!SwitchGLU.sorts(assignments: 88) && SwitchGLU.sorts(assignments: 96))
         }
         #expect(SwitchGLU.sorts(assignments: 64) && !SwitchGLU.sorts(assignments: 56))
         #expect(
