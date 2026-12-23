@@ -1,0 +1,27 @@
+--- a/libs/mlx-swift-lm/Tests/MLXLMTests/Qwen4ExpLightningMTPTests.swift
++++ b/libs/mlx-swift-lm/Tests/MLXLMTests/Qwen4ExpLightningMTPTests.swift
+@@ -153,10 +153,10 @@
+                 == .automatic)
+     }
+ 
+-    @Test("Qwen4 chain supports five; production defaults to four, three for qwen4_moe")
++    @Test("Qwen4 chain supports seven; parity caps override at six; production defaults to four, three for qwen4_moe")
+     func fiveDraftChainPolicy() throws {
+         let key = "DARKBLOOM_QWEN_MTP_MAX_DRAFT"
+-        #expect(Qwen4ExpInlineMTPAssistant.maximumChainedDraftTokens == 5)
++        #expect(Qwen4ExpInlineMTPAssistant.maximumChainedDraftTokens == 7)
+         #expect(Qwen4ExpInlineMTPAssistant.defaultMaximumDraftTokens == 4)
+         #expect(
+             Qwen4ExpInlineMTPAssistant.maximumChainedDraftTokens
+@@ -205,7 +205,10 @@
+         #expect(
+             Qwen4ExpInlineMTPAssistant.validatedMaxDraftOverride(
+                 environment: [key: "4"]) == 4)
+-        for raw in ["", "0", "6", "five"] {
++        #expect(
++            Qwen4ExpInlineMTPAssistant.validatedMaxDraftOverride(
++                environment: [key: "6"]) == 6)
++        for raw in ["", "0", "7", "8", "five"] {
+             #expect(
+                 Qwen4ExpInlineMTPAssistant.validatedMaxDraftOverride(
+                     environment: [key: raw]) == nil)
