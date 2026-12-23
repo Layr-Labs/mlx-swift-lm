@@ -337,24 +337,32 @@ enum Qwen4ExpAttentionPlaces {
     /// Scores, then values, with their entries for the kernel cache.
     private static let alone: [(kernel: MLXFast.MLXFastKernel, identity: MetalKernelIdentity)] = [
         (
-            "qwen4_parallel_qk_scores_places_gqa8", ["queries", "keys", "selected", "q_offset"],
-            aloneScoresSource()
-        ),
-        (
-            "qwen4_ordered_pv_places_gqa8",
-            ["queries", "values", "selected", "q_offset", "score_bank"], aloneValuesSource()
-        ),
-    ].map { (name: String, inputs: [String], source: String) in
-        (
             MLXFast.metalKernel(
-                name: name, inputNames: inputs, outputNames: ["output"], source: source,
+                name: "qwen4_parallel_qk_scores_places_gqa8",
+                inputNames: ["queries", "keys", "selected", "q_offset"],
+                outputNames: ["output"], source: aloneScoresSource(),
                 header: qwen4SparseGQASteelHeader, ensureRowContiguous: true),
             MetalKernelIdentity(
-                name: name, inputNames: inputs, outputNames: ["output"], source: source,
+                name: "qwen4_parallel_qk_scores_places_gqa8",
+                inputNames: ["queries", "keys", "selected", "q_offset"],
+                outputNames: ["output"], source: aloneScoresSource(),
                 header: qwen4SparseGQASteelHeader, ensureRowContiguous: true,
                 deviceKey: Qwen4ExpInexactOptIn.gpuName)
-        )
-    }
+        ),
+        (
+            MLXFast.metalKernel(
+                name: "qwen4_ordered_pv_places_gqa8",
+                inputNames: ["queries", "values", "selected", "q_offset", "score_bank"],
+                outputNames: ["output"], source: aloneValuesSource(),
+                header: qwen4SparseGQASteelHeader, ensureRowContiguous: true),
+            MetalKernelIdentity(
+                name: "qwen4_ordered_pv_places_gqa8",
+                inputNames: ["queries", "values", "selected", "q_offset", "score_bank"],
+                outputNames: ["output"], source: aloneValuesSource(),
+                header: qwen4SparseGQASteelHeader, ensureRowContiguous: true,
+                deviceKey: Qwen4ExpInexactOptIn.gpuName)
+        ),
+    ]
 
     private static func launch(
         values: Bool, _ inputs: [MLXArray], template: [(String, any KernelTemplateArg)],

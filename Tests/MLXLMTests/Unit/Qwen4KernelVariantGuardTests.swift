@@ -614,6 +614,44 @@ extension UnitTests {
                         valuePartitions, ("PagedJointPages.swift", "static let segmentLimit = 8"),
                     ])),
             Entry(
+                "ExactGeGLU.swift", ["W = width"],
+                .perModel("Gemma's gate and up width: the dense one and the experts'")),
+            Entry(
+                "Qwen4ExpAttentionPlaces.swift",
+                ["OPARTS = partitions", #"\(cases)"#, #"\(resident)"#],
+                .bounded(
+                    variants: "1", "always 32 value partitions and eight segments", owner: "C",
+                    relies: [
+                        ("Qwen4ExpAttentionPlaces.swift", "static let gqa = 8, partitions = 32"),
+                        ("PagedJointPages.swift", "static let segmentLimit = 8"),
+                    ])),
+            Entry(
+                "Qwen4ExpSelectTiles.swift", [#"\(bindings)"#, #"\(select)"#],
+                .bounded(
+                    variants: "1, 2, 4, 8", "the rows' binding class (the index pair's scores)",
+                    owner: "C",
+                    relies: [
+                        (
+                            "Qwen4ExpBatchedSparseSelect.swift",
+                            "static let bindingClasses = [1, 2, 4, 8]"
+                        )
+                    ])),
+            Entry(
+                "Qwen4ExpSelectTiles.swift", [#"\(count)"#],
+                .bounded(
+                    variants: "2", "one of two texts: where the kernel reads a row's blocks",
+                    owner: "C",
+                    relies: [
+                        ("Qwen4ExpSelectTiles.swift", #"count: "scores_shape[2]")"#),
+                        ("Qwen4ExpSelectTiles.swift", #"count: "row_blocks[row]")"#),
+                    ])),
+            Entry(
+                "Qwen4ExpPackedHead.swift", ["TC = rows"],
+                .bounded(
+                    variants: "4, 6, 8, 9", "the group head's row counts, all built at load",
+                    owner: "TC",
+                    relies: [("Qwen4ExpPackedHead.swift", "static let groupWidths = [4, 6, 8, 9]")])),
+            Entry(
                 "Qwen4ExpBatchedSparseSelect.swift", [#"\(bindings)"#, #"\(select)"#],
                 .bounded(
                     variants: "1, 2, 4, 8", "the rows' binding class (stage B's score kernel)",

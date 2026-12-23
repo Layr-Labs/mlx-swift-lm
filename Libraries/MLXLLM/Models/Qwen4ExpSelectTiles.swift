@@ -269,21 +269,20 @@ enum Qwen4ExpSelectTiles {
         inputNames: ["queries", "pooled", "mask_q_offset"], outputNames: ["scores"],
         source: scoresSource, header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
 
-    private static func choiceKernel(_ name: String, inputs: [String], count: String)
+    private static func choiceKernel(suffix: String = "", inputs: [String], count: String)
         -> MLXFast.MLXFastKernel
     {
         MLXFast.metalKernel(
-            name: name, inputNames: inputs, outputNames: ["indices"],
+            name: "darkbloom_qwen4_qsa_topk_ascending_counted" + suffix, inputNames: inputs,
+            outputNames: ["indices"],
             source: choiceSource(count: count),
             header: qwen4IndexerScoreHeader + qwen4TopK1024Header + "\n" + choiceHeader,
             ensureRowContiguous: true)
     }
     private static let aloneChoiceKernel = choiceKernel(
-        "darkbloom_qwen4_qsa_topk_ascending_counted", inputs: ["scores"],
-        count: "scores_shape[2]")
+        inputs: ["scores"], count: "scores_shape[2]")
     private static let rowsChoiceKernel = choiceKernel(
-        "darkbloom_qwen4_qsa_topk_ascending_counted_rows", inputs: ["scores", "row_blocks"],
-        count: "row_blocks[row]")
+        suffix: "_rows", inputs: ["scores", "row_blocks"], count: "row_blocks[row]")
 
     // MARK: Launches
 
