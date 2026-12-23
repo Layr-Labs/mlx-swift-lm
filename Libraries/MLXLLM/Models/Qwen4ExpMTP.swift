@@ -3839,6 +3839,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var headRows: [Int] = []
         headRows.reserveCapacity(rows)
         let ownLists = Self.cohortDraftLists && rows <= 4 && !parallelPick
+        if ownLists { CBv2WayCounts.took(.draftLists, rows) }
         for row in 0 ..< rows {
             let state = states[row]
             if chained && state.roundDraftSteps < state.roundCopy.count {

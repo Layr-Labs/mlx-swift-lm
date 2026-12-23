@@ -226,6 +226,7 @@ package enum PagedJointSelectedGather {
             outputShapes: [[1]], outputDTypes: [.int32])[0]
         group.writeFence = fence
         if requests.count > 1 { lock.withLock { gathered += 1 } }
+        CBv2WayCounts.took(.jointCopy, requests.count)
         PagedSelectedGatherInvocation.record(
             pages: requests.reduce(0) { $0 + $1.plan.pageCount }, segments: ids.count, passes: 1,
             selectedRows: requests.count * width * slotsPerQuery)

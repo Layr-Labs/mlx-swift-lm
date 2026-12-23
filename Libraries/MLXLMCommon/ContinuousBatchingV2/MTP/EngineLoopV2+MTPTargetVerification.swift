@@ -737,6 +737,7 @@ extension EngineLoopV2 {
                     output.logits,
                     layers: [output.lastHidden] + eagerCacheInnerState(caches) + capturedInnerState,
                     columns: columns, rows: rows)
+                if stepMasked != nil { CBv2WayCounts.took(.stepMasks, rows.count) }
             }
             if hasConstraints, stepMasked == nil { constraintLogits = output.logits }
             if logprobK > 0 { windowLogits = output.logits }

@@ -3985,6 +3985,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 || (Qwen4ExpExpertFront.servesJoint(rows: joint)
                     && Qwen4ExpExpertTail.servesJoint(rows: joint))
         {
+            CBv2WayCounts.took(.experts, joint)
             let rows = x.reshaped([1, -1, x.dim(2)])
             return Qwen4ExpMultirow.withExperts(rows: rows.dim(1)) { mlp(rows) }
                 .reshaped(x.shape)
@@ -7589,6 +7590,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
                     lmHead, x: mixed.reshaped([1, -1, mixed.dim(2)]),
                     limit: validLimit, seedTokens: Self.cohortSeeds(tokens))
             {
+                CBv2WayCounts.took(.head, mixed.dim(0) * mixed.dim(1))
                 deferredMask.picked = picked
                 return (
                     MLXArray.zeros([mixed.dim(0), mixed.dim(1), 1], dtype: .bfloat16), residual

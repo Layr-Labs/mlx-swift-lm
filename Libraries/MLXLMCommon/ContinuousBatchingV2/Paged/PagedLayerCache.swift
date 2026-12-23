@@ -1256,6 +1256,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             slots += reserved
             cache.advancePositionOffsets(by: width)
         }
+        CBv2WayCounts.took(.jointWrite, caches.count)
         PagedBoundRowsTransfer.write(
             group: group, slots: slots, keys: joined?.keys ?? concatenated(keys, axis: 0),
             values: joined?.values ?? concatenated(values, axis: 0))

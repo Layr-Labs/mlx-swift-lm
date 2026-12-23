@@ -1701,6 +1701,7 @@ extension EngineLoopV2 {
                 mtp.markRound(row.rec.id, k: k)
             }
         }
+        if batch > 1 { CBv2WayCounts.took(.drafts, k) }
         let targetColumns = blockDraftIDs == nil ? [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) } : [seedColumn]
         let canPackTokens =
             batch == 1 && !draftSteps.isEmpty && seedColumn.ndim == 2

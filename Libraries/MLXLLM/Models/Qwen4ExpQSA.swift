@@ -178,6 +178,7 @@ public enum Qwen4ExpTextPositions {
 
     public static func synthesized(offset: Int, length: Int) -> MLXArray {
         if Qwen4ExpHostIndexIntegers.active, length <= Qwen4ExpHostIndexIntegers.maximumRows {
+            CBv2WayCounts.took(.hostIntegers, length)
             return Qwen4ExpHostIndexIntegers.ramp(offset: offset, length: length)
                 .reshaped([1, length])
         }

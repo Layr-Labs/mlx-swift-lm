@@ -142,6 +142,7 @@ final class Qwen4ExpJointIndex {
                     offsets.flatMap { offset in (0 ..< length).map { Int32(offset + $0) } },
                     [caches.count, length]))
         Qwen4ExpJointIndexInvocation.record(requests: caches.count)
+        CBv2WayCounts.took(.jointIndex, caches.count)
         for (cache, history) in zip(caches, written) {
             let end = history.offset + length
             cache.qwen4IndexKeys = history.keys

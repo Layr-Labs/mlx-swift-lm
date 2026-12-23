@@ -672,6 +672,7 @@ public final class LogitsPipelineV2 {
         let sortedIndices: MLXArray
         let sortedLogits: MLXArray
         if let best = CBv2TopKRows.select(logits, k: width) {
+            CBv2WayCounts.took(.draw, logits.dim(0))
             (sortedIndices, sortedLogits) = best
         } else {
             let candidates = argPartition(-logits, kth: width - 1, axis: -1)[0..., ..<width]
