@@ -26,6 +26,10 @@ extension KernelTests {
                 ("top-k first draw kept", CBv2TopKFirstDraw.keptSource),
                 ("Qwen 3.5 A3B router", qwen35A3BRowOwnedRouterSource),
                 ("Gemma 4 attention prologue", Gemma4FusedNorms.attentionPrologueSource),
+                (
+                    "Gemma 4 joined attention prologue",
+                    Gemma4FusedNorms.joinedAttentionPrologueSource
+                ),
                 ("Gemma 4 route", Gemma4FusedNorms.routeSource),
                 ("Gemma 4 attention tail, 3 norms", Gemma4FusedNorms.attentionTailSource(norms: 3)),
                 ("Gemma 4 attention tail, 1 norm", Gemma4FusedNorms.attentionTailSource(norms: 1)),

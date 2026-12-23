@@ -825,6 +825,11 @@ open class SwitchGLU: Module {
     /// are stored as FP32 and never rounded.
     /// `hintsSorted: false` still sorts 64 or more assignments, but only for
     /// weight locality: the gathers keep their unsorted M=1 route.
+    /// Whether so many (row, expert) assignments are sorted by expert first.
+    static func sorts(assignments: Int) -> Bool {
+        assignments >= (SwitchGLUSortScope.minimumAssignments ?? switchSortMinimumAssignments)
+    }
+
     private func projectExperts(
         _ x: MLXArray, _ indices: MLXArray, float32Rows: Bool = false, hintsSorted: Bool = true
     ) -> (output: MLXArray, inverseOrder: MLXArray?, sorted: Bool) {
@@ -864,9 +869,7 @@ open class SwitchGLU: Module {
 
         var x = MLX.expandedDimensions(x, axes: [-2, -3])
         x = transformInput(x)
-        let doSort =
-            indices.size
-            >= (SwitchGLUSortScope.minimumAssignments ?? switchSortMinimumAssignments)
+        let doSort = Self.sorts(assignments: indices.size)
         let hint = doSort && hintsSorted
 
         var idx = indices
@@ -891,6 +894,15 @@ open class SwitchGLU: Module {
         let xGate: MLXArray
         let xUp: MLXArray
         let hostRows = !doSort && suppliesHostRowIndices
+        if !doSort, GeGLUExpertFront.inScope, gateUpProj == nil, activationProduct == nil,
+            isGeluActivation,
+            let activated = GeGLUExpertFront.apply(x, idx, gate: gateProj, up: upProj)
+        {
+            x = projectExpert(
+                downProj, downInput(transformHidden(activated)), idx, sortedIndices: false,
+                hostRowIndices: hostRows)
+            return (x, nil, false)
+        }
         if let gateUpProj {
             let xGateUp = projectExpert(
                 gateUpProj, x, idx, sortedIndices: hint, hostRowIndices: hostRows)

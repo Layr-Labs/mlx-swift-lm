@@ -32,6 +32,10 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
         let routing: Gemma4FusedNorms.Routing?
         let expertRows: Bool
         let exactGeGLU: Bool
+        /// Whether the dense MLP's GeGLU reads its joined projection in place.
+        let joinedGeGLU: Bool
+        /// Whether the experts' gate, up and GeGLU are one launch.
+        let expertFront: Bool
     }
 
     private struct Entry {
@@ -174,7 +178,8 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
                     let (dense, experts, weights) = owner.fusedFeedforwardMiddle(
                         arguments[0], arguments[1], arguments[2], isExpertPrefill: false,
                         routing: middle.routing, expertRows: middle.expertRows,
-                        exactGeGLU: middle.exactGeGLU)
+                        exactGeGLU: middle.exactGeGLU,
+                        joinedGeGLU: middle.joinedGeGLU, expertFront: middle.expertFront)
                     return [dense, experts] + (weights.map { [$0] } ?? [])
                 }
                 return [owner.feedforward(arguments[0], isExpertPrefill: false)]

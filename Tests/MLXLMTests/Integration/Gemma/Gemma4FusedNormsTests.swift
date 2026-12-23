@@ -396,6 +396,71 @@ struct Gemma4FusedNormsTests {
 
     }
 
+    private final class Launches: @unchecked Sendable {
+        private let lock = NSLock()
+        private var found: Set<String> = []
+        var names: Set<String> { lock.withLock { found } }
+        func add(_ name: String) { lock.withLock { _ = found.insert(name) } }
+    }
+
+    /// `DARKBLOOM_GEMMA4_JOINED_READS`: a step of one or several requests takes
+    /// both joined kernels and keeps its logits.
+    /// `DARKBLOOM_GEMMA4_EXPERT_FRONT` with it, at the width it covers; from
+    /// eight rows on the experts are sorted and keep their own launches.
+    @Test(arguments: [1, 2, 3, 4, 8], [false, true])
+    func joinedReadsAreTakenAndKeepLogits(rows: Int, front: Bool) throws {
+        guard verified else { return }
+        let takesFront = front && rows < 8
+        let built = Launches()
+        let model = Gemma4TextModel(
+            try configuration(
+                moe: true, layers: 1, hidden: front ? 2816 : 128, experts: 128, selected: 8))
+        try randomize(model, seed: 19_438)
+        quantize(model: model) { path, _ in
+            path.contains(".experts.")
+                ? (groupSize: 32, bits: 4, mode: .affine)
+                : (groupSize: 64, bits: 8, mode: .affine)
+        }
+        model.train(false)
+        let layer = try #require(model.modules().compactMap { $0 as? Gemma4DecoderLayer }.first)
+        try #require(try layer.selfAttn.prepareFusedQKV(enabled: true))
+        try #require(try layer.mlp.prepareFusedGateUp())
+        func decode(_ joined: Bool) -> (logits: Data, recorded: [Data], taken: [UInt64]) {
+            func counts() -> [UInt64] {
+                [.joinedPrologue, .joinedGeGLU, .expertFront].map {
+                    CBv2WayCounts.bySize($0)[rows] ?? 0
+                }
+            }
+            return Gemma4FusedNorms.$joinedReadsOverride.withValue(joined) {
+                GeGLUExpertFront.$enabledOverride.withValue(joined && front) {
+                    GeGLUExpertFront.$launchObserverForTesting.withValue({ built.add("front") }) {
+                        ExactGeGLU.$joinedLaunchObserverForTesting.withValue(
+                            { built.add("geglu") }, operation: step)
+                    }
+                }
+            }
+            func step() -> (logits: Data, recorded: [Data], taken: [UInt64]) {
+                let before = counts()
+                let cache = RecordingCache(
+                    layerIndex: 0,
+                    kind: CBv2LayerKind(attention: .full, headDim: 64, kvHeads: 1, queryHeads: 2),
+                    offsets: MLXArray((0 ..< rows).map { Int32(37 + 1_021 * $0) }))
+                let tokens = MLXArray((0 ..< rows).map { Int32(7 + 5 * $0) }).reshaped(rows, 1)
+                let logits = bytes(model(tokens, cache: [cache]))
+                return (logits, cache.recorded.map(bytes), zip(counts(), before).map { $0 - $1 })
+            }
+        }
+        let separate = decode(false)
+        #expect(built.names.isEmpty)
+        let joined = decode(true)
+        #expect(built.names == (takesFront ? ["front", "geglu"] : ["geglu"]))
+        let again = decode(false)
+        #expect(separate.taken == [0, 0, 0] && again.taken == [0, 0, 0])
+        #expect(joined.taken == [1, 1, takesFront ? 1 : 0])
+        #expect(joined.recorded == separate.recorded && joined.recorded.count == 3)
+        #expect(joined.logits == separate.logits && again.logits == separate.logits)
+    }
+
     /// An attention output in another dtype (a float32 output projection)
     /// keeps the unfused tail and its promotion.
     @Test func anotherOutputDtypeKeepsTheUnfusedOps() throws {
@@ -588,6 +653,15 @@ struct Gemma4FusedNormsTests {
                         expectExact(fused.queries, expectedQ)
                         expectExact(fused.keys, expectedK)
                         expectExact(fused.values, expectedV)
+                        let hasValues = values === v
+                        let joined = Gemma4FusedNorms.attentionPrologue(
+                            joined: concatenated(hasValues ? [q, k, v] : [q, k], axis: -1),
+                            hasValues: hasValues, queryHeads: queryHeads,
+                            keyValueHeads: kvHeads, headDim: dims, queryWeight: wq,
+                            keyWeight: wk, offsets: offsets, rotation: rotation, eps: eps)
+                        expectExact(joined.queries, expectedQ)
+                        expectExact(joined.keys, expectedK)
+                        expectExact(joined.values, expectedV)
                     }
                 }
             }
@@ -814,6 +888,12 @@ struct Gemma4FusedNormsTests {
                 let up = random(shape, seed + 1, dtype, scale: 2)
                 try #require(ExactGeGLU.supports(gate, up))
                 expectExact(ExactGeGLU.apply(gate, up), compiledGeGLU(gate, up))
+                let joined = concatenated([gate, up], axis: -1)
+                #expect(!ExactGeGLU.supports(joined: joined))
+                ExactGeGLU.$joinedInScope.withValue(true) {
+                    #expect(ExactGeGLU.supports(joined: joined))
+                }
+                expectExact(ExactGeGLU.apply(joined: joined), compiledGeGLU(gate, up))
             }
         }
         // Prompt-sized calls keep the compiled ops.
