@@ -156,11 +156,15 @@ public struct Qwen3VLProcessor: UserInputProcessor {
             }, patch: config)
         let messages = Qwen3VLMessageGenerator().generate(
             from: input.removingSpecialTokenLabels(using: tokenizer))
-        let promptTokens = try QwenVL.replacePaddingTokens(
-            in: tokenizer.applyChatTemplate(
-                messages: messages, tools: input.tools, additionalContext: input.additionalContext),
-            frames: images.map(\.grid), paddingToken: "<|image_pad|>",
-            mergeSize: config.mergeSize, tokenizer: tokenizer)
+        let rendered = try tokenizer.applyChatTemplate(
+            messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+        let promptTokens =
+            try QwenImagePipeline.expandingPlaceholders(
+                in: rendered, frames: images.map(\.grid), paddingToken: "<|image_pad|>",
+                mergeSize: config.mergeSize, tokenizer: tokenizer)
+            ?? QwenVL.replacePaddingTokens(
+                in: rendered, frames: images.map(\.grid), paddingToken: "<|image_pad|>",
+                mergeSize: config.mergeSize, tokenizer: tokenizer)
         let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
         return QwenImagePieces(
             input: LMInput(

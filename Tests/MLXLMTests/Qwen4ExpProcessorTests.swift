@@ -246,6 +246,28 @@ final class Qwen4ExpProcessorTests: XCTestCase {
         XCTAssertEqual(QwenImagePipeline.counts.alone - before.alone, 1)
     }
 
+    func testExpandedPlaceholdersEqualTheEncodedOnes() throws {
+        let tokenizer = ImagesTokenFixture()
+        let frames = [THW(1, 2, 2), THW(1, 30, 40), THW(1, 64, 80)]
+        let prompt = [9, 1, 7, 2, 4, 4, 1, 7, 2, 1, 7, 2, 8]
+        XCTAssertEqual(
+            try XCTUnwrap(
+                QwenImagePipeline.expandingPlaceholders(
+                    in: prompt, frames: frames, paddingToken: "<|image_pad|>", mergeSize: 2,
+                    tokenizer: tokenizer)),
+            try QwenVL.replacePaddingTokens(
+                in: prompt, frames: frames, paddingToken: "<|image_pad|>", mergeSize: 2,
+                tokenizer: tokenizer))
+        XCTAssertNil(
+            try QwenImagePipeline.expandingPlaceholders(
+                in: [9, 1, 7, 2, 8], frames: frames, paddingToken: "<|image_pad|>", mergeSize: 2,
+                tokenizer: tokenizer), "the encoding path reports the mismatch")
+        XCTAssertNil(
+            try QwenImagePipeline.expandingPlaceholders(
+                in: prompt, frames: frames, paddingToken: "<|other|>", mergeSize: 2,
+                tokenizer: tokenizer), "not one token a placeholder")
+    }
+
     func testOnlyRequestsWithStillImagesAreTakenApart() throws {
         let processor = try pipelineProcessor()
         XCTAssertNil(try processor.prepareInPieces(input: UserInput(prompt: "x")))
