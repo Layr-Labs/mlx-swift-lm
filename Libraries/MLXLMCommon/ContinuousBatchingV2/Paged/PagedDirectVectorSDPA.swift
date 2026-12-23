@@ -2400,6 +2400,13 @@ public enum CBv2SDPATail {
     public static func preCheck() throws -> Int? { try PagedDirectVectorSDPA.preCheckTail() }
 }
 
+/// Load-time entry of the dense window's one call from 1,024 keys on
+/// (`PagedCausalVectorVerify.preCheckTwoPass`).
+public enum Qwen4DenseWindow1K {
+    @discardableResult
+    public static func preCheck() throws -> Bool? { try PagedCausalVectorVerify.preCheckTwoPass() }
+}
+
 /// The fast verify launch's load-time self-check (`PagedDirectVectorSDPA`).
 public enum Qwen4PagedVerifySDPA {
     public static func preCheck(dtypes: [DType]) -> (checked: Int, failed: Int) {

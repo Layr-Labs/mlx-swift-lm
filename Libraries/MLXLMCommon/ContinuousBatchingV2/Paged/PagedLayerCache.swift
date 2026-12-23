@@ -1703,7 +1703,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 keysStart: finalRange.start, keys: finalRange.length,
                 columnLengths: (0 ..< width).map {
                     attendRange(row: row, qPosFromEnd: width - 1 - $0)
-                })
+                }, twoPass: true)
             {
                 // One causal vector-kernel call: column t visits exactly the
                 // keys of its own prefix, in the same per-simdgroup order.
@@ -1711,7 +1711,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                     MLXFast.scaledDotProductAttention(
                         queries: queries[index ..< index + 1], keys: attnKeys, values: attnValues,
                         scale: scale, mask: .causal, sinks: querySinks))
-                PagedCausalVectorVerify.record()
+                PagedCausalVectorVerify.record(width: width, keys: finalRange.length)
                 continue
             }
             var columns: [MLXArray] = []
@@ -4089,7 +4089,7 @@ extension PagedLayerCache {
                     kvHeads: keys.dim(1), keysStart: row.baseOffset, keys: keysAfter,
                     columnLengths: (0 ..< l).map {
                         (start: row.baseOffset, length: keysAfter - (l - 1 - $0))
-                    })
+                    }, twoPass: true)
             else { return nil }
         }
         // `updateAndAttend`, in order.
@@ -4147,7 +4147,7 @@ extension PagedLayerCache {
                     keysStart: finalRange.start, keys: finalRange.length,
                     columnLengths: (0 ..< l).map {
                         attendRange(row: row, qPosFromEnd: l - 1 - $0)
-                    }),
+                    }, twoPass: true),
                 "Qwen4 dense read: the prevalidated verify window left the causal vector call")
             guard
                 let gathered = row.gatherRangeCovering(
@@ -4159,7 +4159,7 @@ extension PagedLayerCache {
                 values: cast(gathered.values, to: queries.dtype),
                 scale: scale, mask: .causal,
                 sinks: CBv2AttentionV1.sdpaSinks(nil, queryDType: queries.dtype))
-            PagedCausalVectorVerify.record()
+            PagedCausalVectorVerify.record(width: l, keys: finalRange.length)
         }
         advancePositionOffsets(by: l)
         Qwen4DenseDecodeReadInvocation.record(width: l)

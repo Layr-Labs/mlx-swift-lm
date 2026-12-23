@@ -43,6 +43,41 @@ struct PagedCausalVectorVerifyTests {
         #expect(compared > 0)
     }
 
+    /// From 1,024 keys on for the first column: every length up to the QSA budget.
+    @Test(.enabled(if: GPU.deviceInfo().architecture == "applegpu_g17d"))
+    func twoPassWindowKeepsEveryColumnsBits() throws {
+        let found = try PagedCausalVectorVerify.twoPassDifferences(
+            firsts: Array(1_024 ... 1_060) + Array(stride(from: 1_061, to: 2_030, by: 13))
+                + [1_400] + Array(2_030 ... 2_047))
+        #expect(found.isEmpty, "\(found.prefix(8))")
+        Memory.clearCache()
+    }
+
+    /// Only where every column takes the two-pass kernel by itself, and only after the check.
+    @Test(.enabled(if: GPU.deviceInfo().architecture == "applegpu_g17d"))
+    func twoPassAppliesFromTheFirstColumnOn() throws {
+        typealias P = PagedCausalVectorVerify
+        P.twoPassOverride = true
+        defer { P.twoPassOverride = nil }
+        #expect(try P.preCheckTwoPass() == true)
+        func applies(_ width: Int, _ keys: Int, twoPass: Bool = true) -> Bool {
+            P.applies(
+                enabled: true, width: width, queryHeads: 16, kvHeads: 2, keysStart: 0, keys: keys,
+                columnLengths: (0 ..< width).map { (0, keys - (width - 1 - $0)) },
+                twoPass: twoPass)
+        }
+        for width in 2 ... 4 {
+            #expect(applies(width, 1_023))
+            for keys in 1_024 ..< 1_023 + width { #expect(!applies(width, keys), "\(width) \(keys)") }
+            #expect(applies(width, 1_023 + width))
+            #expect(applies(width, 2_048))
+            #expect(!applies(width, 2_049))
+            #expect(!applies(width, 1_400, twoPass: false))
+        }
+        P.twoPassOverride = false
+        #expect(!applies(2, 1_400))
+    }
+
     @Test func appliesOnlyToEligibleWindows() {
         typealias P = PagedCausalVectorVerify
         func columns(_ width: Int, _ keys: Int, start: Int = 5) -> [(start: Int, length: Int)] {

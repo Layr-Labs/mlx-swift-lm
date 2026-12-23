@@ -25,6 +25,7 @@ public enum CBv2WayCounts {
         case filteredDraw
         case draftsSubmittedOnce
         case historyInTurn
+        case denseWindow1K
         case secondDraftFirst
         case packedHead
 
@@ -65,6 +66,7 @@ public enum CBv2WayCounts {
             case .filteredDraw: "filtered-draw(rows)"
             case .draftsSubmittedOnce: "drafts-submitted-once(requests)"
             case .historyInTurn: "history-in-turn(rows)"
+            case .denseWindow1K: "dense-window-1k(words)"
             case .secondDraftFirst: "second-draft-first(requests)"
             case .packedHead: "packed-head(rows)"
             }

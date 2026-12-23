@@ -1214,6 +1214,54 @@ struct Qwen4MultirowEngineTests {
         }
     }
 
+    /// Dense windows of 1,024 stored tokens and more in one call: the same tokens for a request
+    /// alone and in groups, across 1,024 and across the 2,048-token budget, and the way taken.
+    @Test(.enabled(if: GPU.deviceInfo().architecture == "applegpu_g17d"), arguments: [
+        [1_005], [1_400], [2_020], [1_400, 1_100], [1_005, 1_400, 2_020], [2_100, 2_200, 1_400],
+        [2_100, 1_005, 1_990],
+    ])
+    func testDenseWindows1KKeepTheTokens(_ prompts: [Int]) async throws {
+        let target = productionAttentionModel()
+        defer { PagedCausalVectorVerify.twoPassOverride = nil }
+        func tokens(_ on: Bool) async throws -> [CBv2RequestID: [Int]] {
+            PagedCausalVectorVerify.twoPassOverride = on
+            if on { #expect(try Qwen4DenseWindow1K.preCheck() == true) }
+            let engine = try engine(
+                target: target, rows: prompts.count, mtp: true, maximumSequence: 4_096,
+                prefold: true)
+            engine.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
+            let streams = try prompts.enumerated().map { index, length in
+                let request = CBv2Request(
+                    id: .init(UInt64(700 + index)),
+                    promptTokens: (0 ..< length).map { 1 + ($0 * (7 + 2 * index) + index) % 61 },
+                    sampling: .init(temperature: 0), maxTokens: 64)
+                return (id: request.id, stream: try engine.submit(request))
+            }
+            var out: [CBv2RequestID: [Int]] = [:]
+            await withTaskGroup(of: (CBv2RequestID, CBv2SchedCollected).self) { group in
+                for item in streams {
+                    group.addTask {
+                        (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 120))
+                    }
+                }
+                for await (id, collected) in group {
+                    #expect(collected.finishReason == .length, "\(id)")
+                    out[id] = collected.tokens
+                }
+            }
+            await engine.shutdown()
+            return out
+        }
+        func taken() -> UInt64 { CBv2WayCounts.bySize(.denseWindow1K).values.reduce(0, +) }
+        let start = taken()
+        let today = try await tokens(false)
+        #expect(today.count == prompts.count)
+        #expect(taken() == start)
+        #expect(try await tokens(true) == today)
+        #expect(taken() > start)
+        Memory.clearCache()
+    }
+
     // MARK: - Requests with images
 
     /// A request as a served image request arrives: causal spans over

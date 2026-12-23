@@ -6377,6 +6377,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 try CBv2SDPATail.preCheck() ?? -1
             }
         }
+        // Off, or not this chip: nil. A thrown error leaves it unchecked, so off.
+        _ = try? Qwen4DenseWindow1K.preCheck()
         if CBv2ParallelArgMax.vectorEnabled {
             _ = qwen4PromptLaunchMatches("qwen4-pick-vector") {
                 try CBv2ParallelArgMax.preCheckVector() ?? -1
