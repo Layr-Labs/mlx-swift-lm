@@ -642,8 +642,21 @@ private final class CBv2StepMaskDrafter: CBv2MTPStepGrammarSource {
     }
 }
 
+/// Submits `requests` in one frame of the engine's queue, so that no step runs before all of
+/// them have arrived: which rows share a step does not depend on how busy the machine is.
+func cbv2SubmitTogether(_ engine: EngineV2, _ requests: [CBv2Request]) throws
+    -> [AsyncStream<CBv2Event>]
+{
+    var streams: [AsyncStream<CBv2Event>] = []
+    try engine.loopForTesting.onEngineQueueSync {
+        for request in requests { streams.append(try engine.submit(request)) }
+    }
+    return streams
+}
+
 /// Refuses about a quarter of the vocabulary at every position; nothing is allowed at
-/// `deadState`. `previews` false: no pure preview, as most tool grammars.
+/// `deadState`. `previews` false: no pure preview, as most tool grammars. `confirmed` hears of
+/// every confirmed token's new state, on the engine's queue.
 final class CBv2QuarterConstraint: CBv2TokenConstraint, Sendable {
     let mode: CBv2TokenConstraintMode = .required
     let initialState = 0
@@ -651,8 +664,13 @@ final class CBv2QuarterConstraint: CBv2TokenConstraint, Sendable {
     let maxTokens: Int
     let deadState: Int?
     let previews: Bool
+    let confirmed: (@Sendable (Int) -> Void)?
 
-    init(deadState: Int? = nil, previews: Bool = true, maxTokens: Int = 12) {
+    init(
+        deadState: Int? = nil, previews: Bool = true, maxTokens: Int = 12,
+        confirmed: (@Sendable (Int) -> Void)? = nil
+    ) {
+        self.confirmed = confirmed
         self.maxTokens = maxTokens
         self.deadState = deadState
         self.previews = previews
@@ -666,10 +684,14 @@ final class CBv2QuarterConstraint: CBv2TokenConstraint, Sendable {
         remainingTokens > 0 ? (0 ..< 256).filter { admits($0, state) } : []
     }
 
-    func nextState(state: Int, tokenID: Int) -> Int? { admits(tokenID, state) ? state + 1 : nil }
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        guard admits(tokenID, state) else { return nil }
+        confirmed?(state + 1)
+        return state + 1
+    }
     var allowsSpeculativeGrammarPreview: Bool { previews }
     func previewNextState(state: Int, tokenID: Int) -> Int? {
-        previews ? nextState(state: state, tokenID: tokenID) : nil
+        previews && admits(tokenID, state) ? state + 1 : nil
     }
     func maskCacheKey(state: Int, remainingTokens: Int) -> Int? {
         remainingTokens > 0 && state != deadState ? state % 4 : nil
@@ -890,7 +912,7 @@ struct CBv2MTPEngineParityTests {
                         promptLengths: lengths, guess: guess, inStep: inStep, perRow: perRow),
                     verificationMode: .rectangular, constrainedSpeculation: true,
                     needsPreview: true)
-                let streams = try (0 ..< rows).map { try engine.submit(item($0)) }
+                let streams = try cbv2SubmitTogether(engine, (0 ..< rows).map(item))
                 for (index, stream) in streams.enumerated() {
                     let actual = await cbv2SchedCollect(stream)
                     let label = "\(rows) rows, request \(index), in step \(inStep)"
@@ -933,7 +955,7 @@ struct CBv2MTPEngineParityTests {
                     promptLengths: items.map(\.promptTokens.count), guess: .right, inStep: true, perRow: true),
                 verificationMode: .rectangular, constrainedSpeculation: true, needsPreview: true,
                 needsCompany: true)
-            let streams = try items.map { try engine.submit($0) }
+            let streams = try cbv2SubmitTogether(engine, items)
             for (index, stream) in streams.enumerated() {
                 let actual = await cbv2SchedCollect(stream)
                 #expect(actual.tokens == expected[index].tokens)
@@ -947,16 +969,29 @@ struct CBv2MTPEngineParityTests {
         #expect(try await drafted([item(0, constrained: false)]) > 0)
         let pair = try await drafted([item(0), item(1)])
         let uneven = try await drafted([item(0, maxTokens: 5), item(1)])
-        #expect(pair > 0 && uneven > 0 && uneven < pair)
+        #expect(pair > 0 && uneven > 0 && uneven < pair, "\(pair) and \(uneven)")
     }
 
     /// A constrained request that joins while another one writes, whatever the drafts are:
-    /// both have the tokens of the request alone. Neither drafts before the other is there.
+    /// both have the tokens of the request alone. Neither drafts before the other is there. The
+    /// second one is submitted when the first one's grammar confirms its fourth token.
     @Test(arguments: CBv2ScriptedGuess.allCases, [Float(0), 1])
     func aGrammarRowJoinsInTheMiddle(_ guess: CBv2ScriptedGuess, _ temperature: Float) async throws {
+        /// Engine queue only until the first request has finished.
+        final class Join: @unchecked Sendable {
+            var submit: (() throws -> AsyncStream<CBv2Event>)?
+            var stream: AsyncStream<CBv2Event>?
+            var draftedBefore: Int?
+        }
+        let join = Join()
         let fixture = try makeFixture(deterministicTarget: true)
         let lengths = [5, 65]
-        let items = [56, 12].enumerated().map { index, maxTokens in
+        let joins: @Sendable (Int) -> Void = { state in
+            guard state == 4, let submit = join.submit else { return }
+            join.submit = nil
+            join.stream = try? submit()
+        }
+        let items = [56, 12].enumerated().map { (index: Int, maxTokens: Int) -> CBv2Request in
             var item = request(
                 id: UInt64(8400 + index), prompt: (0 ..< lengths[index]).map { 1 + ($0 * 7 + index) % 200 },
                 maxTokens: maxTokens)
@@ -964,7 +999,8 @@ struct CBv2MTPEngineParityTests {
                 temperature: temperature, topP: 0.95, topK: temperature > 0 ? 40 : 0,
                 seed: UInt64(90 + index))
             item.stopTokens = [0]
-            item.tokenConstraint = CBv2QuarterConstraint(maxTokens: maxTokens)
+            item.tokenConstraint = CBv2QuarterConstraint(
+                maxTokens: maxTokens, confirmed: index == 1 ? nil : joins)
             return item
         }
         var expected: [CBv2SchedCollected] = []
@@ -980,20 +1016,17 @@ struct CBv2MTPEngineParityTests {
                 guess: guess, inStep: true, perRow: true),
             verificationMode: .rectangular, constrainedSpeculation: true, needsPreview: true,
             needsCompany: true)
-        let first = try engine.submit(items[0])
-        var early: [Int] = []
-        for await event in first {
-            guard case .delta(_, let tokens, _) = event else { break }
-            early += tokens
-            if early.count >= 3 { break }
+        join.submit = {
+            join.draftedBefore = engine.mtpMetricsSnapshot()?.draftedTokens
+            return try engine.submit(items[1])
         }
-        #expect(engine.mtpMetricsSnapshot()?.draftedTokens == 0)
-        let joiner = await cbv2SchedCollect(try engine.submit(items[1]))
-        let rest = await cbv2SchedCollect(first)
+        let first = await cbv2SchedCollect(try engine.submit(items[0]))
+        let joiner = await cbv2SchedCollect(try #require(join.stream))
+        #expect(join.draftedBefore == 0)
         #expect(joiner.tokens == expected[1].tokens)
         #expect(joiner.finishReason == expected[1].finishReason)
-        #expect(early + rest.tokens == expected[0].tokens)
-        #expect(rest.finishReason == expected[0].finishReason)
+        #expect(first.tokens == expected[0].tokens)
+        #expect(first.finishReason == expected[0].finishReason)
         let metrics = try #require(engine.mtpMetricsSnapshot())
         await engine.shutdown()
         #expect(metrics.draftedTokens > 0)

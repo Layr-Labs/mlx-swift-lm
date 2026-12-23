@@ -146,7 +146,7 @@ struct CBv2MTPDraftsAheadTests {
     }
 
     private func answers(_ engine: EngineV2, _ requests: [CBv2Request]) async throws -> [[Int]] {
-        let streams = try requests.map { try engine.submit($0) }
+        let streams = try cbv2SubmitTogether(engine, requests)
         var found = [[Int]](repeating: [], count: requests.count)
         await withTaskGroup(of: (Int, [Int]).self) { group in
             for (index, stream) in streams.enumerated() {
