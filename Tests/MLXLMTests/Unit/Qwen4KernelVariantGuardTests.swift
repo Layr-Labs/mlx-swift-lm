@@ -168,6 +168,16 @@ extension UnitTests {
             window("Qwen4ExpPlaneHead.swift", "TC = rows", "for rows in 2 ... 4"),
             window("Qwen4ExpVerifyTile8.swift", "TC = rows", "for rows in 2 ... 4"),
             Entry(
+                "Qwen4ExpWideSelect.swift", [#"\(blocks)"#],
+                .bounded(
+                    variants: "8, 16, 32", "keys a subtile, one value per process", owner: "DECODE",
+                    relies: [
+                        (
+                            "Qwen4ExpWideSelect.swift",
+                            #"return raw == "8" ? 8 : raw == "16" ? 16 : 32"#
+                        )
+                    ])),
+            Entry(
                 "Qwen4ExpVerifyTile8.swift", [#"\(rows)"#],
                 .bounded(
                     variants: "2 or ROWS", "literal Metal loop bounds", owner: "MTP",

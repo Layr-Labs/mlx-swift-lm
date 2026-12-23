@@ -104,8 +104,13 @@ enum Qwen4ExpWideSelect {
             modelType: modelType, gpu: gpu, environment: environment)
     }
 
-    /// Blocks per SIMD-group subtile.
-    static let subtileBlocks = 32
+    /// Blocks per SIMD-group subtile: 32, or `DARKBLOOM_QWEN4_QSA_ROWS_WIDE_BN` = 8 or 16, as
+    /// `DARKBLOOM_QWEN4_QSA_WIDE_BN` for one request. Every key's arithmetic is the same.
+    static let subtileBlocks: Int = {
+        let raw = Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_QSA_ROWS_WIDE_BN"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "8" ? 8 : raw == "16" ? 16 : 32
+    }()
     /// SIMD groups per score threadgroup.
     static let simdgroups = 4
     static let scoreThreads = 32 * simdgroups
@@ -133,8 +138,12 @@ enum Qwen4ExpWideSelect {
 
     /// The wide score kernel, one batch row per threadgroup y (stage B's
     /// row operands: `pooled0 ...`, `row_params`).
-    static let scoreSource = """
-            constexpr int BN = 32;
+    static let scoreSource = scoreSource(blocks: subtileBlocks)
+
+    static func scoreSource(blocks: Int) -> String {
+        """
+            constexpr int BN = \(blocks);
+            constexpr int J = BN / 8;
             constexpr int SGS = 4;
             constexpr int H = 4;
             constexpr int D = 128;
@@ -190,10 +199,10 @@ enum Qwen4ExpWideSelect {
             const int row = sm;
             for (int st = int(tg_n) * SGS + int(sg); st < subtiles; st += int(tgs_n) * SGS) {
                 const int c_col = st * BN;
-                QsaMMATile<float, 1, 4> C0;
-                QsaMMATile<float, 1, 4> C1;
-                QsaMMATile<float, 1, 4> C2;
-                QsaMMATile<float, 1, 4> C3;
+                QsaMMATile<float, 1, J> C0;
+                QsaMMATile<float, 1, J> C1;
+                QsaMMATile<float, 1, J> C2;
+                QsaMMATile<float, 1, J> C3;
                 C0.clear();
                 C1.clear();
                 C2.clear();
@@ -203,9 +212,9 @@ enum Qwen4ExpWideSelect {
                     // Stage B's Bs tile element for block c_col + j * 8 + sn + e,
                     // dimension d + sm (zero past the row's blocks), read once for
                     // all four heads.
-                    QsaMMATile<float, 1, 4> Btile;
+                    QsaMMATile<float, 1, J> Btile;
                     STEEL_PRAGMA_UNROLL
-                    for (int j = 0; j < 4; ++j) {
+                    for (int j = 0; j < J; ++j) {
                         STEEL_PRAGMA_UNROLL
                         for (int e = 0; e < 2; ++e) {
                             const int gn = c_col + j * 8 + int(sn) + e;
@@ -217,35 +226,35 @@ enum Qwen4ExpWideSelect {
                     // Each head's chain: stage B's A fragment, the same MMA.
                     QsaMMATile<float, 1, 1> Atile;
                     Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 0 * D + d + sn]);
-                    qsa_tile_matmad<float, 1, 4, 1>(C0, Atile, Btile, C0);
+                    qsa_tile_matmad<float, 1, J, 1>(C0, Atile, Btile, C0);
                     Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 1 * D + d + sn]);
-                    qsa_tile_matmad<float, 1, 4, 1>(C1, Atile, Btile, C1);
+                    qsa_tile_matmad<float, 1, J, 1>(C1, Atile, Btile, C1);
                     Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 2 * D + d + sn]);
-                    qsa_tile_matmad<float, 1, 4, 1>(C2, Atile, Btile, C2);
+                    qsa_tile_matmad<float, 1, J, 1>(C2, Atile, Btile, C2);
                     Atile.template load<T, 1, 1, LDA, 1>(&As[sm * LDA + 3 * D + d + sn]);
-                    qsa_tile_matmad<float, 1, 4, 1>(C3, Atile, Btile, C3);
+                    qsa_tile_matmad<float, 1, J, 1>(C3, Atile, Btile, C3);
                 }
                 // max(., 0) of each head, added in head order (stage B's Acc).
-                QsaMMATile<float, 1, 4> Acc;
+                QsaMMATile<float, 1, J> Acc;
                 Acc.clear();
                 STEEL_PRAGMA_UNROLL
-                for (int t = 0; t < 8; ++t) {
+                for (int t = 0; t < 2 * J; ++t) {
                     Acc.elems()[t] += metal::max(C0.elems()[t], 0.0f);
                 }
                 STEEL_PRAGMA_UNROLL
-                for (int t = 0; t < 8; ++t) {
+                for (int t = 0; t < 2 * J; ++t) {
                     Acc.elems()[t] += metal::max(C1.elems()[t], 0.0f);
                 }
                 STEEL_PRAGMA_UNROLL
-                for (int t = 0; t < 8; ++t) {
+                for (int t = 0; t < 2 * J; ++t) {
                     Acc.elems()[t] += metal::max(C2.elems()[t], 0.0f);
                 }
                 STEEL_PRAGMA_UNROLL
-                for (int t = 0; t < 8; ++t) {
+                for (int t = 0; t < 2 * J; ++t) {
                     Acc.elems()[t] += metal::max(C3.elems()[t], 0.0f);
                 }
                 STEEL_PRAGMA_UNROLL
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < J; ++j) {
                     const thread auto& frag = Acc.frag_at(0, j);
                     STEEL_PRAGMA_UNROLL
                     for (int e = 0; e < 2; ++e) {
@@ -260,18 +269,20 @@ enum Qwen4ExpWideSelect {
             }
             threadgroup_clear(tid, uint(32 * SGS), As);
         """
+    }
 
     /// The score source for `bindings` pooled bindings: threadgroup y picks
     /// its row's binding (stage B's selection lines).
-    static func scoresSource(bindings: Int) -> String {
+    static func scoresSource(bindings: Int, blocks: Int = subtileBlocks) -> String {
+        let source = scoreSource(blocks: blocks)
         let anchor = "SELECT_ROW_BINDING"
         precondition(
-            scoreSource.components(separatedBy: anchor).count == 2,
+            source.components(separatedBy: anchor).count == 2,
             "Qwen4 wide select: the score source moved")
         let select = (1 ..< bindings).map {
             "        if (batch_row == \($0)u) pooled = pooled\($0);"
         }.joined(separator: "\n")
-        return scoreSource.replacingOccurrences(of: anchor, with: select)
+        return source.replacingOccurrences(of: anchor, with: select)
     }
 
     /// 1,024-thread 3-pass 11-bit coalesced ascending top-k reading each
@@ -298,17 +309,18 @@ enum Qwen4ExpWideSelect {
     }()
 
     private static let kernelLock = NSLock()
-    nonisolated(unsafe) private static var scoreKernels: [Int: MLXFast.MLXFastKernel] = [:]
+    nonisolated(unsafe) private static var scoreKernels: [[Int]: MLXFast.MLXFastKernel] = [:]
 
-    private static func scoreKernel(bindings: Int) -> MLXFast.MLXFastKernel {
+    private static func scoreKernel(bindings: Int, blocks: Int) -> MLXFast.MLXFastKernel {
         kernelLock.withLock {
-            if let cached = scoreKernels[bindings] { return cached }
+            if let cached = scoreKernels[[bindings, blocks]] { return cached }
             let kernel = MLXFast.metalKernel(
-                name: "darkbloom_qwen4_qsa_indexer_score_wide_rows\(bindings)",
+                name: "darkbloom_qwen4_qsa_indexer_score_wide_rows\(bindings)"
+                    + (blocks == 32 ? "" : "_bn\(blocks)"),
                 inputNames: ["queries"] + (0 ..< bindings).map { "pooled\($0)" } + ["row_params"],
-                outputNames: ["scores"], source: scoresSource(bindings: bindings),
+                outputNames: ["scores"], source: scoresSource(bindings: bindings, blocks: blocks),
                 header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
-            scoreKernels[bindings] = kernel
+            scoreKernels[[bindings, blocks]] = kernel
             return kernel
         }
     }
@@ -325,10 +337,27 @@ enum Qwen4ExpWideSelect {
         header: qwen4IndexerScoreHeader + qwen4TopK1024Header, ensureRowContiguous: true)
 
     /// Score threadgroups per row for rows of at most `maxBlocks` blocks.
-    static func threadgroupsPerRow(maxBlocks: Int, subtilesPerSimdgroup: Int) -> Int {
-        let subtiles = (maxBlocks + subtileBlocks - 1) / subtileBlocks
+    static func threadgroupsPerRow(
+        maxBlocks: Int, subtilesPerSimdgroup: Int, blocks: Int = subtileBlocks
+    ) -> Int {
+        let subtiles = (maxBlocks + blocks - 1) / blocks
         let perThreadgroup = simdgroups * max(1, subtilesPerSimdgroup)
         return max(1, (subtiles + perThreadgroup - 1) / perThreadgroup)
+    }
+
+    /// The scores alone, with any block size (tests).
+    static func scores(
+        _ operands: Qwen4ExpBatchedSparseSelect.Operands, subtilesPerSimdgroup: Int, blocks: Int
+    ) -> MLXArray {
+        let groups = threadgroupsPerRow(
+            maxBlocks: operands.maxBlocks, subtilesPerSimdgroup: subtilesPerSimdgroup,
+            blocks: blocks)
+        return scoreKernel(bindings: operands.bindings, blocks: blocks)(
+            [operands.queries] + operands.keys + [operands.params],
+            template: [("T", operands.dtype)],
+            grid: (groups * scoreThreads, operands.rows, 1), threadGroup: (scoreThreads, 1, 1),
+            outputShapes: [[1, operands.totalQueries, operands.maxBlocks]],
+            outputDTypes: [.float32])[0]
     }
 
     static func selectedBlocks(
@@ -357,7 +386,8 @@ enum Qwen4ExpWideSelect {
         }
         return selectScored(
             operands, subtilesPerSimdgroup: subtilesPerSimdgroup,
-            kernel: scoreKernel(bindings: operands.bindings), longBank: longBank, bitmap: bitmap,
+            kernel: scoreKernel(bindings: operands.bindings, blocks: subtileBlocks),
+            longBank: longBank, bitmap: bitmap,
             stream: !bitmap && longBank == nil && keyMajorBank == nil
                 && (streamEnabled ?? (Qwen4ExpSelectorStream.enabledInProcess()
                     && Qwen4ExpSelectorStream.verifiedBatched(

@@ -1119,3 +1119,11 @@ reapply a value at launch.
 | `DARKBLOOM_QWEN4_QSA_ROW_LISTS` | Opt into row lists for eligible prompt queries. Unset restores the parent attention path. |
 | `DARKBLOOM_QWEN4_QMV_SHARED_KSPLIT` | Opt into split-K for checked multirow shared projections. Unset restores the ordinary projection. |
 | `DARKBLOOM_QWEN4_OUT_TILE_ROWS6` | Opt into the six-row output tile. Unset keeps the previous layout. |
+
+#### Two to four requests in one step
+
+All off by default. Each brings a part of the one-request path to several requests. Tokens stay the same.
+
+| Optional key | Activation and rollback |
+| --- | --- |
+| `DARKBLOOM_QWEN4_QSA_ROWS_WIDE_BN` | `8` or `16` keys a subtile in the wide index scores of several requests, as `DARKBLOOM_QWEN4_QSA_WIDE_BN` for one. Unset or any other value keeps 32. |
