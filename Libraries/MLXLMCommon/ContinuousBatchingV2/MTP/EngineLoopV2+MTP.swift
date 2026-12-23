@@ -296,6 +296,7 @@ extension EngineLoopV2 {
             if let verify = graph.verify {
                 mtpSpeculateDeviceOutcomeAfterVerify(
                     verify, driver: mtp, earlyContext: earlyContext)
+                mtpDraftAhead(verify, driver: mtp)
             }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(

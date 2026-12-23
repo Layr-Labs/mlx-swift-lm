@@ -16,6 +16,7 @@ public enum CBv2WayCounts {
         case expertDown
         case topPDraw, topPReplay
         case draftColumns
+        case draftsAhead, draftsAheadDropped
         case promptRoom, stepMasksAside
         case denseHistory, longHistory
         case copyStep
@@ -56,6 +57,8 @@ public enum CBv2WayCounts {
             case .topPDraw: "top-p-draw(rows)"
             case .topPReplay: "top-p-replay(rows)"
             case .draftColumns: "draft-columns(requests)"
+            case .draftsAhead: "drafts-ahead(requests)"
+            case .draftsAheadDropped: "drafts-ahead-dropped(requests)"
             case .promptRoom: "prompt-room(prompts)"
             case .stepMasksAside: "step-masks-aside(requests)"
             case .denseHistory: "dense-history(requests)"

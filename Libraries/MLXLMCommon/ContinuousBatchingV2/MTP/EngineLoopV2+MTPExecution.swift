@@ -925,7 +925,10 @@ extension EngineLoopV2 {
 
         try CBv2NativePagedMTPWork.current?.finishOrdinaryConstruction()
         let verifyRows = singleVerify ? work : work.filter { $0.carry != nil }
-        if verifyRows.isEmpty { mtp.discardPrelaunchedDraft() }
+        if verifyRows.isEmpty {
+            mtp.discardPrelaunchedDraft()
+            mtp.draftsAhead = nil
+        }
         let verify = try mtpBuildVerifyGraph(
             verifyRows, driver: mtp, singleton: work.count == 1,
             cacheInnerState: &cacheInnerState)
@@ -1310,11 +1313,12 @@ extension EngineLoopV2 {
             captured.reserveCapacity(2 * batch)
         }
 
+        let ahead = mtp.takeDraftsAhead(for: verifyRows, k: plannedDepth)
         for row in verifyRows {
             let state = kvStates[row.rec.id]!
             let carry = row.carry!
             let storageRows = state.compactMap { $0 }
-            if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter {
+            if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter, ahead == nil {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
                 let fullRow = state[captureLayers.full]!
@@ -1657,6 +1661,8 @@ extension EngineLoopV2 {
             {
                 copiedWindow = try CBv2CopiedVerify.pack(seed: seedTokens[0], drafts: draftSteps)
             }
+        } else if let ahead {
+            draftSteps = ahead
         } else {
             let prepared = mtp.drafter.prepare(rows: captures)
             let coupled = (mtp.drafter as? any CBv2MTPCoupledStepDrafter).flatMap { drafter in
@@ -1929,7 +1935,7 @@ extension EngineLoopV2 {
     /// Freeze the round's pre-write KV captures against the in-place writes
     /// the very same graph is about to perform. See `CBv2MTPCaptureFence`
     /// for the hazard and the mechanism.
-    private func mtpFreezeCaptures(
+    func mtpFreezeCaptures(
         _ captured: [(row: CBv2SequenceKV, keys: MLXArray, values: MLXArray)]
     ) throws {
         // Contiguous rows are ARC-owned by their views and need nothing.

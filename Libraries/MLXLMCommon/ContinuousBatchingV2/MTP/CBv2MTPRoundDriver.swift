@@ -437,6 +437,9 @@ final class CBv2MTPRoundDriver {
     private var carries: [CBv2RequestID: CBv2MTPCarry] = [:]
     private var assistantStates: [CBv2RequestID: any CBv2MTPRequestState] = [:]
     private var prelaunchedDraft: CBv2MTPPrelaunchedDraft?
+    /// Drafts running behind the last round (`CBv2MTPDraftsAhead`).
+    var draftsAhead: CBv2MTPDraftsAhead?
+    var lastVerifyDepth: Int?
     /// Engine-instance-scoped prompt-lookup suffix index store (strictly isolated
     /// per request ID and evicted on invalidateCarry / requestDidFinish / drain).
     let promptSuffixStore = CBv2PromptSuffixStore()
@@ -1907,6 +1910,7 @@ final class CBv2MTPRoundDriver {
     /// catch these lazily, but dropping eagerly keeps no stale device
     /// arrays alive.
     func invalidateCarry(_ id: CBv2RequestID) {
+        draftsAhead = nil
         if prelaunchedDraft?.rowIDs.contains(id) == true { discardPrelaunchedDraft() }
         carries.removeValue(forKey: id)
         releaseAssistantState(id)
@@ -1919,6 +1923,7 @@ final class CBv2MTPRoundDriver {
     /// The request left the engine for good — ids are legally reusable, so
     /// every per-id trace must go (a reused id must never inherit a carry).
     func requestDidFinish(_ id: CBv2RequestID) {
+        draftsAhead = nil
         if prelaunchedDraft?.rowIDs.contains(id) == true { discardPrelaunchedDraft() }
         targetOnlyMediaRequests.remove(id)
         if goodputPlanRows.contains(id) { invalidateWorkload() }
@@ -1968,6 +1973,7 @@ final class CBv2MTPRoundDriver {
     /// Drain/shutdown drops every request trace and adaptive workload while
     /// retaining cumulative metrics for a final poll.
     func removeAllRequestState() {
+        draftsAhead = nil
         discardPrelaunchedDraft()
         invalidateWorkload()
         carries.removeAll(keepingCapacity: false)

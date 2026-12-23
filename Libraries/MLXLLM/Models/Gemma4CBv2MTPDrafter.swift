@@ -64,7 +64,7 @@ struct Gemma4Wave4: Sendable {
 /// CBv2 engine drafter for Gemma 4 MTP. Construct once per (drafter, target)
 /// pair; `init` binds the drafter to the target so compatibility validation
 /// errors surface at construction, not mid-round.
-public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
+public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAheadDrafter {
 
     /// Round-scoped state built by `prepare(rows:)`: the padded/stacked
     /// shared KV, the per-row padding masks, and the constant anchor
@@ -137,14 +137,17 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
 
     private var columnsAsRowsOverride: Bool?
     private var loneRowOverride: Bool?
+    private var draftsAheadOverride: Bool?
 
     convenience init(
         drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
-        batchesVerifyColumnsAsDecodeRows: Bool?, loneRow: Bool? = nil
+        batchesVerifyColumnsAsDecodeRows: Bool?, loneRow: Bool? = nil,
+        draftsAhead: Bool? = nil
     ) throws {
         try self.init(drafter: drafter, target: target)
         self.columnsAsRowsOverride = batchesVerifyColumnsAsDecodeRows
         self.loneRowOverride = loneRow
+        self.draftsAheadOverride = draftsAhead
     }
 
     public var batchesVerifyColumnsAsDecodeRows: Bool {
@@ -259,6 +262,51 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
             positionOffset: prepared.positionOffset,
             masks: prepared.masks)
         return (logits.squeezed(axis: 1), newHidden)
+    }
+
+    // MARK: - Drafts behind the running round
+
+    /// `DARKBLOOM_GEMMA4_MTP_DRAFTS_AHEAD=1` (`CBv2MTPDraftsAhead`), off
+    /// otherwise. Read once per process.
+    static let draftsAheadKey = "DARKBLOOM_GEMMA4_MTP_DRAFTS_AHEAD"
+    private static let draftsAheadInProcess =
+        ProcessInfo.processInfo.environment[draftsAheadKey] == "1"
+
+    public var draftsAhead: Bool { draftsAheadOverride ?? Self.draftsAheadInProcess }
+
+    /// The captures reach past the anchors, which only the GPU knows: masks hide
+    /// what the round gives back. Rows that lose drafts see up to that many
+    /// positions less at the far end of the window than `prepare(rows:)` gives.
+    public func prepareAhead(
+        rows: [CBv2MTPRowCapture], anchors: MLXArray
+    ) -> CBv2MTPPreparedCapture {
+        precondition(!rows.isEmpty, "Gemma4CBv2MTPDrafter.prepareAhead: rows must be non-empty")
+        let window = Int32(drafter.config.textConfig.slidingWindow)
+        let ends = anchors.reshaped([-1, 1, 1, 1])
+        func shared(_ arrays: [MLXArray]) -> MLXArray {
+            rows.count == 1
+                ? arrays[0] : Self.padStack(arrays, to: arrays.map { $0.dim(2) }.max()!)
+        }
+        func mask(_ valid: MLXArray, _ dtype: DType) -> MLXFast.ScaledDotProductAttentionMaskMode {
+            .array(
+                MLX.where(
+                    valid, MLXArray(0.0).asType(dtype), MLXArray(-Float.infinity).asType(dtype)))
+        }
+        func positions(_ keys: MLXArray) -> MLXArray {
+            MLXArray(Int32(0) ..< Int32(keys.dim(2))).reshaped([1, 1, 1, -1])
+        }
+        let full = (shared(rows.map(\.fullKeys)), shared(rows.map(\.fullValues)))
+        let sliding = (shared(rows.map(\.slidingKeys)), shared(rows.map(\.slidingValues)))
+        let place =
+            positions(sliding.0)
+            + MLXArray(rows.map { Int32($0.slidingStart) }).reshaped([-1, 1, 1, 1])
+        return Prepared(
+            sharedKV: Gemma4SharedKV(fullAttention: full, slidingAttention: sliding),
+            masks: Gemma4DrafterMasks(
+                full: mask(positions(full.0) .< ends, full.0.dtype),
+                sliding: mask(
+                    MLX.logicalAnd(place .< ends, place .> ends - window), sliding.0.dtype)),
+            positionOffset: .batch(anchors))
     }
 
     // MARK: - Padding + masks (B > 1)

@@ -1039,6 +1039,8 @@ extension EngineLoopV2 {
         }
 
         var prelaunchedAssistantFinalized = false
+        mtp.draftsAhead?.accepted = Dictionary(
+            uniqueKeysWithValues: outcomes.map { ($0.metadata.id, $0.accepted) })
         var speculationHandledEarly = false
         var fastAdaptiveObserved = false
         if CBv2MTPPostVerifyOverlap.enabled, CBv2MTPPrelaunchedDraft.enabled,
