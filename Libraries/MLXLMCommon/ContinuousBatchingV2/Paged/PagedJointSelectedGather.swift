@@ -47,6 +47,10 @@ package enum PagedJointSelectedGather {
 
     static func resetForTesting() { lock.withLock { verdict = nil } }
 
+    nonisolated(unsafe) private static var gathered = 0
+    /// Gathers of two or more requests in one launch (graph-path evidence).
+    package static var jointCalls: Int { lock.withLock { gathered } }
+
     /// The geometry the block copies are written for.
     static func accepts(group: PagedKVGroup) -> Bool {
         PagedBoundRowsTransfer.accepts(group: group) && group.key.kvHeads == 2
@@ -221,6 +225,7 @@ package enum PagedJointSelectedGather {
             [results[1]], grid: (1, 1, 1), threadGroup: (1, 1, 1),
             outputShapes: [[1]], outputDTypes: [.int32])[0]
         group.writeFence = fence
+        if requests.count > 1 { lock.withLock { gathered += 1 } }
         PagedSelectedGatherInvocation.record(
             pages: requests.reduce(0) { $0 + $1.plan.pageCount }, segments: ids.count, passes: 1,
             selectedRows: requests.count * width * slotsPerQuery)

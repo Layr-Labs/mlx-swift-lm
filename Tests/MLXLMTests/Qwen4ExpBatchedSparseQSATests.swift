@@ -891,10 +891,18 @@ struct Qwen4ExpBatchedSparseQSATests {
                         (4, [2_055, 3_103, 2_560, 2_821]),
                     ] {
                         for width in 1 ... 4 {
-                            for flags: Qwen4ExpSparseBatchOptimizations.Flags in [.all, .pipelined] {
+                            for (flags, segment) in [
+                                (.all, 4), (.pipelined, 64), (.all, 1),
+                            ] as [(Qwen4ExpSparseBatchOptimizations.Flags, Int)] {
+                                let before = PagedJointSelectedGather.jointCalls
                                 try checkOptimizedCollector(
                                     rows: rows, width: width, selects: true, optimizations: flags,
-                                    offsets: offsets, jointKV: true)
+                                    offsets: offsets, jointKV: true, segmentBytes: segment << 20)
+                                // 1 MB segments hold 256 tokens: more than one launch binds,
+                                // so each request keeps its own gather.
+                                #expect(
+                                    PagedJointSelectedGather.jointCalls
+                                        == before + (segment > 1 ? 1 : 0))
                             }
                         }
                     }
@@ -1100,7 +1108,8 @@ struct Qwen4ExpBatchedSparseQSATests {
     private func checkOptimizedCollector(
         rows: Int, width: Int, selects: Bool,
         optimizations: Qwen4ExpSparseBatchOptimizations.Flags = .all,
-        joint: Qwen4ExpAttention? = nil, offsets: [Int]? = nil, jointKV: Bool = false
+        joint: Qwen4ExpAttention? = nil, offsets: [Int]? = nil, jointKV: Bool = false,
+        segmentBytes: Int? = nil
     ) throws -> [UInt8] {
         if PagedJointSelectedGather.override == nil {   // not the environment's choice
             return try PagedJointSelectedGather.$override.withValue(jointKV) {
@@ -1112,7 +1121,7 @@ struct Qwen4ExpBatchedSparseQSATests {
         let lengths = offsets ?? (rows == 3 ? [2_100, 3_205, 2_055] : [2_055, 3_103, 2_560, 2_821])
         let limit = max(4_096, (lengths.max() ?? 0) + width)
         let capacity = max(128 << 20, rows * limit * 2_048 + (64 << 20))
-        let segment = joint == nil ? 1 << 20 : 32 << 20
+        let segment = segmentBytes ?? (joint == nil ? 1 << 20 : 32 << 20)
         struct Pool {
             let backend: PagedKVBackend
             var states: [[CBv2SequenceKV?]] = []
