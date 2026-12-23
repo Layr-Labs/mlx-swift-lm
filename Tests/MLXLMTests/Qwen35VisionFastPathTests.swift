@@ -358,7 +358,85 @@ final class Qwen35VisionFastPathTests: XCTestCase {
         }
     }
 
+    func testRotatedLayoutEqualsTheStepsItReplaces() throws {
+        for dtype in [DType.bfloat16, .float16, .float32] {
+            for (rows, heads, headDim, width) in [
+                (1, 2, 8, 8), (37, 16, 72, 72), (300, 16, 72, 80), (1200, 16, 72, 72),
+            ] {
+                let joint =
+                    MLXRandom.normal(
+                        [rows, 3 * heads * headDim], dtype: .float32, key: MLXRandom.key(7)
+                    ).asType(dtype) * 3
+                let table = Qwen35VisionFastPathRuntime.RotaryTable(
+                    freqs: MLXRandom.normal([rows, headDim / 2], key: MLXRandom.key(8)) * 9)
+                let parts = joint.reshaped(rows, 3, heads, headDim)
+                func laidOut(_ part: Int, rotated: Bool) -> MLXArray {
+                    let one = parts[0..., part, 0..., 0...]
+                    let turned = (rotated ? table.apply(one) : one)
+                        .reshaped(1, rows, heads, headDim).transposed(0, 2, 1, 3)
+                    return padded(turned, widths: [0, 0, 0, .init((0, width - headDim))])
+                }
+                let made = QwenVisionRotatedQKV.layout(
+                    joint, table: table, heads: heads, headDim: headDim, width: width)
+                for (actual, expected) in [
+                    (made.queries, laidOut(0, rotated: true)),
+                    (made.keys, laidOut(1, rotated: true)),
+                    (made.values, laidOut(2, rotated: false)),
+                ] {
+                    XCTAssertEqual(actual.shape, expected.shape)
+                    XCTAssertEqual(
+                        bits(actual.asType(.float32).asArray(Float.self)),
+                        bits(expected.asType(.float32).asArray(Float.self)),
+                        "\(dtype) \(rows) rows, width \(width)")
+                }
+            }
+        }
+    }
+
     // MARK: - Tower parity and dispatch proof
+
+    /// Whole towers with and without `QwenVisionRotatedQKV`, several images in one call too.
+    func testTowerWithTheRotatedLayoutMatchesBitForBit() throws {
+        let object: [String: Any] = [
+            "model_type": "qwen4_moe_vision", "depth": 2, "hidden_size": 144,
+            "intermediate_size": 288, "out_hidden_size": 32, "num_heads": 2, "patch_size": 4,
+            "spatial_merge_size": 2, "temporal_patch_size": 2, "num_position_embeddings": 16,
+            "hidden_act": "gelu_pytorch_tanh", "deepstack_visual_indexes": [],
+        ]
+        let configuration = try JSONDecoder().decode(
+            Qwen3VLConfiguration.VisionConfiguration.self,
+            from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertFalse(QwenVisionRotatedQKV.enabled, "off by default")
+        for head72 in [true, false] {
+            try Qwen35VisionFastPathRuntime.$enabledOverride.withValue(true) {
+                try Qwen3VLVisionFusedSDPA.$enabledOverride.withValue(head72) {
+                    let model = Qwen3VLVision.VisionModel(configuration)
+                    SyntheticModel.randomize(model, seed: 31)
+                    model.update(parameters: model.mapParameters { $0.asType(.bfloat16) })
+                    XCTAssertTrue(model.fastPathEnabled)
+                    for grids in [
+                        [THW(1, 2, 2)], [THW(1, 14, 10)], [THW(1, 30, 40)], [THW(1, 54, 72)],
+                        [THW(1, 14, 10), THW(1, 30, 26), THW(2, 4, 4)],
+                    ] {
+                        let rows = grids.reduce(0) { $0 + $1.product }
+                        let input = pixels(rows: rows).asType(.bfloat16)
+                        let expected = model(input, gridTHW: grids).0
+                        eval(expected)
+                        let before = CBv2WayCounts.bySize(.visionLayout).values.reduce(0, +)
+                        let actual = QwenVisionRotatedQKV.$override.withValue(true) {
+                            model(input, gridTHW: grids).0
+                        }
+                        XCTAssertEqual(
+                            CBv2WayCounts.bySize(.visionLayout).values.reduce(0, +) - before, 2,
+                            "one per block")
+                        XCTAssertEqual(
+                            bits(actual.asType(.float32).asArray(Float.self)),
+                            bits(expected.asType(.float32).asArray(Float.self)), "\(grids)")
+                    }
+                }
+            }
+        }
+    }
 
     func testTowerOutputsAndDeepstackMatchParentOffVsOn() throws {
         let counter = Counter()

@@ -829,6 +829,30 @@ enum Qwen3VLVision {
             return proj(attended)
         }
 
+        /// The attention of `fastPathCallAsFunction` over `QwenVisionRotatedQKV`'s layout.
+        private func rotatedAttention(
+            _ qkvStates: MLXArray, segments: [Int],
+            rotaryTable: Qwen35VisionFastPathRuntime.RotaryTable
+        ) -> MLXArray {
+            CBv2WayCounts.took(.visionLayout, segments.count - 1)
+            let sequenceLength = qkvStates.dim(0)
+            let width = Qwen3VLVision.fusedSDPAHeadDimensionTarget(
+                for: headDim, direct72: Qwen3VLVisionFusedSDPA.enabledOverride ?? fusedHead72)
+            let (queries, keys, values) = QwenVisionRotatedQKV.layout(
+                qkvStates, table: rotaryTable, heads: numHeads, headDim: headDim, width: width)
+            var attendedParts: [MLXArray] = []
+            for (start, end) in zip(segments, segments.dropFirst()) where end > start {
+                let part = MLXFast.scaledDotProductAttention(
+                    queries: queries[0..., 0..., start ..< end, 0...],
+                    keys: keys[0..., 0..., start ..< end, 0...],
+                    values: values[0..., 0..., start ..< end, 0...], scale: scale, mask: .none)
+                attendedParts.append(width == headDim ? part : part[.ellipsis, ..<headDim])
+            }
+            return concatenated(attendedParts, axis: 2)
+                .transposed(0, 2, 1, 3)
+                .reshaped(sequenceLength, -1)
+        }
+
         func fastPathCallAsFunction(
             _ x: MLXArray,
             segments: [Int],
@@ -837,6 +861,10 @@ enum Qwen3VLVision {
             let sequenceLength = x.dim(0)
 
             var qkvStates = qkv(x)
+            if QwenVisionRotatedQKV.enabled {
+                return proj(
+                    rotatedAttention(qkvStates, segments: segments, rotaryTable: rotaryTable))
+            }
             qkvStates = qkvStates.reshaped(sequenceLength, 3, numHeads, headDim)
             qkvStates = qkvStates.transposed(1, 0, 2, 3)
 
