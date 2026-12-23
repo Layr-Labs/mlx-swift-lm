@@ -440,6 +440,7 @@ enum Qwen4ExpBatchedSparseQSA {
             }
             let attended: MLXArray
             if let pages {
+                CBv2WayCounts.took(.cacheAttention, queries.dim(0))
                 attended = Qwen4ExpCacheAttention.attend(
                     queries: queries, blocks: blocks, offsets: offsets, pages: pages, gqa: kind.gqa,
                     partitions: partitions, depad: qsaGQA8Depad)

@@ -9,7 +9,7 @@ public enum CBv2WayCounts {
     /// `size` is what tells the calls of a way apart: joint rows, requests or drafts.
     public enum Way: Int, CaseIterable, Sendable {
         case experts, mixers, head, draw, draftLists, drafts, stepMasks, jointWrite, jointCopy
-        case jointIndex, hostIntegers
+        case jointIndex, hostIntegers, cacheAttention, finalMixer
 
         var label: String {
             switch self {
@@ -24,6 +24,8 @@ public enum CBv2WayCounts {
             case .jointCopy: "joint-copy(requests)"
             case .jointIndex: "joint-index(requests)"
             case .hostIntegers: "host-integers(tokens)"
+            case .cacheAttention: "cache-attention(rows)"
+            case .finalMixer: "final-mixer(rows)"
             }
         }
     }

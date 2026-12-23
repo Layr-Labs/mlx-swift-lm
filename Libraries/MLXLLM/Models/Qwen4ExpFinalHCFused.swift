@@ -122,6 +122,7 @@ enum Qwen4ExpFinalHCFused {
                 }, norm: mixer.hcNorm, down: mixer.inputMixWeightDown, injection: zeroInject)
         else { return nil }
         lock.withLock { served += 1 }
+        CBv2WayCounts.took(.finalMixer, rows)
         return (
             out.0.reshaped(requests, tokens, -1), out.1.reshaped(requests, tokens, -1)
         )
