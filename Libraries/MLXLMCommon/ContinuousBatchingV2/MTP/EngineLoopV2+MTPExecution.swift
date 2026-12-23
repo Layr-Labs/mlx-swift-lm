@@ -326,7 +326,9 @@ extension EngineLoopV2 {
                     carry: nil,
                     historyCarry: mtp.pendingHistoryCarry(for: id),
                     isSliceContinuation: false,
-                    firstPieceTokens: plan.firstPromptPieceTokens))
+                    firstPieceTokens: plan.firstPromptPieceTokens.flatMap {
+                        count > $0 ? $0 : nil
+                    }))
         }
         return work
     }
@@ -657,7 +659,7 @@ extension EngineLoopV2 {
                     stripe: !visionChunk && row.count > scheduler.config.prefillChunkSize,
                     launchNanos: launchNanos)
             }
-            let certified: CBv2CertifiedTokenRequest? =
+            var certified: CBv2CertifiedTokenRequest? =
                 row.samples && !visionChunk && rec.prefillSlice == nil
                     && !(prefillCarryMargins && !mtp.requiresTargetOnlyMedia(rec.request))
                 ? prefillCertifiedTokenRequest(for: rec)
@@ -675,18 +677,40 @@ extension EngineLoopV2 {
                 }
                 let first = window(row.start ..< split)
                 let second = window(split ..< row.start + row.count)
-                let forward = try withQwen4PositionScope(ids: [rec.id], positionIds: nil) {
-                    try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                let firstPooledIndexBlocks: Int
+                if multimodal != nil {
+                    let front = mediaPromptPiece(first, start: row.start, id: rec.id)
+                    let back = mediaPromptPiece(second, start: split, id: rec.id)
+                    // As for that piece alone: no certified token over image rows.
+                    let offered =
+                        multimodal?.hasSpans(start: split, count: second.dim(1)) == true
+                        ? nil
+                        : certified ?? (row.samples ? prefillCertifiedTokenRequest(for: rec) : nil)
+                    let forward = try CBv2CertifiedTokenRequest.$current.withValue(offered) {
                         try checkedModelForward(phase: .prefill) {
-                            model.forwardPromptPieces(
-                                first: first, second: second, caches: caches, leading: leading,
+                            model.prefillPromptPieces(
+                                first: front, second: back, caches: caches, leading: leading,
                                 recurrentState: evaluation, requirement: requirement)
                         }
                     }
+                    output = forward.output
+                    certified = offered
+                    firstPooledIndexBlocks = forward.firstPooledIndexBlocks
+                } else {
+                    let forward = try withQwen4PositionScope(ids: [rec.id], positionIds: nil) {
+                        try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                            try checkedModelForward(phase: .prefill) {
+                                model.forwardPromptPieces(
+                                    first: first, second: second, caches: caches, leading: leading,
+                                    recurrentState: evaluation, requirement: requirement)
+                            }
+                        }
+                    }
+                    output = narrowPrefillOutput(forward.logits, requirement: requirement)
+                    observedHidden = forward.lastHidden
+                    pieces = (first, second, forward.firstHidden)
+                    firstPooledIndexBlocks = forward.firstPooledIndexBlocks
                 }
-                output = narrowPrefillOutput(forward.logits, requirement: requirement)
-                observedHidden = forward.lastHidden
-                pieces = (first, second, forward.firstHidden)
                 do {
                     cacheInnerState.append(contentsOf: try evaluation.evaluate())
                 } catch {
@@ -698,7 +722,7 @@ extension EngineLoopV2 {
                 {
                     promptPieceBoundaries[rec.id] = .init(
                         position: split, layers: layers,
-                        pooledIndexBlocks: forward.firstPooledIndexBlocks)
+                        pooledIndexBlocks: firstPooledIndexBlocks)
                     cacheInnerState.append(
                         contentsOf: layers.values.flatMap { [$0.conv, $0.ssm].compactMap { $0 } })
                 }

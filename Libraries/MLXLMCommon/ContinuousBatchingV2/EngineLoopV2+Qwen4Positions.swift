@@ -46,6 +46,16 @@ extension EngineLoopV2 {
         return try withQwen4ExplicitRows(ids: ids, operation: operation)
     }
 
+    /// What `withQwen4PositionScope` binds around one request's own forward.
+    func qwen4TextPositions(
+        _ positionIds: MLXArray?
+    ) -> CBv2Qwen4PositionTextScope.Classification? {
+        guard qwen4DecodeTextPositionsActive, positionIds != nil,
+            layerKinds.contains(where: { $0.qwen4IndexerCompressRatio != nil })
+        else { return nil }
+        return CBv2Qwen4PositionTextScope.classify(positionIds)
+    }
+
     private func withQwen4ExplicitRows<Result>(
         ids: [CBv2RequestID], operation: () throws -> Result
     ) rethrows -> Result {

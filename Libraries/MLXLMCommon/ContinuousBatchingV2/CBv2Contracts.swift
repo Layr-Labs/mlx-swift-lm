@@ -945,8 +945,8 @@ public struct CBv2StepPlan: Sendable {
     /// The scheduler's decode-only step debt before this plan; rollback
     /// restores it.
     internal var decodeOnlyStepsOwedBefore = 0
-    /// The one assignment reads its prompt's last two pieces, the first this
-    /// long (`SchedulerV2.joinLastPromptPiece`).
+    /// The one assignment longer than this reads its prompt's last two pieces,
+    /// the first this long (`SchedulerV2.joinLastPromptPiece`).
     internal var firstPromptPieceTokens: Int?
     /// Final cells postponed by this plan. Rollback restores eligibility.
     internal var promptFinishUndo: [CBv2PromptFinishUndo] = []

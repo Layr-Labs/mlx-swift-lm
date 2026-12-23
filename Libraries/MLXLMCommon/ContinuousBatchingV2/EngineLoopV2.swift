@@ -3978,13 +3978,17 @@ public final class EngineLoopV2: @unchecked Sendable {
         let waitingBeforePlan =
             scheduler.waiting.isEmpty ? Set<CBv2RequestID>() : Set(scheduler.waiting.map(\.id))
         var plan = planGivingRoom()
-        // A lone request's last two prompt pieces in one step, where its model
-        // reads them so and the step takes the MTP prompt path.
+        // A prompt's last two pieces in one step, where its model reads them so
+        // and the step takes the MTP prompt path.
         if let mtp, mtp.tracksPersistentHistory,
-            (mtp.model as? any CBv2PromptPiecesSteppableModel)?.readsPromptPiecesTogether == true,
-            pendingPrefillSlices.isEmpty, mtpRoundNeeded(plan)
+            let pieces = mtp.model as? any CBv2PromptPiecesSteppableModel,
+            pieces.readsPromptPiecesTogether, pendingPrefillSlices.isEmpty
         {
-            scheduler.joinLastPromptPiece(&plan)
+            var reach = pieces.promptPiecesReach
+            reach.images = reach.images && planReadsImagePrompt(plan)
+            if reach.images || mtpRoundNeeded(plan) {
+                scheduler.joinLastPromptPiece(&plan, reach: reach)
+            }
         }
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record("v2.plan", seconds: lmWallTimeNow() - planStart)
@@ -4020,7 +4024,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         releaseNativeCommit()
         do {
             let speculative =
-                mtpRoundNeeded(plan)
+                mtpRoundNeeded(plan) || plan.firstPromptPieceTokens != nil
                 || (mtp?.tracksPersistentHistory == true
                     && pendingPrefillSlices.values.contains { $0.forMTPHistory })
             let profileLaunchStart = engineProfiler.beginProfile(
@@ -6156,6 +6160,27 @@ public final class EngineLoopV2: @unchecked Sendable {
             positionIds: positions, inputEmbeddings: spliced,
             requirement: requirement)
         return (forward.logits, forward.recurrent, forward.innerState)
+    }
+
+    /// The inputs `multimodalChunkForward` (image rows) or `targetForward` (none)
+    /// gives the model for this piece of a causal-image prompt.
+    func mediaPromptPiece(_ tokens: MLXArray, start: Int, id: CBv2RequestID) -> CBv2PromptPiece {
+        let count = tokens.dim(1)
+        let positions = scheduler.record(for: id)?.request.positionState?.promptSlice(
+            start ..< start + count)
+        var embeddings: MLXArray?
+        if let multimodal = multimodalByID[id], multimodal.hasSpans(start: start, count: count) {
+            guard let mmModel = model as? CBv2MultimodalSteppableModel else {
+                preconditionFailure(
+                    "CBv2 multimodal chunk reached a model without embedding-forward support")
+            }
+            embeddings = CBv2MultimodalPlan.spliceEmbeddings(
+                textEmbeddings: mmModel.embedPromptTokens(tokens), chunkStart: start,
+                spans: multimodal.spansInChunk(start: start, count: count))
+        }
+        return CBv2PromptPiece(
+            tokens: tokens, embeddings: embeddings, positionIds: positions,
+            textPositions: qwen4TextPositions(positions))
     }
 
     /// Rectangular counterpart of `multimodalChunkForward`. Each row keeps

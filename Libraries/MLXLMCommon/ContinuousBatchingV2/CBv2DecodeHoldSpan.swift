@@ -5,6 +5,18 @@
 // changes; where a prompt is cut does not.
 
 extension SchedulerV2 {
+    /// The decode-only steps a plan with this prompt work owes `writers` decode
+    /// rows before the next prompt chunk.
+    func holdStepsOwed(
+        after assignments: [(id: CBv2RequestID, numTokens: Int)], writers: Int
+    ) -> Int {
+        guard !layerSlicedPrefillEnabled, !promptChunksStayInsideHoldSpan(assignments)
+        else { return 0 }
+        let steps = max(0, config.decodeStepsBetweenPrefillChunks)
+        guard let cap = config.multiDecodeHoldCap, writers >= 2 else { return steps }
+        return min(steps, cap)
+    }
+
     /// Whether every prompt chunk in `assignments` stops inside a span, short
     /// of its end and of the prompt's, so that the plan owes no decode-only
     /// step. It goes by each prompt's own position: other prompts never use up

@@ -763,6 +763,21 @@ extension EngineLoopV2 {
     }
 
     /// True when this scheduler plan carries seed or verify work.
+    /// The plan reads the prompt of a request with causal images that leaves
+    /// the drafter no history, as with every persistent-history drafter: their
+    /// history starts at the answer, if at all.
+    func planReadsImagePrompt(_ plan: CBv2StepPlan) -> Bool {
+        plan.assignments.contains { assignment in
+            guard assignment.numTokens > 1, let rec = scheduler.record(for: assignment.id),
+                let images = rec.request.multimodal, images.attention == .causal,
+                images.deepstackEmbeddings == nil, multimodalByID[rec.id]?.spans.isEmpty == false
+            else { return false }
+            let range = Self.mtpPlannedRange(rec, assignment)
+            return range.lowerBound < rec.request.promptTokens.count
+                && !mtpHistoryEligible(rec) && !mtpRecordsPromptHistory(rec, range: range)
+        }
+    }
+
     func mtpRoundNeeded(_ plan: CBv2StepPlan) -> Bool {
         guard let mtp else { return false }
         // Finish a suspended cell on the same path even if its decoder retired.

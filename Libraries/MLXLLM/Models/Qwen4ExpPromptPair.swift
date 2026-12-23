@@ -8,6 +8,10 @@
 // that piece has alone, and the routed experts run once over the rows of both
 // (`Qwen4ExpSparseMoePrefill.applyPair`). The recurrent state between the two
 // pieces exists as in two steps, so its prefix checkpoint stays.
+//
+// By itself the switch covers a text request that is alone. Two more widen it,
+// both off by default: `DARKBLOOM_QWEN4_PROMPT_PAIR_IMAGES` to requests with
+// images, `DARKBLOOM_QWEN4_PROMPT_PAIR_BESIDE` to prompts read while others write.
 
 import Foundation
 import MLX
@@ -18,30 +22,54 @@ enum Qwen4ExpPromptPair {
     static func requested(_ environment: [String: String] = Qwen4ExpEnvironment.snapshot) -> Bool {
         environment[flag] == "1"
     }
+    static let imagesFlag = "DARKBLOOM_QWEN4_PROMPT_PAIR_IMAGES"
+    /// The longest last piece joined beside writing requests, in tokens.
+    static let besideFlag = "DARKBLOOM_QWEN4_PROMPT_PAIR_BESIDE"
+    static func reach(
+        _ environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> CBv2PromptPiecesReach {
+        let beside = environment[besideFlag].flatMap { Int($0) } ?? 0
+        return .init(
+            images: environment[imagesFlag] == "1",
+            lastTokensBesideWriters: (0 ... CBv2PromptPieces.gridTokens).contains(beside)
+                ? beside : 0)
+    }
 
     /// Set on models whose load check passed.
     final class Qualification: @unchecked Sendable {
         private let lock = NSLock()
         private var stream: StreamOrDevice?
+        private var allowed = Qwen4ExpPromptPair.reach()
+        /// The environment's choice; tests set their own.
+        var reach: CBv2PromptPiecesReach {
+            get { lock.withLock { allowed } }
+            set { lock.withLock { allowed = newValue } }
+        }
         var passed: Bool { lock.withLock { stream == StreamOrDevice.default } }
         func set(_ ok: Bool) { lock.withLock { stream = ok ? StreamOrDevice.default : nil } }
     }
 
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var counts = (pairs: 0, joint: 0, apart: 0)
-    /// Prompt pairs read, and their layers whose experts ran once and twice.
-    static func snapshot() -> (pairs: Int, joint: Int, apart: Int) { lock.withLock { counts } }
+    nonisolated(unsafe) private static var counts = (pairs: 0, joint: 0, apart: 0, images: 0)
+    /// Prompt pairs read, their layers whose experts ran once and twice, and the
+    /// pairs of requests with images.
+    static func snapshot() -> (pairs: Int, joint: Int, apart: Int, images: Int) {
+        lock.withLock { counts }
+    }
 
     /// Logs the 1st, 2nd, 4th, 8th ... pair, so a server log shows it at work.
-    static func record(rows: (Int, Int), joint: Int, apart: Int) {
-        let count = lock.withLock { () -> Int in
+    static func record(rows: (Int, Int), joint: Int, apart: Int, images: Bool = false) {
+        let (count, withImages) = lock.withLock { () -> (Int, Int) in
             counts.pairs += 1
             counts.joint += joint
             counts.apart += apart
-            return counts.pairs
+            counts.images += images ? 1 : 0
+            return (counts.pairs, counts.images)
         }
         guard count & (count - 1) == 0 else { return }
-        log("\(count) prompt pairs, last \(rows.0) + \(rows.1) rows, experts once in \(joint) layers, twice in \(apart)")
+        log(
+            "\(count) prompt pairs (\(withImages) with images), last \(rows.0) + \(rows.1) rows, "
+                + "experts once in \(joint) layers, twice in \(apart)")
     }
 
     private static func log(_ message: String) {
@@ -104,15 +132,24 @@ enum Qwen4ExpPromptPair {
     }
 }
 
+/// One window of a prompt pair, with what `cbv2ForwardResidual` takes for it.
+struct Qwen4ExpPromptWindow {
+    let piece: CBv2PromptPiece
+    var historyTailRows = 0
+    var lastLayerTailRows = 0
+    var tokens: MLXArray { piece.tokens }
+}
+
 extension Qwen4ExpTextModelInner {
     /// `cbv2ForwardResidual` for two neighbouring windows of one request's
     /// prompt: the residuals and cache effects of `first`, then `second`.
     /// `leading` carries the first window's recurrent state and `state` the
     /// second's (`CBv2RecurrentStateEvaluation.makeLeadingWindow`).
     func cbv2ForwardPromptPair(
-        _ first: MLXArray, _ second: MLXArray, caches: [any CBv2AttendingLayerCache],
+        _ first: Qwen4ExpPromptWindow, _ second: Qwen4ExpPromptWindow,
+        caches: [any CBv2AttendingLayerCache],
         leading: CBv2RecurrentStateEvaluation, state: CBv2RecurrentStateEvaluation,
-        historyTailRows: (first: Int, second: Int)
+        images: Bool = false
     ) -> (first: MLXArray, second: MLXArray, firstPooledIndexBlocks: Int) {
         typealias Held = Qwen4ExpPairExperts.Held
         cpuPreramp?.forwardBegan()
@@ -120,12 +157,14 @@ extension Qwen4ExpTextModelInner {
         batchingPolicy.sealOnForward { currentBatchedQSAPolicy }
         for window in [first, second] {
             CBv2ForwardShapeObservation.beginTarget(
-                liveBatchRows: window.dim(0), sequenceWidth: window.dim(1))?.end()
+                liveBatchRows: window.tokens.dim(0), sequenceWidth: window.tokens.dim(1))?.end()
         }
         let layers = self.layers
         precondition(caches.count == layers.lazy.filter { !$0.isLinear }.count)
-        var a = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(first))
-        var b = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(second))
+        var a = Qwen4ExpDecoderLayer.Residual.hidden(
+            embedAndTile(first.tokens, inputEmbeddings: first.piece.embeddings))
+        var b = Qwen4ExpDecoderLayer.Residual.hidden(
+            embedAndTile(second.tokens, inputEmbeddings: second.piece.embeddings))
         var attentionIndex = 0
         var joint = 0
         var pooledBlocks = 0
@@ -148,20 +187,35 @@ extension Qwen4ExpTextModelInner {
             let last = index == layers.count - 1
             let held: (Held, Held)? = last ? nil : (Held(), Held())
             func run(
-                _ input: Qwen4ExpDecoderLayer.Residual, _ ids: MLXArray,
-                _ recurrent: CBv2RecurrentStateEvaluation, _ tail: Int, _ held: Held?,
+                _ input: Qwen4ExpDecoderLayer.Residual, _ window: Qwen4ExpPromptWindow,
+                _ recurrent: CBv2RecurrentStateEvaluation, _ held: Held?,
                 _ submit: ((MLXArray) -> Void)? = nil
             ) -> Qwen4ExpDecoderLayer.Residual {
-                layer.cbv2ForwardDeferred(
-                    input, inputIds: ids, modelLayerIndex: index, attentionCache: cache,
-                    recurrentState: [recurrent], positionIds: nil,
-                    historyTailRows: last ? tail : 0, submitFirstMixer: submit,
-                    expertsInput: held)
+                func forward() -> Qwen4ExpDecoderLayer.Residual {
+                    layer.cbv2ForwardDeferred(
+                        input, inputIds: window.tokens, modelLayerIndex: index,
+                        attentionCache: cache, recurrentState: [recurrent],
+                        positionIds: window.piece.positionIds,
+                        moeTailRows: last ? window.lastLayerTailRows : 0,
+                        promptTail: window.lastLayerTailRows > 0
+                            && window.piece.embeddings == nil,
+                        historyTailRows: last ? window.historyTailRows : 0,
+                        submitFirstMixer: submit, expertsInput: held)
+                }
+                guard window.piece.positionIds != nil else { return forward() }
+                return CBv2Qwen4PositionTextScope.$current.withValue(
+                    window.piece.textPositions, operation: forward)
             }
-            a = run(
-                a, first, leading, historyTailRows.first, held?.0,
+            let submit: ((MLXArray) -> Void)? =
                 index == 0 && submitsFirstMixer
-                    ? { CBv2LayerSubmission.modelBoundary([$0]) } : nil)
+                ? { CBv2LayerSubmission.modelBoundary([$0]) } : nil
+            // In its own step an image prompt's first piece samples nothing, so
+            // it never runs under the offer of a certified token.
+            a =
+                images
+                ? CBv2CertifiedTokenRequest.$current.withValue(nil) {
+                    run(a, first, leading, held?.0, submit)
+                } : run(a, first, leading, held?.0, submit)
             if let gathered = cache as? any CBv2Qwen4GatheredCache {
                 pooledBlocks = gathered.qwen4PooledIndexBlocks
             }
@@ -170,7 +224,7 @@ extension Qwen4ExpTextModelInner {
                 state.takeInput(
                     Qwen4ExpNGramGeometry.recurrentLayerIndex(index), from: leading)
             }
-            b = run(b, second, state, historyTailRows.second, held?.1)
+            b = run(b, second, state, held?.1)
             switch (held?.0.rows, held?.1.rows) {
             case let (rows?, next?):
                 let out = layer.promptPairMLP(rows, next)
@@ -190,9 +244,16 @@ extension Qwen4ExpTextModelInner {
             }
         }
         Qwen4ExpPromptPair.record(
-            rows: (first.dim(1), second.dim(1)), joint: joint, apart: layers.count - joint)
+            rows: (first.tokens.dim(1), second.tokens.dim(1)), joint: joint,
+            apart: layers.count - joint, images: images)
         let final = layers[layers.count - 1]
-        return (final.materialize(a), final.materialize(b), pooledBlocks)
+        func stream(
+            _ residual: Qwen4ExpDecoderLayer.Residual, _ window: Qwen4ExpPromptWindow
+        ) -> MLXArray {
+            final.materializeTail(residual, rows: window.lastLayerTailRows)
+                ?? final.materialize(residual)
+        }
+        return (stream(a, first), stream(b, second), pooledBlocks)
     }
 }
 
@@ -217,22 +278,16 @@ extension Qwen4ExpTextModel: CBv2PromptPiecesForwardable {
         leading: CBv2RecurrentStateEvaluation, recurrentState: CBv2RecurrentStateEvaluation,
         requirement: CBv2PrefillRequirement
     ) -> CBv2PromptPiecesOutput {
-        let attending = caches.map { cache -> any CBv2AttendingLayerCache in
-            guard let attending = cache as? any CBv2AttendingLayerCache else {
-                preconditionFailure("Qwen4 CBv2 MTP target received a legacy KV cache")
-            }
-            return attending
-        }
-        let tails = [first, second].map { window -> Int in
+        let windows = [first, second].map { window -> Qwen4ExpPromptWindow in
             let rows = Qwen4ExpHistoryTail.active(
                 width: window.dim(1), batch: window.dim(0), history: mtpHistory.rows)
             if rows > 0 { Qwen4ExpHistoryTail.record(width: window.dim(1), kept: rows) }
-            return rows
+            return .init(piece: .init(tokens: window), historyTailRows: rows)
         }
         let residual = Qwen4ExpPrefillMirror.withAhead(rows: first.dim(1)) {
             model.cbv2ForwardPromptPair(
-                first, second, caches: attending, leading: leading, state: recurrentState,
-                historyTailRows: (tails[0], tails[1]))
+                windows[0], windows[1], caches: Self.attending(caches), leading: leading,
+                state: recurrentState)
         }
         let mixed = model.hyperConnectionMixer.mix(residual.second)
         let last = mixed[0..., (mixed.dim(1) - 1)..., 0...]
@@ -245,6 +300,45 @@ extension Qwen4ExpTextModel: CBv2PromptPiecesForwardable {
             logits: logits, firstHidden: residual.first, lastHidden: residual.second,
             firstPooledIndexBlocks: residual.firstPooledIndexBlocks)
     }
+
+    public var cbv2PromptPiecesReach: CBv2PromptPiecesReach { promptPair.reach }
+
+    public func cbv2PrefillPromptPieces(
+        _ first: CBv2PromptPiece, _ second: CBv2PromptPiece, caches: [KVCache],
+        leading: CBv2RecurrentStateEvaluation, recurrentState: CBv2RecurrentStateEvaluation,
+        requirement: CBv2PrefillRequirement
+    ) -> (output: MLXArray, firstPooledIndexBlocks: Int) {
+        Qwen4ExpEnvironment.$modelSnapshot.withValue(kernelEnvironment) {
+            func window(_ piece: CBv2PromptPiece) -> Qwen4ExpPromptWindow {
+                .init(
+                    piece: piece,
+                    lastLayerTailRows: Qwen4ExpLastLayerTail.rows(
+                        width: piece.tokens.dim(1), batch: piece.tokens.dim(0)))
+            }
+            let front = CBv2CertifiedTokenRequest.$current.withValue(nil) { window(first) }
+            let back = window(second)
+            // The first window's stream has no reader: only its caches and its
+            // recurrent state go on.
+            let residual = Qwen4ExpPrefillMirror.withAhead(rows: first.tokens.dim(1)) {
+                model.cbv2ForwardPromptPair(
+                    front, back, caches: Self.attending(caches), leading: leading,
+                    state: recurrentState, images: true)
+            }
+            let hidden = model.mixPrefillTail(residual.second, rows: back.lastLayerTailRows)
+            return (
+                prefillResult(hidden, requirement: requirement), residual.firstPooledIndexBlocks
+            )
+        }
+    }
+
+    private static func attending(_ caches: [KVCache]) -> [any CBv2AttendingLayerCache] {
+        caches.map { cache in
+            guard let attending = cache as? any CBv2AttendingLayerCache else {
+                preconditionFailure("Qwen4 CBv2 MTP target received a legacy KV cache")
+            }
+            return attending
+        }
+    }
 }
 
 extension Qwen4ExpModel: CBv2PromptPiecesForwardable {
@@ -256,6 +350,18 @@ extension Qwen4ExpModel: CBv2PromptPiecesForwardable {
         requirement: CBv2PrefillRequirement
     ) -> CBv2PromptPiecesOutput {
         languageModel.cbv2ForwardPromptPieces(
+            first, second, caches: caches, leading: leading, recurrentState: recurrentState,
+            requirement: requirement)
+    }
+
+    public var cbv2PromptPiecesReach: CBv2PromptPiecesReach { languageModel.cbv2PromptPiecesReach }
+
+    public func cbv2PrefillPromptPieces(
+        _ first: CBv2PromptPiece, _ second: CBv2PromptPiece, caches: [KVCache],
+        leading: CBv2RecurrentStateEvaluation, recurrentState: CBv2RecurrentStateEvaluation,
+        requirement: CBv2PrefillRequirement
+    ) -> (output: MLXArray, firstPooledIndexBlocks: Int) {
+        languageModel.cbv2PrefillPromptPieces(
             first, second, caches: caches, leading: leading, recurrentState: recurrentState,
             requirement: requirement)
     }

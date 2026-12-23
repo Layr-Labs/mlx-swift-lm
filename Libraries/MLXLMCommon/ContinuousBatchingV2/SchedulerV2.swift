@@ -439,7 +439,7 @@ public final class SchedulerV2 {
     /// Decode-only plans still owed before the next prompt chunk
     /// (`CBv2SchedulerConfig.decodeStepsBetweenPrefillChunks`). The
     /// first-token projection starts from it.
-    private(set) var decodeOnlyStepsOwed = 0
+    var decodeOnlyStepsOwed = 0
     /// Work-budget credit carried between plans while decode rows live. Only
     /// read or written when `config.prefillDecodeBudget != nil`.
     private(set) var prefillDecodeCredit = 0
@@ -2136,16 +2136,9 @@ public final class SchedulerV2 {
             if config.prefillDecodeBudget != nil {
                 // The work budget replaces the static hold debt while ON.
                 decodeOnlyStepsOwed = 0
-            } else if promptChunksStayInsideHoldSpan(assignments) {
-                decodeOnlyStepsOwed = 0
-            } else if let cap = config.multiDecodeHoldCap, !layerSlicedPrefillEnabled,
-                let schedulableDecodeRowCount, schedulableDecodeRowCount >= 2
-            {
-                decodeOnlyStepsOwed = min(max(0, config.decodeStepsBetweenPrefillChunks), cap)
             } else {
-                decodeOnlyStepsOwed =
-                    layerSlicedPrefillEnabled
-                    ? 0 : max(0, config.decodeStepsBetweenPrefillChunks)
+                decodeOnlyStepsOwed = holdStepsOwed(
+                    after: assignments, writers: schedulableDecodeRowCount ?? 0)
             }
         } else if promptWorkHeld {
             decodeOnlyStepsOwed -= 1

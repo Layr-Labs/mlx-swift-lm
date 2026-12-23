@@ -4731,18 +4731,7 @@ final class Qwen4ExpTextModelInner: Module {
         guard let last = layers.last else {
             return embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
         }
-        if lastLayerTailRows > 0, Qwen4ExpLastLayerTail.mixVerified,
-            Qwen4ExpPromptTailHead.enabledInProcess, Qwen4ExpLastLayerTail.mlpTailEnabled,
-            case .pending(let branch, let hyper, let injection) = residual,
-            hyper.dim(1) > lastLayerTailRows
-        {
-            let start = hyper.dim(1) - lastLayerTailRows
-            return last.materialize(
-                .pending(
-                    branch: branch[0..., start..., 0...],
-                    hyper: hyper[0..., start..., 0...],
-                    injection: injection[0..., start..., 0...]))
-        }
+        if let tail = last.materializeTail(residual, rows: lastLayerTailRows) { return tail }
         if let adoptedMaterialized {
             return adoptedMaterialized
         }
@@ -5959,15 +5948,34 @@ final class Qwen4ExpTextModelInner: Module {
             captureRecurrentWindow: captureRecurrentWindow,
             lastLayerTailRows: lastLayerTailRows, decodePLE: decodePLE)
         return Qwen4ExpDecodeProfile.stage("final_hc") {
-            // The stepper's long forward reads one row: mix the kept tail only.
-            if lastLayerTailRows > 0, Qwen4ExpLastLayerTail.mixVerified,
-                Qwen4ExpPromptTailHead.enabledInProcess, residual.dim(1) > lastLayerTailRows
-            {
-                return hyperConnectionMixer.mix(
-                    residual[0..., (residual.dim(1) - lastLayerTailRows)..., 0...])
-            }
-            return hyperConnectionMixer.mix(residual)
+            mixPrefillTail(residual, rows: lastLayerTailRows)
         }
+    }
+
+    func mixPrefillTail(_ residual: MLXArray, rows: Int) -> MLXArray {
+        // The stepper's long forward reads one row: mix the kept tail only.
+        if rows > 0, Qwen4ExpLastLayerTail.mixVerified,
+            Qwen4ExpPromptTailHead.enabledInProcess, residual.dim(1) > rows
+        {
+            return hyperConnectionMixer.mix(residual[0..., (residual.dim(1) - rows)..., 0...])
+        }
+        return hyperConnectionMixer.mix(residual)
+    }
+}
+
+extension Qwen4ExpDecoderLayer {
+    /// The last layer's stream over its final `rows` rows; nil where the whole
+    /// window is kept.
+    func materializeTail(_ residual: Residual, rows: Int) -> MLXArray? {
+        guard rows > 0, Qwen4ExpLastLayerTail.mixVerified,
+            Qwen4ExpPromptTailHead.enabledInProcess, Qwen4ExpLastLayerTail.mlpTailEnabled,
+            case .pending(let branch, let hyper, let injection) = residual, hyper.dim(1) > rows
+        else { return nil }
+        let start = hyper.dim(1) - rows
+        return materialize(
+            .pending(
+                branch: branch[0..., start..., 0...], hyper: hyper[0..., start..., 0...],
+                injection: injection[0..., start..., 0...]))
     }
 }
 
@@ -5992,7 +6000,7 @@ public class Qwen4ExpTextModel:
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: Qwen4ExpTextConfiguration
-    private let kernelEnvironment: Qwen4ExpEnvironment.ModelSnapshot?
+    let kernelEnvironment: Qwen4ExpEnvironment.ModelSnapshot?
     let gdnReadiness = Qwen4ExpGDNDeferred.Readiness()
     /// What the MTP drafters of this model read of a prompt chunk
     /// (`Qwen4ExpHistoryTail`), set as each one loads.
@@ -7372,19 +7380,19 @@ extension Qwen4ExpTextModel: CBv2RecurrentLanguageModelPrefillForwardable {
                 recurrentState: recurrentState, positionIds: positionIds,
                 lastLayerTailRows: Qwen4ExpLastLayerTail.rows(
                     width: inputs.dim(1), batch: inputs.dim(0)))
-            let result: MLXArray
-            switch requirement {
-            case .evaluationOnly:
-                result = hidden[0..., -1, 0 ..< 1]
-            case .lastPositionLogits:
-                let last = hidden[0..., -1, 0...]
-                result = headLogits(last)
-            }
+            let result = prefillResult(hidden, requirement: requirement)
             if let sample {
                 sample.modelNs = P.now() &- totalStart
                 P.endFine(sample, logits: result, totalStart: totalStart)
             }
             return result
+        }
+    }
+
+    func prefillResult(_ hidden: MLXArray, requirement: CBv2PrefillRequirement) -> MLXArray {
+        switch requirement {
+        case .evaluationOnly: return hidden[0..., -1, 0 ..< 1]
+        case .lastPositionLogits: return headLogits(hidden[0..., -1, 0...])
         }
     }
 }

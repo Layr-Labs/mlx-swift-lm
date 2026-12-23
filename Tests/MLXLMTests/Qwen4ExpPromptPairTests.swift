@@ -72,9 +72,69 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
         var state: [MLXArray] = []
     }
 
+    /// An image request's inputs: rows that are not their tokens' own inside the
+    /// spans, three-plane positions there, and text positions shifted after them.
+    private struct Images {
+        let spans: [Range<Int>]
+        let rows: [MLXArray]
+        let positions: CBv2PositionState
+
+        init(_ spans: [Range<Int>], length: Int, hidden: Int) {
+            self.spans = spans
+            var planes = (0 ..< 3).map { _ in (0 ..< length).map { Int32($0) } }
+            for span in spans {
+                for (offset, position) in span.enumerated() {
+                    planes[0][position] = Int32(span.lowerBound)
+                    planes[1][position] = Int32(span.lowerBound + offset / 8)
+                    planes[2][position] = Int32(span.lowerBound + offset % 8)
+                }
+            }
+            for plane in 0 ..< 3 {
+                for position in spans.last!.upperBound ..< length {
+                    planes[plane][position] = Int32(position) - 11
+                }
+            }
+            positions = .init(
+                promptPositionIds: MLXArray(planes.flatMap { $0 }, [3, 1, length]),
+                decodeDeltas: [-11])
+            rows = spans.enumerated().map { index, span in
+                (MLXRandom.normal([span.count, hidden], key: MLXRandom.key(77 + UInt64(index))) * 0.5)
+                    .asType(.bfloat16)
+            }
+            eval(rows + [positions.promptPositionIds])
+        }
+
+        func piece(_ tokens: MLXArray, _ range: Range<Int>, _ model: Qwen4ExpTextModel)
+            -> CBv2PromptPiece
+        {
+            let held = zip(spans, rows).compactMap { span, rows -> (CBv2ImageSpan, MLXArray)? in
+                let part = span.clamped(to: range)
+                guard !part.isEmpty else { return nil }
+                return (
+                    .init(tokenOffset: part.lowerBound, length: part.count),
+                    rows[(part.lowerBound - span.lowerBound) ..< (part.upperBound - span.lowerBound)]
+                        .expandedDimensions(axis: 0)
+                )
+            }
+            let slice = positions.promptSlice(range)
+            return .init(
+                tokens: tokens,
+                embeddings: held.isEmpty
+                    ? nil
+                    : CBv2MultimodalPlan.spliceEmbeddings(
+                        textEmbeddings: model.scaledInputEmbeddings(tokens),
+                        chunkStart: range.lowerBound,
+                        spans: held.map { (span: $0.0, embedding: $0.1) }),
+                positionIds: slice,
+                textPositions: CBv2Qwen4PositionTextScope.classify(slice))
+        }
+    }
+
     /// `lead` whole pieces, then a whole and a last piece, together or apart.
-    private func run(_ model: Qwen4ExpTextModel, lead: Int, last: Int, together: Bool) throws -> Run
-    {
+    private func run(
+        _ model: Qwen4ExpTextModel, lead: Int, last: Int, together: Bool,
+        spans: [Range<Int>] = [], requirement asked: CBv2PrefillRequirement = .lastPositionLogits
+    ) throws -> Run {
         let kinds = model.cbv2LayerKinds
         let backend = try PagedKVBackend(
             layerKinds: kinds,
@@ -90,11 +150,27 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
         func window(_ range: Range<Int>) -> MLXArray {
             MLXArray(prompt[range].map(Int32.init), [1, range.count])
         }
+        let images =
+            spans.isEmpty
+            ? nil : Images(spans, length: prompt.count, hidden: model.configuration.hiddenSize)
         let kv = caches as [any KVCache]
         func inner() -> [MLXArray] { kv.flatMap { $0.innerState() } }
         var result = Run()
         func one(_ range: Range<Int>, _ requirement: CBv2PrefillRequirement) throws {
             let transaction = try recurrent.bind()
+            if let images {
+                let piece = images.piece(window(range), range, model)
+                let out = CBv2Qwen4PositionTextScope.$current.withValue(piece.textPositions) {
+                    model.cbv2RecurrentPrefill(
+                        piece.tokens, inputEmbedding: piece.embeddings, cache: kv,
+                        recurrentState: [transaction], positionIds: piece.positionIds,
+                        requirement: requirement)
+                }
+                eval([out] + (try transaction.evaluate()) + inner())
+                try transaction.commit()
+                result.logits = out
+                return
+            }
             let out = model.cbv2ForwardWithHiddenForPrefill(
                 window(range), caches: kv, recurrentState: [transaction], positionIds: nil,
                 requirement: requirement)
@@ -108,20 +184,32 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
         if together {
             let transaction = try recurrent.bind()
             let leading = try XCTUnwrap(transaction.makeLeadingWindow())
-            let out = model.cbv2ForwardPromptPieces(
-                window(start ..< start + 2048), window(start + 2048 ..< prompt.count), caches: kv,
-                leading: leading, recurrentState: transaction, requirement: .lastPositionLogits)
+            let (front, back) = (start ..< start + 2048, start + 2048 ..< prompt.count)
+            var roots: [MLXArray]
+            if let images {
+                let out = model.cbv2PrefillPromptPieces(
+                    images.piece(window(front), front, model),
+                    images.piece(window(back), back, model), caches: kv, leading: leading,
+                    recurrentState: transaction, requirement: asked)
+                result.logits = out.output
+                roots = [out.output]
+            } else {
+                let out = model.cbv2ForwardPromptPieces(
+                    window(front), window(back), caches: kv, leading: leading,
+                    recurrentState: transaction, requirement: asked)
+                result.hidden += [out.firstHidden, out.lastHidden]
+                result.logits = out.logits
+                roots = [out.logits, out.firstHidden, out.lastHidden]
+            }
             result.middle = try XCTUnwrap(leading.leadingWindowStates)
-            eval(
-                [out.logits, out.firstHidden, out.lastHidden] + (try transaction.evaluate())
-                    + inner() + result.middle.values.flatMap { [$0.conv!, $0.ssm!] })
+            roots += try transaction.evaluate()
+            roots += inner() + result.middle.values.flatMap { [$0.conv!, $0.ssm!] }
+            eval(roots)
             try transaction.commit()
-            result.hidden += [out.firstHidden, out.lastHidden]
-            result.logits = out.logits
         } else {
             try one(start ..< start + 2048, .evaluationOnly)
             result.middle = try XCTUnwrap(recurrent.confirmedStateSnapshot())
-            try one(start + 2048 ..< prompt.count, .lastPositionLogits)
+            try one(start + 2048 ..< prompt.count, asked)
         }
         let states = try XCTUnwrap(recurrent.confirmedStateSnapshot())
         result.state = states.keys.sorted().flatMap { [states[$0]!.conv!, states[$0]!.ssm!] }
@@ -174,12 +262,59 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
         }
     }
 
+    /// The same for a request with images: spans in both pieces, across the seam,
+    /// in the first piece only (the second is then text) and after a whole piece.
+    func testImagePiecesKeepTheBitsOfTwoSteps() throws {
+        let model = model()
+        for (lead, last, spans) in [
+            (0, 128, [5 ..< 1005]), (0, 352, [10 ..< 700, 720 ..< 2300]),
+            (0, 407, [0 ..< 2048]), (0, 1601, [100 ..< 900, 2048 ..< 3600]),
+            (0, 2048, [2000 ..< 2100, 4000 ..< 4090]), (1, 700, [30 ..< 2500, 2600 ..< 4500]),
+        ] {
+            for requirement in [CBv2PrefillRequirement.lastPositionLogits, .evaluationOnly] {
+                let label = "\(lead) pieces before, last \(last), images \(spans)"
+                let apart = try run(
+                    model, lead: lead, last: last, together: false, spans: spans,
+                    requirement: requirement)
+                let before = Qwen4ExpPromptPair.snapshot()
+                let together = try run(
+                    model, lead: lead, last: last, together: true, spans: spans,
+                    requirement: requirement)
+                XCTAssertEqual(Qwen4ExpPromptPair.snapshot().pairs - before.pairs, 1, label)
+                XCTAssertEqual(Qwen4ExpPromptPair.snapshot().images - before.images, 1, label)
+                XCTAssertTrue(same(apart.logits, together.logits), label)
+                XCTAssertEqual(Set(apart.middle.keys), Set(together.middle.keys), label)
+                for (layer, state) in apart.middle {
+                    XCTAssertTrue(same(state.conv!, together.middle[layer]!.conv!), "\(label) \(layer)")
+                    XCTAssertTrue(same(state.ssm!, together.middle[layer]!.ssm!), "\(label) \(layer)")
+                }
+                XCTAssertEqual(apart.state.count, together.state.count, label)
+                for (index, (a, b)) in zip(apart.state, together.state).enumerated() {
+                    XCTAssertTrue(same(a, b), "\(label) state \(index)")
+                }
+            }
+        }
+    }
+
+    func testTheSwitchesSayHowFarItReaches() {
+        typealias Pair = Qwen4ExpPromptPair
+        XCTAssertEqual(Pair.reach([:]), .init())
+        XCTAssertEqual(Pair.reach([Pair.imagesFlag: "1"]), .init(images: true))
+        XCTAssertEqual(Pair.reach([Pair.imagesFlag: "0", Pair.besideFlag: "1024"]),
+            .init(lastTokensBesideWriters: 1024))
+        for bad in ["", "yes", "-1", "2049"] {
+            XCTAssertEqual(Pair.reach([Pair.besideFlag: bad]), .init(), bad)
+        }
+    }
+
     private func engine(
         _ store: CompleteCheckpointFixtureStore, together: Bool,
+        reach: CBv2PromptPiecesReach = .init(),
         configure: (inout CBv2SchedulerConfig) -> Void = { _ in }
     ) throws -> EngineV2 {
         let target = model()
         target.promptPair.set(together)
+        target.promptPair.reach = reach
         let adapter = CBv2SteppableLanguageModelAdapter(target)
         let kinds = target.cbv2LayerKinds
         let observed = try CBv2NativeKVTypeProbe.run(
@@ -380,5 +515,160 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
         XCTAssertEqual(left.0, 0)
         XCTAssertTrue(left.1)
         await engine.shutdown()
+    }
+
+    private func imageRequest(
+        _ id: UInt64, _ count: Int, spans: [Range<Int>], maxTokens: Int = 12, saved: Bool = true
+    ) throws -> CBv2Request {
+        let images = Images(spans, length: count, hidden: 64)
+        return CBv2Request(
+            id: .init(id), promptTokens: Self.tokens(count), sampling: .init(temperature: 0),
+            maxTokens: maxTokens, cacheSalt: "tenant", prefixCacheEnabled: saved,
+            multimodal: .init(
+                spans: spans.map { .init(tokenOffset: $0.lowerBound, length: $0.count) },
+                attention: .causal, positionState: images.positions
+            ) { images.rows },
+            positionState: images.positions,
+            hybridPrefixIdentity: try .init(digest: Data(repeating: 0x71, count: 32)),
+            prefixCacheReceiptID: .init(100 + id))
+    }
+
+    /// Without the images switch an image prompt beside a writer keeps its two
+    /// steps, and its tokens, though text prompts there are joined.
+    func testAnImagePromptBesideAWriterNeverRunsAsText() async throws {
+        let spans = [10 ..< 700, 720 ..< 2300]
+        var got: [[Int]] = []
+        for reach in [CBv2PromptPiecesReach(), .init(lastTokensBesideWriters: 2048)] {
+            let engine = try engine(
+                CompleteCheckpointFixtureStore(segmentBytes: 1 << 20), together: true, reach: reach
+            ) {
+                $0.maxBatchedTokensPerStep = 6208
+                $0.maxConcurrentPartialPrefills = 3
+            }
+            var writer = ask(1, Self.tokens(90))
+            writer.maxTokens = 200
+            let stream = try engine.submit(writer)
+            let loop = engine.loopForTesting
+            let deadline = Date().addingTimeInterval(20)
+            while loop.onEngineQueueSync({
+                (loop.scheduler.record(for: writer.id)?.generatedTokenCount ?? 0) < 4
+            }), Date() < deadline {
+                try await Task.sleep(nanoseconds: 200_000)
+            }
+            let before = Qwen4ExpPromptPair.snapshot().pairs
+            let request = try imageRequest(2, 2400, spans: spans, saved: false)
+            got.append(await Self.collect(try engine.submit(request)).tokens)
+            XCTAssertEqual(Qwen4ExpPromptPair.snapshot().pairs, before)
+            got.append(await Self.collect(stream).tokens)
+            await engine.shutdown()
+        }
+        XCTAssertEqual(got[0], got[2])
+        XCTAssertEqual(got[1], got[3])
+    }
+
+    /// An image request alone: its tokens and the checkpoint between its pieces
+    /// are those of two steps, and a request restored from there goes on alike.
+    func testAnImageRequestLeavesTheSameTokensAndCheckpoints() async throws {
+        let spans = [10 ..< 700, 720 ..< 2300]
+        var results: [[[Int]]] = []
+        var stores: [CompleteCheckpointFixtureStore] = []
+        for together in [false, true] {
+            let store = CompleteCheckpointFixtureStore(segmentBytes: 1 << 20)
+            let engine = try engine(store, together: true, reach: .init(images: together))
+            var answers: [[Int]] = []
+            for (index, reused) in [0, 2048].enumerated() {
+                let request = try imageRequest(UInt64(index + 1), 2400, spans: spans)
+                if reused > 0 { XCTAssertTrue(try store.stage(engine: engine, request: request)) }
+                let before = Qwen4ExpPromptPair.snapshot().images
+                let answer = await Self.collect(try engine.submit(request))
+                XCTAssertEqual(
+                    Qwen4ExpPromptPair.snapshot().images - before, together && reused == 0 ? 1 : 0,
+                    "request \(index)")
+                XCTAssertEqual(answer.tokens.count, 12, "request \(index)")
+                XCTAssertEqual(
+                    answer.usage?.prefixCachePrefillTokensSaved ?? 0, reused, "request \(index)")
+                answers.append(answer.tokens)
+                store.finishPublicationCallbacks(engine: engine)
+            }
+            XCTAssertEqual(store.donationErrors, [])
+            XCTAssertEqual(answers[0], answers[1])
+            results.append(answers)
+            stores.append(store)
+            await engine.shutdown()
+        }
+        XCTAssertEqual(results[0], results[1])
+        XCTAssertTrue(stores[1].saved.contains { $0.manifest.position == 2048 })
+        assertSameCheckpoints(stores[0], stores[1])
+    }
+
+    /// Beside requests that write, a text and an image prompt join their pieces,
+    /// and everyone keeps the tokens they have alone, also after a cancellation.
+    func testPiecesReadBesideWritersKeepEveryonesTokens() async throws {
+        func plain() -> CompleteCheckpointFixtureStore { .init(segmentBytes: 1 << 20) }
+        func room(_ config: inout CBv2SchedulerConfig) {
+            config.maxConcurrentRequests = 3
+            config.maxBatchedTokensPerStep = 6208
+            config.maxConcurrentPartialPrefills = 3
+        }
+        let spans = [10 ..< 700, 720 ..< 2300]
+        var writer = ask(1, Self.tokens(90))
+        writer.maxTokens = 400
+        var second = ask(2, Array(Self.tokens(140).reversed()))
+        second.maxTokens = 400
+        func prompt(_ id: UInt64, images: Bool) throws -> CBv2Request {
+            images
+                ? try imageRequest(id, 2400, spans: spans, saved: false)
+                : ask(id, Self.tokens(2048 + 900))
+        }
+        let alone = try engine(plain(), together: false, configure: room)
+        var want: [String: [Int]] = [:]
+        want["writer"] = await Self.collect(try alone.submit(writer)).tokens
+        want["second"] = await Self.collect(try alone.submit(second)).tokens
+        for images in [false, true] {
+            want["\(images)"] = await Self.collect(
+                try alone.submit(try prompt(images ? 4 : 3, images: images))
+            ).tokens
+        }
+        await alone.shutdown()
+        for writers in [1, 2] {
+            for images in [false, true] {
+                let label = "\(writers) writers, images \(images)"
+                let engine = try engine(
+                    plain(), together: true,
+                    reach: .init(images: true, lastTokensBesideWriters: 1024), configure: room)
+                let streams = try [writer, second].prefix(writers).map { try engine.submit($0) }
+                let loop = engine.loopForTesting
+                let ids = [writer.id, second.id].prefix(writers)
+                let deadline = Date().addingTimeInterval(120)
+                while loop.onEngineQueueSync({
+                    ids.contains { (loop.scheduler.record(for: $0)?.generatedTokenCount ?? 0) < 4 }
+                }), Date() < deadline {
+                    try await Task.sleep(nanoseconds: 200_000)
+                }
+                let before = Qwen4ExpPromptPair.snapshot()
+                let gone = try engine.submit(try prompt(20, images: images))
+                let joined = Date().addingTimeInterval(20)
+                while Qwen4ExpPromptPair.snapshot().pairs == before.pairs, Date() < joined {
+                    try await Task.sleep(nanoseconds: 50_000)
+                }
+                engine.cancel(.init(20))
+                _ = await Self.collect(gone)
+                let got = await Self.collect(try engine.submit(try prompt(30, images: images)))
+                let after = Qwen4ExpPromptPair.snapshot()
+                XCTAssertEqual(got.tokens, want["\(images)"], label)
+                XCTAssertEqual(after.pairs - before.pairs, 2, label)
+                XCTAssertEqual(after.images - before.images, images ? 2 : 0, label)
+                for (name, stream) in zip(["writer", "second"], streams) {
+                    let answer = await Self.collect(stream)
+                    XCTAssertEqual(answer.tokens, want[name], "\(label), \(name)")
+                }
+                let left = loop.onEngineQueueSync {
+                    (engine.admissionForTesting.bytesReserved, loop.recurrentStates.isEmpty)
+                }
+                XCTAssertEqual(left.0, 0, label)
+                XCTAssertTrue(left.1, label)
+                await engine.shutdown()
+            }
+        }
     }
 }
