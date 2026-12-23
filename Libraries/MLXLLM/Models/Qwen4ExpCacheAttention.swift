@@ -221,11 +221,12 @@ enum Qwen4ExpCacheAttention {
                 + ["bounds", "value_offsets", "layout"]
             let made = Kernels(
                 scores: MLXFast.metalKernel(
-                    name: "qwen4_qsa_scores_pages" + suffix,
+                    name: "qwen4_qsa_scores_pages" + suffix + Qwen4ExpShortCode.suffix,
                     inputNames: ["queries", "selected", "q_offset", "written"] + pages,
                     outputNames: ["output"],
                     source: scoresSource(gqa: gqa, depad: depad, bindings: bindings),
-                    header: qwen4SparseGQASteelHeader, ensureRowContiguous: true),
+                    header: Qwen4ExpShortCode.header(qwen4SparseGQASteelHeader),
+                    ensureRowContiguous: true),
                 values: MLXFast.metalKernel(
                     name: "qwen4_qsa_values_pages" + suffix,
                     inputNames: ["selected", "q_offset", "score_bank", "written"] + pages,

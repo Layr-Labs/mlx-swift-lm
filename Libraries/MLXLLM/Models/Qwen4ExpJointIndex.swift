@@ -311,12 +311,13 @@ final class Qwen4ExpJointIndex {
     // MARK: Kernel
 
     private static let kernel = MLXFast.metalKernel(
-        name: "qwen4_joint_index",
+        name: "qwen4_joint_index" + Qwen4ExpShortCode.suffix,
         inputNames: ["keys0", "keys1", "keys2", "keys3", "ids0", "ids1", "ids2", "ids3"]
             + ["pooled0", "pooled1", "pooled2", "pooled3"]
             + ["x", "positions", "norms", "eps", "inv_freq", "plane_of", "meta"],
         outputNames: ["y", "fence"],
-        source: """
+        source: Qwen4ExpShortCode.rolled(
+            """
             constexpr int D = 128;
             constexpr int N_READS = 4;
             constexpr int HALF = ROT / 2;
@@ -433,7 +434,7 @@ final class Qwen4ExpJointIndex {
                 }
               }
             }
-            """,
+            """, loops: 5, unrolled: [3]),
         ensureRowContiguous: false,
         mutableInputs: ["keys0", "keys1", "keys2", "keys3", "ids0", "ids1", "ids2", "ids3"]
             + ["pooled0", "pooled1", "pooled2", "pooled3"])

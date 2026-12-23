@@ -316,10 +316,11 @@ enum Qwen4ExpWideSelect {
             if let cached = scoreKernels[[bindings, blocks]] { return cached }
             let kernel = MLXFast.metalKernel(
                 name: "darkbloom_qwen4_qsa_indexer_score_wide_rows\(bindings)"
-                    + (blocks == 32 ? "" : "_bn\(blocks)"),
+                    + (blocks == 32 ? "" : "_bn\(blocks)") + Qwen4ExpShortCode.suffix,
                 inputNames: ["queries"] + (0 ..< bindings).map { "pooled\($0)" } + ["row_params"],
                 outputNames: ["scores"], source: scoresSource(bindings: bindings, blocks: blocks),
-                header: qwen4IndexerScoreHeader, ensureRowContiguous: true)
+                header: Qwen4ExpShortCode.header(qwen4IndexerScoreHeader),
+                ensureRowContiguous: true)
             scoreKernels[[bindings, blocks]] = kernel
             return kernel
         }
