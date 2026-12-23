@@ -49,10 +49,13 @@ struct Inkling2DSparkRowBlockTests {
                 ).drafts)
         }
         #expect(states.count > 1)
+        // Other suites run joint rounds at the same time, so only growth is compared.
+        let counted = CBv2WayCounts.bySize(.rowBlocks)[states.count] ?? 0
         let drafts = Inkling2DSparkDrafter.$rowBlocksOverride.withValue(true) {
             drafter.draftBlock(
                 tokens: tokens, hidden: seeds, requestStates: states, depth: depth)
         }
+        #expect((CBv2WayCounts.bySize(.rowBlocks)[states.count] ?? 0) > counted)
         eval([drafts] + states.flatMap { drafter.evaluationTargets(for: $0) })
         // No padding: a row's block is its lone block. Only the batched Markov
         // head may move a draft, and only across a bf16 near-tie.

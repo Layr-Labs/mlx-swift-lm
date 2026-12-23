@@ -1392,6 +1392,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                 }
             }
             maskRows = concatenated(rowBlocks, axis: 0)
+            CBv2WayCounts.took(.rowBlocks, batch)
         } else {
             var positions: [Int] = []
             var rowContexts: [[(keys: MLXArray, values: MLXArray)]] = []
