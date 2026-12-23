@@ -1158,6 +1158,10 @@ public struct CBv2MTPConfig: Sendable {
     public static let envOrdinaryDecodeHistory = envSwitch("DARKBLOOM_TTFT_QWEN_MTP_CHAINED")
     /// `DARKBLOOM_TTFT_QWEN_MTP_CARRY=0/false/no/off` defaults `prefillCarry` off.
     public static let envPrefillCarry = envSwitch("DARKBLOOM_TTFT_QWEN_MTP_CARRY")
+    /// False for `DARKBLOOM_CONSTRAINT_SPAN_BUDGET=0/false/no/off`: accepted
+    /// drafts may then run past the point where the output budget changes a
+    /// free span's mask. Read once.
+    static let envFreeSpanBudget = envSwitch("DARKBLOOM_CONSTRAINT_SPAN_BUDGET")
 
     /// False only for `0`, `false`, `no` or `off` in any letter case.
     private static func envSwitch(_ key: String) -> Bool {

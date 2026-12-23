@@ -894,7 +894,9 @@ extension EngineLoopV2 {
                     siblingBranch2 = true
                 }
             } else if let span = metadata.freeSpan {
-                while accepted < k, targets[accepted] == drafts[accepted],
+                let acceptable = span.acceptableDrafts(
+                    k, remainingTokens: span.constraint.maxTokens - rec.generatedTokenCount)
+                while accepted < acceptable, targets[accepted] == drafts[accepted],
                     span.continues(with: drafts[accepted])
                 {
                     accepted += 1

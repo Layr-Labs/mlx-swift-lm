@@ -59,7 +59,12 @@ case and surrounding whitespace. Unset or any other value keeps the existing
 whole-request constrained fallback. Restart without the flag to roll back.
 
 A `CBv2FreeSpanTokenConstraint` declares committed states whose vocabulary mask
-is independent of a positive remaining-token budget. Its pure continuation check
+is independent of a positive remaining-token budget, or whose `maskCacheKey`
+tells the budgets apart: a step accepts drafts only up to the last position that
+still has its first position's mask key, so a budget that ends a span (a thought
+that must leave room for its answer) ends it at the same token for every draft
+depth and every neighbour. `DARKBLOOM_CONSTRAINT_SPAN_BUDGET=0` restores the
+overrun by up to the draft length. Its pure continuation check
 may return true only for a valid token that stays in exactly that state and
 touches no protected boundary, including intermediate bytes within a token. The
 check must not intern states or change caches, exhaustion, or subsequent results.
@@ -84,7 +89,7 @@ existing seed path feed the intervening transitions. A constraint that remains
 protected for its entire request may retain history while the flag is enabled.
 
 `CBv2FreeSpanTests` checks literal outputs, masked greedy verification in all four
-modes, boundary rollback and explicit-off behavior. `QwenFreeSpanHistoryTests`
+modes, boundary rollback, a span ended by its budget and explicit-off behavior. `QwenFreeSpanHistoryTests`
 uses a tiny real hybrid target and inline assistant through public request/event
 and assistant interfaces to check contiguous history across a protected span.
 These fixtures do not qualify production artifacts or establish throughput gains.

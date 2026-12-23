@@ -113,7 +113,9 @@ extension CBv2TokenConstraint {
 }
 
 /// A grammar with opaque spans that can use MTP without previewing mutable state.
-/// Masks in these spans must be independent of the positive remaining budget.
+/// A mask in these spans may depend on the positive remaining budget only when
+/// `maskCacheKey` tells the budgets apart: MTP then accepts no draft past the
+/// change.
 public protocol CBv2FreeSpanTokenConstraint: CBv2TokenConstraint {
     /// Whether this committed state is an opaque span. False keeps ordinary decoding.
     func isFreeSpan(state: Int) -> Bool

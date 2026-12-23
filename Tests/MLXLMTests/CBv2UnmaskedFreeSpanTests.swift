@@ -59,7 +59,51 @@ final class CBv2FreeSpanPhaseConstraint: CBv2FreeSpanTokenConstraint, @unchecked
     }
 }
 
+/// State 0 is free while more than `reserve` output tokens are left.
+private final class ReservedSpanConstraint: CBv2FreeSpanTokenConstraint, @unchecked Sendable {
+    let mode = CBv2TokenConstraintMode.auto
+    let initialState = 0
+    let maxTokens = 40
+    let fallbackTokenID = 0
+    let reserve: Int
+    let hasKeys: Bool
+
+    init(reserve: Int, hasKeys: Bool = true) {
+        self.reserve = reserve
+        self.hasKeys = hasKeys
+    }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        remainingTokens > reserve ? [1, 2] : [2]
+    }
+    func maskCacheKey(state: Int, remainingTokens: Int) -> Int? {
+        hasKeys && remainingTokens > 0 ? (remainingTokens > reserve ? 0 : -1) : nil
+    }
+    func nextState(state: Int, tokenID: Int) -> Int? { 0 }
+    func isFreeSpan(state: Int) -> Bool { true }
+    func isFreeSpanContinuation(state: Int, tokenID: Int) -> Bool { tokenID == 1 }
+}
+
 final class CBv2UnmaskedFreeSpanTests: XCTestCase {
+    /// A step emits its accepted drafts and one more token, all of them inside the span.
+    func testAStepTakesNoMoreTokensThanTheSpanHasLeft() {
+        let reserve = 10
+        let span = CBv2MTPFreeSpan(
+            constraint: ReservedSpanConstraint(reserve: reserve), state: 0)
+        for depth in 0 ... 4 {
+            for left in 1 ... 8 {
+                XCTAssertEqual(
+                    span.acceptableDrafts(depth, remainingTokens: reserve + left),
+                    min(depth, left - 1), "depth \(depth), \(left) left")
+            }
+            // From the limit on one mask holds to the end of the budget.
+            XCTAssertEqual(span.acceptableDrafts(depth, remainingTokens: reserve), depth)
+            let unkeyed = CBv2MTPFreeSpan(
+                constraint: ReservedSpanConstraint(reserve: reserve, hasKeys: false), state: 0)
+            XCTAssertEqual(unkeyed.acceptableDrafts(depth, remainingTokens: reserve + 1), depth)
+        }
+    }
+
     private let vocab = 64
 
     private func row(
