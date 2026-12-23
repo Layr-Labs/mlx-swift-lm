@@ -647,6 +647,8 @@ final class Qwen4ExpGatedResidual: Module {
     let exactMultirow: Bool
     // One model-owned, prequalified folded launch. Written at load only.
     var foldedUpmix: Qwen4ExpHCFused.FoldedUpmix?
+    /// The checked launches for six, eight and nine rows (`Qwen4ExpHCCohort`). Written at load only.
+    var cohort: Qwen4ExpHCCohort.Mixer?
     var wideDown = false
     /// The wide HC launch's default split for this model (`Qwen4ExpHCFused.Plan`).
     let wideSplit: Int
@@ -817,6 +819,10 @@ final class Qwen4ExpGatedResidual: Module {
         if foldsRows(hyper) {
             let (rows, columns) = (hyper.dim(0), hyper.dim(1))
             let tokens = rows * columns
+            if let out = cohort?.apply(self, hyper: hyper, branch: branch, inject: injection) {
+                Qwen4ExpHyperConnectionCompile.recordFusedResidual()
+                return out
+            }
             if let plan = foldedPlan(hyper), let blockInjectWeight,
                 let out = Qwen4ExpHCFused.apply(
                     plan, hyper: hyper.reshaped(1, tokens, -1),
@@ -6250,6 +6256,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         Qwen4ExpHCFused.preCheckPairUpmix8(
             model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
+        Qwen4ExpHCCohort.prepare(
+            model.layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)

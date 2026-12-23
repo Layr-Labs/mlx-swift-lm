@@ -484,7 +484,7 @@ enum Qwen4ExpHCFused {
     private static let scalarLock = NSLock()
     nonisolated(unsafe) private static var scalars: [String: MLXArray] = [:]
 
-    private static func scalar(_ value: Float, key: String) -> MLXArray {
+    static func scalar(_ value: Float, key: String) -> MLXArray {
         scalarLock.withLock {
             if let cached = scalars[key] { return cached }
             let array = MLXArray([value])
