@@ -33,7 +33,7 @@ enum Qwen4ExpCacheAttention {
     /// Attention calls that read the pages (graph-path evidence).
     static var calls: Int { lock.withLock { attended } }
 
-    private struct Key: Hashable { let gqa: Int, depad: Bool, bindings: Int }
+    private struct Key: Hashable { let gqa: Int, depad: Bool }
     private struct Kernels { let scores, values: MLXFast.MLXFastKernel }
 
     /// Requested and equal to the kernels on the copy, checked at load.
@@ -210,11 +210,11 @@ enum Qwen4ExpCacheAttention {
             ])
     }
 
-    private static func kernels(gqa: Int, depad: Bool, bindings: Int) -> Kernels {
-        let key = Key(gqa: gqa, depad: depad, bindings: bindings)
+    private static func kernels(gqa: Int, depad: Bool) -> Kernels {
+        let key = Key(gqa: gqa, depad: depad), bindings = PagedJointPages.segmentLimit
         return lock.withLock {
             if let cached = kernels[key] { return cached }
-            let suffix = "_gqa\(gqa)" + (depad ? "_depad" : "") + "_\(bindings)"
+            let suffix = "_gqa\(gqa)" + (depad ? "_depad" : "")
             let pages =
                 (0 ..< bindings).map { "segment\($0)" }
                 + (0 ..< PagedJointPages.maximumRequests).map { "table\($0)" }
@@ -258,7 +258,8 @@ enum Qwen4ExpCacheAttention {
         let hPad = Qwen4ExpQSAGQA8Depad.hPad(gqa: gqa, enabled: active)
         let warps = hPad / 8
         let bankRow = Rows.scoreRowElementsFor(gqa: gqa, depad: active)
-        let kernels = kernels(gqa: gqa, depad: active, bindings: pages.storage.count)
+        precondition(pages.storage.count == PagedJointPages.segmentLimit)
+        let kernels = kernels(gqa: gqa, depad: active)
         var from: [MLXArray] = pages.storage
         from += pages.tables
         from += [pages.bounds, pages.valueOffsets, pages.layout]
@@ -289,7 +290,7 @@ enum Qwen4ExpCacheAttention {
 
     // MARK: Load check
 
-    /// Compares every binding class with `Rows.attendRows` on a copy made here from
+    /// Compares one to eight segments with `Rows.attendRows` on a copy made here from
     /// the pages' definition: requests of different lengths, tails of every length,
     /// pages of all segments, one that lies in none and blocks past a query's end.
     @discardableResult
@@ -303,7 +304,7 @@ enum Qwen4ExpCacheAttention {
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         let start = DispatchTime.now().uptimeNanoseconds
         let same = (try? withError { fault -> Bool in
-            for (requests, width, bindings) in [(3, 2, 1), (2, 1, 1), (3, 3, 4), (4, 1, 8), (2, 2, 17)] {
+            for (requests, width, bindings) in [(3, 2, 1), (2, 1, 3), (3, 3, 8), (4, 1, 8)] {
                 guard try probe(kind, requests: requests, width: width, bindings: bindings, fault: fault)
                 else { return false }
             }
@@ -379,10 +380,14 @@ enum Qwen4ExpCacheAttention {
             pipelined: true, qsaGQA8Depad: kind.depad)
         var around: [Int32] = []
         for i in 0 ..< bindings { around += [Int32(i * perSegment - 1), Int32((i + 1) * perSegment)] }
-        let starts = [Int64](repeating: Int64(halfRows * 256), count: bindings)
+        var starts = [Int64](repeating: Int64(halfRows * 256), count: bindings)
+        let unused = PagedJointPages.segmentLimit - bindings
+        around += [Int32](repeating: -1, count: 2 * unused)
+        starts += [Int64](repeating: 0, count: unused)
+        let bound = segments + [MLXArray](repeating: segments[0], count: unused)
         var fence: MLXArray?
         let pages = PagedJointPages(
-            storage: segments, bounds: MLXArray(around), valueOffsets: MLXArray(starts),
+            storage: bound, bounds: MLXArray(around), valueOffsets: MLXArray(starts),
             tables: tables.map { MLXArray($0) }, lengths: lengths, width: width,
             written: MLXArray([Int32(0)]), finish: { fence = $0 })
         let got = attend(

@@ -602,9 +602,11 @@ extension UnitTests {
                 "Qwen4ExpCacheAttention.swift",
                 ["DC = min(64, Rows.headDim / partitions)", "OPARTS = partitions", #"\(bindings)"#],
                 .bounded(
-                    variants: "8, 16, 32 value partitions by 1, 4, 8, 17 segments",
-                    "the value partitions and segment binding classes, all compiled at load",
-                    owner: "OP3", relies: [valuePartitions, bindingClasses])),
+                    variants: "8, 16, 32", "the value partitions; always eight segments",
+                    owner: "OP3",
+                    relies: [
+                        valuePartitions, ("PagedJointPages.swift", "static let segmentLimit = 8"),
+                    ])),
             Entry(
                 "Qwen4ExpBatchedSparseSelect.swift", [#"\(bindings)"#, #"\(select)"#],
                 .bounded(

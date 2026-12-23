@@ -943,7 +943,7 @@ struct Qwen4ExpBatchedSparseQSATests {
                     ] {
                         for width in 1 ... 4 {
                             for (flags, segment) in [
-                                (.all, 4), (.pipelined, 64), (.all, 1),
+                                (.all, 8), (.pipelined, 64), (.all, 1),
                             ] as [(Qwen4ExpSparseBatchOptimizations.Flags, Int)] {
                                 let before = Qwen4ExpCacheAttention.calls
                                 try checkOptimizedCollector(
