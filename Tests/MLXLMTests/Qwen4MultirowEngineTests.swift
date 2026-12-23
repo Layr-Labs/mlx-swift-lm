@@ -131,6 +131,10 @@ struct Qwen4MultirowEngineTests {
         }
     }
 
+    /// The pool's segments: small ones by default, so a request's pages lie in many. The
+    /// app's hold 64 MB; the joint reads bind at most eight or 17 of them.
+    @TaskLocal private static var segmentBytes = 64 << 10
+
     private func engine(
         target: Qwen4ExpTextModel, rows: Int, mtp: Bool, adaptive: Bool = false,
         maximumSequence: Int = 512, prefold: Bool? = nil, grammar: Bool = false,
@@ -153,7 +157,7 @@ struct Qwen4MultirowEngineTests {
             config: .init(
                 capacityBytes: 512 << 20, maxPrefillChunk: chunk,
                 nominalMaxSequenceLength: maximumSequence,
-                segmentSizeBytes: 64 << 10, layerDTypes: observed.layerDTypes))
+                segmentSizeBytes: Self.segmentBytes, layerDTypes: observed.layerDTypes))
         let assistant =
             try mtp
             ? Qwen4ExpInlineMTPAssistant(
@@ -2018,6 +2022,21 @@ struct Qwen4MultirowEngineTests {
                 #expect(tokens == expected[id], "group of \(group.count), \(id)")
             }
         }
+        // Once more with segments like the app's: with `CACHE_ATTENTION` the groups then
+        // read their selected rows from the pages.
+        let pagesBefore = Qwen4ExpCacheAttention.calls
+        try await Self.$segmentBytes.withValue(16 << 20) {
+            for group in groups {
+                for (id, tokens) in try await run(group, together: true) {
+                    #expect(tokens == expected[id], "large segments, group of \(group.count), \(id)")
+                }
+            }
+        }
+        let pages = Qwen4ExpCacheAttention.calls - pagesBefore
+        if Qwen4ExpCacheAttention.requested, Qwen4ExpBatchedSparseQSA.architectureVerified {
+            #expect(pages > 0)
+        }
+        print("qwen4 cache attention depth \(depth): \(pages) calls from the pages")
         let after = Qwen4ExpJointIndexInvocation.snapshot()
         print("qwen4 joint index depth \(depth): \(before) -> \(between) -> \(after)")
         // Drafted windows of several requests are joined only with
