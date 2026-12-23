@@ -812,6 +812,12 @@ extension Inkling2Kernels {
         {
             return coded
         }
+        // The caller then scales the tails first and takes the bank's tiles.
+        if tryCoded, case .gateTails = input,
+            Inkling2BytesProjection.hasTilesOnly(spec.segments.map(\.weight))
+        {
+            return nil
+        }
         let (wt, k, total, sk) = (spec.weightType, spec.k, spec.total, spec.sk)
         let opt = operandType(x: dtype, weight: wt, dense: true)
         guard gemvSite("seg"), opt != .float32, 32 % sk == 0 else { return nil }

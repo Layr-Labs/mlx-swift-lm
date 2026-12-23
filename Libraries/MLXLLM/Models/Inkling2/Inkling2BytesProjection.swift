@@ -14,7 +14,8 @@ public final class Inkling2BytesRows: @unchecked Sendable {
     public let rows: Int
     public let columns: Int
     public let base: Int
-    let packed: MLXArray
+    /// The code in row order; nil once only the tiles are kept (`keepingTilesOnly`).
+    let packed: MLXArray?
     let packedTile: MLXArray?
     let packedPreTile: MLXArray?
     let preEscMask: MLXArray?
@@ -25,13 +26,13 @@ public final class Inkling2BytesRows: @unchecked Sendable {
     let rowOffsets: MLXArray
 
     public var byteCount: Int {
-        packed.nbytes + (packedTile?.nbytes ?? 0) + (packedPreTile?.nbytes ?? 0)
+        (packed?.nbytes ?? 0) + (packedTile?.nbytes ?? 0) + (packedPreTile?.nbytes ?? 0)
             + (preEscMask?.nbytes ?? 0) + escapes.nbytes + rowOffsets.nbytes
     }
 
     private init(
         rows: Int, columns: Int, base: Int,
-        packed: MLXArray, packedTile: MLXArray? = nil,
+        packed: MLXArray?, packedTile: MLXArray? = nil,
         packedPreTile: MLXArray? = nil, preEscMask: MLXArray? = nil,
         preTileSizes: [Int] = [], preTileSK: Int = 0, preTileCount: Int = 0,
         escapes: MLXArray, rowOffsets: MLXArray
@@ -71,6 +72,16 @@ public final class Inkling2BytesRows: @unchecked Sendable {
             preTileSizes: built.preTileSizes, preTileSK: built.preTileSK,
             preTileCount: built.preTileCount,
             escapes: built.escapes, rowOffsets: built.rowOffsets)
+    }
+
+    /// The same code without its row order, where verified tiles hold all of it.
+    func keepingTilesOnly() -> Inkling2BytesRows {
+        guard packed != nil, packedPreTile != nil, preEscMask != nil else { return self }
+        return Inkling2BytesRows(
+            rows: rows, columns: columns, base: base, packed: nil,
+            packedPreTile: packedPreTile, preEscMask: preEscMask,
+            preTileSizes: preTileSizes, preTileSK: preTileSK, preTileCount: preTileCount,
+            escapes: escapes, rowOffsets: rowOffsets)
     }
 
     private static func bestExponentBase(_ histHost: [UInt32]) -> Int {
@@ -2598,6 +2609,7 @@ public final class Inkling2BytesRows: @unchecked Sendable {
 
     /// `x . W^T` for `x` `[R, K]` bf16, 1 <= R <= 8, equal to `rowProduct(x, W)` bit for bit.
     public func product(_ x: MLXArray) -> MLXArray {
+        guard let packed else { preconditionFailure("coded rows product needs the row order") }
         precondition(
             x.ndim == 2 && x.dim(1) == columns && x.dtype == .bfloat16
                 && (1 ... 8).contains(x.dim(0)),
@@ -2736,6 +2748,14 @@ public enum Inkling2BytesProjection {
     static let slcMoeExp: Int =
         Inkling2Env.int("DARKBLOOM_INKLING2_SLC_MOE_EXP").map { max(0, min($0, 32)) } ?? 6
 
+    /// `DARKBLOOM_INKLING2_PACKED_TILES_ONLY=1` (default off): a bank with verified tiles drops
+    /// its row-order copy, and its matrices are not coded a second time one by one. Steps read the
+    /// tiles; what only the row order serves takes the raw kernel, with the same bits.
+    static let tilesOnlyRequested: Bool = Inkling2DecodeSwitches.envFlag(
+        "DARKBLOOM_INKLING2_PACKED_TILES_ONLY", default: false)
+    @TaskLocal static var tilesOnlyOverride: Bool? = nil
+    static var tilesOnly: Bool { tilesOnlyOverride ?? tilesOnlyRequested }
+
     private struct BankEntry {
         let snapshots: [MLXArray]
         let bank: Inkling2BytesRows?
@@ -2745,6 +2765,7 @@ public enum Inkling2BytesProjection {
     // Retain descriptor snapshots because Module.update can replace a weight's context in place.
     nonisolated(unsafe) private static var codes: [UInt: (MLXArray, Inkling2BytesRows?)] = [:]
     nonisolated(unsafe) private static var banks: [[UInt]: BankEntry] = [:]
+    nonisolated(unsafe) private static var tilesOnlyParts: Set<UInt> = []
 
     private static func weightIdentity(_ weight: MLXArray) -> UInt? {
         var id: UInt = 0
@@ -2866,7 +2887,49 @@ public enum Inkling2BytesProjection {
             x.ndim == 2, (1 ... maxRows).contains(x.dim(0)), x.dtype == .bfloat16,
             w.dtype == .bfloat16, w.ndim == 2, w.dim(0) >= 8, w.dim(1) % 32 == 0
         else { return nil }
+        if tilesOnly, isInTilesOnlyBank(w) { return nil }
         return coded(w)?.product(x)
+    }
+
+    /// Whether the bank of exactly these weights keeps only its tiles.
+    static func hasTilesOnly(_ weights: [MLXArray]) -> Bool {
+        guard tilesOnly, let ids = weightIdentities(weights) else { return false }
+        return lock.withLock { banks[ids]?.bank.map { $0.packed == nil } ?? false }
+    }
+
+    private static func isInTilesOnlyBank(_ w: MLXArray) -> Bool {
+        guard let id = weightIdentity(w) else { return false }
+        return lock.withLock { tilesOnlyParts.contains(id) }
+    }
+
+    /// Under `lock`: keeps `coded` for `key`, without its row order where `tilesOnly` drops it.
+    private static func keep(_ coded: Inkling2BytesRows?, snapshots: [MLXArray], key: [UInt])
+        -> BankEntry
+    {
+        let bank = tilesOnly ? coded?.keepingTilesOnly() : coded
+        if let bank, bank.packed == nil { tilesOnlyParts.formUnion(key) }
+        let entry = BankEntry(snapshots: snapshots, bank: bank)
+        banks[key] = entry
+        return entry
+    }
+
+    /// Bytes the coded matrices hold: row order and tiles of the banks, and single matrices.
+    static func residentBytes() -> (rows: Int, tiles: Int, singles: Int) {
+        lock.withLock {
+            let kept = banks.values.compactMap(\.bank)
+            let rows = kept.reduce(0) { $0 + ($1.packed?.nbytes ?? 0) }
+            return (
+                rows, kept.reduce(0) { $0 + $1.byteCount } - rows,
+                codes.values.reduce(0) { $0 + ($1.1?.byteCount ?? 0) }
+            )
+        }
+    }
+
+    private static func logResident(_ when: String) {
+        guard codecLogEnabled else { return }
+        let (rows, tiles, singles) = residentBytes()
+        FileHandle.standardError.write(
+            Data("[inkling2-packed] \(when): rows \(rows), tiles \(tiles), singles \(singles) bytes\n".utf8))
     }
 
     /// 0-ULP bit-exact lossless `k4` 1-row GEMV for large BF16 unembedding (`lm_head`),
@@ -2880,7 +2943,7 @@ public enum Inkling2BytesProjection {
         guard n >= 32768, k >= 128, k % 128 == 0, x.dim(-1) == k else { return nil }
         let rows = x.size / k
         guard rows == 1 else { return nil }
-        guard let bank = coded(w, buildTile: false) else { return nil }
+        guard let bank = coded(w, buildTile: false), let packed = bank.packed else { return nil }
         let xFlat = x.ndim == 1 ? x : x.reshaped([k])
         let key = LaunchKey(
             kind: 6, k: k, rows: 1, total: n, base: bank.base, sk: 32,
@@ -2893,7 +2956,7 @@ public enum Inkling2BytesProjection {
                 grid: (tgs * tg, 1, 1), threadGroup: (tg, 1, 1),
                 outputShapes: [[n]], outputDTypes: [.bfloat16])
         }
-        let y = launch([xFlat, bank.packed, bank.escapes, bank.rowOffsets])[0]
+        let y = launch([xFlat, packed, bank.escapes, bank.rowOffsets])[0]
         return y.reshaped(Array(x.shape.dropLast()) + [n])
     }
 
@@ -2904,6 +2967,8 @@ public enum Inkling2BytesProjection {
 
     private static func coded(_ w: MLXArray, buildTile: Bool) -> Inkling2BytesRows? {
         guard active else { return nil }
+        var added = false
+        defer { if added { logResident("single \(w.dim(0)) x \(w.dim(1))") } }
         return lock.withLock {
             guard let id = weightIdentity(w) else { return nil }
             if let entry = codes[id] { return entry.1 }
@@ -2912,6 +2977,7 @@ public enum Inkling2BytesProjection {
             if let entry = codes[snapshotID] { return entry.1 }
             let built = try? Inkling2BytesRows(snapshot, buildTile: buildTile)
             codes[snapshotID] = (snapshot, built)
+            added = built != nil
             return built
         }
     }
@@ -2930,9 +2996,7 @@ public enum Inkling2BytesProjection {
         let built = try? Inkling2BytesRows(combined, buildTile: true, preSizes: preSizes)
         return lock.withLock {
             if let hit = banks[key] { return hit }
-            let entry = BankEntry(snapshots: snapshots, bank: built)
-            banks[key] = entry
-            return entry
+            return keep(built, snapshots: snapshots, key: key)
         }
     }
 
@@ -3115,7 +3179,7 @@ public enum Inkling2BytesProjection {
                         pending.map(\.combined), preSizesList: pending.map(\.preSizes))
                     lock.withLock {
                         for (entry, bank) in zip(pending, built) where banks[entry.key] == nil {
-                            banks[entry.key] = BankEntry(snapshots: entry.weights, bank: bank)
+                            _ = keep(bank, snapshots: entry.weights, key: entry.key)
                         }
                     }
                 }
@@ -3130,6 +3194,7 @@ public enum Inkling2BytesProjection {
             }
         }
         Memory.clearCache()
+        logResident("loaded")
     }
 
     /// Evicts cached single-weight and concatenated coded banks matching any of `weights`.
@@ -3139,6 +3204,7 @@ public enum Inkling2BytesProjection {
         lock.withLock {
             for id in ids { codes.removeValue(forKey: id) }
             banks = banks.filter { key, _ in !key.contains(where: { ids.contains($0) }) }
+            tilesOnlyParts = Set(banks.filter { $0.value.bank.map { $0.packed == nil } == true }.keys.joined())
         }
     }
 
@@ -3361,7 +3427,6 @@ public enum Inkling2BytesProjection {
         let sizesHash = sizes.enumerated().reduce(0) { $0 &* 131 &+ $1.element &* 7 &+ $1.offset }
         let sourcesHash = segments.reduce(0) { $0 * 4 + $1.input }
         let xs = (0 ..< 3).map { $0 < inputs.count ? inputs[$0] : x0 }
-        let bankArrays = [bank.packed, bank.escapes, bank.rowOffsets]
 
         let split =
             Inkling2Kernels.gemvSplitCovers(rows: rows, outputs: total, inputs: k, operand: opt)
@@ -3369,6 +3434,7 @@ public enum Inkling2BytesProjection {
                 && Inkling2Kernels.gemvCovers(rows: rows, outputs: total, inputs: k, operand: opt)
                 && 32 % sk == 0)
         if rows == 1 && split && total < 4096 {
+            guard let packed = bank.packed else { return nil }
             let threads = rows * total * sk
             let tg =
                 threads <= Inkling2Kernels.smallGemvThreads
@@ -3391,7 +3457,7 @@ public enum Inkling2BytesProjection {
                     threadGroup: (tg, 1, 1), outputShapes: [[rows, total]],
                     outputDTypes: [outType])
             }
-            return launch(xs + bankArrays)[0]
+            return launch(xs + [packed, bank.escapes, bank.rowOffsets])[0]
         }
 
         let shuf = rows <= 4
@@ -3434,6 +3500,7 @@ public enum Inkling2BytesProjection {
         let useTile =
             tileEnabled && nr == 2 && bank.packedTile != nil
             && sizes.allSatisfy({ $0 >= 8 && $0 % 8 == 0 })
+        guard let code = useTile ? bank.packedTile : bank.packed else { return nil }
         let tiles = sizes.map { ($0 + 8 * nr - 1) / (8 * nr) }.reduce(0, +)
         let key = LaunchKey(
             kind: 2, k: k, rows: rows, total: total, base: bank.base, sk: sk,
@@ -3455,9 +3522,7 @@ public enum Inkling2BytesProjection {
                 threadGroup: (32 * sk, 1, 1), outputShapes: [[rows, total]],
                 outputDTypes: [outType])
         }
-        let segBankArrays = [
-            useTile ? bank.packedTile! : bank.packed, bank.escapes, bank.rowOffsets,
-        ]
+        let segBankArrays = [code, bank.escapes, bank.rowOffsets]
         return launch(xs + segBankArrays + [Inkling2Kernels.liveRowsScalar()])[0]
     }
 
@@ -3480,7 +3545,8 @@ public enum Inkling2BytesProjection {
             n * k >= minimumSegmentedElements
         else { return nil }
         let opt = Inkling2Kernels.operandType(x: .bfloat16, weight: .bfloat16, dense: true)
-        guard opt == .bfloat16, let bank = codedBank([weight]) else { return nil }
+        guard opt == .bfloat16, let bank = codedBank([weight]), let packed = bank.packed
+        else { return nil }
         let sk = Inkling2Kernels.segmentedSplitK(k, outputs: n)
         let shuf = rows <= 4
         let tiles = (n + 15) / 16
@@ -3498,7 +3564,7 @@ public enum Inkling2BytesProjection {
                 outputShapes: [[rows, n]], outputDTypes: [outType])
         }
         return launch([
-            attended, products, bank.packed, bank.escapes, bank.rowOffsets,
+            attended, products, packed, bank.escapes, bank.rowOffsets,
             Inkling2Kernels.liveRowsScalar(),
         ])[0]
     }
@@ -3537,7 +3603,10 @@ public enum Inkling2BytesProjection {
         let oPre =
             (oProjPreEnabled && segPreEnabled && tileEnabled && n >= 2048 && n % 16 == 0)
             ? [n] : nil
-        return codedBank([weight], preSizes: oPre)
+        guard let bank = codedBank([weight], preSizes: oPre),
+            bank.packed != nil || oProjPostAttnWillUsePre(bank: bank, k: k, n: n)
+        else { return nil }
+        return bank
     }
 
     /// True when `oProjPostAttnConv` with `forceNR == nil` is guaranteed to run `oProjPostAttnConvPreKernel`.
@@ -3656,7 +3725,7 @@ public enum Inkling2BytesProjection {
             let res = launch(args)
             return (res[0], res[1])
         }
-        if prepacked { return nil }
+        guard !prepacked, let packed = bank.packed else { return nil }
         let reqNR = forceNR ?? oProjPostAttnNR
         let nr = reqNR == 3 && n % 24 == 0 ? 3 : (reqNR >= 2 && n % 16 == 0 ? 2 : 1)
         let shuf = rows <= 4
@@ -3690,7 +3759,7 @@ public enum Inkling2BytesProjection {
                 outputDTypes: [.float32, .bfloat16])
         }
         let res = launch([
-            attended, products, bank.packed, bank.escapes, bank.rowOffsets,
+            attended, products, packed, bank.escapes, bank.rowOffsets,
             convState, convWeight, hidden, tokensParams,
             Inkling2Kernels.liveRowsScalar(allowSkip: allowLiveRowsSkip),
         ])
@@ -3759,7 +3828,7 @@ public enum Inkling2BytesProjection {
         }
 
         let weights = segments.map(\.weight)
-        guard let bank = codedBank(weights) else { return nil }
+        guard let bank = codedBank(weights), let packed = bank.packed else { return nil }
         let tg =
             total * sk <= Inkling2Kernels.smallGemvThreads
             ? Inkling2Kernels.smallTransformedThreadgroup
@@ -3795,6 +3864,6 @@ public enum Inkling2BytesProjection {
                 threadGroup: (tg, 1, 1), outputShapes: [[1, total]], outputDTypes: [outType])
         }
         return launch(
-            arrays + [bank.packed, bank.escapes, bank.rowOffsets, constants.params([eps])])[0]
+            arrays + [packed, bank.escapes, bank.rowOffsets, constants.params([eps])])[0]
     }
 }
