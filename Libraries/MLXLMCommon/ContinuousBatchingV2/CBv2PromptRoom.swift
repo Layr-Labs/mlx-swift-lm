@@ -18,17 +18,58 @@ public enum CBv2PromptRoomRole: Sendable, Equatable {
     case gives(nanos: UInt64)
 }
 
-/// The newest prompt without a first token of each asking engine in the process.
+/// What the engines of the process tell each other: the newest prompt without a
+/// first token of each asking engine, and which announcing engines have requests.
 final class CBv2PromptRoom: @unchecked Sendable {
     static let shared = CBv2PromptRoom()
 
     private let lock = NSLock()
     private var newestArrival: [ObjectIdentifier: UInt64] = [:]
+    /// Engines with requests, and until when one that has none any more still
+    /// counts, so that nobody changes ways between two of its requests.
+    private var busy: Set<ObjectIdentifier> = []
+    private var lingersUntil: [ObjectIdentifier: UInt64] = [:]
+    static let defaultLingerNanos: UInt64 = 500_000_000
+    private var lingerNanos = CBv2PromptRoom.defaultLingerNanos
 
     /// `arrival` is nil once every prompt of `engine` has its first token.
     func publish(_ arrival: UInt64?, of engine: ObjectIdentifier) {
         lock.withLock { newestArrival[engine] = arrival }
     }
+
+    func publish(
+        hasRequests: Bool, of engine: ObjectIdentifier,
+        now: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) {
+        lock.withLock {
+            if hasRequests {
+                busy.insert(engine)
+            } else if busy.remove(engine) != nil {
+                lingersUntil[engine] = now &+ lingerNanos
+            }
+        }
+    }
+
+    /// Whether an announcing engine other than `engine` has a request, or had
+    /// one a moment ago.
+    func hasRequests(
+        besides engine: ObjectIdentifier, now: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
+        lock.withLock {
+            busy.contains { $0 != engine }
+                || lingersUntil.contains { $0.key != engine && now < $0.value }
+        }
+    }
+
+    func remove(_ engine: ObjectIdentifier) {
+        lock.withLock {
+            newestArrival[engine] = nil
+            busy.remove(engine)
+            lingersUntil[engine] = nil
+        }
+    }
+
+    func setLingerForTesting(nanos: UInt64) { lock.withLock { lingerNanos = nanos } }
 
     func asks(until nanos: UInt64, now: UInt64, besides engine: ObjectIdentifier) -> Bool {
         lock.withLock {

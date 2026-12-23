@@ -513,6 +513,12 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// Whether this engine's prompts ask other engines of the process for room,
     /// or give it (`CBv2PromptRoom`).
     public var promptRoom: CBv2PromptRoomRole = .none
+    /// Whether other engines of the process may know that this one has requests.
+    public var announcesRequests = false
+    /// Whether rounds sample constrained rows at finalize instead of under
+    /// masks in the step (`CBv2MTPStepGrammarSource`) while an announcing
+    /// engine has requests: the GPU then has gaps between this engine's steps.
+    public var stepMasksMakeWay = false
     /// Per-engine phase profiler and counters (`EngineProfilerV2`). nil takes
     /// `DARKBLOOM_CBV2_ENGINE_PROFILE` (unset: off); an explicit config
     /// with `enabled == false` forces it off.
@@ -4075,11 +4081,16 @@ public final class EngineLoopV2: @unchecked Sendable {
         engineQueue.async { [weak self] in self?.engineStep() }
     }
 
-    /// Tells giving engines whether a prompt here waits for its first token:
-    /// after each finalize, and when a request joins the queue.
+    /// Tells other engines whether a prompt here waits for its first token and
+    /// whether there are requests at all: after each finalize, when the loop
+    /// finds no work, and when a request joins the queue.
     private func publishPromptRoom() {
-        guard config.promptRoom == .asks else { return }
-        CBv2PromptRoom.shared.publish(scheduler.newestPromptArrival, of: ObjectIdentifier(self))
+        if config.promptRoom == .asks {
+            CBv2PromptRoom.shared.publish(scheduler.newestPromptArrival, of: ObjectIdentifier(self))
+        }
+        if config.announcesRequests {
+            CBv2PromptRoom.shared.publish(hasRequests: scheduler.hasWork, of: ObjectIdentifier(self))
+        }
     }
 
     /// `scheduler.plan()`, without prompt work while another engine's prompt
@@ -8415,7 +8426,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
 
     deinit {
-        CBv2PromptRoom.shared.publish(nil, of: ObjectIdentifier(self))
+        CBv2PromptRoom.shared.remove(ObjectIdentifier(self))
         watchdogTimer?.cancel()
         unregisterIdleAllocatorCacheTrim()
     }

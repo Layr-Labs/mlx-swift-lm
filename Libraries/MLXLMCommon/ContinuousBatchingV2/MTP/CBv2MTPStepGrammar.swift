@@ -37,7 +37,7 @@ extension EngineLoopV2 {
             grammarMTPEnabled, nativeShutdownState == nil, logitDiagnostic == nil,
             sampler is any CBv2StepGrammarSampler, mtp.config.acceptance == .exact
         else { return false }
-        return rows.allSatisfy { row in
+        let eligible = rows.allSatisfy { row in
             let request = row.rec.request
             guard let constraint = request.tokenConstraint, mtpFreeSpan(row.rec) == nil else {
                 return true
@@ -46,6 +46,15 @@ extension EngineLoopV2 {
                 && request.sampling.topLogprobs == 0 && request.sampling.logitBias.isEmpty
                 && !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
         }
+        // Each round records how its rows were drawn, so any round may differ
+        // from the one before; the draws are the same either way.
+        if eligible, config.stepMasksMakeWay,
+            CBv2PromptRoom.shared.hasRequests(besides: ObjectIdentifier(self))
+        {
+            CBv2WayCounts.took(.stepMasksAside, rows.count)
+            return false
+        }
+        return eligible
     }
 
     /// Submits the target's layers (`layers`), then masks their window from

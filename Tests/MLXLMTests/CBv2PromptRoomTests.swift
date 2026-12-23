@@ -31,6 +31,44 @@ struct CBv2PromptRoomTests {
         #expect(!room.asks(until: limit, now: 260 * Self.ms, besides: giving))
     }
 
+    @Test func aRequestCountsForAMomentAfterItsEnd() {
+        let room = CBv2PromptRoom()
+        let (gemma, qwen) = (NSObject(), NSObject())
+        let (announcing, listening) = (ObjectIdentifier(gemma), ObjectIdentifier(qwen))
+        #expect(!room.hasRequests(besides: listening, now: 0))
+        // An engine that never had a request has nothing to linger.
+        room.publish(hasRequests: false, of: announcing, now: 0)
+        #expect(!room.hasRequests(besides: listening, now: 1))
+        room.publish(hasRequests: true, of: announcing, now: 1_000 * Self.ms)
+        #expect(room.hasRequests(besides: listening, now: 9_000 * Self.ms))
+        #expect(!room.hasRequests(besides: announcing, now: 9_000 * Self.ms))
+        // The idle loop reports again and again; the first time counts.
+        for now in [10_000, 10_100, 10_400] as [UInt64] {
+            room.publish(hasRequests: false, of: announcing, now: now * Self.ms)
+        }
+        #expect(room.hasRequests(besides: listening, now: 10_499 * Self.ms))
+        #expect(!room.hasRequests(besides: listening, now: 10_500 * Self.ms))
+        room.publish(hasRequests: true, of: announcing, now: 11_000 * Self.ms)
+        room.remove(announcing)
+        #expect(!room.hasRequests(besides: listening, now: 11_000 * Self.ms))
+    }
+
+    @Test func anEngineAnnouncesItsRequestsWhileItHasAny() async throws {
+        let (announcer, listener) = (GatedModel(closed: true), NSObject())
+        let engine = try engine(announcer, .none, announces: true)
+        let id = ObjectIdentifier(listener)
+        // Other suites' engines don't announce.
+        #expect(!CBv2PromptRoom.shared.hasRequests(besides: id))
+        let answer = Answer(try engine.submit(request(9, prompt: 20, tokens: 4)))
+        try await wait("the prompt starts") { announcer.hasPromptAtTheGate }
+        #expect(CBv2PromptRoom.shared.hasRequests(besides: id))
+        announcer.open()
+        try await wait("the answer ends") { answer.done }
+        try await wait("the engine is idle") { !CBv2PromptRoom.shared.hasRequests(besides: id) }
+        await engine.shutdown()
+        #expect(answer.tokens.count == 4)
+    }
+
     @Test func aPromptGivesAtMostItsLimitHoweverOftenItIsAsked() throws {
         let scheduler = SchedulerV2(
             config: .init(
@@ -111,7 +149,9 @@ struct CBv2PromptRoomTests {
             prefixCacheEnabled: false)
     }
 
-    private func engine(_ model: GatedModel, _ role: CBv2PromptRoomRole) throws -> EngineV2 {
+    private func engine(
+        _ model: GatedModel, _ role: CBv2PromptRoomRole, announces: Bool = false
+    ) throws -> EngineV2 {
         let kinds = model.inner.layerKinds
         let backend = try PagedKVBackend(
             layerKinds: kinds,
@@ -120,6 +160,7 @@ struct CBv2PromptRoomTests {
                 segmentSizeBytes: 1 << 18))
         var loop = CBv2EngineLoopConfig()
         loop.promptRoom = role
+        loop.announcesRequests = announces
         return EngineV2(
             model: model, layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),

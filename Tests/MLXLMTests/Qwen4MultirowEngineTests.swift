@@ -140,7 +140,8 @@ struct Qwen4MultirowEngineTests {
         maximumSequence: Int = 512, prefold: Bool? = nil, grammar: Bool = false,
         grammarMTP: Bool? = nil, freeSpans: Bool = false, stepCompact: Bool? = nil,
         batchedGrammarVerification: Bool = false, ordinaryHistory: Bool = true,
-        defersRecurrentCommits: Bool? = nil, store: CompleteCheckpointFixtureStore? = nil
+        defersRecurrentCommits: Bool? = nil, store: CompleteCheckpointFixtureStore? = nil,
+        loop: CBv2EngineLoopConfig = .init()
     ) throws -> EngineV2 {
         let adapter = CBv2SteppableLanguageModelAdapter(target)
         let kinds = target.cbv2LayerKinds
@@ -176,6 +177,7 @@ struct Qwen4MultirowEngineTests {
             schedulerConfig: .init(
                 maxConcurrentRequests: rows, maxBatchedTokensPerStep: chunk,
                 prefillChunkSize: chunk, maxWaiting: 8, enablePrefixCache: store != nil),
+            loopConfig: loop,
             admissionConfig: .init(watermarkFraction: 0), completePrefixCache: store,
             mtpDrafter: assistant,
             mtpConfig: .init(
@@ -432,6 +434,8 @@ struct Qwen4MultirowEngineTests {
         let deadState: Int?
         let blindState: Int?
         let answers: Bool
+        /// Called on the engine's queue whenever a token moves the state.
+        var moves: (@Sendable () -> Void)?
 
         init(answers: Bool, deadState: Int? = nil, blindState: Int? = nil) {
             self.answers = answers
@@ -452,7 +456,8 @@ struct Qwen4MultirowEngineTests {
         }
 
         func nextState(state: Int, tokenID: Int) -> Int? {
-            admits(tokenID, state) ? state + 1 : nil
+            moves?()
+            return admits(tokenID, state) ? state + 1 : nil
         }
 
         var allowsSpeculativeGrammarPreview: Bool { answers }
@@ -533,6 +538,100 @@ struct Qwen4MultirowEngineTests {
                 #expect(alone?.tokens.isEmpty == false)
                 #expect(together?.tokens == alone?.tokens, "\(request.id)")
                 #expect(together?.finishReason == alone?.finishReason, "\(request.id)")
+            }
+        }
+    }
+
+    private final class Switches: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func next() -> Int {
+            lock.withLock {
+                count += 1
+                return count
+            }
+        }
+    }
+
+    /// `CBv2EngineLoopConfig.stepMasksMakeWay`: constrained answers are those of
+    /// the request alone under masks in the step, without them while another
+    /// engine has requests, and when that changes in the middle of them.
+    @Test(arguments: [Float(0), 1], [1, 2, 3, 4])
+    func testStepMasksMakeWayForAnotherEnginesRequests(_ temperature: Float, _ rows: Int)
+        async throws
+    {
+        enum Neighbor: CaseIterable { case idle, busy, comesAndGoes, notAsked }
+        let target = model(budget: 16)
+        let prompts = [[1, 3, 6, 10, 16, 22, 29], [5, 9, 14, 20, 27], [2, 4, 8], [7, 7, 12, 30]]
+        func requests(moves: (@Sendable () -> Void)? = nil) -> [CBv2Request] {
+            prompts.prefix(rows).enumerated().map { index, prompt in
+                let grammar = SieveGrammar(answers: true)
+                grammar.moves = moves
+                return .init(
+                    id: .init(UInt64(991 + index)), promptTokens: prompt,
+                    sampling: .init(
+                        temperature: temperature, topP: 0.95, topK: temperature > 0 ? 20 : 0,
+                        seed: UInt64(7 + index)),
+                    maxTokens: 24, stopTokens: [0], tokenConstraint: grammar)
+            }
+        }
+        let room = CBv2PromptRoom.shared
+        let neighbor = NSObject()
+        let id = ObjectIdentifier(neighbor)
+        room.setLingerForTesting(nanos: 0)
+        defer {
+            room.remove(id)
+            room.setLingerForTesting(nanos: CBv2PromptRoom.defaultLingerNanos)
+        }
+        func counts() -> (inStep: UInt64, aside: UInt64) {
+            func sum(_ way: CBv2WayCounts.Way) -> UInt64 {
+                CBv2WayCounts.bySize(way).values.reduce(0, +)
+            }
+            return (sum(.stepMasks), sum(.stepMasksAside))
+        }
+        let alone = try await tokensAlone(requests(), target: target)
+        #expect(alone.count == rows && alone.values.allSatisfy { !$0.isEmpty })
+        for state in Neighbor.allCases {
+            var loop = CBv2EngineLoopConfig()
+            loop.stepMasksMakeWay = state != .notAsked
+            room.publish(hasRequests: state != .idle, of: id)
+            let engine = try engine(
+                target: target, rows: rows, mtp: true, prefold: true, grammar: true, loop: loop)
+            let driver = engine.loopForTesting.mtp
+            driver?.cohortMaximumDraftRowsForTesting = .some(nil)
+            driver?.constrainedRowsDraftOnlyAloneForTesting = false
+            driver?.stepGrammarForTesting = true
+            // The rules of the answers being written switch it on the engine's
+            // queue, so it changes between the rounds of one answer.
+            var changes: (@Sendable () -> Void)?
+            if state == .comesAndGoes {
+                let switches = Switches()
+                changes = {
+                    CBv2PromptRoom.shared.publish(hasRequests: switches.next() % 14 < 7, of: id)
+                }
+            }
+            let before = counts()
+            let streams = try requests(moves: changes).map {
+                (id: $0.id, stream: try engine.submit($0))
+            }
+            var found: [CBv2RequestID: [Int]] = [:]
+            await withTaskGroup(of: (CBv2RequestID, [Int]).self) { group in
+                for item in streams {
+                    group.addTask {
+                        (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 60).tokens)
+                    }
+                }
+                for await (id, tokens) in group { found[id] = tokens }
+            }
+            await engine.shutdown()
+            #expect(found == alone, "\(state)")
+            let after = counts()
+            let (inStep, aside) = (after.inStep - before.inStep, after.aside - before.aside)
+            switch state {
+            case .idle, .notAsked: #expect(inStep > 0 && aside == 0, "\(state)")
+            case .busy: #expect(inStep == 0 && aside > 0, "\(state)")
+            case .comesAndGoes:
+                #expect(inStep > 0 && aside > 0, "in the step \(inStep), aside \(aside)")
             }
         }
     }
