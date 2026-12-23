@@ -454,12 +454,11 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             environment: ProcessInfo.processInfo.environment,
             readsCohortDepth: Self.readsCohortDepth)
         let floors = (draftSettings.secondDraftFloors ?? []).map { $0.map { "\($0)" } ?? "off" }
-        FileHandle.standardError.write(
-            Data(
-                ("[qwen4-drafter] \(drafter.rawValue) head: next state "
-                    + (draftSettings.estimatesNextState ? "estimated" : "its own")
-                    + ", second draft for several requests "
-                    + (floors.isEmpty ? "off" : "from " + floors.joined(separator: ", ")) + "\n").utf8))
+        let nextState = draftSettings.estimatesNextState ? "estimated" : "its own"
+        let second = floors.isEmpty ? "off" : "from " + floors.joined(separator: ", ")
+        let line =
+            "[qwen4-drafter] \(drafter.rawValue) head: next state \(nextState), second draft for several requests \(second)\n"
+        FileHandle.standardError.write(Data(line.utf8))
     }
     /// The draft-only low-bit head rows (`draftHeadBits`) and whether making
     /// them was refused; guarded by `draftHeadLock`.
