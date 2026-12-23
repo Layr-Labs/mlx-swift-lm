@@ -441,6 +441,26 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
     private let target: Qwen4ExpTextModel
     // Assigned once by the loader before publication.
     private var accept3: CBv2ParallelArgMax.Accept3?
+    /// The draft settings of this head, assigned once by the loader before anything reads them.
+    private(set) var draftSettings = Qwen4ExpInlineMTPAssistant.processDraftSettings
+
+    static let processDraftSettings = Qwen4ExpDrafter.Settings(
+        estimatesNextState: Qwen4ExpMTPNextState.strength != nil,
+        secondDraftFloors: secondDraftFloors, thirdDraftFloors: thirdDraftFloors)
+
+    private func takeSettings(of drafter: Qwen4ExpDrafter) {
+        draftSettings = drafter.settings(
+            process: Self.processDraftSettings,
+            environment: ProcessInfo.processInfo.environment,
+            readsCohortDepth: Self.readsCohortDepth)
+        let floors = (draftSettings.secondDraftFloors ?? []).map { $0.map { "\($0)" } ?? "off" }
+        FileHandle.standardError.write(
+            Data(
+                ("[qwen4-drafter] \(drafter.rawValue) head: next state "
+                    + (draftSettings.estimatesNextState ? "estimated" : "its own")
+                    + ", second draft for several requests "
+                    + (floors.isEmpty ? "off" : "from " + floors.joined(separator: ", ")) + "\n").utf8))
+    }
     /// The draft-only low-bit head rows (`draftHeadBits`) and whether making
     /// them was refused; guarded by `draftHeadLock`.
     private final class DraftHeadStorage: @unchecked Sendable {
@@ -940,6 +960,8 @@ public final class Qwen4ExpInlineMTPAssistant: Module, @unchecked Sendable {
             blockSize: metadata.blockSize,
             target: target,
             verificationMode: verificationMode)
+
+        assistant.takeSettings(of: Qwen4ExpDrafter.identify(indexed))
 
         // Prefix-stripped official Q4 assistant experts retain their stacked
         // gate/up layout. Re-key the packed tensors with their scales/biases;
@@ -2182,10 +2204,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             decodeRows: decodeRows, environmentCap: cappedDepth,
             policyActive: mtpDepthPolicyApplies)
         // The caps hold several requests at one draft; `narrowedCohortDepth` then picks per round.
-        if cap == 1, Self.secondDraftFloor(requests: decodeRows) != nil,
+        if cap == 1, draftSettings.secondDraftFloor(requests: decodeRows) != nil,
             Self.isMoETarget(modelType: modelType)
         {
-            return Self.thirdDraftFloor(requests: decodeRows) == nil ? 2 : 3
+            return draftSettings.thirdDraftFloor(requests: decodeRows) == nil ? 2 : 3
         }
         return cap
     }
@@ -3853,7 +3875,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                     hidden: mixed[row ..< row + 1], shortlist: nil, chained: true,
                     maximumHostToken: state.maximumHostToken,
                     recentHighTokens: state.recentHighTokens, requestState: state,
-                    captureConfidence: !chained && Self.secondDraftFloor(requests: rows) != nil,
+                    captureConfidence: !chained
+                        && draftSettings.secondDraftFloor(requests: rows) != nil,
                     depth: chained ? state.roundDraftSteps + 1 : 1)
                 drafts[row] = proposal.token
                 if !chained { state.cohortConfidence = proposal.confidence }
@@ -3923,19 +3946,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// draft a second token in the rounds where their first drafts' probabilities average at
     /// least this value. Needs `COHORT_DRAFT_LISTS`. Drafts only: the target verifies every one.
     /// `COHORT_THIRD_DRAFT`: the same for a third one, on top of the second.
-    static func secondDraftFloor(requests: Int) -> Float? {
-        draftFloor(secondDraftFloors, requests)
-    }
-
-    static func thirdDraftFloor(requests: Int) -> Float? {
-        secondDraftFloor(requests: requests) == nil ? nil : draftFloor(thirdDraftFloors, requests)
-    }
-
-    private static func draftFloor(_ floors: [Float?]?, _ requests: Int) -> Float? {
-        guard let floors, requests == 2 || requests == 3 else { return nil }
-        return floors[min(requests - 2, floors.count - 1)]
-    }
-
+    /// A head with floors of its own replaces them (`Qwen4ExpDrafter`).
     static func draftFloors(_ raw: String?) -> [Float?]? {
         let values = (raw ?? "").split(separator: ",", omittingEmptySubsequences: false).map {
             Float($0.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 && $0 <= 1 ? $0 : nil }
@@ -3946,7 +3957,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     private static let secondDraftFloors =
         readsCohortDepth
         ? draftFloors(
-            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COHORT_SECOND_DRAFT"]) : nil
+            ProcessInfo.processInfo.environment[Qwen4ExpDrafter.secondDraftKey]) : nil
     private static let thirdDraftFloors =
         readsCohortDepth
         ? draftFloors(
@@ -5134,9 +5145,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             captureConfidence: captureGate)
         // The second draft reads an estimate of the target's next residual.
         let chained =
-            Qwen4ExpMTPNextState.estimate(
-                window: targetHidden, row: accepted, headMixed: mixed,
-                targetMixer: target.model.hyperConnectionMixer) ?? residual
+            (draftSettings.estimatesNextState
+                ? Qwen4ExpMTPNextState.estimate(
+                    window: targetHidden, row: accepted, headMixed: mixed,
+                    targetMixer: target.model.hyperConnectionMixer) : nil) ?? residual
         state.prefold = Prefold(baseOffset: base, width: width, draft: draft, residual: chained)
         if let confidence {
             state.prefold?.confidence = confidence
@@ -5292,9 +5304,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             mixed: pickedMixed, shortlists: Array(repeating: nil, count: rows),
             states: states, chained: false, parallelPick: parallel)
         let chainedResidual =
-            Qwen4ExpMTPNextState.estimateRows(
-                window: targetHidden, rows: accepted, headMixed: pickedMixed,
-                targetMixer: target.model.hyperConnectionMixer) ?? pickedResidual
+            (draftSettings.estimatesNextState
+                ? Qwen4ExpMTPNextState.estimateRows(
+                    window: targetHidden, rows: accepted, headMixed: pickedMixed,
+                    targetMixer: target.model.hyperConnectionMixer,
+                    secondDraft: draftSettings.secondDraftFloor(requests: rows) != nil) : nil)
+            ?? pickedResidual
         var targets: [MLXArray] = drafts + [chainedResidual]
         for (row, state) in states.enumerated() {
             state.prefold = Prefold(
@@ -5475,7 +5490,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         requestStates: [any CBv2MTPRequestState], drafted: Int, planned: Int
     ) -> Int? {
         let requests = requestStates.count
-        guard let second = Self.secondDraftFloor(requests: requests), planned > 1,
+        guard let second = draftSettings.secondDraftFloor(requests: requests), planned > 1,
             drafted == 1 || drafted == 2
         else { return nil }
         var states: [RequestState] = []
@@ -5496,7 +5511,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         }
         let wanted = Self.cohortDepth(
             known.map { $0.item(Float.self) }, second: second,
-            third: Self.thirdDraftFloor(requests: requests))
+            third: draftSettings.thirdDraftFloor(requests: requests))
         if wanted == 1 { return drop(states, drafted: drafted) }
         return wanted == drafted ? wanted : nil
     }
