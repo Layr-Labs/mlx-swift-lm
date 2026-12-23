@@ -157,6 +157,18 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     static let rowBlocksFromEnvironment = environmentSwitch("DARKBLOOM_INKLING2_DSPARK_ROW_BLOCKS")
     static var rowBlocksEnabled: Bool { rowBlocksOverride ?? rowBlocksFromEnvironment }
 
+    /// `DARKBLOOM_INKLING2_DSPARK_BOUNDED_ROWS=1`: feature rows are written into the context K/V
+    /// once `boundedRowLimit` of them are queued and their step has finished, instead of waiting
+    /// for the next round, and admission charges what the state then holds at most
+    /// (`Inkling2DSparkStatePrice`). Without it a request that decodes without drafts queues one
+    /// row per token, so every reserved token pays for a queued row. Off by default. Only drafts
+    /// can differ (the context is projected in other row counts), never a committed token.
+    @TaskLocal static var boundedRowsOverride: Bool? = nil
+    static let boundedRowsFromEnvironment = environmentSwitch(
+        "DARKBLOOM_INKLING2_DSPARK_BOUNDED_ROWS")
+    static var boundedRowsEnabled: Bool { boundedRowsOverride ?? boundedRowsFromEnvironment }
+    static let boundedRowLimit = 64
+
     /// [context [B, depth, 3r] fp32, seeds [B] int32, base logits [B, depth, padded] bf16]
     /// -> [drafts [B, depth] int32]. Built in `init`, not lazily: a drafter
     /// may serve several engines, and Swift's lazy initialisation is not
@@ -593,11 +605,43 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// until the next round writes them.
     public var requestStateBytesPerToken: Int {
         let c = configuration
+        if Self.boundedRowsEnabled { return Inkling2DSparkStatePrice(c).bytesPerToken }
         let kv = 2 * c.numKeyValueHeads * c.headDim * 2 * c.numHiddenLayers
         return kv + c.featureWidth * 2
     }
     public var requestStateTokenGranularity: Int { CBv2PagedDefaults.pageSize }
-    public var requestStateTokenAllocationPadding: Int { configuration.blockSize }
+    public var requestStateTokenAllocationPadding: Int {
+        Self.boundedRowsEnabled
+            ? Inkling2DSparkStatePrice(configuration).paddingTokens : configuration.blockSize
+    }
+    /// One envelope for the whole state (`Inkling2DSparkStatePrice`); nil keeps the engine's
+    /// fallback for undeclared state, a separate allocation for every byte of a token.
+    public var requestStateAllocationSpecs: [CBv2AuxiliaryAllocationSpec]? {
+        guard Self.boundedRowsEnabled else { return nil }
+        let price = Inkling2DSparkStatePrice(configuration)
+        return [
+            .init(
+                bytesPerToken: price.bytesPerToken, tokenGranularity: requestStateTokenGranularity,
+                tokenPadding: price.paddingTokens)
+        ]
+    }
+    public var compactsStepObservedHistory: Bool { Self.boundedRowsEnabled }
+
+    public func historyMaintenanceTargets(requestState: any CBv2MTPRequestState) -> [MLXArray] {
+        guard Self.boundedRowsEnabled else { return [] }
+        let s = state(requestState)
+        guard s.stagedInputCount == 0, s.configuredBound > 0,
+            s.pendingRows >= Self.boundedRowLimit
+        else { return [] }
+        ensureStorage(s)
+        flushContext(s)
+        boundedFlushCountForTesting += 1
+        // The engine submits these now; kept as roots they would hold the written rows
+        // until the next round.
+        let written = s.roots + (s.contiguous?.evalTargets ?? [])
+        s.roots.removeAll(keepingCapacity: true)
+        return written
+    }
 
     // MARK: State
 
@@ -903,7 +947,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
             throw CBv2KVError.backendIneligible(
                 reason: "Inkling2 DSpark requires a positive sequence bound")
         }
-        let bound = maximumSequenceLength + requestStateTokenAllocationPadding
+        let bound = maximumSequenceLength + configuration.blockSize
         if s.configuredBound > 0 {
             guard s.configuredBound >= bound else {
                 throw CBv2KVError.backendIneligible(
@@ -1177,6 +1221,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
 
     /// Rounds drafted with a coupled selection (tests).
     var coupledRoundCountForTesting = 0
+    var boundedFlushCountForTesting = 0
     var postVerifySpeculationCountForTesting = 0
     var postVerifySpeculationAdoptedCountForTesting = 0
 
