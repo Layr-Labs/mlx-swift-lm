@@ -7271,7 +7271,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
         }
     }
 
-    private func withVerifyWindow<T>(_ tokens: MLXArray, _ body: () -> T) -> T {
+    func withVerifyWindow<T>(_ tokens: MLXArray, _ body: () -> T) -> T {
         let window =
             model.exactMultirow && tokens.ndim == 2
                 && Qwen4ExpMultirow.asOneWindow(rows: tokens.dim(0), width: tokens.dim(1))

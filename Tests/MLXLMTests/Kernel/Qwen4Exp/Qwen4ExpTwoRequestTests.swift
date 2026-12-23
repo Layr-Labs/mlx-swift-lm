@@ -58,11 +58,117 @@ extension KernelTests {
         }
 
         @Test func onlySmallWindowsOfSeveralRequestsAreOneWindow() {
-            let on = Qwen4ExpMultirow.oneWindowEnabled
-            #expect(Qwen4ExpMultirow.asOneWindow(rows: 2, width: 2) == on)
-            for (rows, width) in [(1, 4), (2, 1), (4, 1), (2, 3), (3, 2)] {
-                #expect(!Qwen4ExpMultirow.asOneWindow(rows: rows, width: width))
+            Qwen4ExpMultirow.$oneWindowOverride.withValue(true) {
+                #expect(Qwen4ExpMultirow.asOneWindow(rows: 2, width: 2))
+                for (rows, width) in [(1, 4), (2, 1), (4, 1), (2, 3), (3, 2)] {
+                    #expect(!Qwen4ExpMultirow.asOneWindow(rows: rows, width: width))
+                }
             }
+        }
+
+        /// Random weights in the served sizes and bits, prepared as a load prepares them.
+        static func madeUpModel() throws -> Qwen4ExpTextModel {
+            let object: [String: Any] = [
+                "model_type": "qwen4_moe_text", "hidden_size": 2048, "num_hidden_layers": 4,
+                "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+                "linear_num_value_heads": 32, "linear_num_key_heads": 16,
+                "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4, "vocab_size": 8192,
+                "max_position_embeddings": 1_048_576, "full_attention_interval": 4,
+                "layer_types": ["linear", "linear", "linear", "full"].map { "\($0)_attention" },
+                "hc_count": 4, "hc_lowrank": 256, "ple_layer_ids": [Int](), "ple_embed_dim": 2048,
+                "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+                "indexer_budget": 2048, "indexer_compress_ratio": 4,
+                "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512, "norm_topk_prob": true,
+                "output_gate_type": "sigmoid", "rms_norm_eps": 1e-6, "tie_word_embeddings": false,
+                "rope_parameters": [
+                    "type": "default", "mrope_section": [11, 11, 10], "mrope_interleaved": true,
+                    "rope_theta": 10_000_000, "partial_rotary_factor": 0.25,
+                ] as [String: Any],
+            ]
+            MLXRandom.seed(31)
+            let model = Qwen4ExpTextModel(
+                try JSONDecoder().decode(
+                    Qwen4ExpTextConfiguration.self,
+                    from: try JSONSerialization.data(withJSONObject: object)))
+            model.update(
+                parameters: ModuleParameters.unflattened(
+                    model.parameters().flattened().map { ($0.0, ($0.1 * 0.5).asType(.bfloat16)) }))
+            quantize(model: model) {
+                path, _ -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
+                if path.hasSuffix(".mlp.gate") { return nil }
+                if path.contains("switch_mlp") { return (64, 4, .affine) }
+                if path.contains("shared_expert.") { return (128, 8, .affine) }
+                return (64, path == "lm_head" ? 6 : 8, .affine)
+            }
+            for layer in model.model.layers { eval(layer) }
+            eval(model)
+            try model.prepare()
+            return model
+        }
+
+        /// Mixers, projections and experts of two requests run as one window give each request
+        /// the bits it gets alone.
+        @Test(.enabled(if: Qwen4ExpHCPrefillNax.available))
+        func sharedWindowsKeepEveryRequestsBits() throws {
+            typealias Support = Qwen4ExpKernelSupport
+            let model = try Self.madeUpModel()
+            func outputs(
+                _ layer: Qwen4ExpDecoderLayer, _ hyper: MLXArray, _ branch: MLXArray,
+                _ injection: MLXArray
+            ) -> [(String, MLXArray)] {
+                let (batch, width) = (branch.dim(0), branch.dim(1))
+                let mixed = layer.attnHyperConnection(hyper)
+                let injected = layer.mlpHyperConnection.injectThenProject(
+                    branch: branch, hyper: hyper, injection: injection)
+                var out = [
+                    ("mixed", mixed.0), ("injection", mixed.2), ("hidden", injected.0),
+                    ("injected mixed", injected.1), ("injected injection", injected.2),
+                    ("experts", layer.routedMLP(branch)),
+                ]
+                if let gdn = layer.linearAttn {
+                    let parts = gdn.projectInputs(branch, B: batch, S: width)
+                    let wide = concatenated([branch, branch * Float16(-0.5)], axis: -1)
+                        .asType(.bfloat16)
+                    out += [
+                        ("qkv", parts.0), ("z", parts.1), ("b", parts.2), ("a", parts.3),
+                        ("out", Qwen4ExpAffineQMM.apply(gdn.outProj, wide, tile: true)),
+                    ]
+                }
+                eval(out.map(\.1))
+                return out
+            }
+            for (requests, width) in [(2, 2)] {
+                let tokens = MLXArray.zeros([requests, width], dtype: .int32)
+                for (index, layer) in model.model.layers.enumerated() {
+                    let seed = UInt64(100 * requests + 10 * width + index)
+                    let hyper = Support.input([requests, width, 8192], seed: seed)
+                    let branch = Support.input([requests, width, 2048], seed: seed + 1)
+                    let injection =
+                        (sigmoid(Support.input([requests, width, 4], seed: seed + 2)) * 2)
+                        .asType(.bfloat16)
+                    let shared = Qwen4ExpMultirow.$oneWindowOverride.withValue(true) {
+                        model.withVerifyWindow(tokens) {
+                            #expect(Qwen4ExpHCWindow.current?.tokens == 4)
+                            #expect(Qwen4ExpVerifyTile8.window?.rows == 4)
+                            return outputs(layer, hyper, branch, injection)
+                        }
+                    }
+                    for row in 0 ..< requests {
+                        let r = row ..< row + 1
+                        let alone = model.withVerifyWindow(tokens[r]) {
+                            outputs(layer, hyper[r], branch[r], injection[r])
+                        }
+                        for (a, b) in zip(shared, alone) {
+                            #expect(
+                                Support.bitPatterns(a.1[r]) == Support.bitPatterns(b.1),
+                                "\(a.0), layer \(index), request \(row) of \(requests) x \(width)")
+                        }
+                    }
+                }
+            }
+            Memory.clearCache()
         }
 
         #if DEBUG

@@ -235,8 +235,11 @@ public enum Qwen4ExpMultirow {
     static let oneWindowEnabled =
         Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_COHORT_ONE_WINDOW"] == "1"
 
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var oneWindowOverride: Bool?
+
     static func asOneWindow(rows: Int, width: Int) -> Bool {
-        oneWindowEnabled && rows > 1 && width > 1 && rows * width <= 4
+        (oneWindowOverride ?? oneWindowEnabled) && rows > 1 && width > 1 && rows * width <= 4
     }
 
     static func isMultirowWindow(_ x: MLXArray) -> Bool {
