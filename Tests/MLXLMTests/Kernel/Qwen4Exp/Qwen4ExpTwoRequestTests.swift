@@ -125,6 +125,59 @@ extension KernelTests {
             return model
         }
 
+        /// The final mixer of two to four requests with one to four tokens each as one window:
+        /// each request keeps the bits of the group's old way, request by request, and of its own
+        /// call alone, with the last block's injection still pending too.
+        @Test(.enabled(if: Qwen4ExpHCPrefillNax.available))
+        func finalMixerRowsKeepEveryRequestsBits() throws {
+            typealias Support = Qwen4ExpKernelSupport
+            typealias Final = Qwen4ExpFinalHCFused
+            let model = try Self.madeUpModel()
+            let mixer = model.model.hyperConnectionMixer
+            #expect(Final.verifiedInject(for: mixer) != nil)
+            let widths = Final.$rowsOverride.withValue(true) { Final.preCheckRows(mixer) }
+            #expect(widths == Swift.Set(Final.rowWidths))
+            func same(_ a: MLXArray, _ b: MLXArray) -> Bool {
+                a.shape == b.shape && Support.bitPatterns(a) == Support.bitPatterns(b)
+            }
+            for requests in 2 ... 4 {
+                for tokens in 1 ... 4 {
+                    for (probe, scale) in [Float(0.02), 1, 30].enumerated() {
+                        let label = "\(requests) x \(tokens), scale \(scale)"
+                        let seed = UInt64(1_000 * requests + 100 * tokens + 10 * probe)
+                        func input(_ width: Int, _ salt: UInt64) -> MLXArray {
+                            (MLXRandom.normal(
+                                [requests, tokens, width], key: MLXRandom.key(seed + salt)) * scale)
+                                .asType(.bfloat16)
+                        }
+                        let hyper = input(8192, 0)
+                        let (branch, injection) = (input(2048, 1), input(4, 2))
+                        let joint = Final.rowWidths.contains(requests * tokens) ? 1 : 0
+                        let before = Final.servedRows
+                        let on = Final.$rowsOverride.withValue(true) { mixer.mix(hyper) }
+                        #expect(Final.servedRows == before + joint, "\(label)")
+                        let off = Final.$rowsOverride.withValue(false) { mixer.mix(hyper) }
+                        #expect(Final.servedRows == before + joint, "\(label)")
+                        #expect(same(on, off), "\(label)")
+                        let pending = Final.$rowsOverride.withValue(true) {
+                            Final.applyRows(mixer, hyper, pending: (branch, injection))
+                        }
+                        #expect((pending != nil) == (joint == 1), "\(label)")
+                        for request in 0 ..< requests {
+                            let r = request ..< request + 1
+                            #expect(same(on[r], mixer.mix(hyper[r])), "\(label), \(request)")
+                            guard let pending else { continue }
+                            let own = Qwen4ExpFusions.hyperInjection(
+                                branch: branch[r], hyper: hyper[r], injection: injection[r])
+                            #expect(same(pending.residual[r], own), "\(label), \(request)")
+                            #expect(same(pending.mixed[r], mixer.mix(own)), "\(label), \(request)")
+                        }
+                    }
+                }
+            }
+            Memory.clearCache()
+        }
+
         /// Mixers, projections and experts of several requests run as one window give each
         /// request the bits it gets alone. With `COHORT_WINDOW_ROWS` larger windows too.
         @Test(.enabled(if: Qwen4ExpHCPrefillNax.available))
