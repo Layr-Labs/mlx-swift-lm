@@ -24,7 +24,7 @@ extension KernelTests {
         func everyRequestKeepsItsBits() throws {
             let model = try Qwen4ExpTwoRequestTests.madeUpModel()
             let mixers = model.model.layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
-            #expect(mixers.allSatisfy { $0.cohort == nil })
+            #expect(mixers.allSatisfy { ($0.cohort != nil) == Qwen4ExpHCCohort.enabledInProcess })
             try Qwen4ExpHCCohort.$override.withValue(true) {
                 Qwen4ExpHCCohort.prepare(mixers)
                 for mixer in mixers {
@@ -85,17 +85,23 @@ extension KernelTests {
             Memory.clearCache()
         }
 
-        /// The check at load refuses launches that belong to another norm constant.
+        /// The check at load refuses a launch that leaves out the pending injection.
         @Test(.enabled(if: Qwen4ExpHCPrefillNax.available))
         func theCheckSeesAWrongLaunch() throws {
             let model = try Qwen4ExpTwoRequestTests.madeUpModel()
             let mixer = model.model.layers[0].mlpHyperConnection
             let right = Qwen4ExpHCCohort.prepare(rows: 6, weightType: mixer.hcNorm.weight.dtype)
-            // Nine rows' projection in the place of six rows': other rows, other shapes.
-            let nine = Qwen4ExpHCCohort.prepare(rows: 9, weightType: mixer.hcNorm.weight.dtype)
             let wrong = Qwen4ExpHCCohort.Launches(
-                rows: 6, weightType: right.weightType, norm: right.norm, project: nine.project,
-                up: right.up)
+                rows: 6, weightType: right.weightType,
+                norm: Qwen4ExpHCFused.normKernel.prepare(
+                    template: [
+                        ("T", DType.bfloat16), ("WT", right.weightType), ("H", 2048),
+                        ("RESIDUAL", false),
+                    ],
+                    grid: (512, 4, 6), threadGroup: (512, 1, 1),
+                    outputShapes: [[1, 6, 8192], [1, 6, 8192]],
+                    outputDTypes: [.bfloat16, .bfloat16]),
+                project: right.project, up: right.up)
             #expect(try withError { try Qwen4ExpHCCohort.agrees(right, mixer, seed: 11, $0) })
             #expect((try? withError { try Qwen4ExpHCCohort.agrees(wrong, mixer, seed: 11, $0) }) != true)
             Memory.clearCache()
