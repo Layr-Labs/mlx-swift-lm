@@ -101,7 +101,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
 
     private var keys: MLXArray?
     private var values: MLXArray?
-    /// Calls of `update` so far; a rollback leaves it.
+    /// Appends so far, direct writes among them; a rollback leaves it.
     package private(set) var appends = 0
     /// Keep the rows twice and append to the two copies in turn. MLX copies a buffer whole at an
     /// append while the launches that last read it are still in flight; the copy whose turn it is
@@ -287,6 +287,7 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
     package func commitDirectWrite(count n: Int, fence: MLXArray) {
         nextCopy = nil
         precondition(directBackingRealized && n > 0 && n <= capacity - absoluteOffset)
+        appends += 1
         absoluteOffset += n
         directWriteFence = fence
         directOffsetNeedsSync = true
