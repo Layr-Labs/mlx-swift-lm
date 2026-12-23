@@ -77,6 +77,10 @@ public final class CBv2ScheduledRequest {
     /// Backpressure: slot retained, scheduling skipped until the consumer
     /// drains its event stream.
     public internal(set) var isPaused: Bool = false
+    /// Time this prompt has sat out for another engine's (`CBv2PromptRoom`),
+    /// and since when it does now.
+    internal var roomGivenNanos: UInt64 = 0
+    internal var roomSinceNanos: UInt64?
     /// Set by the engine's cancel path; the row is dropped at the next step
     /// boundary. `plan()` never assigns work to a cancel-pending row.
     public internal(set) var cancelRequested: Bool = false

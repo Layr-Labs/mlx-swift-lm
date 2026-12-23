@@ -510,6 +510,9 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// `true`, `yes` or `on`: true). Default off keeps the parent grouping,
     /// which packs only equal-length chunks with the same samples flag.
     public var packedPrefillMixesSamples: Bool? = nil
+    /// Whether this engine's prompts ask other engines of the process for room,
+    /// or give it (`CBv2PromptRoom`).
+    public var promptRoom: CBv2PromptRoomRole = .none
     /// Per-engine phase profiler and counters (`EngineProfilerV2`). nil takes
     /// `DARKBLOOM_CBV2_ENGINE_PROFILE` (unset: off); an explicit config
     /// with `enabled == false` forces it off.
@@ -2893,6 +2896,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 }
                 do {
                     let record = try scheduler.enqueue(request)
+                    publishPromptRoom()
                     record.timing.prefixLookupNanos = prefixLookup.lookupNanos
                     record.timing.enqueueBacklogNanos =
                         record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
@@ -3116,6 +3120,7 @@ public final class EngineLoopV2: @unchecked Sendable {
 
                     do {
                         let record = try scheduler.enqueue(request)
+                        publishPromptRoom()
                         record.timing.prefixLookupNanos = prefixLookup.lookupNanos
                         record.timing.enqueueBacklogNanos =
                             record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
@@ -3763,7 +3768,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         {
             let profilePlanStart = engineProfiler.beginProfile(.plan)
             beginMTPPlan()
-            let plan = scheduler.plan()
+            let plan = planGivingRoom()
             engineProfiler.endProfile(.plan, startedAt: profilePlanStart)
             if isPureDecodePlan(plan, matching: ids) {
                 if CBv2StepProfiler.enabled {
@@ -3904,6 +3909,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             leasePreemptionsPendingFinalize.removeAll(keepingCapacity: true)
         }
 
+        publishPromptRoom()
         guard scheduler.hasWork else {
             CBv2WayCounts.logWhenIdle()
             flushPendingMTPPostFinalize()
@@ -3960,7 +3966,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         // running rows in markAdmitted below.
         let waitingBeforePlan =
             scheduler.waiting.isEmpty ? Set<CBv2RequestID>() : Set(scheduler.waiting.map(\.id))
-        var plan = scheduler.plan()
+        var plan = planGivingRoom()
         // A lone request's last two prompt pieces in one step, where its model
         // reads them so and the step takes the MTP prompt path.
         if let mtp, mtp.tracksPersistentHistory,
@@ -4067,6 +4073,26 @@ public final class EngineLoopV2: @unchecked Sendable {
 
     private func scheduleNextStep() {
         engineQueue.async { [weak self] in self?.engineStep() }
+    }
+
+    /// Tells giving engines whether a prompt here waits for its first token:
+    /// after each finalize, and when a request joins the queue.
+    private func publishPromptRoom() {
+        guard config.promptRoom == .asks else { return }
+        CBv2PromptRoom.shared.publish(scheduler.newestPromptArrival, of: ObjectIdentifier(self))
+    }
+
+    /// `scheduler.plan()`, without prompt work while another engine's prompt
+    /// asks for room. A plan left empty is looked at again by the idle recheck.
+    private func planGivingRoom() -> CBv2StepPlan {
+        guard case .gives(let nanos) = config.promptRoom, nanos > 0 else { return scheduler.plan() }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let (plan, began) = scheduler.plan(
+            givingRoom: CBv2PromptRoom.shared.asks(
+                until: nanos, now: now, besides: ObjectIdentifier(self)),
+            limit: 2 &* nanos, now: now)
+        if began > 0 { CBv2WayCounts.took(.promptRoom, began) }
+        return plan
     }
 
     private func scheduleIdleRecheck() {
@@ -6171,6 +6197,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     // MARK: Finalization (deferred stop detection)
 
     private func finalize(_ step: CBv2InFlightStep, now: ContinuousClock.Instant) {
+        defer { publishPromptRoom() }
         // Registered before the other defers so it runs last, after the native
         // commit lock is released and the retirement group depth unwinds.
         var finishAllocatorGovernor = false
@@ -8388,6 +8415,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
 
     deinit {
+        CBv2PromptRoom.shared.publish(nil, of: ObjectIdentifier(self))
         watchdogTimer?.cancel()
         unregisterIdleAllocatorCacheTrim()
     }

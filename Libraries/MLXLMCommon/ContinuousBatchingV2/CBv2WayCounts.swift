@@ -15,6 +15,7 @@ public enum CBv2WayCounts {
         case joinedPrologue, joinedGeGLU, expertFront
         case expertDown
         case topPDraw, topPReplay
+        case promptRoom
 
         var label: String {
             switch self {
@@ -41,6 +42,7 @@ public enum CBv2WayCounts {
             case .expertDown: "expert-down(rows)"
             case .topPDraw: "top-p-draw(rows)"
             case .topPReplay: "top-p-replay(rows)"
+            case .promptRoom: "prompt-room(prompts)"
             }
         }
     }
