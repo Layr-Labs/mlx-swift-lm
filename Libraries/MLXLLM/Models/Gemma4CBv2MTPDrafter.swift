@@ -269,11 +269,11 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     // MARK: - Verify windows of 8 and more rows
 
     /// `DARKBLOOM_GEMMA4_MTP_WIDE_WINDOWS=1`, off otherwise. A window counts a
-    /// row for every request and position; from 8 on the target sorts its rows by
-    /// expert and multiplies its large dense banks with another kernel. Both round
-    /// differently from the plain steps of the same requests, and the sort alone
-    /// costs more than it saves. On, windows of 8 to 12 rows stay with the
-    /// programs of smaller ones. Read once per process.
+    /// row for every request and position. From 8 on MLX multiplies the target's
+    /// large dense banks with another kernel, which rounds differently from the
+    /// plain steps of the same requests. The target also sorts its rows by expert
+    /// there: with 128 experts the same bits, but more launches. On, windows of 8
+    /// to 12 rows stay with the programs of smaller ones. Read once per process.
     static let wideWindowsKey = "DARKBLOOM_GEMMA4_MTP_WIDE_WINDOWS"
     private static let wideWindowsInProcess =
         ProcessInfo.processInfo.environment[wideWindowsKey] == "1"
