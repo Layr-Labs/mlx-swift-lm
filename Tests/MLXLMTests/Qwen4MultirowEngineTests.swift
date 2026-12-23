@@ -2140,7 +2140,18 @@ struct Qwen4MultirowEngineTests {
             let after = CBv2WayCounts.bySize(.secondDraftFirst)[1] ?? 0
             return (tokens, drafted, accepted, after - before)
         }
+        defer { Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = nil }
+        Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = false
         let off = try await run(false), on = try await run(true)
+        // The head's history in two copies takes the rows ahead, and their rollback, too.
+        Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = true
+        let before = CBv2WayCounts.bySize(.historyInTurn).values.reduce(0, +)
+        let inTurn = try await run(true)
+        let appends = CBv2WayCounts.bySize(.historyInTurn).values.reduce(0, +) - before
+        #expect(appends > 0 && inTurn.ahead == on.ahead)
+        #expect(inTurn.tokens == off.tokens)
+        #expect(inTurn.drafted == off.drafted && inTurn.accepted == off.accepted)
+        print("qwen4 second draft first: \(appends) rows appended in turn")
         #expect(on.tokens == off.tokens)
         #expect(on.drafted == off.drafted)
         #expect(on.accepted == off.accepted)

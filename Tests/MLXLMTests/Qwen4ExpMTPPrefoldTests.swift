@@ -388,16 +388,27 @@ struct Qwen4ExpMTPPrefoldTests {
 
         /// `SECOND_DRAFT_FIRST`: the second draft submitted right after a round is finalized is
         /// the ordinary second step's, bit for bit, and so is everything the head keeps, whether
-        /// the next round takes it over, stops at one draft, is discarded or never comes.
-        @Test(arguments: 0 ... 2, ["taken", "one draft", "discarded", "observed"])
+        /// the next round takes it over, stops at one draft, is discarded or never comes; also
+        /// where the head keeps its history in two copies in turn (`accepted` from 3 on).
+        @Test(arguments: 0 ... 5, ["taken", "one draft", "discarded", "observed"])
         func theSecondDraftAheadIsTheOrdinaryOne(accepted: Int, next: String) throws {
+            let inTurn = accepted > 2, accepted = accepted % 3
+            defer { A.historyInTurnForTesting = nil }
+            func appends() -> UInt64 {
+                CBv2WayCounts.bySize(.historyInTurn).values.reduce(0, +)
+            }
+            A.historyInTurnForTesting = false
             let a = try assistant(modelType: "qwen4_moe_text", seed: 77)
             a.prefoldStorage.forTesting = true
             a.prefoldStorage.secondDraftFirstForTesting = true
-            let states = [a.makeRequestState(), a.makeRequestState()]
+            // The history's kind is set when a state is made.
+            var states = [a.makeRequestState()]
+            A.historyInTurnForTesting = inTurn
+            states.append(a.makeRequestState())
             defer { for state in states { a.releaseRequestState(state) } }
             let rows = try states.map(typed)
             let drafts = round(a, states[0])
+            let before = appends()
             #expect(round(a, states[1]) == drafts)
             var target = drafts + [5]
             if accepted < 2 { target[accepted] = (target[accepted] + 1) % 128 }
@@ -418,6 +429,8 @@ struct Qwen4ExpMTPPrefoldTests {
             rows[1].plansSecondDraft = true
             try checkedEval(#require(a.secondDraftTargets(requestState: states[1])))
             #expect(a.secondDraftTargets(requestState: states[1]) == nil, "once a round")
+            // Four appends in, this row is the first the small history takes in turn.
+            #expect((appends() > before) == inTurn)
             #expect(rows[1].cacheOffset == rows[0].cacheOffset + 1)
             #expect(rows[1].committedInputCount == rows[0].committedInputCount)
 
