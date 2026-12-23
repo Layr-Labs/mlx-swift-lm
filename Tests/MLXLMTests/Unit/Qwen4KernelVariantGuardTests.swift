@@ -44,6 +44,7 @@ extension UnitTests {
             "Libraries/MLXLMCommon/AffineQuantizedVectors.swift",
             "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2ParallelArgMax.swift",
             "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2TopKFirstDraw.swift",
+            "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2TopPDraw.swift",
             "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2TopTwo.swift",
             "Libraries/MLXLMCommon/ExactGeGLU.swift",
             "Libraries/MLXLMCommon/GatedDelta.swift",
