@@ -1277,6 +1277,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         {
             batch.fill(rows, group: group)
         } else {   // more segments than one launch binds
+            CBv2WayCounts.took(.splitCopy, caches.count)
             for (index, cache) in caches.enumerated() {
                 let base = index * width
                 _ = cache.pagedRows[0].gatherSelectedBlocks(
