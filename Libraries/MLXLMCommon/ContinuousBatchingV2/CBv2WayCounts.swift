@@ -17,6 +17,7 @@ public enum CBv2WayCounts {
         case topPDraw, topPReplay
         case promptRoom, stepMasksAside
         case denseHistory, longHistory
+        case copyStep
 
         var label: String {
             switch self {
@@ -47,6 +48,7 @@ public enum CBv2WayCounts {
             case .stepMasksAside: "step-masks-aside(requests)"
             case .denseHistory: "dense-history(rounds)"
             case .longHistory: "long-history(rounds)"
+            case .copyStep: "copy-step(drafts)"
             }
         }
     }

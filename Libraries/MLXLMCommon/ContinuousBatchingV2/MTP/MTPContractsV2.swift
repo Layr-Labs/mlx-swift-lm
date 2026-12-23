@@ -575,6 +575,8 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// Whether the drafter asks for steps of one request's own with many copied
     /// drafts (`planCopyStep`). Default false.
     var plansCopySteps: Bool { get }
+    /// Whether only a request that writes alone takes such steps. Default false.
+    var copyStepsOnlyAlone: Bool { get }
     /// Copied drafts, at most `limit`, for a step this request takes alone (0: none). The
     /// round then drafts exactly those, unless `dropCopyStep` takes the offer back.
     func planCopyStep(requestState: any CBv2MTPRequestState, limit: Int) -> Int
@@ -706,6 +708,7 @@ extension CBv2MTPRequestStatefulDrafter {
     ) {}
     public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int { 0 }
     public var plansCopySteps: Bool { false }
+    public var copyStepsOnlyAlone: Bool { false }
     public func planCopyStep(requestState: any CBv2MTPRequestState, limit: Int) -> Int { 0 }
     public func dropCopyStep(requestState: any CBv2MTPRequestState) {}
     public func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool { false }

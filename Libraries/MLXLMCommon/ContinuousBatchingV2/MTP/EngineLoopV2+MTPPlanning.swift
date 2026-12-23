@@ -627,7 +627,7 @@ extension EngineLoopV2 {
             stateful.plansCopySteps, mtp.config.acceptance == .exact,
             mtp.config.verificationMode != .serialTarget, !rows.isEmpty,
             scheduler.waiting.isEmpty, scheduler.running.count == rows.count,
-            rows.count == 1 || !mtp.lastPlanWasCopyStep
+            rows.count == 1 || !(mtp.lastPlanWasCopyStep || stateful.copyStepsOnlyAlone)
         else { return nil }
         var best: (rec: CBv2ScheduledRequest, depth: Int)?
         for rec in rows {
@@ -705,7 +705,10 @@ extension EngineLoopV2 {
         ) { depth, reason in
             mtp.clampPlanDepth(to: depth, reason: reason)
         }
-        if let copyStep { mtp.takeCopyStep(depth: copyStep.depth) }
+        if let copyStep {
+            CBv2WayCounts.took(.copyStep, copyStep.depth)
+            mtp.takeCopyStep(depth: copyStep.depth)
+        }
         if mtp.planDepth > 0 {
             let carryMissingRows = eligibleRows.filter { !mtp.hasValidCarry(for: $0) }.count
             let carryReadyRows = eligibleRows.count - carryMissingRows

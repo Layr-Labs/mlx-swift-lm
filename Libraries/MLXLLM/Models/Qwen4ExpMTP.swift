@@ -3509,6 +3509,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
 
     public var plansCopySteps: Bool { Self.copyStep > 0 }
 
+    /// `DARKBLOOM_QWEN4_MTP_COPY_STEP_ALONE=1`: only a request that writes alone takes them.
+    /// Up to 6 rows (5 copied drafts) its window runs on the launches of its ordinary steps.
+    public var copyStepsOnlyAlone: Bool { Self.copyStepAlone }
+    static let copyStepAlone =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_STEP_ALONE"] == "1"
+
     /// Opt-in only: `DARKBLOOM_QWEN4_MTP_COPY_HEAD_WAIT=1` waits for the
     /// prefolded first draft; unset or `0` reads it only when already finished.
     /// Read per round.
