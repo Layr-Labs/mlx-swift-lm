@@ -2122,6 +2122,8 @@ struct Qwen4MultirowEngineTests {
             var tokens: [[Int]] = [], drafted: [Int] = [], accepted: [Int] = []
             let before = CBv2WayCounts.bySize(.secondDraftFirst)[1] ?? 0
             for request in requests {
+                // The engine makes its drafter with new weights: the same ones for every run.
+                MLXRandom.seed(6_203)
                 let engine = try engine(target: target, rows: 1, mtp: true, maximumSequence: 2560)
                 let driver = try #require(engine.loopForTesting.mtp)
                 driver.planDepthLimitForTesting = { _ in 2 }
@@ -2140,7 +2142,8 @@ struct Qwen4MultirowEngineTests {
         }
         let off = try await run(false), on = try await run(true)
         #expect(on.tokens == off.tokens)
-        #expect(on.drafted == off.drafted && on.accepted == off.accepted)
+        #expect(on.drafted == off.drafted)
+        #expect(on.accepted == off.accepted)
         #expect(off.ahead == 0 && on.ahead > 0)
         print("qwen4 second draft first: \(on.ahead) ahead, drafted \(on.drafted), accepted \(on.accepted)")
     }
