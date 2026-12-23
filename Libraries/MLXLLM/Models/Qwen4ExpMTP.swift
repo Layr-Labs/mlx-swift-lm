@@ -67,15 +67,31 @@ struct Qwen4ExpInlineMTPMetadata: Sendable {
     }
 }
 
-private func lightningMTPLayerConfiguration(
-    _ args: Qwen4ExpTextConfiguration
+func lightningMTPLayerConfiguration(
+    _ args: Qwen4ExpTextConfiguration, denseTokens: Int? = Qwen4ExpDraftHistory.denseTokens
 ) -> Qwen4ExpTextConfiguration {
     var copy = args
     copy.hiddenLayers = 1
     copy.layerTypes = ["qwen_sparse_attention"]
     copy.fullAttentionInterval = 1
     copy.pleLayerIds = []
+    if let denseTokens { copy.indexerBudget = max(args.indexerBudget, denseTokens) }
     return copy
+}
+
+/// `DARKBLOOM_QWEN4_MTP_DENSE_HISTORY=N` (2,048 ... 32,768, a multiple of 1,024): the draft
+/// layer attends to its whole history up to N tokens instead of selecting 2,048 of them
+/// past that length, which costs its passes 0.3 to 0.6 ms a step on an M5 Ultra; looking at
+/// everything costs about 0.1. Drafts only: the target verifies every one. Off by default.
+enum Qwen4ExpDraftHistory {
+    static let denseTokens = tokens(
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_DENSE_HISTORY"])
+    static func tokens(_ raw: String?) -> Int? {
+        guard let value = raw.flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }),
+            (2_048 ... 32_768).contains(value), value.isMultiple(of: 1_024)
+        else { return nil }
+        return value
+    }
 }
 
 // MARK: - MTPModule
@@ -4000,6 +4016,9 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.backlogHidden.count == state.backlogTokens.count,
             "Lightning MTP trusted backlog diverged")
 
+        if let tokens = Qwen4ExpDraftHistory.denseTokens, state.cacheOffset > 2_048 {
+            CBv2WayCounts.took(state.cacheOffset < tokens ? .denseHistory : .longHistory, 1)
+        }
         state.roundBaseOffset = state.cacheOffset
         state.roundValidHistoryOffset = state.cacheOffset
         state.roundDraftSteps = 0

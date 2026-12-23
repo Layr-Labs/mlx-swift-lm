@@ -83,6 +83,20 @@ extension KernelTests {
             #expect(Assistant.draftFloors("0, 0.55") == [nil, 0.55])
         }
 
+        /// The draft layer alone keeps its whole history longer; the target's budget stays.
+        @Test func onlyTheDraftLayerKeepsAWholeHistory() throws {
+            #expect(["2048", " 8192 "].map(Qwen4ExpDraftHistory.tokens) == [2_048, 8_192])
+            #expect(
+                [nil, "", "1", "1024", "8000", "65536", "on"].allSatisfy {
+                    Qwen4ExpDraftHistory.tokens($0) == nil
+                })
+            let target = try Self.madeUpModel().configuration
+            #expect(lightningMTPLayerConfiguration(target, denseTokens: nil).indexerBudget == 2_048)
+            #expect(
+                lightningMTPLayerConfiguration(target, denseTokens: 8_192).indexerBudget == 8_192)
+            #expect(target.indexerBudget == 2_048)
+        }
+
         /// Random weights in the served sizes and bits, prepared as a load prepares them.
         static func madeUpModel() throws -> Qwen4ExpTextModel {
             let object: [String: Any] = [

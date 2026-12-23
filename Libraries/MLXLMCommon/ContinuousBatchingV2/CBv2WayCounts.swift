@@ -16,6 +16,7 @@ public enum CBv2WayCounts {
         case expertDown
         case topPDraw, topPReplay
         case promptRoom, stepMasksAside
+        case denseHistory, longHistory
 
         var label: String {
             switch self {
@@ -44,6 +45,8 @@ public enum CBv2WayCounts {
             case .topPReplay: "top-p-replay(rows)"
             case .promptRoom: "prompt-room(prompts)"
             case .stepMasksAside: "step-masks-aside(requests)"
+            case .denseHistory: "dense-history(rounds)"
+            case .longHistory: "long-history(rounds)"
             }
         }
     }
