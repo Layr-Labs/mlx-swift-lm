@@ -28,6 +28,11 @@ enum Qwen4ExpHCCohort {
     /// Three requests with one to three drafts each, and two or four with
     /// three or one.
     static let widths = [6, 8, 9, 12]
+    /// The row counts a load checks: with `COHORT_WINDOW_ROWS` none wider than its windows.
+    static func checked(largerWindows: [Int] = Qwen4ExpMultirow.largerWindows) -> [Int] {
+        guard let widest = largerWindows.max() else { return widths }
+        return widths.filter { $0 <= widest }
+    }
     /// Rows the up-mix takes in one pass over a column's weights.
     static func chunk(_ rows: Int) -> Int { rows.isMultiple(of: 4) ? 4 : 3 }
 
@@ -163,7 +168,8 @@ enum Qwen4ExpHCCohort {
         for mixer in mixers { mixer.cohort = nil }
         guard enabled, Device.defaultDevice().deviceType == .gpu, mixers.count >= 6 else { return }
         var passed = [Int: Launches]()
-        for rows in widths {
+        for rows in checked() {
+            let start = DispatchTime.now().uptimeNanoseconds
             let launch = prepare(rows: rows, weightType: mixers[0].hcNorm.weight.dtype)
             let same = (try? withError { error in
                 try mixers.prefix(6).enumerated().allSatisfy {
@@ -171,8 +177,9 @@ enum Qwen4ExpHCCohort {
                 }
             }) ?? false
             if same { passed[rows] = launch }
+            let ms = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
             FileHandle.standardError.write(
-                Data("[qwen4-hc-cohort] rows=\(rows) \(same ? "on" : "off, bits differ")\n".utf8))
+                Data("[qwen4-hc-cohort] rows=\(rows) \(same ? "on" : "off, bits differ"), \(ms) ms\n".utf8))
         }
         guard !passed.isEmpty else { return }
         for mixer in mixers { mixer.cohort = Mixer(mixer, launches: passed) }

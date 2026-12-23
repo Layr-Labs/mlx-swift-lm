@@ -18,6 +18,13 @@ extension KernelTests {
             #expect(Qwen4ExpHCCohort.widths.allSatisfy { $0 % Qwen4ExpHCCohort.chunk($0) == 0 })
         }
 
+        /// A load checks no row count the joint windows can't have.
+        @Test func checksOnlyTheWindowsInUse() {
+            #expect(Qwen4ExpHCCohort.checked(largerWindows: []) == [6, 8, 9, 12])
+            #expect(Qwen4ExpHCCohort.checked(largerWindows: [6]) == [6])
+            #expect(Qwen4ExpHCCohort.checked(largerWindows: [6, 8, 9]) == [6, 8, 9])
+        }
+
         /// Every request of a group gets the bits it gets alone, from every mixer of four layers,
         /// and the group really took the new launches.
         @Test(.enabled(if: Qwen4ExpHCPrefillNax.available))
