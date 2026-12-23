@@ -2349,6 +2349,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         enabled && isMoETarget(modelType: modelType)
     }
 
+    /// `qwen4_moe`: a greedy constrained row is verified by the target's own
+    /// token wherever its grammar allows it (`CBv2MTPNaturalGrammarSource`).
+    /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_NATURAL=1`; off by default. Read once.
+    static let grammarNatural = 
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_GRAMMAR_NATURAL"] == "1"
+
     static func enabledUnlessOff(
         _ key: String,
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -5615,6 +5621,27 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             return
         }
         state.clearAll()
+    }
+}
+
+extension Qwen4ExpInlineMTPAssistant: CBv2MTPNaturalGrammarSource {
+    public var verifiesGrammarNaturally: Bool {
+        Self.grammarNatural && Self.isMoETarget(modelType: target.configuration.modelType)
+    }
+
+    public var verifiedVocabularySize: Int { target.configuration.vocabularySize }
+
+    public func verifiedLogits(hidden: MLXArray) -> MLXArray {
+        target.verifiedLogits(residual: hidden)
+    }
+
+    /// The round then finalizes as one without a fold.
+    public func dropPrefold(requestState: any CBv2MTPRequestState) {
+        guard let state = requestState as? RequestState, let prefold = state.prefold,
+            prefold.keptRows == nil
+        else { return }
+        state.prefold = nil
+        Qwen4ExpPrefoldInvocation.record(consumed: false)
     }
 }
 

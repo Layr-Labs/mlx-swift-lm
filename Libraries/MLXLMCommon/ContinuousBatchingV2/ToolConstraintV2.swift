@@ -37,6 +37,11 @@ public protocol CBv2TokenConstraint: AnyObject, Sendable {
     /// impossible state.
     func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int]
 
+    /// Whether `allowedTokenIDs(state:remainingTokens:)` holds `tokenID`, for a
+    /// constraint that can tell without building the set; nil (the default)
+    /// builds it. The answer must be exactly that set's, and as pure.
+    func allows(state: Int, remainingTokens: Int, tokenID: Int) -> Bool?
+
     /// Advance after the engine materializes and confirms one sampled token.
     /// Returning nil means the sampled token was not a valid transition.
     func nextState(state: Int, tokenID: Int) -> Int?
@@ -95,6 +100,7 @@ public protocol CBv2TokenConstraint: AnyObject, Sendable {
 }
 
 extension CBv2TokenConstraint {
+    public func allows(state: Int, remainingTokens: Int, tokenID: Int) -> Bool? { nil }
     public func maskCacheKey(state: Int, remainingTokens: Int) -> Int? { nil }
     public func leavesUnmasked(state: Int) -> Bool { false }
     public var allowsChainedDecode: Bool { false }

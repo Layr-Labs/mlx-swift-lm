@@ -360,6 +360,34 @@ final class CBv2TokenConstraintSampler {
         }
     }
 
+    /// Whether `token` may be drawn at `id`'s next position under the mask
+    /// that `mask` would build there. False for a row that has failed or whose
+    /// allowed set is no valid one: only `mask` latches a failure.
+    func admits(_ token: Int, id: CBv2RequestID, vocab: Int) -> Bool {
+        guard let row = rows[id], row.failure == nil, token >= 0, token < vocab else {
+            return false
+        }
+        if row.constraint.leavesUnmasked(state: row.state) { return true }
+        let remaining = max(0, row.constraint.maxTokens - row.consumed)
+        if let known = row.constraint.allows(
+            state: row.state, remainingTokens: remaining, tokenID: token)
+        {
+            return known
+        }
+        let allowed = row.constraint.allowedTokenIDs(state: row.state, remainingTokens: remaining)
+        // Sorted and unique: the ends bound every id, as `mask` checks them.
+        guard let first = allowed.first, let last = allowed.last, first >= 0, last < vocab else {
+            return false
+        }
+        var low = 0
+        var high = allowed.count
+        while low < high {
+            let middle = (low + high) / 2
+            if allowed[middle] < token { low = middle + 1 } else { high = middle }
+        }
+        return low < allowed.count && allowed[low] == token
+    }
+
     func confirm(tokens: [Int], requestIDs: [CBv2RequestID]) {
         precondition(tokens.count == requestIDs.count)
         for (token, id) in zip(tokens, requestIDs) {

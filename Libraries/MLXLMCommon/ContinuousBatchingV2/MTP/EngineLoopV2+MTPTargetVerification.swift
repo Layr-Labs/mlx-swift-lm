@@ -58,7 +58,7 @@ extension EngineLoopV2 {
         copyPrefixAssistantState: (any CBv2MTPRequestState)? = nil
     ) throws -> (
         scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
-        constraintLogits: MLXArray?,
+        constraintLogits: MLXArray?, naturalGrammar: (any CBv2MTPNaturalGrammarSource)?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
         policyTopTwo: (ids: MLXArray, values: MLXArray)?,
         cacheInnerState: [MLXArray],
@@ -99,10 +99,14 @@ extension EngineLoopV2 {
         let verifyWidth = draftBlock.map { 1 + $0.dim(1) } ?? columns.count
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
         // Raw logits are retained only for grammar-verified rows; rows in an
-        // opted-in free span are scored on the masked window below.
-        let hasConstraints = rows.contains {
-            $0.rec.request.tokenConstraint != nil && mtpFreeSpan($0.rec) == nil
-        }
+        // opted-in free span are scored on the masked window below. Neither
+        // where the target's own tokens stand for the constrained draws.
+        let naturalGrammar = mtpNaturalGrammarSource(rows, driver: mtp)
+        let hasConstraints =
+            naturalGrammar == nil
+            && rows.contains {
+                $0.rec.request.tokenConstraint != nil && mtpFreeSpan($0.rec) == nil
+            }
         var constraintColumns: [MLXArray] = []
         var constraintLogits: MLXArray?
         // Rows that request logprobs (admitted by `mtpLogprobRowEligible`)
@@ -610,7 +614,7 @@ extension EngineLoopV2 {
                             && stagedCopyPrefix?.isFiller == true),
                     rows.count == 1, columns.count == 4,
                     hostVerifyTokens?.count == 4, tokens.dim(1) == 4,
-                    !useTargetPrefix, !hasConstraints, spanSampler == nil,
+                    !useTargetPrefix, !hasConstraints, naturalGrammar == nil, spanSampler == nil,
                     logprobK == 0, logitDiagnostic == nil, positionIds == nil,
                     CBv2DeferredHostFill.current == nil, !eagerCompositionStale,
                     mtp.config.acceptance == .exact, mtp.config.verificationMode != .serialTarget,
@@ -849,7 +853,8 @@ extension EngineLoopV2 {
             deferredNonFinite = nil
         }
         return (
-            scores, deferredNonFinite, accept, hidden, constraintLogits, shortlist, policyTopTwo,
+            scores, deferredNonFinite, accept, hidden, constraintLogits, naturalGrammar, shortlist,
+            policyTopTwo,
             eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
             logprobs, joined, activationWindow, useRectangular
         )

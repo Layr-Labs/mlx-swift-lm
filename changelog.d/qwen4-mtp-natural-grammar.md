@@ -1,0 +1,1 @@
+- Qwen4 can verify constrained rows at temperature 0 by the target's own tokens (`DARKBLOOM_QWEN4_MTP_GRAMMAR_NATURAL=1`, off by default): a JSON answer or a tool call no longer takes the fast output head and the early draft from the requests beside it, and the mask is only built where the grammar refuses the target's choice.

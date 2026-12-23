@@ -227,6 +227,12 @@ final class CBv2MTPRoundInFlight {
         /// Raw target window retained only when a row has a grammar. Its
         /// committed prefix is sampled with the ordinary sampler at finalize.
         var constraintLogits: MLXArray? = nil
+        /// Set when a row has a grammar and the target's own tokens stand in
+        /// for its constrained draws (`mtpNaturalGrammarSource`); there are no
+        /// `constraintLogits` then.
+        var naturalGrammar: (any CBv2MTPNaturalGrammarSource)? = nil
+        /// Whether finalize settles a row's tokens under its grammar.
+        var settlesGrammar: Bool { constraintLogits != nil || naturalGrammar != nil }
         /// Lazy [B, 1+k, K] int32 target top-K ids per verify position, for
         /// shortlisted drafting next round. nil when the drafter did not opt
         /// in or verification ran on the serial oracle.
@@ -643,6 +649,9 @@ final class CBv2MTPRoundDriver {
     /// Test-only replacement for the drafter's
     /// `constrainedRowsDraftOnlyAlone`. Nil in production.
     var constrainedRowsDraftOnlyAloneForTesting: Bool?
+    /// Test-only: overrides
+    /// `CBv2MTPNaturalGrammarSource.verifiesGrammarNaturally`. Nil in production.
+    var naturalGrammarForTesting: Bool?
     /// Test-only replacement for the drafter's
     /// `constrainedRowsMaximumDraftRows`. Nil in production.
     var constrainedRowsMaximumDraftRowsForTesting: Int?

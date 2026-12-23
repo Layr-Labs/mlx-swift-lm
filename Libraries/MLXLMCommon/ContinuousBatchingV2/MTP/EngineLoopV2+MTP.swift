@@ -278,7 +278,7 @@ extension EngineLoopV2 {
                 pendingMTPCopyPrefix = nil
             } else if let prefix = adjacent.prefix, let prediction = adjacent.prediction,
                 let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
-                !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
+                !verify.hasAcceptMask, !verify.settlesGrammar, verify.logprobs == nil,
                 verify.diagnostics.isEmpty, verify.rows[0].id == prediction.id,
                 prefix.requestID == prediction.id, prefix.expectedTokens == prediction.tokens,
                 prefix.expectedPosition == prediction.position,
@@ -298,8 +298,10 @@ extension EngineLoopV2 {
             // Only where the committed tokens are the window's target tokens
             // (`verify.targetTokens`): not under typical acceptance (accepted
             // drafts need not be the target's) nor for a grammar-verified row
-            // (its committed prefix is re-sampled under the grammar); a free
-            // span's targets are already masked.
+            // (its committed prefix is re-sampled under the grammar), unless the
+            // target's tokens stand for it (`naturalGrammar`: a refused one
+            // drops its row's fold at finalize); a free span's targets are
+            // already masked.
             if let verify = graph.verify, !verify.rows.isEmpty, !verify.hasAcceptMask, !verify.hasSiblingFlag,
                 let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 Self.mtpPrefoldsWindow(
@@ -307,8 +309,9 @@ extension EngineLoopV2 {
                 verify.rows.allSatisfy({ row in
                     row.assistantState != nil
                         && Self.mtpPrefoldsRow(
-                            constrained: scheduler.record(for: row.id)?.request
-                                .tokenConstraint != nil,
+                            constrained: verify.naturalGrammar == nil
+                                && scheduler.record(for: row.id)?.request
+                                    .tokenConstraint != nil,
                             freeSpan: row.freeSpan != nil)
                 })
             {
@@ -336,7 +339,7 @@ extension EngineLoopV2 {
                     }
                     if CBv2ThreeRowPrefold.enabled, states.count == 3,
                         verify.logprobs == nil, verify.diagnostics.isEmpty,
-                        verify.constraintLogits == nil, verify.shortlistIDs == nil,
+                        !verify.settlesGrammar, verify.shortlistIDs == nil,
                         verify.policyTopTwoValues == nil,
                         CBv2ThreeRowPrefold.permits(
                             rows: verify.rows.count, depth: verify.k,
@@ -407,7 +410,7 @@ extension EngineLoopV2 {
             var leadAfter = graph.verify?.targetTokens
             if let pairTail, let prediction = adjacent.prediction,
                 let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
-                !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
+                !verify.hasAcceptMask, !verify.settlesGrammar, verify.logprobs == nil,
                 verify.diagnostics.isEmpty, verify.rows[0].id == prediction.id,
                 let kvState = kvStates[prediction.id],
                 Self.positionOffset(kvState) == prediction.position,
@@ -537,7 +540,7 @@ extension EngineLoopV2 {
             // On any mismatch the next round discards it with zero rollback.
             if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
                 !adjacent.started, pairFill != nil || !consumingPair,
-                verify.constraintLogits == nil, verify.logprobs == nil,
+                !verify.settlesGrammar, verify.logprobs == nil,
                 verify.diagnostics.isEmpty,
                 CBv2DeferredHostFill.current == nil,
                 mtp.config.acceptance == .exact,

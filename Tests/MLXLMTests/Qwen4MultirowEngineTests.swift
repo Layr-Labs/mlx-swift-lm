@@ -414,6 +414,144 @@ struct Qwen4MultirowEngineTests {
         }
     }
 
+    /// Refuses about a quarter of the vocabulary at every position, so the
+    /// target's own choice is sometimes allowed and sometimes not. No token is
+    /// allowed at `deadState`. `answers`: tells one token without the set.
+    private final class SieveGrammar: CBv2TokenConstraint, @unchecked Sendable {
+        let mode: CBv2TokenConstraintMode = .required
+        let initialState = 0
+        let fallbackTokenID = 0
+        let maxTokens = 24
+        let deadState: Int?
+        let answers: Bool
+
+        init(answers: Bool, deadState: Int? = nil) {
+            self.answers = answers
+            self.deadState = deadState
+        }
+
+        private func admits(_ token: Int, _ state: Int) -> Bool {
+            state != deadState && (1 ..< 64).contains(token) && (token * 5 + state) % 4 != 1
+        }
+
+        func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+            remainingTokens > 0 ? (0 ..< 64).filter { admits($0, state) } : []
+        }
+
+        func allows(state: Int, remainingTokens: Int, tokenID: Int) -> Bool? {
+            answers ? remainingTokens > 0 && admits(tokenID, state) : nil
+        }
+
+        func nextState(state: Int, tokenID: Int) -> Int? {
+            admits(tokenID, state) ? state + 1 : nil
+        }
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_NATURAL`: constrained rows verified by the
+    /// target's own tokens, with their next drafts folded in, emit the tokens
+    /// and the finish reason of plain decode, whether the grammar allows the
+    /// target's choice, refuses it, stops on a stop token or runs dry.
+    @Test(arguments: [false, true], [1, 2, 3])
+    func testNaturalGrammarRowsMatchRowsAlone(_ answers: Bool, _ rows: Int) async throws {
+        let target = model(budget: 16)
+        func request(_ id: UInt64, _ prompt: [Int], dead: Int? = nil, stop: Set<Int> = [0])
+            -> CBv2Request
+        {
+            .init(
+                id: .init(id), promptTokens: prompt, sampling: .init(temperature: 0),
+                maxTokens: 24, stopTokens: stop,
+                tokenConstraint: SieveGrammar(answers: answers, deadState: dead))
+        }
+        let prompt = [1, 3, 6, 10, 16, 22, 29]
+        let first = try await tokensAlone([request(991, prompt)], target: target)[.init(991)]
+        let stop = try #require(first?.dropFirst(6).first)
+        let cohorts: [[CBv2Request]] = [
+            [request(991, prompt)] + [request(992, [5, 9, 14, 20, 27])] + requests().prefix(1),
+            [request(991, prompt, stop: [0, stop])] + requests().prefix(2),
+            [request(991, prompt, dead: 9)] + requests().prefix(2),
+        ].map { Array($0.prefix(rows)) }
+        for cohort in cohorts {
+            var outputs: [[CBv2RequestID: CBv2SchedCollected]] = []
+            for mtp in [false, true] {
+                let engine = try engine(
+                    target: target, rows: mtp ? rows : 1, mtp: mtp, prefold: true, grammar: true)
+                let driver = engine.loopForTesting.mtp
+                driver?.cohortMaximumDraftRowsForTesting = .some(nil)
+                driver?.constrainedRowsDraftOnlyAloneForTesting = false
+                driver?.naturalGrammarForTesting = true
+                let folds = Qwen4ExpPrefoldInvocation.snapshot()
+                let streams = try cohort.map { (id: $0.id, stream: try engine.submit($0)) }
+                var collected: [CBv2RequestID: CBv2SchedCollected] = [:]
+                for item in streams {
+                    collected[item.id] = await cbv2SchedCollect(item.stream, timeoutSeconds: 60)
+                }
+                outputs.append(collected)
+                if let metrics = engine.mtpMetricsSnapshot() {
+                    let refused = metrics.controllerFallbacks["grammar_refused_target"] ?? 0
+                    let drawn = collected.values.reduce(0) { $0 + $1.tokens.count }
+                    #expect(metrics.draftedTokens > 0)
+                    #expect(refused > 0 && refused < drawn, "\(refused) of \(drawn)")
+                    let after = Qwen4ExpPrefoldInvocation.snapshot()
+                    #expect(after.consumed > folds.consumed, "folded rounds")
+                }
+                await engine.shutdown()
+            }
+            for request in cohort {
+                let (alone, together) = (outputs[0][request.id], outputs[1][request.id])
+                #expect(alone?.tokens.isEmpty == false)
+                #expect(together?.tokens == alone?.tokens, "\(request.id)")
+                #expect(together?.finishReason == alone?.finishReason, "\(request.id)")
+            }
+        }
+    }
+
+    /// The switch is off by default, and sampled, biased or penalized
+    /// constrained rows keep the constrained sampler with it on.
+    @Test func testNaturalGrammarNeedsTheSwitchAndGreedyRows() async throws {
+        let target = model(budget: 16)
+        for (natural, sampling, expected) in [
+            (nil, CBv2SamplingParams(temperature: 0), false),
+            (true, CBv2SamplingParams(temperature: 0), true),
+            (true, CBv2SamplingParams(temperature: 0.7, seed: 11), false),
+            (true, CBv2SamplingParams(temperature: 0, logitBias: [5: 1]), false),
+            (true, CBv2SamplingParams(temperature: 0, presencePenalty: 0.5), false),
+        ] as [(Bool?, CBv2SamplingParams, Bool)] {
+            let engine = try engine(target: target, rows: 1, mtp: true, grammar: true)
+            engine.loopForTesting.mtp?.naturalGrammarForTesting = natural
+            let request = CBv2Request(
+                id: .init(993), promptTokens: [1, 3, 6, 10, 16, 22, 29], sampling: sampling,
+                maxTokens: 24, stopTokens: [0], tokenConstraint: SieveGrammar(answers: true))
+            let out = await cbv2SchedCollect(try engine.submit(request), timeoutSeconds: 60)
+            #expect(out.tokens.count == 24)
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            let refused = metrics.controllerFallbacks["grammar_refused_target"] ?? 0
+            #expect((refused > 0) == expected, "\(sampling) \(refused)")
+            await engine.shutdown()
+        }
+    }
+
+    /// `admits` is membership in the set that the mask is built from.
+    @Test func testAdmitsIsTheMasksSet() {
+        for answers in [false, true] {
+            let id = CBv2RequestID(994)
+            let grammar = SieveGrammar(answers: answers, deadState: 3)
+            let sampler = CBv2TokenConstraintSampler()
+            for outputs in [[], [2], [2, 3], [2, 3, 4], [2, 1]] {
+                sampler.configure([
+                    .init(
+                        id: id, params: .init(temperature: 0), promptTokens: [1],
+                        outputTokens: outputs, tokenConstraint: grammar, maxTokens: 24)
+                ])
+                let admitted = (-1 ... 64).filter { sampler.admits($0, id: id, vocab: 64) }
+                let masked = sampler.mask(MLXArray.zeros([1, 64]), requestIDs: [id])
+                    .asArray(Float.self)
+                let open = (0 ..< 64).filter { masked[$0] == 0 }
+                #expect(admitted == (sampler.failure(for: id) == nil ? open : []), "\(outputs)")
+                sampler.requestDidFinish(id)
+            }
+        }
+    }
+
     /// Without grammar-aware MTP the constrained row is ineligible, so no MTP
     /// round runs while it is in the decode cohort (batched masks on or off).
     /// Once it has finished, its unconstrained neighbours may speculate.

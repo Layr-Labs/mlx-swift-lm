@@ -998,6 +998,11 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
             tokens: tokens, requestIDs: requestIDs, maskFailures: maskFailures)
     }
 
+    func constraintAdmitsGreedy(_ token: Int, row: CBv2SamplerRow, vocabulary: Int) -> Bool {
+        constraintSampler.configure([row])
+        return constraintSampler.admits(token, id: row.id, vocab: vocabulary)
+    }
+
     public func reasoningBudgetFailure(for id: CBv2RequestID) -> String? {
         budgetSampler.failure(for: id)
     }

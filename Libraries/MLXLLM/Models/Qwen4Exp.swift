@@ -7357,6 +7357,14 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
         }
     }
 
+    /// Head logits of one verified position from its residual `[1, 1, HC * H]`,
+    /// as a one-token decode step returns them.
+    func verifiedLogits(residual: MLXArray) -> MLXArray {
+        Qwen4ExpEnvironment.$modelSnapshot.withValue(kernelEnvironment) {
+            headLogits(model.hyperConnectionMixer.mix(residual))
+        }
+    }
+
     private func hiddenCaptureBody(
         _ tokens: MLXArray, caches: [KVCache],
         recurrentState: [CBv2RecurrentStateEvaluation], positionIds: MLXArray?,
