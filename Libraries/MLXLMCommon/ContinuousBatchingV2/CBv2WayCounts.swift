@@ -3,8 +3,8 @@
 import Foundation
 
 /// How often the ways built for several requests were really taken while serving, so a log can
-/// prove that an answer came through them. Checks at load don't count. The engine logs one line
-/// whenever it runs out of work and something was counted since the last one.
+/// prove that an answer came through them. Checks at load don't count. An engine that runs out of
+/// work logs one line if something was counted since the last one, at most one a minute.
 public enum CBv2WayCounts {
     /// `size` is what tells the calls of a way apart: joint rows, requests or drafts.
     public enum Way: Int, CaseIterable, Sendable {
@@ -69,12 +69,49 @@ public enum CBv2WayCounts {
         return ways.isEmpty ? nil : ways.joined(separator: ", ")
     }
 
-    static func logWhenIdle() {
-        let news = lock.withLock { () -> Bool in
-            defer { changed = false }
-            return changed
+    /// When the next line may come. The counts are the whole process's, so an idle engine beside a
+    /// busy one finds news on each of its passes.
+    struct LinePace {
+        enum Answer: Equatable {
+            case nothing, write
+            case writeIn(Duration)
         }
-        guard news, let summary = summary() else { return }
-        try? FileHandle.standardError.write(contentsOf: Data("[cbv2-ways] \(summary)\n".utf8))
+
+        static let interval = Duration.seconds(60)
+        private var last: ContinuousClock.Instant?
+        private var waiting = false
+
+        /// `writeIn` comes once for each line held back, so the newest counts always follow.
+        mutating func answer(news: Bool, now: ContinuousClock.Instant) -> Answer {
+            guard news else { return .nothing }
+            if let last, now - last < Self.interval {
+                guard !waiting else { return .nothing }
+                waiting = true
+                return .writeIn(Self.interval - (now - last))
+            }
+            last = now
+            waiting = false
+            return .write
+        }
+    }
+    nonisolated(unsafe) private static var pace = LinePace()
+
+    static func logWhenIdle() {
+        let answer = lock.withLock { () -> LinePace.Answer in
+            let answer = pace.answer(news: changed, now: .now)
+            if answer == .write { changed = false }
+            return answer
+        }
+        switch answer {
+        case .nothing: return
+        case .writeIn(let wait):
+            let seconds = Double(wait.components.seconds + 1)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds) {
+                logWhenIdle()
+            }
+        case .write:
+            guard let summary = summary() else { return }
+            try? FileHandle.standardError.write(contentsOf: Data("[cbv2-ways] \(summary)\n".utf8))
+        }
     }
 }
