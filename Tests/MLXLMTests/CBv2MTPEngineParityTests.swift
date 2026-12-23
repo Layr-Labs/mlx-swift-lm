@@ -648,11 +648,12 @@ private final class CBv2QuarterConstraint: CBv2TokenConstraint, Sendable {
     let mode: CBv2TokenConstraintMode = .required
     let initialState = 0
     let fallbackTokenID = 0
-    let maxTokens = 12
+    let maxTokens: Int
     let deadState: Int?
     let previews: Bool
 
-    init(deadState: Int? = nil, previews: Bool = true) {
+    init(deadState: Int? = nil, previews: Bool = true, maxTokens: Int = 12) {
+        self.maxTokens = maxTokens
         self.deadState = deadState
         self.previews = previews
     }
@@ -915,7 +916,7 @@ struct CBv2MTPEngineParityTests {
                 id: UInt64(8300 + index), prompt: (0 ..< 5 + 20 * index).map { 1 + ($0 * 7 + index) % 200 },
                 maxTokens: maxTokens)
             item.stopTokens = [0]
-            item.tokenConstraint = constrained ? CBv2QuarterConstraint() : nil
+            item.tokenConstraint = constrained ? CBv2QuarterConstraint(maxTokens: maxTokens) : nil
             return item
         }
         func drafted(_ items: [CBv2Request]) async throws -> Int {
@@ -947,6 +948,56 @@ struct CBv2MTPEngineParityTests {
         let pair = try await drafted([item(0), item(1)])
         let uneven = try await drafted([item(0, maxTokens: 5), item(1)])
         #expect(pair > 0 && uneven > 0 && uneven < pair)
+    }
+
+    /// A constrained request that joins while another one writes, whatever the drafts are:
+    /// both have the tokens of the request alone. Neither drafts before the other is there.
+    @Test(arguments: CBv2ScriptedGuess.allCases, [Float(0), 1])
+    func aGrammarRowJoinsInTheMiddle(_ guess: CBv2ScriptedGuess, _ temperature: Float) async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let lengths = [5, 65]
+        let items = [56, 12].enumerated().map { index, maxTokens in
+            var item = request(
+                id: UInt64(8400 + index), prompt: (0 ..< lengths[index]).map { 1 + ($0 * 7 + index) % 200 },
+                maxTokens: maxTokens)
+            item.sampling = .init(
+                temperature: temperature, topP: 0.95, topK: temperature > 0 ? 40 : 0,
+                seed: UInt64(90 + index))
+            item.stopTokens = [0]
+            item.tokenConstraint = CBv2QuarterConstraint(maxTokens: maxTokens)
+            return item
+        }
+        var expected: [CBv2SchedCollected] = []
+        for item in items {
+            let alone = makeEngine(target: fixture.target, drafter: nil, maxConcurrent: 1)
+            expected.append(try await run(alone, item))
+            await alone.shutdown()
+        }
+        let engine = makeEngine(
+            target: fixture.target,
+            drafter: CBv2StepMaskDrafter(
+                target: fixture.target, answers: expected.map(\.tokens), promptLengths: lengths,
+                guess: guess, inStep: true, perRow: true),
+            verificationMode: .rectangular, constrainedSpeculation: true, needsPreview: true,
+            needsCompany: true)
+        let first = try engine.submit(items[0])
+        var early: [Int] = []
+        for await event in first {
+            guard case .delta(_, let tokens, _) = event else { break }
+            early += tokens
+            if early.count >= 3 { break }
+        }
+        #expect(engine.mtpMetricsSnapshot()?.draftedTokens == 0)
+        let joiner = await cbv2SchedCollect(try engine.submit(items[1]))
+        let rest = await cbv2SchedCollect(first)
+        #expect(joiner.tokens == expected[1].tokens)
+        #expect(joiner.finishReason == expected[1].finishReason)
+        #expect(early + rest.tokens == expected[0].tokens)
+        #expect(rest.finishReason == expected[0].finishReason)
+        let metrics = try #require(engine.mtpMetricsSnapshot())
+        await engine.shutdown()
+        #expect(metrics.draftedTokens > 0)
+        #expect(metrics.controllerFallbacks["grammar_drawn_in_step"] ?? 0 > 0)
     }
 
     /// `constrainedSpeculationNeedsPreview`: a grammar without a pure preview keeps its row,
