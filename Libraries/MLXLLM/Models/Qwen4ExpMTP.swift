@@ -2348,13 +2348,21 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// cohort drafting with such a row cost its neighbours 3-10 % of their
     /// decode speed, while the row alone ran 22-24 % faster. Policy only
     /// (tokens are the target's at any depth).
-    /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE=0` lets such rows draft in cohorts
-    /// of any size; Flash-Next never takes the rule. Read once.
+    /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_GROUPS=1` lets such rows draft in cohorts
+    /// of any size, and so does the older `DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE=0`,
+    /// which wins if set; Flash-Next never takes the rule. Read once.
     public var constrainedRowsDraftOnlyAlone: Bool {
         Self.grammarAloneApplies(
             modelType: target.configuration.modelType, enabled: Self.grammarAlone)
     }
-    static let grammarAlone = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE")
+    static let grammarAlone = grammarAlone(ProcessInfo.processInfo.environment)
+    static func grammarAlone(_ environment: [String: String]) -> Bool {
+        let alone = "DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE"
+        guard environment[alone]?.isEmpty ?? true else {
+            return enabledUnlessOff(alone, environment: environment)
+        }
+        return environment["DARKBLOOM_QWEN4_MTP_GRAMMAR_GROUPS"] != "1"
+    }
     static func grammarAloneApplies(modelType: String, enabled: Bool) -> Bool {
         enabled && isMoETarget(modelType: modelType)
     }

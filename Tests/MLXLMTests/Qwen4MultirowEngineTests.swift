@@ -781,6 +781,16 @@ struct Qwen4MultirowEngineTests {
                     "DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE",
                     environment: ["DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE": off]))
         }
+        // `GROUPS` says the same with `0` as off; the older key wins where it is set.
+        let groups = "DARKBLOOM_QWEN4_MTP_GRAMMAR_GROUPS"
+        let older = "DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE"
+        for (environment, alone) in [
+            ([:], true), ([groups: "1"], false), ([groups: "0"], true), ([groups: "on"], true),
+            ([older: "0"], false), ([groups: "0", older: "0"], false),
+            ([groups: "1", older: "1"], true), ([groups: "1", older: ""], false),
+        ] as [([String: String], Bool)] {
+            #expect(Qwen4ExpInlineMTPAssistant.grammarAlone(environment) == alone, "\(environment)")
+        }
         let target = model(budget: 16)
         let (rowsToServe, constrainedID) = grammarCohortRows()
         let expected = try await tokensAlone(rowsToServe, target: target)
