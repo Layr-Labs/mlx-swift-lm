@@ -681,7 +681,8 @@ struct CBv2MTPEngineParityTests {
         batchedGrammarVerification: Bool = false,
         coupledProposals: Bool = false,
         requestProbeDepth: Int? = nil,
-        adaptiveMaxDepth: Int? = nil
+        adaptiveMaxDepth: Int? = nil,
+        probedDepths: [Int]? = nil
     ) -> EngineV2 {
         let kinds = target.cbv2LayerKinds
         let depth = fixedDepth ?? adaptiveMaxDepth ?? k
@@ -695,7 +696,8 @@ struct CBv2MTPEngineParityTests {
             constrainedSpeculation: constrainedSpeculation,
             batchedGrammarVerification: batchedGrammarVerification,
             coupledProposals: coupledProposals,
-            requestProbeDepth: requestProbeDepth)
+            requestProbeDepth: requestProbeDepth,
+            probedDraftTokensByDecodeRows: probedDepths)
         return EngineV2(
             model: CBv2SteppableLanguageModelAdapter(target),
             layerKinds: kinds,
@@ -1596,6 +1598,44 @@ struct CBv2MTPEngineParityTests {
         #expect(
             metrics.depthSelections[0, default: 0] >= maxTokens / 2,
             "ordinary decode steps: \(metrics.depthSelections)")
+    }
+
+    /// With a depth table two to four rows draft at their own depth from the start, and a request that writes alone
+    /// afterwards opens with its probe and stays within the first entry. Greedy tokens equal target-only decode.
+    @Test(arguments: [2, 3, 4])
+    func companyDraftsByTableAndALoneRequestStillProbes(_ rows: Int) async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let table = [2, 2, 1, 1, 0]
+        let prompts = (0 ... rows).map { row in
+            makePromptTokens(
+                length: 9 + row * 6, seed: UInt64(700 + rows * 10 + row), vocabSize: vocabSize)
+        }
+        var expected: [[Int]] = []
+        for (row, prompt) in prompts.enumerated() {
+            expected.append(
+                try await baseline(fixture, prompt: prompt, maxTokens: 96, id: UInt64(row + 1)).tokens)
+        }
+        let engine = makeEngine(
+            target: fixture.target, drafter: try realDrafter(fixture), maxSpeculativeBatch: 4,
+            verificationMode: .automatic, requestProbeDepth: 2, adaptiveMaxDepth: 4,
+            probedDepths: table)
+        let streams = try (0 ..< rows).map { row in
+            try engine.submit(request(id: UInt64(row + 1), prompt: prompts[row], maxTokens: 96))
+        }
+        for (row, stream) in streams.enumerated() {
+            #expect(await cbv2SchedCollect(stream).tokens == expected[row], "B=\(rows) row \(row)")
+        }
+        let company = try #require(engine.mtpMetricsSnapshot())
+        #expect(company.controllerFallbacks["probed_by_rows", default: 0] > 10)
+        #expect(company.depthSelections[table[rows - 1], default: 0] > 10, "\(company.depthSelections)")
+        let probes = company.controllerFallbacks["probe", default: 0]
+        let alone = try await run(
+            engine, request(id: UInt64(rows + 1), prompt: prompts[rows], maxTokens: 96))
+        let metrics = try #require(engine.mtpMetricsSnapshot())
+        await engine.shutdown()
+        #expect(alone.tokens == expected[rows])
+        #expect(metrics.controllerFallbacks["probe", default: 0] > probes)
+        #expect(metrics.depthSelections.keys.allSatisfy { $0 <= 2 }, "\(metrics.depthSelections)")
     }
 
     @Test func b2AndB4RaggedBatchesMatchSoloTargetDecode() async throws {

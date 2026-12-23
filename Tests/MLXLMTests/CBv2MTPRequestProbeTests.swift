@@ -63,6 +63,63 @@ struct CBv2MTPRequestProbeTests {
         return decisions
     }
 
+    /// A depth table: company drafts at its ceiling from the first plan on; a lone row's probe is as without it,
+    /// before and after. A width whose ceiling is zero decodes ordinarily.
+    @Test func companyTakesItsCeilingAndALoneRowKeepsItsProbe() {
+        func lone(company: Bool) -> [CBv2MTPDepthDecision] {
+            let controller = CBv2MTPDepthController(
+                maxDepth: 4, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+                probesLoneRowOnly: company)
+            controller.beginWorkload(rowIDs: [CBv2RequestID(1)])
+            Self.calibrate(controller)
+            let decisions = Self.run(controller, rounds: 40, accepted: { _ in 1 })
+            if company {
+                for (rows, ceiling) in [(2, 2), (3, 1), (4, 1)] {
+                    controller.beginWorkload(rowIDs: (0 ..< rows).map { CBv2RequestID(UInt64($0 + 1)) })
+                    for _ in 0 ..< 12 {
+                        let decision = controller.select(
+                            plannedDecodeRows: rows, canSpeculate: true, depthCeiling: ceiling)
+                        #expect(decision.depth == ceiling && decision.reason == "probed_by_rows")
+                        #expect(!decision.isExploration)
+                        controller.recordCommittedVerification(
+                            decision: decision, wallTimeNanos: Self.roundNanos(ceiling),
+                            committedTokens: rows, rowCount: rows)
+                    }
+                }
+                let wide = controller.select(plannedDecodeRows: 5, canSpeculate: true, depthCeiling: 0)
+                #expect(wide.depth == 0 && wide.reason == "warmup_baseline")
+            }
+            controller.beginWorkload(rowIDs: [CBv2RequestID(9)])
+            for _ in 0 ..< 3 {
+                #expect(
+                    controller.select(plannedDecodeRows: 1, canSpeculate: true).reason
+                        == "warmup_chained_baseline")
+                controller.observeCommittedDecodeInterval(decodeRowBucket: 1, wallTimeNanos: Self.plainNanos)
+            }
+            return decisions + Self.run(controller, rounds: 200, accepted: { $0 })
+        }
+        let (without, with) = (lone(company: false), lone(company: true))
+        #expect(without.map(\.depth) == with.map(\.depth))
+        #expect(without.map(\.reason) == with.map(\.reason))
+    }
+
+    @Test func theDepthTableNeedsTheProbeAndBoundsEveryWidth() {
+        let table = [2, 2, 1, 1, 0]
+        let config = CBv2MTPConfig(
+            enabled: true, maxDraftTokens: 4, maxSpeculativeBatch: 4, requestProbeDepth: 2,
+            probedDraftTokensByDecodeRows: table)
+        #expect(config.probedDraftTokensByDecodeRows == table)
+        // Four rows with one draft each are the widest round: 2 * 4 * 2; a lone row's is 2 * 3.
+        #expect(CBv2MTPBoundedAdmission.capturedWindowGenerations(config, perRequest: 0) == 16)
+        for (fixed, probe) in [(1, 2), (nil, nil)] as [(Int?, Int?)] {
+            #expect(
+                CBv2MTPConfig(
+                    enabled: true, maxDraftTokens: 4, fixedDraftTokens: fixed, requestProbeDepth: probe,
+                    probedDraftTokensByDecodeRows: table
+                ).probedDraftTokensByDecodeRows == nil)
+        }
+    }
+
     @Test func eachRequestOpensWithItsProbeWindow() {
         let controller = Self.controller()
         Self.calibrate(controller)

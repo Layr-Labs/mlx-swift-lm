@@ -754,7 +754,8 @@ final class CBv2MTPRoundDriver {
             exactWidthKeys: exactWidthDepthLearning && !(Self.envVerifyWidthPlanner && stateful != nil
                 && config.maxDraftTokens > 0 && config.fixedDraftTokens == nil),
             recordsExecutedDraftDepth: self.recordsExecutedDraftDepth,
-            requestProbeDepth: self.config.requestProbeDepth)
+            requestProbeDepth: self.config.requestProbeDepth,
+            probesLoneRowOnly: self.config.probedDraftTokensByDecodeRows != nil)
         self.metrics.verificationMode = self.config.verificationMode
         self.metrics.acceptance = self.config.acceptance
         self.metrics.countsPlainEmissions = emittedAccountingEnabled
@@ -1003,11 +1004,14 @@ final class CBv2MTPRoundDriver {
     }
 
     func maximumAutomaticDepth(plannedDecodeRows: Int) -> Int {
-        guard config.verificationMode == .automatic, plannedDecodeRows > 0 else {
-            return config.maxDraftTokens
-        }
+        guard plannedDecodeRows > 0 else { return config.maxDraftTokens }
+        let most =
+            config.probedDraftTokensByDecodeRows.map { table in
+                min(config.maxDraftTokens, table[min(plannedDecodeRows, table.count) - 1])
+            } ?? config.maxDraftTokens
+        guard config.verificationMode == .automatic else { return most }
         let maxWidth = config.maxAutomaticRectangularTokens / plannedDecodeRows
-        return min(config.maxDraftTokens, max(0, maxWidth - 1))
+        return min(most, max(0, maxWidth - 1))
     }
 
     /// The draft tokens the first-token deadline projection charges per

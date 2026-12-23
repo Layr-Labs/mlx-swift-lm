@@ -222,6 +222,9 @@ final class CBv2MTPDepthController {
     let recordsExecutedDraftDepth: Bool
     /// `CBv2MTPConfig.requestProbeDepth`, in committed-baseline adaptive mode only.
     let requestProbeDepth: Int?
+    /// `CBv2MTPConfig.probedDraftTokensByDecodeRows` is set: two or more rows
+    /// draft at the plan's ceiling, without probes.
+    let probesLoneRowOnly: Bool
     private var buckets: [Int: BucketState] = [:]
     /// Request-probe mode: completed probe windows by outcome since the
     /// engine started: `won` (a depth beat ordinary decode), `lost` (ordinary
@@ -243,7 +246,8 @@ final class CBv2MTPDepthController {
     init(
         maxDepth: Int, fixedDepth: Int?, fixedDepthByDecodeRows: [Int]? = nil,
         maxDepthByDecodeRows: [Int]? = nil, useCommittedDecodeBaseline: Bool = false,
-        exactWidthKeys: Bool = false, recordsExecutedDraftDepth: Bool = false, requestProbeDepth: Int? = nil
+        exactWidthKeys: Bool = false, recordsExecutedDraftDepth: Bool = false, requestProbeDepth: Int? = nil,
+        probesLoneRowOnly: Bool = false
     ) {
         let resolvedMax = min(max(maxDepth, 0), CBv2MTPConfig.testedMaxDraftTokens)
         self.maxDepth = resolvedMax
@@ -260,6 +264,7 @@ final class CBv2MTPDepthController {
         self.requestProbeDepth =
             self.usesCommittedDecodeBaseline && resolvedMax > 0
             ? requestProbeDepth.map { min(max($0, 1), resolvedMax) } : nil
+        self.probesLoneRowOnly = probesLoneRowOnly && self.requestProbeDepth != nil
     }
 
 
@@ -626,6 +631,13 @@ final class CBv2MTPDepthController {
         let ceiling = min(maxDepth, widthCap ?? maxDepth, max(0, depthCeiling ?? maxDepth))
         if requestProbeDepth != nil, mutate {
             buckets[bucket, default: freshBucket()].depthCeiling = ceiling
+        }
+        if probesLoneRowOnly, plannedDecodeRows > 1, ceiling > 0 {
+            return finish(
+                CBv2MTPDepthDecision(
+                    depth: ceiling, decodeRowBucket: bucket, reason: "probed_by_rows",
+                    isExploration: false),
+                mutate: mutate)
         }
         // Request-probe mode runs depths past the acceptance frontier; clamping
         // its open window to the frontier would change the depth and discard it.

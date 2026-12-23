@@ -1159,6 +1159,12 @@ public struct CBv2MTPConfig: Sendable {
     /// requests), or ordinary decode, re-probing on a backed-off interval
     /// (`CBv2MTPDepthController`). nil keeps the incremental controller.
     public var requestProbeDepth: Int?
+    /// Request-probe mode only: the deepest draft depth by planned decode rows
+    /// (`table[min(N, count) - 1]`, the last entry covers every larger width).
+    /// A lone row probes and chooses within the first entry; two or more rows
+    /// draft at theirs, a fixed depth, or decode ordinarily where it is zero.
+    /// nil: every width probes within the automatic envelope.
+    public var probedDraftTokensByDecodeRows: [Int]?
     /// This engine's plain-token accounting (`CBv2MTPMetrics.plainEmittedTokens`).
     /// nil follows the process switch `DARKBLOOM_CBV2_MTP_ACCOUNTING`.
     public var countsPlainEmissions: Bool?
@@ -1212,6 +1218,7 @@ public struct CBv2MTPConfig: Sendable {
         coupledProposals: Bool = false,
         logitBiasSpeculation: Bool = false,
         requestProbeDepth: Int? = Self.envRequestProbeDepth,
+        probedDraftTokensByDecodeRows: [Int]? = nil,
         countsPlainEmissions: Bool? = nil,
         defersRecurrentCommits: Bool? = nil
     ) {
@@ -1249,6 +1256,12 @@ public struct CBv2MTPConfig: Sendable {
         self.requestProbeDepth = requestProbeDepth.flatMap {
             resolvedMax > 0 && fixedDraftTokens == nil ? min(max($0, 1), resolvedMax) : nil
         }
+        self.probedDraftTokensByDecodeRows =
+            self.requestProbeDepth == nil
+            ? nil
+            : probedDraftTokensByDecodeRows.flatMap { table in
+                table.isEmpty ? nil : table.map { min(max($0, 0), resolvedMax) }
+            }
     }
 
     /// The effective on/off state (config AND env kill switch).
