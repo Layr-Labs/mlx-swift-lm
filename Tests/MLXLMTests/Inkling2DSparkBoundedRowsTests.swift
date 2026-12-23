@@ -234,6 +234,7 @@ struct Inkling2DSparkBoundedRowsTests {
     @Test func withoutLimitsOrWithContiguousStorageThePriceIsTheOldOne() throws {
         let f = try Inkling2DSparkTests.fixture()
         let drafter = Inkling2DSparkTests.makeDrafter(f)
+        drafter.stateLimits = nil
         Inkling2DSparkDrafter.$boundedRowsOverride.withValue(true) {
             #expect(drafter.boundedPrice == nil)
             #expect(drafter.requestStateAllocationSpecs == nil)

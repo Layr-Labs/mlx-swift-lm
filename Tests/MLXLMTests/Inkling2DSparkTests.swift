@@ -218,7 +218,7 @@ struct Inkling2DSparkTests {
     // MARK: CBv2 seam
 
     static func makeDrafter(_ f: Fixture) -> Inkling2DSparkDrafter {
-        Inkling2DSparkDrafter(model: f.model, target: f.target, head: f.head)
+        Inkling2DSparkDrafter(model: f.model, target: f.target, head: f.head).withServingLimits()
     }
 
     static func draft(
@@ -617,7 +617,7 @@ struct Inkling2DSparkTests {
         let target = Inkling2DSparkArrayTarget(
             embedding: embedding, embeddingNorm: MLXArray.ones([c.hiddenSize], dtype: .bfloat16),
             unembedding: unembedding, eps: c.rmsNormEps)
-        let drafter = Inkling2DSparkDrafter(model: model, target: target)
+        let drafter = Inkling2DSparkDrafter(model: model, target: target).withServingLimits()
         let context = Int(environment["INKLING2_DSPARK_BENCH_CONTEXT"] ?? "") ?? 1024
         var lines: [String] = []
         for rows in [1, 2, 4, 8] {
@@ -684,5 +684,14 @@ struct Inkling2DSparkTests {
             for state in states { drafter.releaseRequestState(state) }
         }
         print(lines.joined(separator: "\n"))
+    }
+}
+
+extension Inkling2DSparkDrafter {
+    /// As a host sets them, so `DARKBLOOM_INKLING2_DSPARK_BOUNDED_ROWS=1` acts in every suite;
+    /// without the switch they change nothing.
+    func withServingLimits() -> Inkling2DSparkDrafter {
+        stateLimits = .init(promptRows: 2_048, requests: 8)
+        return self
     }
 }

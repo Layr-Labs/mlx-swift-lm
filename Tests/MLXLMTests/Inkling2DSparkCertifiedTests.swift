@@ -157,11 +157,13 @@ struct Inkling2DSparkCertifiedTests {
                 model: model,
                 target: Inkling2DSparkArrayTarget(
                     embedding: embedding, embeddingNorm: norm, unembedding: unembedding, eps: 1e-6,
-                    certifiedHead: head))
+                    certifiedHead: head)
+            ).withServingLimits()
             let without = Inkling2DSparkDrafter(
                 model: model,
                 target: Inkling2DSparkArrayTarget(
-                    embedding: embedding, embeddingNorm: norm, unembedding: unembedding, eps: 1e-6))
+                    embedding: embedding, embeddingNorm: norm, unembedding: unembedding, eps: 1e-6)
+            ).withServingLimits()
             #expect((withHead.head.certified != nil) == enabled)
             #expect(without.head.certified == nil)
         }
