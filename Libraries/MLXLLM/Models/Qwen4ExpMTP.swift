@@ -2181,7 +2181,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         if cap == 1, Self.secondDraftFloor(requests: decodeRows) != nil,
             Self.isMoETarget(modelType: modelType)
         {
-            return 2
+            return Self.thirdDraftFloor(requests: decodeRows) == nil ? 2 : 3
         }
         return cap
     }
@@ -3905,22 +3905,36 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// `DARKBLOOM_QWEN4_MTP_COHORT_SECOND_DRAFT=P` or `P2,P3`: two (P2) or three (P3) requests
     /// draft a second token in the rounds where their first drafts' probabilities average at
     /// least this value. Needs `COHORT_DRAFT_LISTS`. Drafts only: the target verifies every one.
+    /// `COHORT_THIRD_DRAFT`: the same for a third one, on top of the second.
     static func secondDraftFloor(requests: Int) -> Float? {
-        guard requests == 2 || requests == 3 else { return nil }
-        return secondDraftFloors.map { $0[min(requests - 2, $0.count - 1)] } ?? nil
+        draftFloor(secondDraftFloors, requests)
     }
 
-    static func secondDraftFloors(_ raw: String?) -> [Float?]? {
+    static func thirdDraftFloor(requests: Int) -> Float? {
+        secondDraftFloor(requests: requests) == nil ? nil : draftFloor(thirdDraftFloors, requests)
+    }
+
+    private static func draftFloor(_ floors: [Float?]?, _ requests: Int) -> Float? {
+        guard let floors, requests == 2 || requests == 3 else { return nil }
+        return floors[min(requests - 2, floors.count - 1)]
+    }
+
+    static func draftFloors(_ raw: String?) -> [Float?]? {
         let values = (raw ?? "").split(separator: ",", omittingEmptySubsequences: false).map {
             Float($0.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 && $0 <= 1 ? $0 : nil }
         }
         return values.count > 2 || values.allSatisfy { $0 == nil } ? nil : values
     }
 
-    private static let secondDraftFloors: [Float?]? =
-        cohortDraftLists && draftWidthGate != nil
-        ? secondDraftFloors(
+    private static let secondDraftFloors =
+        readsCohortDepth
+        ? draftFloors(
             ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COHORT_SECOND_DRAFT"]) : nil
+    private static let thirdDraftFloors =
+        readsCohortDepth
+        ? draftFloors(
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COHORT_THIRD_DRAFT"]) : nil
+    private static var readsCohortDepth: Bool { cohortDraftLists && draftWidthGate != nil }
 
     private func beginRound(
         tokens: MLXArray, hidden: MLXArray, state: RequestState,
@@ -5444,7 +5458,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         requestStates: [any CBv2MTPRequestState], drafted: Int, planned: Int
     ) -> Int? {
         let requests = requestStates.count
-        guard let least = Self.secondDraftFloor(requests: requests), planned > 1,
+        guard let second = Self.secondDraftFloor(requests: requests), planned > 1,
             drafted == 1 || drafted == 2
         else { return nil }
         var states: [RequestState] = []
@@ -5463,15 +5477,19 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         } else {
             CBv2ReadbackSpin.spinUntilAvailable(known)
         }
-        if Self.wantsSecond(known.map { $0.item(Float.self) }, least: least) {
-            return drafted == 2 ? 2 : nil
-        }
-        return drop(states, drafted: drafted)
+        let wanted = Self.cohortDepth(
+            known.map { $0.item(Float.self) }, second: second,
+            third: Self.thirdDraftFloor(requests: requests))
+        if wanted == 1 { return drop(states, drafted: drafted) }
+        return wanted == drafted ? wanted : nil
     }
 
-    /// A probability that isn't a number never asks for more drafts.
-    static func wantsSecond(_ probabilities: [Float], least: Float) -> Bool {
-        probabilities.reduce(0, +) >= least * Float(probabilities.count)
+    /// Drafts a round of several requests takes. A probability that isn't a number never asks
+    /// for more than one.
+    static func cohortDepth(_ probabilities: [Float], second: Float, third: Float?) -> Int {
+        let mean = probabilities.reduce(0, +) / Float(probabilities.count)
+        guard mean >= second else { return 1 }
+        return third.map { mean >= $0 } == true ? 3 : 2
     }
 
     private func drop(_ states: [RequestState], drafted: Int) -> Int? {

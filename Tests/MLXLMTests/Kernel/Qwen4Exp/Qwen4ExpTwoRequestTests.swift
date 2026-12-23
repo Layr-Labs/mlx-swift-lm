@@ -69,17 +69,18 @@ extension KernelTests {
             }
         }
 
-        @Test func secondDraftNeedsLikelyFirstDrafts() {
+        @Test func moreDraftsNeedLikelyFirstDrafts() {
             typealias Assistant = Qwen4ExpInlineMTPAssistant
-            #expect(Assistant.wantsSecond([0.9, 0.5], least: 0.7))
-            #expect(!Assistant.wantsSecond([0.9, 0.4], least: 0.7))
-            #expect(Assistant.wantsSecond([0.9, 0.3, 0.9], least: 0.7))
-            #expect(!Assistant.wantsSecond([.nan, 1], least: 0.7))
-            #expect(Assistant.secondDraftFloors(nil) == nil)
-            #expect(Assistant.secondDraftFloors("0") == nil)
-            #expect(Assistant.secondDraftFloors("0.6,0.5,0.4") == nil)
-            #expect(Assistant.secondDraftFloors("0.6") == [0.6])
-            #expect(Assistant.secondDraftFloors("0, 0.55") == [nil, 0.55])
+            #expect(Assistant.cohortDepth([0.9, 0.5], second: 0.7, third: nil) == 2)
+            #expect(Assistant.cohortDepth([0.9, 0.4], second: 0.7, third: nil) == 1)
+            #expect(Assistant.cohortDepth([0.9, 0.3, 0.9], second: 0.7, third: 0.8) == 2)
+            #expect(Assistant.cohortDepth([0.9, 0.6, 0.9], second: 0.7, third: 0.8) == 3)
+            #expect(Assistant.cohortDepth([.nan, 1], second: 0.7, third: 0.8) == 1)
+            #expect(Assistant.draftFloors(nil) == nil)
+            #expect(Assistant.draftFloors("0") == nil)
+            #expect(Assistant.draftFloors("0.6,0.5,0.4") == nil)
+            #expect(Assistant.draftFloors("0.6") == [0.6])
+            #expect(Assistant.draftFloors("0, 0.55") == [nil, 0.55])
         }
 
         /// Random weights in the served sizes and bits, prepared as a load prepares them.
