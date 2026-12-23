@@ -110,7 +110,7 @@ struct CBv2MTPRequestProbeTests {
             probedDraftTokensByDecodeRows: table)
         #expect(config.probedDraftTokensByDecodeRows == table)
         // Four rows with one draft each are the widest round: 2 * 4 * 2; a lone row's is 2 * 3.
-        #expect(CBv2MTPBoundedAdmission.capturedWindowGenerations(config, perRequest: 0) == 16)
+        #expect(CBv2MTPAllocationLimits.capturedWindowGenerations(config, perRequest: 0) == 16)
         for (fixed, probe) in [(1, 2), (nil, nil)] as [(Int?, Int?)] {
             #expect(
                 CBv2MTPConfig(
