@@ -152,11 +152,14 @@ extension UnitTests {
         /// read in the Qwen4 kernel files is counted here; these only time log lines
         /// and serving, never a choice.
         static let otherClockReads = [
-            "Qwen4Exp.swift": 18, "Qwen4ExpCPUPreramp.swift": 1, "Qwen4ExpDecodeProfile.swift": 2,
-            "Qwen4ExpDecodeRouting.swift": 2, "Qwen4ExpFirstUse.swift": 2, "Qwen4ExpGDN3.swift": 2,
+            "Qwen4Exp.swift": 18, "Qwen4ExpCPUPreramp.swift": 1,
+            "Qwen4ExpCacheAttention.swift": 2, "Qwen4ExpDecodeProfile.swift": 2,
+            "Qwen4ExpDecodeRouting.swift": 2, "Qwen4ExpFinalHCFused.swift": 2,
+            "Qwen4ExpFirstUse.swift": 2, "Qwen4ExpGDN3.swift": 2,
             "Qwen4ExpGDNBlocked.swift": 2, "Qwen4ExpGDNDeferred.swift": 2,
             "Qwen4ExpGDNHalfOut.swift": 4, "Qwen4ExpGDNPrefill.swift": 2,
-            "Qwen4ExpGDNPrefillSeq.swift": 2, "Qwen4ExpHistoryTail.swift": 2, "Qwen4ExpKernelTable.swift": 1,
+            "Qwen4ExpGDNPrefillSeq.swift": 2, "Qwen4ExpHCCohort.swift": 2,
+            "Qwen4ExpHistoryTail.swift": 2, "Qwen4ExpKernelTable.swift": 1,
             "Qwen4ExpLastLayerTail.swift": 6, "Qwen4ExpMTP.swift": 2,
             "Qwen4ExpNAXGateUp.swift": 2, "Qwen4ExpPLEGroupedGather.swift": 2,
             "Qwen4ExpPackedScales.swift": 2, "Qwen4ExpPairExperts.swift": 2,
