@@ -65,6 +65,31 @@ extension KernelTests {
             }
         }
 
+        /// The app gives three requests the key-major scores (`QSA_B3_K_FIRST=1`): the
+        /// tiles come first there too.
+        @Test func threeRequestsWithTheKeyMajorBankTakeTheTiles() throws {
+            Qwen4ExpSelectTiles.resetForTesting()
+            #expect(Qwen4ExpSelectTiles.check())
+            for queryTokens in [1, 2] {
+                let input = Self.rows(
+                    [2_048, 777, 4_099], queryTokens, coarse: false, seed: 44_000)
+                let operands = Qwen4ExpBatchedSparseSelect.operands(
+                    indexQueries: input.queries, pooled: input.pooled, maskQOffsets: input.offsets)
+                #expect(Qwen4ExpWideSelect.keyMajorEligible(operands))
+                func chosen(_ tiles: Bool, bank: Int?) -> [Int32] {
+                    Qwen4ExpSelectTiles.$override.withValue(tiles) {
+                        Qwen4ExpWideSelect.select(
+                            operands, keyMajorBank: bank, streamEnabled: tiles ? nil : false
+                        ).selected.asArray(Int32.self)
+                    }
+                }
+                let today = chosen(false, bank: nil), before = Qwen4ExpSelectTiles.calls
+                #expect(chosen(true, bank: 0) == today, "\(queryTokens) rows")
+                #expect(Qwen4ExpSelectTiles.calls.scores == before.scores + 1)
+                #expect(Qwen4ExpSelectTiles.calls.choices == before.choices + 1)
+            }
+        }
+
         @Test func oneRequestTakesTheTilesThroughItsSelector() throws {
             Qwen4ExpSelectTiles.resetForTesting()
             #expect(Qwen4ExpSelectTiles.check())

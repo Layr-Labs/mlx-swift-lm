@@ -961,8 +961,11 @@ struct Qwen4ExpBatchedSparseQSATests {
                                             optimizations: flags, offsets: offsets, jointKV: true,
                                             segmentBytes: segment << 20)
                                     }
-                                    let wanted = places && segment > 1 ? 1 : 0
-                                    #expect(Qwen4ExpAttentionPlaces.calls.pages == taken + wanted)
+                                    // `.all` may split the values into fewer than 32 parts,
+                                    // which keep their kernels; the app runs `pipe`.
+                                    let calls = Qwen4ExpAttentionPlaces.calls.pages - taken
+                                    #expect(places && segment > 1 ? calls <= 1 : calls == 0)
+                                    if flags == .pipelined { #expect(calls == (places ? 1 : 0)) }
                                 }
                                 let before = Qwen4ExpCacheAttention.calls
                                 try checkOptimizedCollector(
