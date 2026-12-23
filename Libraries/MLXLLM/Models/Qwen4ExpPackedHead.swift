@@ -36,7 +36,13 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         return (["1", "true", "on", "yes", "auto", "race"].contains(raw), false)
     }
     /// Rows of all requests together that the group tile serves; none when off.
-    static let groupRows: [Int] = groupMode.enabled ? [4, 6, 8, 9, 12] : []
+    static let groupRows: [Int] = groupMode.enabled ? groupWidths : []
+    /// Not 12: in the app it took 1.8 times the present time in 11 of 12 launches and the
+    /// same in one.
+    static let groupWidths = [4, 6, 8, 9]
+    /// The choice's name in `Qwen4ExpKernelTable`, which a listed GPU never times: a width
+    /// without an entry there never serves on it.
+    static func groupChoice(rows: Int) -> String { "6-bit head group rows=\(rows)" }
     private static let groupMode = envMode("DARKBLOOM_QWEN4_PACKED_HEAD_GROUPS")
     private static let compactMode = envMode("DARKBLOOM_QWEN4_PACKED_HEAD_COMPACT")
     private static let r1Mode = envMode("DARKBLOOM_QWEN4_PACKED_HEAD_R1")
@@ -326,7 +332,7 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         }
         if groupMode.force { return route }
         let faster = try Qwen4ExpKernelChoice.preferAlternative(
-            "6-bit head group rows=\(rows)", outputs: 1, trials: 8, cutoff: 0.99
+            groupChoice(rows: rows), outputs: 1, trials: 8, cutoff: 0.99
         ) { alternative, i in
             let x = inputs[i % inputs.count]
             if alternative { return route.run(x, payload) }
@@ -455,8 +461,8 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
     /// their order and every rounding are `head_dot`'s.
     ///
     /// us a launch on the served head (M5 Ultra), against the head's tile at 4 / 6 /
-    /// 8 / 9 / 12 rows: 384 / 507 / 678 / 768 / 1,152 and 515 / 700 / 940 / 1,040 /
-    /// 1,510; reading the bank alone takes 360. Weights in one flat array instead of
+    /// 8 / 9 rows: 384 / 507 / 678 / 768 and 515 / 700 / 940 / 1,040; reading the bank
+    /// alone takes 360. Weights in one flat array instead of
     /// `half4` cost a fifth more.
     private static let groupTileSource = """
         const uint tile = threadgroup_position_in_grid.z * 2 + simdgroup_index_in_threadgroup;

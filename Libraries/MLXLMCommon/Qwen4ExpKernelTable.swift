@@ -94,6 +94,12 @@ package struct Qwen4ExpKernelTable: Equatable, Sendable {
     private static let m5Ultra: [String: Bool] = [
         // Faster.
         "6-bit head rows=1": true,
+        // 12 launches of the app with 120 pairs each: 0.76, 0.76, 0.75 and 0.84 of the
+        // present time, faster in every launch.
+        "6-bit head group rows=4": true,
+        "6-bit head group rows=6": true,
+        "6-bit head group rows=8": true,
+        "6-bit head group rows=9": true,
         "hc fold opt T=1 RPT=2 PFW": true,
         "hc fold opt T=2 RPT=4 guard": true,
         "hc up tail 16k vs late": true,

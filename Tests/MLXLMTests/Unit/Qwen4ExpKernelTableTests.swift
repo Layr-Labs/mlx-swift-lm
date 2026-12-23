@@ -86,9 +86,21 @@ extension UnitTests {
             #expect(
                 Set(ultra.filter { $0.value && max.answer($0.key) != true }.keys) == [
                     "6-bit head rows=1",  // level over 14 loads
+                    // Not timed there; `DARKBLOOM_QWEN4_PACKED_HEAD_GROUPS` is an M5 Ultra switch.
+                    "6-bit head group rows=4", "6-bit head group rows=6",
+                    "6-bit head group rows=8", "6-bit head group rows=9",
                     "draft Q4 tail=true confidence=false",  // slower, a shared entry
                     "draft Q4 tail=true confidence=true",  // slower, a shared entry
                 ])
+        }
+
+        /// A listed GPU times nothing, so a width without an entry is switched on for nothing.
+        @Test func everyWidthOfTheGroupHeadServesOnTheUltra() {
+            let ultra = Table.resolve(gpu: "Apple M5 Ultra", environment: [:])
+            for rows in Qwen4ExpPackedHead.groupWidths {
+                #expect(ultra.answer(Qwen4ExpPackedHead.groupChoice(rows: rows)) == true, "\(rows)")
+            }
+            #expect(Qwen4ExpPackedHead.groupWidths.contains(6))
         }
 
         @Test func aLoadSaysWhetherItTimesKernels() {
