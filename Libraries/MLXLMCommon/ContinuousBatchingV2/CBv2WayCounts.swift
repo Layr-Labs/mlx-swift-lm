@@ -20,6 +20,7 @@ public enum CBv2WayCounts {
         case copyStep
         case attentionPlaces
         case cacheAttentionAlone
+        case selectTiles
 
         var label: String {
             switch self {
@@ -53,6 +54,7 @@ public enum CBv2WayCounts {
             case .copyStep: "copy-step(drafts)"
             case .attentionPlaces: "attention-places(rows)"
             case .cacheAttentionAlone: "cache-attention-alone(rows)"
+            case .selectTiles: "select-tiles(rows)"
             }
         }
     }

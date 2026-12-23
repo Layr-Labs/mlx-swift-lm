@@ -385,24 +385,44 @@ enum Qwen4ExpWideSelect {
             if traceKeyMajor { keyMajorNotice(bank: bank, op: operands, wide: true) }
             return result
         }
+        let plain = !bitmap && longBank == nil && keyMajorBank == nil
+        let stream =
+            plain
+            && (streamEnabled ?? (Qwen4ExpSelectorStream.enabledInProcess()
+                && Qwen4ExpSelectorStream.verifiedBatched(
+                    dtype: operands.dtype, bindings: operands.bindings)))
         return selectScored(
             operands, subtilesPerSimdgroup: subtilesPerSimdgroup,
             kernel: scoreKernel(bindings: operands.bindings, blocks: subtileBlocks),
-            longBank: longBank, bitmap: bitmap,
-            stream: !bitmap && longBank == nil && keyMajorBank == nil
-                && (streamEnabled ?? (Qwen4ExpSelectorStream.enabledInProcess()
-                    && Qwen4ExpSelectorStream.verifiedBatched(
-                        dtype: operands.dtype, bindings: operands.bindings))))
+            longBank: longBank, bitmap: bitmap, stream: stream,
+            tiles: plain && !stream && operands.overlays == nil
+                && Qwen4ExpSelectTiles.active(operands.dtype)
+                && Qwen4ExpSelectTiles.queryRows.contains(operands.queryTokens))
     }
 
     private static func selectScored(
         _ operands: Qwen4ExpBatchedSparseSelect.Operands, subtilesPerSimdgroup: Int,
         kernel: MLXFast.MLXFastKernel, longBank: ObjectIdentifier?, bitmap: Bool = false,
-        stream: Bool = false
+        stream: Bool = false, tiles: Bool = false
     ) -> (scores: MLXArray, selected: MLXArray) {
         let totalRows = operands.totalQueries
         let groups = threadgroupsPerRow(
             maxBlocks: operands.maxBlocks, subtilesPerSimdgroup: subtilesPerSimdgroup)
+        if tiles {
+            let scores = Qwen4ExpSelectTiles.scores(operands)
+            let partitions = Qwen4ExpDecodeSelector.topKPartitions(blocks: operands.maxBlocks)
+            let counted =
+                partitions == 1
+                && operands.blocks.allSatisfy { Qwen4ExpSelectTiles.blocks.contains($0) }
+            return (
+                scores,
+                counted
+                    ? Qwen4ExpSelectTiles.choice(scores, counts: operands.rowBlocks)
+                    : reduceBlocks(
+                        scores: scores, counts: operands.rowBlocks, totalRows: totalRows,
+                        partitions: partitions, replacement: nil)
+            )
+        }
         let scores = stream ? Qwen4ExpSelectorStream.batchedScores(operands) : kernel(
             [operands.queries] + operands.keys + [operands.params],
             template: [("T", operands.dtype)],

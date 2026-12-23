@@ -6405,15 +6405,17 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 gqa: 8, dtype: Qwen4ExpActivation.hiddenDType(from: model.embedTokens),
                 depad: firstAttention?.qsaGQA8Depad ?? false)
         }
-        if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpAttentionPlaces.requested {
-            Qwen4ExpAttentionPlaces.checkAlone()
-        }
         if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpIndexCapacity.inPlaceEnabled {
             _ = Qwen4ExpIndexCapacity.preCheckInPlace()
         }
         prepareTargetRows()
         prepareTileSelfChecks()
         prepareSelectorStreamSelfChecks()
+        // After the checks of the kernels they replace, whose references would take them.
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            if Qwen4ExpAttentionPlaces.requested { Qwen4ExpAttentionPlaces.checkAlone() }
+            if Qwen4ExpSelectTiles.requested { Qwen4ExpSelectTiles.check() }
+        }
         // Verify the kept suffix with the expert schedules used in serving.
         preparePromptMoEChecks()
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)

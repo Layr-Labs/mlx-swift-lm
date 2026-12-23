@@ -432,6 +432,10 @@ enum Qwen4ExpDecodeSelector {
                 grid: (tiles * threads, 1, 1), threadGroup: (threads, 1, 1),
                 outputShapes: [[1, queryTokens, blocks]], outputDTypes: [.float32])[0]
         }
+        if Qwen4ExpSelectTiles.active(dtype), Qwen4ExpSelectTiles.queryRows.contains(queryTokens) {
+            return Qwen4ExpSelectTiles.scores(
+                queries: q, pooled: k, maskOffset: offset, dtype: dtype)
+        }
         let bn = wideBlocks(
             environment: environment, plainStack: v2 && queryTokens == 1, modelType: modelType)
         let subtiles = (blocks + bn - 1) / bn
@@ -482,6 +486,11 @@ enum Qwen4ExpDecodeSelector {
                 cap = nil
             }
             partitions = topKPartitions(blocks: blocks, maxPartitions: cap)
+        }
+        if partitions == 1, Qwen4ExpSelectTiles.active(.bfloat16),
+            Qwen4ExpSelectTiles.queryRows.contains(rows), Qwen4ExpSelectTiles.blocks.contains(blocks)
+        {
+            return Qwen4ExpSelectTiles.choice(scores)
         }
         if partitions == 1 {
             return wideAscendingTopKKernel(
