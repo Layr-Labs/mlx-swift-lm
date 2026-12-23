@@ -241,6 +241,54 @@ struct Inkling2DSparkBoundedRowsTests {
         }
     }
 
+    /// What a draft round and a restored prompt's write hold beside the pool, at several
+    /// lengths: the copies of the full layer's context the price has to cover.
+    @Test func theCopiesOfARoundAndOfARestore() throws {
+        try Inkling2DSparkDrafter.$boundedRowsOverride.withValue(true) {
+            let drafter = try Self.realGeometryDrafter()
+            for boundary in [8_192, 20_480, 40_960, 81_920] {
+                Stream.gpu.synchronize()
+                Memory.clearCache()
+                let before = Memory.activeMemory
+                let prompt = boundary + 100
+                let checkpoint = try {
+                    let donor = drafter.makeRequestState()
+                    try drafter.configureRequestState(donor, maximumSequenceLength: prompt + 256)
+                    try drafter.installPrefixCaptureContext(
+                        requestState: donor, promptTokens: Array(repeating: 0, count: prompt))
+                    Self.feed(drafter, donor, boundary)
+                    let taken = try #require(
+                        drafter.capturePrefixCheckpoint(
+                            requestState: donor, targetInputCount: boundary)
+                            as? Inkling2DSparkPrefixCheckpoint)
+                    eval(taken.evaluationTargets)
+                    drafter.releaseRequestState(donor)
+                    return taken
+                }()
+                Stream.gpu.synchronize()
+                Memory.clearCache()
+                let state = try #require(drafter.restorePrefixCheckpoint(checkpoint))
+                try drafter.configureRequestState(state, maximumSequenceLength: prompt + 256)
+                func above(_ body: () -> Void) -> Int {
+                    Stream.gpu.synchronize()
+                    let active = Memory.activeMemory
+                    Memory.peakMemory = 0
+                    body()
+                    return Memory.peakMemory - active
+                }
+                let held = Memory.activeMemory - before
+                let write = above { Self.feed(drafter, state, prompt - boundary) }
+                let rounds = (0 ..< 3).map { _ in above { Self.round(drafter, [state]) } }
+                let copy = Double(4_096 * prompt)
+                print(
+                    "[ink-price] at \(prompt): held \(held), write +\(write) = "
+                        + "\(Double(write) / copy) copies, rounds +\(rounds) = "
+                        + "\(rounds.map { Double($0) / copy }) copies")
+                drafter.releaseRequestState(state)
+            }
+        }
+    }
+
     /// Without the engine's limits, or with the second kind of storage, the old price stands.
     @Test func withoutLimitsOrWithContiguousStorageThePriceIsTheOldOne() throws {
         let f = try Inkling2DSparkTests.fixture()
