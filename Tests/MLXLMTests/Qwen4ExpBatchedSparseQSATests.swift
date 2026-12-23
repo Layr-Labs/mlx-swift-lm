@@ -1235,9 +1235,10 @@ struct Qwen4ExpBatchedSparseQSATests {
         let batched = try makePool()
         // Each row on its own again, read from the pages (`CACHE_ATTENTION_ALONE`).
         let readsAlone = Qwen4ExpCacheAttention.override == true && joint == nil
-        let alone = readsAlone ? try makePool() : nil
+        // As today, and written while the blocks are being chosen (`=2`).
+        let aloneWays = readsAlone ? [(false, try makePool()), (true, try makePool())] : []
         defer {
-            alone?.states.forEach { alone?.backend.release($0) }
+            aloneWays.forEach { _, pool in pool.states.forEach { pool.backend.release($0) } }
             perRow.states.forEach { perRow.backend.release($0) }
             batched.states.forEach { batched.backend.release($0) }
         }
@@ -1270,10 +1271,10 @@ struct Qwen4ExpBatchedSparseQSATests {
                     decodeSelector: true, fusedGather: true,
                     decodeCore: false, decodeQK: false,
                     incrementalDecode: false, compactVerify: true))
-            if let alone {
+            for (early, alone) in aloneWays {
                 let before = Qwen4ExpCacheAttention.aloneCalls
                 let read = try Qwen4ExpCacheAttention.$aloneOverride.withValue(true) {
-                    try #require(
+                    try Qwen4ExpCacheAttention.$earlyOverride.withValue(early) { try #require(
                         Qwen4ExpCompactQSA.attend(
                             queries: queries, keys: keys, values: values,
                             indexQueries: indexQueries, cache: alone.layers[index],
@@ -1281,11 +1282,11 @@ struct Qwen4ExpBatchedSparseQSATests {
                             indexKeyNorm: norm, applyIndexRope: rope,
                             decodeSelector: true, fusedGather: true,
                             decodeCore: true, decodeQK: true,
-                            incrementalDecode: false, compactVerify: true))
+                            incrementalDecode: false, compactVerify: true)) }
                 }
                 #expect(
                     Self.bytes(read) == Self.bytes(refOut),
-                    "one request, \(length) tokens, \(width) rows")
+                    "one request, \(length) tokens, \(width) rows, early \(early)")
                 // Segments of 1 MB: more than a launch binds, so the copy again.
                 #expect(
                     Qwen4ExpCacheAttention.aloneCalls == before + (segment > 1 << 20 ? 1 : 0))

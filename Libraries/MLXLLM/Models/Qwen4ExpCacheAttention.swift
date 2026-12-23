@@ -20,7 +20,8 @@ import MLXLMCommon
 ///
 /// Off unless `DARKBLOOM_QWEN4_CACHE_ATTENTION=1` (with `JOINT_KV=1`). One request with one
 /// to six rows reads the pages the same way with
-/// `DARKBLOOM_QWEN4_CACHE_ATTENTION_ALONE=1` on top (`attendAlone`).
+/// `DARKBLOOM_QWEN4_CACHE_ATTENTION_ALONE=1` on top (`attendAlone`); `=2` also writes them
+/// while its blocks are being chosen (`early`).
 enum Qwen4ExpCacheAttention {
     static let environmentKey = "DARKBLOOM_QWEN4_CACHE_ATTENTION"
     static let requested = Qwen4ExpEnvironment.processSnapshot[environmentKey] == "1"
@@ -28,9 +29,12 @@ enum Qwen4ExpCacheAttention {
     @TaskLocal static var override: Bool?
 
     static let aloneEnvironmentKey = "DARKBLOOM_QWEN4_CACHE_ATTENTION_ALONE"
-    static let aloneRequested = Qwen4ExpEnvironment.processSnapshot[aloneEnvironmentKey] == "1"
+    static let earlyRequested = Qwen4ExpEnvironment.processSnapshot[aloneEnvironmentKey] == "2"
+    static let aloneRequested =
+        earlyRequested || Qwen4ExpEnvironment.processSnapshot[aloneEnvironmentKey] == "1"
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var aloneOverride: Bool?
+    @TaskLocal static var earlyOverride: Bool?
 
     typealias Rows = Qwen4ExpBatchedSparseQSA
     private static let lock = NSLock()
@@ -324,12 +328,34 @@ enum Qwen4ExpCacheAttention {
         case copied(keys: MLXArray, values: MLXArray)
     }
 
+    private static func rows(of queries: MLXArray) -> MLXArray {
+        queries.transposed(0, 2, 1, 3).reshaped([queries.dim(2), queries.dim(1), 1, Rows.headDim])
+    }
+
+    /// One request's arrays, ready before its blocks are chosen. MLX encodes a launch as
+    /// late as its readers allow: the copies and the write came after the choice and held up
+    /// the scores by a step of their own. With the index queries waiting for the copies, the
+    /// write runs beside the choice, as it does for several requests. Only the order changes.
+    static func early(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, indexQueries: MLXArray
+    ) -> (keys: MLXArray, values: MLXArray, rows: MLXArray, indexQueries: MLXArray)? {
+        guard earlyOverride ?? earlyRequested, aloneOverride ?? aloneRequested,
+            queries.ndim == 4, queries.dim(0) == 1, (1 ... 6).contains(queries.dim(2)),
+            queries.dim(3) == Rows.headDim
+        else { return nil }
+        let ready = [keys.contiguous(), values.contiguous(), rows(of: queries)]
+        notice("1 request writes beside the choice of its blocks")
+        return (
+            ready[0], ready[1], ready[2], depends(input: indexQueries, dependencies: ready)
+        )
+    }
+
     /// One request's decode or verify rows (`Qwen4ExpCompactQSA`): writes their keys and
     /// values as today, then attends on the pages without copying the selected rows. Nil,
     /// with nothing written, where this isn't on or doesn't fit.
     static func attendAlone(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, selected: MLXArray,
-        cache: any CBv2Qwen4SelectedKVCache, offset: Int, depad: Bool
+        queries: MLXArray, rows: MLXArray? = nil, keys: MLXArray, values: MLXArray,
+        selected: MLXArray, cache: any CBv2Qwen4SelectedKVCache, offset: Int, depad: Bool
     ) -> Alone? {
         guard aloneOverride ?? aloneRequested, let cache = cache as? PagedLayerCache,
             queries.ndim == 4, queries.dim(0) == 1, queries.dtype == .bfloat16,
@@ -359,7 +385,7 @@ enum Qwen4ExpCacheAttention {
         notice("1 request reads \(pages.storage.count) segments")
         CBv2WayCounts.took(.cacheAttentionAlone, width)
         let output = attend(
-            queries: queries.transposed(0, 2, 1, 3).reshaped([width, heads, 1, Rows.headDim]),
+            queries: rows ?? self.rows(of: queries),
             blocks: Qwen4ExpHostIndexIntegers.unsigned(selected).reshaped([
                 width, 1, 1, Rows.blockBudget,
             ]),

@@ -346,6 +346,10 @@ enum Qwen4ExpCompactQSA {
             ? (cache as AnyObject) : nil
         let diagKey: ObjectIdentifier? =
             diagOwner != nil ? W7FDiagnostics.key(cache) : nil
+        let early =
+            fusedGather && deferral == nil && diagKey == nil && gate == nil
+            ? Qwen4ExpCacheAttention.early(
+                queries: queries, keys: keys, values: values, indexQueries: indexQueries) : nil
         let refreshActive = Qwen4ExpSelectorRefresh.refreshActive(
             selectorRefresh: selectorRefresh, decodeSelector: decodeSelector,
             deferred: deferral != nil)
@@ -362,7 +366,7 @@ enum Qwen4ExpCompactQSA {
                     maxBlocks: keyTokens / 4, blockBudget: 512
                 ) {
                     Qwen4ExpGatheredQSA.decodeSelectedBlocks(
-                        indexQueries: indexQueries, pooledIndexKeys: pooled,
+                        indexQueries: early?.indexQueries ?? indexQueries, pooledIndexKeys: pooled,
                         keyTokens: keyTokens, indexerHeadDim: indexerHeadDim,
                         maxBlocks: keyTokens / 4, blockBudget: 512,
                         decodeSelector: decodeSelector, selectorV2: selectorV2,
@@ -377,7 +381,8 @@ enum Qwen4ExpCompactQSA {
                 selected = result.selection
             } else {
                 let fresh = Qwen4ExpGatheredQSA.decodeSelectedBlocks(
-                    indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
+                    indexQueries: early?.indexQueries ?? indexQueries, pooledIndexKeys: pooled,
+                    keyTokens: keyTokens,
                     indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4, blockBudget: 512,
                     decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
                     overlayActive: overlayActive, diagKey: diagKey, diagOwner: diagOwner)
@@ -393,7 +398,8 @@ enum Qwen4ExpCompactQSA {
                 maxBlocks: keyTokens / 4, blockBudget: 512
             ) {
                 Qwen4ExpGatheredQSA.verifySelectedBlocks(
-                    indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
+                    indexQueries: early?.indexQueries ?? indexQueries, pooledIndexKeys: pooled,
+                    keyTokens: keyTokens,
                     indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4,
                     blockBudget: 512, ratio: 4,
                     decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
@@ -403,7 +409,8 @@ enum Qwen4ExpCompactQSA {
             }.selection
         } else {
             selected = Qwen4ExpGatheredQSA.verifySelectedBlocks(
-                indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
+                indexQueries: early?.indexQueries ?? indexQueries, pooledIndexKeys: pooled,
+                keyTokens: keyTokens,
                 indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4, blockBudget: 512,
                 ratio: 4,
                 decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
@@ -438,7 +445,8 @@ enum Qwen4ExpCompactQSA {
         let alone =
             fusedGather && diagKey == nil && gateForKernel == nil
             ? Qwen4ExpCacheAttention.attendAlone(
-                queries: queries, keys: keys, values: values, selected: gatherSelected,
+                queries: queries, rows: early?.rows, keys: early?.keys ?? keys,
+                values: early?.values ?? values, selected: gatherSelected,
                 cache: cache, offset: offset, depad: qsaGQA8Depad) : nil
         if case .attended(let output)? = alone {
             if width == 1 {
