@@ -2035,6 +2035,9 @@ public class Gemma4DecoderLayer: Module {
                         $0.switchGLU, assignments: tokens * router.topK, dtype: x.dtype)
                 } == true
             if expertFront { CBv2WayCounts.took(.expertFront, x.dim(0)) }
+            if tokens >= 8, SwitchGLUSortScope.minimumAssignments != nil {
+                CBv2WayCounts.took(.wideWindows, tokens)
+            }
             let expertDown =
                 expertFront
                 && experts.map { GeGLUExpertFront.prepareDown($0.switchGLU, dtype: x.dtype) } == true

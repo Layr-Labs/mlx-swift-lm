@@ -138,16 +138,18 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     private var columnsAsRowsOverride: Bool?
     private var loneRowOverride: Bool?
     private var draftsAheadOverride: Bool?
+    private var wideWindowsOverride: Bool?
 
     convenience init(
         drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
         batchesVerifyColumnsAsDecodeRows: Bool?, loneRow: Bool? = nil,
-        draftsAhead: Bool? = nil
+        draftsAhead: Bool? = nil, wideWindows: Bool? = nil
     ) throws {
         try self.init(drafter: drafter, target: target)
         self.columnsAsRowsOverride = batchesVerifyColumnsAsDecodeRows
         self.loneRowOverride = loneRow
         self.draftsAheadOverride = draftsAhead
+        self.wideWindowsOverride = wideWindows
     }
 
     public var batchesVerifyColumnsAsDecodeRows: Bool {
@@ -262,6 +264,23 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
             positionOffset: prepared.positionOffset,
             masks: prepared.masks)
         return (logits.squeezed(axis: 1), newHidden)
+    }
+
+    // MARK: - Verify windows of 8 and more rows
+
+    /// `DARKBLOOM_GEMMA4_MTP_WIDE_WINDOWS=1`, off otherwise. A window counts a
+    /// row for every request and position; from 8 on the target sorts its rows by
+    /// expert and multiplies its large dense banks with another kernel. Both round
+    /// differently from the plain steps of the same requests, and the sort alone
+    /// costs more than it saves. On, windows of 8 to 12 rows stay with the
+    /// programs of smaller ones. Read once per process.
+    static let wideWindowsKey = "DARKBLOOM_GEMMA4_MTP_WIDE_WINDOWS"
+    private static let wideWindowsInProcess =
+        ProcessInfo.processInfo.environment[wideWindowsKey] == "1"
+
+    /// 12 rows with 8 experts each stay unsorted.
+    public var verifySortMinimumAssignments: Int? {
+        (wideWindowsOverride ?? Self.wideWindowsInProcess) ? 97 : nil
     }
 
     // MARK: - Drafts behind the running round

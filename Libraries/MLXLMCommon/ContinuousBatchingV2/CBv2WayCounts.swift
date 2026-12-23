@@ -30,6 +30,7 @@ public enum CBv2WayCounts {
         case secondDraftFirst
         case packedHead
         case shortAnswerWaits
+        case wideWindows
 
         var label: String {
             switch self {
@@ -74,6 +75,7 @@ public enum CBv2WayCounts {
             case .secondDraftFirst: "second-draft-first(requests)"
             case .packedHead: "packed-head(rows)"
             case .shortAnswerWaits: "short-answer-waits(jobs)"
+            case .wideWindows: "wide-windows(rows)"
             }
         }
     }
