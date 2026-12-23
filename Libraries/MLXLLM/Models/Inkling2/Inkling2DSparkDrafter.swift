@@ -163,11 +163,37 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// (`Inkling2DSparkStatePrice`). Without it a request that decodes without drafts queues one
     /// row per token, so every reserved token pays for a queued row. Off by default. Only drafts
     /// can differ (the context is projected in other row counts), never a committed token.
+    /// Acts only once the host has named its engine's limits (`stateLimits`) and not with
+    /// `DARKBLOOM_INKLING2_DSPARK_CONTIGUOUS_KV`, whose buffers double as they grow.
     @TaskLocal static var boundedRowsOverride: Bool? = nil
     static let boundedRowsFromEnvironment = environmentSwitch(
         "DARKBLOOM_INKLING2_DSPARK_BOUNDED_ROWS")
     static var boundedRowsEnabled: Bool { boundedRowsOverride ?? boundedRowsFromEnvironment }
     static let boundedRowLimit = 64
+
+    /// The most the engines this drafter serves run in one step.
+    public struct StateLimits: Equatable, Sendable {
+        /// Prompt rows of one request.
+        public let promptRows: Int
+        /// Requests, drafting or not.
+        public let requests: Int
+
+        public init(promptRows: Int, requests: Int) {
+            self.promptRows = max(1, promptRows)
+            self.requests = max(1, requests)
+        }
+    }
+    /// Set by the host from its resolved scheduler configuration before it builds an engine: the
+    /// engine reads the state's price at construction. nil keeps the price without a bound.
+    public var stateLimits: StateLimits?
+
+    /// The bounded state's price, or nil while the state is not bounded.
+    var boundedPrice: Inkling2DSparkStatePrice? {
+        guard Self.boundedRowsEnabled, !Self.contiguousKVEnabled, let stateLimits else {
+            return nil
+        }
+        return Inkling2DSparkStatePrice(configuration, limits: stateLimits)
+    }
 
     /// [context [B, depth, 3r] fp32, seeds [B] int32, base logits [B, depth, padded] bf16]
     /// -> [drafts [B, depth] int32]. Built in `init`, not lazily: a drafter
@@ -605,30 +631,30 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     /// until the next round writes them.
     public var requestStateBytesPerToken: Int {
         let c = configuration
-        if Self.boundedRowsEnabled { return Inkling2DSparkStatePrice(c).bytesPerToken }
+        if let boundedPrice { return boundedPrice.bytesPerToken }
         let kv = 2 * c.numKeyValueHeads * c.headDim * 2 * c.numHiddenLayers
         return kv + c.featureWidth * 2
     }
     public var requestStateTokenGranularity: Int { CBv2PagedDefaults.pageSize }
     public var requestStateTokenAllocationPadding: Int {
-        Self.boundedRowsEnabled
-            ? Inkling2DSparkStatePrice(configuration).paddingTokens : configuration.blockSize
+        boundedPrice?.paddingTokens ?? configuration.blockSize
     }
     /// One envelope for the whole state (`Inkling2DSparkStatePrice`); nil keeps the engine's
     /// fallback for undeclared state, a separate allocation for every byte of a token.
     public var requestStateAllocationSpecs: [CBv2AuxiliaryAllocationSpec]? {
-        guard Self.boundedRowsEnabled else { return nil }
-        let price = Inkling2DSparkStatePrice(configuration)
-        return [
-            .init(
-                bytesPerToken: price.bytesPerToken, tokenGranularity: requestStateTokenGranularity,
-                tokenPadding: price.paddingTokens)
-        ]
+        boundedPrice.map { price in
+            [
+                .init(
+                    bytesPerToken: price.bytesPerToken,
+                    tokenGranularity: requestStateTokenGranularity,
+                    tokenPadding: price.paddingTokens)
+            ]
+        }
     }
-    public var compactsStepObservedHistory: Bool { Self.boundedRowsEnabled }
+    public var compactsStepObservedHistory: Bool { boundedPrice != nil }
 
     public func historyMaintenanceTargets(requestState: any CBv2MTPRequestState) -> [MLXArray] {
-        guard Self.boundedRowsEnabled else { return [] }
+        guard boundedPrice != nil else { return [] }
         let s = state(requestState)
         guard s.stagedInputCount == 0, s.configuredBound > 0,
             s.pendingRows >= Self.boundedRowLimit
@@ -638,7 +664,7 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         boundedFlushCountForTesting += 1
         // The engine submits these now; kept as roots they would hold the written rows
         // until the next round.
-        let written = s.roots + (s.contiguous?.evalTargets ?? [])
+        let written = s.roots
         s.roots.removeAll(keepingCapacity: true)
         return written
     }
@@ -1338,7 +1364,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
                     anchors: anchors, positions: [paged.written], contexts: contexts,
                     activeDepth: depth)
             }
-        } else if Self.rowBlocksEnabled {
+        } else if Self.rowBlocksEnabled || boundedPrice != nil {
+            // Padded contexts would hold the longest row's length for every row, which a
+            // short request's price does not cover.
             var rowBlocks: [MLXArray] = []
             rowBlocks.reserveCapacity(batch)
             for (row, s) in states.enumerated() {
