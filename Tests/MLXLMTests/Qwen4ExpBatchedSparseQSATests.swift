@@ -870,6 +870,39 @@ struct Qwen4ExpBatchedSparseQSATests {
         }
     }
 
+    /// One write and one gather for all requests, integers from the host: the
+    /// collector's rows keep their one-row bits, with two to four requests.
+    @Test func jointKVCollectorMatchesPerRowBits() throws {
+        try Batched.$architectureOverride.withValue("applegpu_g17d") {
+            Batched.resetVerdictsForTesting()
+            Qwen4ExpBatchedSparseSelect.resetVerdictsForTesting()
+            Qwen4ExpWideSelect.resetVerdictsForTesting()
+            PagedJointSelectedGather.resetForTesting()
+            #expect(PagedJointSelectedGather.check())
+            for check in [
+                Batched.preCheck(gqa: 8, dtypes: [.bfloat16], verify: true, optimizations: .all),
+                Qwen4ExpBatchedSparseSelect.preCheck(dtypes: [.bfloat16], verify: true),
+                Qwen4ExpWideSelect.preCheck(dtypes: [.bfloat16], verify: true, adaptiveGrid: true),
+            ] { #expect(check.failed == 0) }
+            try PagedJointSelectedGather.$override.withValue(true) {
+                try Qwen4ExpHostIndexIntegers.$override.withValue(true) {
+                    for (rows, offsets) in [
+                        (2, [2_055, 3_102]), (3, [2_100, 3_205, 2_055]),
+                        (4, [2_055, 3_103, 2_560, 2_821]),
+                    ] {
+                        for width in 1 ... 4 {
+                            for flags: Qwen4ExpSparseBatchOptimizations.Flags in [.all, .pipelined] {
+                                try checkOptimizedCollector(
+                                    rows: rows, width: width, selects: true, optimizations: flags,
+                                    offsets: offsets, jointKV: true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// `b3parts16` / `b3parts8`: precheck fills the base 32 verdict and the
     /// requested partition's, B=3 L=1 batched rows keep the per-row bits with
     /// that partition and record its activation, and an unchecked candidate
@@ -1067,7 +1100,7 @@ struct Qwen4ExpBatchedSparseQSATests {
     private func checkOptimizedCollector(
         rows: Int, width: Int, selects: Bool,
         optimizations: Qwen4ExpSparseBatchOptimizations.Flags = .all,
-        joint: Qwen4ExpAttention? = nil, offsets: [Int]? = nil
+        joint: Qwen4ExpAttention? = nil, offsets: [Int]? = nil, jointKV: Bool = false
     ) throws -> [UInt8] {
         let lengths = offsets ?? (rows == 3 ? [2_100, 3_205, 2_055] : [2_055, 3_103, 2_560, 2_821])
         let limit = max(4_096, (lengths.max() ?? 0) + width)
@@ -1219,9 +1252,13 @@ struct Qwen4ExpBatchedSparseQSATests {
         }
         let fenceA = perRow.backend.pool.group(perRow.rows[0].groupKey).writeFence
         let fenceB = batched.backend.pool.group(batched.rows[0].groupKey).writeFence
-        #expect(
-            fenceB.item(Int32.self) == fenceA.item(Int32.self),
-            "B=\(rows) L=\(width) selects=\(selects) fence")
+        if jointKV {   // fewer launches, so fewer steps of the fence
+            #expect(fenceB.item(Int32.self) < fenceA.item(Int32.self))
+        } else {
+            #expect(
+                fenceB.item(Int32.self) == fenceA.item(Int32.self),
+                "B=\(rows) L=\(width) selects=\(selects) fence")
+        }
         if joint != nil {
             try #require(batchedOut.dtype == .bfloat16 && expectedOut.dtype == .bfloat16)
             try #require(batchedOut.shape == [3, width, 16 * 256])
@@ -1249,7 +1286,7 @@ struct Qwen4ExpBatchedSparseQSATests {
         } else {
             #expect(counters.pipelinedRows == 0, "pipelined rows B=\(rows) L=\(width)")
         }
-        if optimizations.contains(.gatherSlots) {
+        if optimizations.contains(.gatherSlots), !jointKV {
             #expect(counters.gatherSlotRows > 0, "gather slots B=\(rows) L=\(width)")
         } else {
             #expect(counters.gatherSlotRows == 0, "gather slots B=\(rows) L=\(width)")

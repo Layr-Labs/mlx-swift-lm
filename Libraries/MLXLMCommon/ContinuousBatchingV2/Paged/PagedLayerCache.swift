@@ -1194,6 +1194,91 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             into: batch, slotsPerThreadgroup: slotsPerThreadgroup)
     }
 
+    /// `qwen4UpdateAndGatherSelectedBlocks(_:into:)` for every request of a
+    /// layer's window at once (`PagedJointSelectedGather`): the same checks,
+    /// reservations and advances in the same order, then one write and one
+    /// gather. `selected` is `[1, requests * W, 512]`, `batch` empty and exactly
+    /// as large. False, with nothing changed, where the requests must take
+    /// their own launches. After the first reservation there is no way back:
+    /// either every request's slots are filled or a fault is recorded here, and
+    /// the engine rejects the step, as after a refused `write`.
+    public static func qwen4UpdateAndGatherSelectedBlocks(
+        together caches: [PagedLayerCache], keys: [MLXArray], values: [MLXArray],
+        selected: MLXArray, offsets: [Int], into batch: PagedSelectedBlockBatch
+    ) -> Bool {
+        guard PagedJointSelectedGather.active, let first = caches.first,
+            (2 ... PagedJointSelectedGather.maximumRequests).contains(caches.count),
+            keys.count == caches.count, values.count == caches.count,
+            offsets.count == caches.count, batch.count == 0
+        else { return false }
+        let pool = first.pool
+        let groupKey = pool.groupKey(forLayer: first.layerIndex)
+        let group = pool.group(groupKey)
+        let width = keys[0].dim(2)
+        guard batch.capacity == caches.count * width,
+            PagedJointSelectedGather.accepts(group: group), !pool.usesStepOwnedAttention,
+            !pool.writeValidation.isFaulted,
+            Set(caches.map { ObjectIdentifier($0.pagedRows[0]) }).count == caches.count,
+            caches.indices.allSatisfy({ index in
+                let cache = caches[index]
+                let row = cache.pagedRows[0]
+                return cache.pool === pool && cache.layerIndex == first.layerIndex
+                    && cache.pagedRows.count == 1 && keys[index].shape == [1, 2, width, 256]
+                    && cache.qwen4CanGatherSelectedBlocks(
+                        keys: keys[index], values: values[index], into: batch)
+                    && cache.qwen4SelectedGatherVectorized
+                    && offsets[index] >= PagedJointSelectedGather.minimumOffset
+                    && row.groupKey == groupKey && !row.isReleased && row.windowSize == nil
+                    && row.ringPages == nil && row.absoluteOffset == offsets[index]
+                    && row.absoluteOffset >= row.frozenHighWater
+                    && row.absoluteOffset + width <= row.maxLength
+                    && pool.writeValidation.validate(
+                        keys: keys[index], values: values[index], expected: groupKey.dtype)
+            })
+        else { return false }
+        var slots: [Int32] = []
+        for (index, cache) in caches.enumerated() {
+            CBv2LayerSubmission.layerBoundary(
+                layer: cache.layerIndex, [keys[index], values[index]])
+            cache.dropPrefillMirrorsForDecodeCall()
+            guard PagedJointSelectedGather.refusedRequest != index,
+                let reserved = cache.pagedRows[0].reserveNativeWriteSlots(count: width)
+            else {
+                pool.writeValidation.refuse(
+                    "a request of a joint write could not reserve its slots",
+                    expected: groupKey.dtype, layerIndex: cache.layerIndex)
+                return true
+            }
+            slots += reserved
+            cache.advancePositionOffsets(by: width)
+        }
+        PagedBoundRowsTransfer.write(
+            group: group, slots: slots, keys: concatenated(keys, axis: 0),
+            values: concatenated(values, axis: 0))
+        let requests = caches.enumerated().map { index, cache in
+            cache.pagedRows[0].jointGatherRequest(
+                offset: offsets[index], keyTokens: offsets[index] + width)
+        }
+        if let rows = PagedJointSelectedGather.gather(
+            group: group, requests: requests, selected: selected, width: width)
+        {
+            batch.fill(rows, group: group)
+        } else {   // more segments than one launch binds
+            for (index, cache) in caches.enumerated() {
+                let base = index * width
+                _ = cache.pagedRows[0].gatherSelectedBlocks(
+                    selected[0..., base ..< base + width], queryOffset: offsets[index],
+                    keyTokens: offsets[index] + width, into: batch)
+            }
+        }
+        if batch.count != batch.capacity {
+            pool.writeValidation.refuse(
+                "a joint gather left rows without their keys and values",
+                expected: groupKey.dtype, layerIndex: first.layerIndex)
+        }
+        return true
+    }
+
     public func attendBorrowing(
         source: CBv2AttendingLayerCache,
         queries: MLXArray, scale: Float, sinks: MLXArray?

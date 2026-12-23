@@ -770,6 +770,11 @@ extension UnitTests {
                     variants: "1, 4, 8, 17", "segment binding classes",
                     owner: "base CBv2 paged (nearest BATCH)", relies: [bindingClasses])),
             Entry(
+                "PagedJointSelectedGather.swift", [#"\(copies)"#, #"\(bindings)"#],
+                .bounded(
+                    variants: "1, 4, 8, 17", "segment binding classes, all compiled at load",
+                    owner: "OP3", relies: [bindingClasses])),
+            Entry(
                 "PagedCoveringRangeGather.swift", [#"\(copies)"#, #"\(bindings)"#],
                 .bounded(
                     variants: "1, 4, 8, 17", "segment binding classes (DECODE's L3 dense read)",

@@ -2804,6 +2804,7 @@ final class Qwen4ExpAttention: Module {
         let rows = Qwen4ExpBatchedSparseQSA.preCheck(
             gqa: attentionHeads / kvHeads, dtypes: [dtype], verify: batchedSparseVerify,
             optimizations: sparseBatchOptimizations, depad: qsaGQA8Depad)
+        if PagedJointSelectedGather.requested { PagedJointSelectedGather.check() }
         guard batchedSparseSelect else { return rows }
         let select = Qwen4ExpBatchedSparseSelect.preCheck(
             dtypes: [dtype], verify: batchedSparseVerify)

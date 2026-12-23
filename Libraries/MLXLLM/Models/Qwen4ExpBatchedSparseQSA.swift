@@ -295,6 +295,21 @@ enum Qwen4ExpBatchedSparseQSA {
             {
                 batch.blockPlan = gather.plan
             }
+            if entries.count > 1, batch.blockPlan == nil,
+                PagedLayerCache.qwen4UpdateAndGatherSelectedBlocks(
+                    together: writes.map(\.cache), keys: writes.map(\.keys),
+                    values: writes.map(\.values), selected: selected,
+                    offsets: entries.map(\.offset), into: batch)
+            {
+                guard batch.count == entries.count * width else { return nil }
+                // As below, once every row's KV frontier is in place.
+                for write in writes
+                where !write.cache.qwen4HasWriteFault && write.cache.rows.count == 1 {
+                    CBv2Qwen4IndexerBind.harvest(write.cache, into: write.cache.rows[0])
+                }
+                Qwen4ExpBatchedSparseQSAInvocation.recordSelect()
+                return selected
+            }
             var gatherSlotRows = 0
             for (index, entry) in entries.enumerated() {
                 let write = writes[index]

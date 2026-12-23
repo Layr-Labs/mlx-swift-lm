@@ -1240,6 +1240,15 @@ public final class PagedSelectedBlockBatch {
         return (ordered[0, 0 ..< count], ordered[1, 0 ..< count])
     }
 
+    /// Takes every slot at once (`PagedJointSelectedGather`).
+    func fill(_ rows: MLXArray, group: PagedKVGroup) {
+        precondition(destination == nil && count == 0, "the batch already holds rows")
+        geometry = (group.key.kvHeads, group.key.headDim, group.dtype)
+        _ = claim(count: capacity)
+        destination = rows
+        fences = [group.writeFence]
+    }
+
     fileprivate func claim(count added: Int = 1) -> Int {
         precondition(added >= 1 && count + added <= capacity, "selected-block batch is full")
         let first = count
