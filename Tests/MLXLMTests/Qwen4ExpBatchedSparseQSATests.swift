@@ -1102,6 +1102,13 @@ struct Qwen4ExpBatchedSparseQSATests {
         optimizations: Qwen4ExpSparseBatchOptimizations.Flags = .all,
         joint: Qwen4ExpAttention? = nil, offsets: [Int]? = nil, jointKV: Bool = false
     ) throws -> [UInt8] {
+        if PagedJointSelectedGather.override == nil {   // not the environment's choice
+            return try PagedJointSelectedGather.$override.withValue(jointKV) {
+                try checkOptimizedCollector(
+                    rows: rows, width: width, selects: selects, optimizations: optimizations,
+                    joint: joint, offsets: offsets, jointKV: jointKV)
+            }
+        }
         let lengths = offsets ?? (rows == 3 ? [2_100, 3_205, 2_055] : [2_055, 3_103, 2_560, 2_821])
         let limit = max(4_096, (lengths.max() ?? 0) + width)
         let capacity = max(128 << 20, rows * limit * 2_048 + (64 << 20))
