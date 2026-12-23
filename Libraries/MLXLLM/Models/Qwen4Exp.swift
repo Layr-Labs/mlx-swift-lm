@@ -5807,6 +5807,12 @@ public class Qwen4ExpTextModel:
     let multirowHead: Bool
     private let packedHead = Qwen4ExpPackedHead()
     private let planeHead = Qwen4ExpPlaneHead()
+
+    /// Each request's drafts as seeds of its rows' search; its last row has none.
+    static func cohortSeeds(_ tokens: MLXArray) -> MLXArray {
+        let none = MLXArray.full([tokens.dim(0), 1], values: MLXArray(Int32(-1)))
+        return concatenated([tokens[0..., 1...].asType(.int32), none], axis: 1).reshaped([-1])
+    }
     private let expertReuse = Qwen4ExpB3ExpertReuse()
     private let batchExpertFront = Qwen4ExpBatchExpertFront()
     private let longTopK = Qwen4ExpLongTopK()
@@ -7480,6 +7486,17 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             {
                 deferredMask.picked = picked
                 return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            }
+            if Qwen4ExpPlaneHead.cohortEnabled, model.exactMultirow, captureRecurrentWindow,
+                mixed.ndim == 3, mixed.dim(0) > 1, tokens.shape == [mixed.dim(0), mixed.dim(1)],
+                let picked = planeHead.pickCohort(
+                    lmHead, x: mixed.reshaped([1, -1, mixed.dim(2)]),
+                    limit: validLimit, seedTokens: Self.cohortSeeds(tokens))
+            {
+                deferredMask.picked = picked
+                return (
+                    MLXArray.zeros([mixed.dim(0), mixed.dim(1), 1], dtype: .bfloat16), residual
+                )
             }
         }
         let headInput: MLXArray

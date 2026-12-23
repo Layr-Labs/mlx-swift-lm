@@ -1127,3 +1127,4 @@ All off by default. Each brings a part of the one-request path to several reques
 | Optional key | Activation and rollback |
 | --- | --- |
 | `DARKBLOOM_QWEN4_QSA_ROWS_WIDE_BN` | `8` or `16` keys a subtile in the wide index scores of several requests, as `DARKBLOOM_QWEN4_QSA_WIDE_BN` for one. Unset or any other value keeps 32. |
+| `DARKBLOOM_QWEN4_PLANE_HEAD_COHORT` | `1` searches the output head's 4-bit rows for greedy windows of several requests with at most eight rows together. Unset scores the whole head. |

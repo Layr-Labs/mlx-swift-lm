@@ -106,6 +106,10 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         (Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD"] ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     static let enabled = !["0", "false", "off", "no"].contains(mode)
+    /// `DARKBLOOM_QWEN4_PLANE_HEAD_COHORT=1`: the rows of several requests are searched as
+    /// windows of one request with two to four rows; a row's token depends on that row alone.
+    static let cohortEnabled =
+        Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_PLANE_HEAD_COHORT"] == "1"
     private static let logRounds: Bool =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PLANE_HEAD_LOG"] == "1"
 
@@ -399,6 +403,25 @@ final class Qwen4ExpPlaneHead: @unchecked Sendable {
         guard out.count == 3 else { return nil }
         lock.withLock { last = (out[2], rows) }
         return (out[0], out[1])
+    }
+
+    /// Two to eight rows in windows of two to four: nil where one of them must run the full head.
+    func pickCohort(_ linear: Linear?, x: MLXArray, limit: Int, seedTokens: MLXArray)
+        -> (tokens: MLXArray, nonFinite: MLXArray)?
+    {
+        let rows = x.dim(1)
+        guard (2 ... 8).contains(rows) else { return nil }
+        if rows <= 4 { return pick(linear, x: x, limit: limit, seedTokens: seedTokens) }
+        let first = (rows + 1) / 2
+        guard
+            let a = pick(
+                linear, x: x[0..., ..<first], limit: limit, seedTokens: seedTokens[..<first]),
+            let b = pick(
+                linear, x: x[0..., first...], limit: limit, seedTokens: seedTokens[first...])
+        else { return nil }
+        return (
+            concatenated([a.tokens, b.tokens]), concatenated([a.nonFinite, b.nonFinite])
+        )
     }
 
     /// Checks whether the 8-row paired NAX route is active for `limit` and
