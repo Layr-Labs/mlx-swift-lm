@@ -27,12 +27,12 @@ extension CBv2SchedulerConfig {
         return value
     }
 
-    public static let defaultShortAnswersFirstBreath: Duration = .milliseconds(150)
+    public static let defaultShortAnswersFirstBreath: Duration = .milliseconds(80)
 
     /// `DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST_BREATH_MS`: `0` lets jobs wait without a
-    /// break, 50...1,000 sets the milliseconds, anything else keeps 150: the text
-    /// writes as fast as with one long wait, and no image job's stream stood still
-    /// for longer than without short answers first. Read once per process.
+    /// break, 50...1,000 sets the milliseconds, anything else keeps 80: with the step
+    /// under way and the common one, a stream then stands still for about 0.1 s. Read
+    /// once per process.
     public static let envShortAnswersFirstBreath = shortAnswersFirstBreath(
         environment: ProcessInfo.processInfo.environment)
 
@@ -119,7 +119,18 @@ extension SchedulerV2 {
     /// the rows beside it.
     func updateShortAnswersFirst(now: ContinuousClock.Instant) -> [CBv2RequestID] {
         guard config.shortAnswersFirstTokens > 0, arrivalOrderShortLimit != nil else { return [] }
-        let begins = running.contains { row in
+        // A step that reads a prompt takes many times as long as one that only writes.
+        // Without a row in it a job would stand still for two of them in a row, and the
+        // text beside it would gain nothing: nobody waits while a prompt is read. (A row
+        // whose token is still under way isn't ready to decode either, but it reads none.)
+        let reads =
+            running.contains {
+                $0.numComputedTokens < $0.request.promptTokens.count && !$0.isBackpressured
+                    && !$0.cancelRequested
+            }
+            || (running.count < config.maxConcurrentRequests
+                && waiting.contains { !$0.isBackpressured && !$0.cancelRequested })
+        let begins = !reads && running.contains { row in
             !row.isBackpressured && !row.cancelRequested && !isLongJob(row)
                 && row.numComputedTokens >= row.request.promptTokens.count
                 && row.generatedTokenCount < min(config.shortAnswersFirstTokens, row.request.maxTokens)
@@ -166,7 +177,11 @@ extension SchedulerV2 {
                 state.waitingSince = nil
                 state.breathedAt = nil
                 state.waited += since.duration(to: now)
-                state.writesUntil = now + since.duration(to: now) * CBv2ShortAnswersFirstState.writesPerWait
+                // A wait cut short by a prompt may go on after it: the job's own account
+                // limits it. Without an account the job first writes its three times.
+                if !reads || config.shortAnswersFirstJobShare == nil {
+                    state.writesUntil = now + since.duration(to: now) * CBv2ShortAnswersFirstState.writesPerWait
+                }
             } else {
                 guard begins, haveRoom, !row.cancelRequested, state.writesUntil.map({ now >= $0 }) ?? true,
                     row.generatedTokenCount >= CBv2ShortAnswersFirstState.firstTokensOfAJob

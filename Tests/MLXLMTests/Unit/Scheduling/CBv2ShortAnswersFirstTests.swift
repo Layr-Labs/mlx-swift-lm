@@ -23,14 +23,17 @@ extension UnitTests {
             /// Per plan, who had a row in it.
             var rows: [Set<UInt64>] = []
 
-            init(_ first: Int, limit: Int? = CBv2ArrivalOrderTests.limit, breath: Duration? = nil, share: Double? = nil) {
-                var config = Order.scheduler(.init(grid: 4_096, budget: 4_096, partials: 3), spacing: 1).config
+            init(
+                _ first: Int, limit: Int? = CBv2ArrivalOrderTests.limit, breath: Duration? = nil,
+                share: Double? = nil, grid: Int = 4_096, spacing: Int = 1
+            ) {
+                var config = Order.scheduler(.init(grid: grid, budget: 4_096, partials: 3), spacing: spacing).config
                 config.shortAnswersFirstTokens = first
                 config.shortAnswersFirstBreath = breath
                 config.shortAnswersFirstJobShare = share
                 config.arrivalOrderShortPromptTokens = limit
                 let scheduler = SchedulerV2(config: config)
-                scheduler.fixedPrefillChunkGrid = 4_096
+                scheduler.fixedPrefillChunkGrid = grid
                 scheduler.disarmsSoloStripe = true
                 run = .init(scheduler)
                 scheduler.isLongJob = { [unowned self] in jobs.contains($0.id.raw) }
@@ -69,6 +72,28 @@ extension UnitTests {
                     if row(text) == nil { text = try run.add(300, output: output) }
                 }
                 return seen
+            }
+
+            /// When each request got its tokens, by `timed`.
+            var tokens: [UInt64: [ContinuousClock.Instant]] = [:]
+            /// The plans of `timed` that read a prompt, and who had a row in them.
+            var reading: [Set<UInt64>] = []
+
+            /// One plan that takes as long as on an M5 Ultra: 11 ms, and 80 us for each
+            /// token of a prompt. A row has its token at the end of it.
+            func timed() {
+                _ = run.scheduler.updateShortAnswersFirst(now: now)
+                let writers = Set(run.scheduler.running.filter { $0.generatedTokenCount >= 64 }.map(\.id.raw))
+                let ids = Set(run.plan().assignments.map(\.id.raw))
+                let read = run.cells.values.joined().filter { $0.step == run.step - 1 }.reduce(0) { $0 + $1.tokens }
+                now += .microseconds(11_000 + 80 * read)
+                for id in ids where run.first[id] != nil { tokens[id, default: []].append(now) }
+                if read > 0 { reading.append(writers.subtracting(ids)) }
+            }
+
+            func longestPause(_ id: UInt64, from: Int = 0) -> Duration {
+                let times = tokens[id]!.dropFirst(from)
+                return zip(times, times.dropFirst()).map { $0.duration(to: $1) }.max()!
             }
 
             func write(_ id: UInt64, until tokens: Int) {
@@ -233,6 +258,84 @@ extension UnitTests {
             #expect(!bench.row(job)!.isPaused, "no room from before")
         }
 
+        /// SPEED's mix, December 23: an image job near its end, a text of 27 tokens, and
+        /// 40 ms after the text's first token a prompt of 17,831 tokens. The job stood
+        /// still for 0.79 s instead of 0.36, two steps that read the prompt.
+        @Test func aLongPromptBesideTheTextDoesNotStopTheJob() throws {
+            func pause(_ first: Int) throws -> Duration {
+                let bench = Bench(
+                    first, breath: CBv2SchedulerConfig.defaultShortAnswersFirstBreath, share: 0.05,
+                    grid: 2_048, spacing: 2)
+                let job = try bench.job(4_572)
+                while (bench.row(job)?.generatedTokenCount ?? 0) < 4_300 { bench.timed() }
+                let text = try bench.run.add(597, output: 27)
+                while bench.run.first[text] == nil { bench.timed() }
+                for _ in 0 ..< 4 { bench.timed() }
+                #expect(bench.row(job)!.isPaused == (first > 0), "it waits when the prompt comes")
+                let long = try bench.run.add(17_831, output: 800)
+                while bench.row(job) != nil { bench.timed() }
+                #expect(bench.run.first[long] != nil && bench.reading.count > 9)
+                #expect(bench.reading.allSatisfy { $0.isEmpty }, "who writes has a row in every step that reads")
+                return bench.longestPause(job, from: 100)
+            }
+            let off = try pause(0), on = try pause(200)
+            #expect(on <= off + .milliseconds(100), "\(on) instead of \(off)")
+        }
+
+        /// The engine asks while the step before is still under way: rows that write have
+        /// nothing left to compute then, and that is no prompt being read.
+        @Test func aStepUnderWayDoesNotEndTheWait() throws {
+            let bench = Bench(200)
+            let job = try bench.job()
+            bench.write(job, until: 80)
+            let text = try bench.run.add(300, output: 400)
+            while bench.run.first[text] == nil { bench.plan() }
+            #expect(bench.plan() == [text])
+            let scheduler = bench.run.scheduler
+            #expect(scheduler.plan().assignments.map(\.id.raw) == [text])
+            #expect(bench.row(text)!.remainingTokens == 0)
+            #expect(scheduler.updateShortAnswersFirst(now: bench.now + Self.step).isEmpty)
+            #expect(bench.row(job)!.isPaused)
+        }
+
+        /// The other one: a job of 1,907 tokens beside two long ones, a text of 903 tokens,
+        /// short texts and a prompt of 27,728 tokens. It keeps to its own share, whatever
+        /// the older jobs could still give, and takes no more than that longer.
+        @Test func aShortJobBesideALongTextKeepsItsShare() throws {
+            func run(_ first: Int) throws -> (time: Duration, pause: Duration, worst: Double, waits: Int) {
+                let bench = Bench(
+                    first, breath: CBv2SchedulerConfig.defaultShortAnswersFirstBreath, share: 0.05,
+                    grid: 2_048, spacing: 2)
+                let old = [try bench.job(9_000), try bench.job(9_000)]
+                while (bench.row(old[1])?.generatedTokenCount ?? 0) < 1_500 { bench.timed() }
+                let text = try bench.run.add(201, output: 903)
+                while bench.run.first[text] == nil { bench.timed() }
+                let job = try bench.job(1_907)
+                var texts = [(100, 3_296, 35), (300, 833, 12), (600, 1_803, 89), (900, 27_728, 47), (1_300, 517, 160), (1_600, 331, 119)][...]
+                var worst = 0.0
+                while bench.run.first[job] == nil || bench.row(job) != nil {
+                    if let next = texts.first, (bench.row(job)?.generatedTokenCount ?? 0) >= next.0 {
+                        _ = try bench.run.add(next.1, output: next.2)
+                        texts.removeFirst()
+                    }
+                    bench.timed()
+                    guard let state = bench.row(job)?.shortAnswersFirst, let since = state.writesSince else { continue }
+                    let waited = state.waited + (state.waitingSince.map { $0.duration(to: bench.now) } ?? .zero)
+                    worst = max(worst, waited / max(since.duration(to: bench.now), .milliseconds(1)))
+                }
+                #expect(texts.isEmpty && bench.reading.allSatisfy { $0.isEmpty })
+                return (
+                    bench.tokens[job]!.first!.duration(to: bench.tokens[job]!.last!), bench.longestPause(job),
+                    worst, bench.run.scheduler.shortAnswersFirstWaits)
+            }
+            let off = try run(0), on = try run(200)
+            #expect(off.waits == 0 && on.waits > 0)
+            // One step may pass before the scheduler looks again.
+            #expect(on.worst < 0.055, "\(on.worst)")
+            #expect(on.time / off.time < 1.06, "\(on.time) instead of \(off.time)")
+            #expect(on.pause <= off.pause + .milliseconds(100), "\(on.pause) instead of \(off.pause)")
+        }
+
         /// A step with a piece of a long prompt takes 0.4 s: the clock counts, not
         /// the steps.
         @Test func longStepsEndTheWaitToo() throws {
@@ -323,9 +426,9 @@ extension UnitTests {
                     environment: ["DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST_BREATH_MS": value])
             }
             #expect(breath("0") == nil && breath(" 0 ") == nil)
-            for usual in ["", "49", "1001", "-1", "x"] { #expect(breath(usual) == .milliseconds(150)) }
+            for usual in ["", "49", "1001", "-1", "x"] { #expect(breath(usual) == .milliseconds(80)) }
             #expect(breath("50") == .milliseconds(50) && breath(" 300 ") == .milliseconds(300))
-            #expect(CBv2SchedulerConfig().shortAnswersFirstBreath == .milliseconds(150))
+            #expect(CBv2SchedulerConfig().shortAnswersFirstBreath == .milliseconds(80))
             func share(_ value: String?) -> Double? {
                 CBv2SchedulerConfig.shortAnswersFirstJobShare(
                     environment: value.map { ["DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST_JOB_SHARE": $0] } ?? [:])

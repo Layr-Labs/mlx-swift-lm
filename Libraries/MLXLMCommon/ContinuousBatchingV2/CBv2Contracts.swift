@@ -1441,7 +1441,7 @@ public struct CBv2SchedulerConfig: Sendable {
     /// also set it here.
     public var shortAnswersFirstTokens: Int = CBv2SchedulerConfig.envShortAnswersFirstTokens
     /// How often waiting image jobs take part in one common step, so that their
-    /// streams never stand still for longer: every 150 ms by default; nil lets them
+    /// streams never stand still for longer: every 80 ms by default; nil lets them
     /// wait without a break. `DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST_BREATH_MS`.
     public var shortAnswersFirstBreath: Duration? = CBv2SchedulerConfig.envShortAnswersFirstBreath
     /// The largest share of its writing time an image job waits for short answers,
