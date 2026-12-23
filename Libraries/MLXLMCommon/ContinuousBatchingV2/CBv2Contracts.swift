@@ -1433,6 +1433,17 @@ public struct CBv2SchedulerConfig: Sendable {
     /// unchanged. The default is 8; `DARKBLOOM_CBV2_ARRIVAL_ORDER_FIRST_TURNS=0`
     /// turns it off, and a host may also set it here.
     public var arrivalOrderFirstTurns: Int = CBv2SchedulerConfig.envArrivalOrderFirstTurns
+    /// Under arrival order, how many tokens a text answer writes while image jobs
+    /// beside it wait; zero (the default) lets everybody write together. A job
+    /// waits only after its own first 64 tokens, at most 1.5 s at a stretch and a
+    /// quarter of its time, and keeps its slot, memory and state.
+    /// `DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST=1` turns it on at 200 tokens; a host may
+    /// also set it here.
+    public var shortAnswersFirstTokens: Int = CBv2SchedulerConfig.envShortAnswersFirstTokens
+    /// How often waiting image jobs take part in one common step, so that their
+    /// streams never stand still for longer: every 150 ms by default; nil lets them
+    /// wait without a break. `DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST_BREATH_MS`.
+    public var shortAnswersFirstBreath: Duration? = CBv2SchedulerConfig.envShortAnswersFirstBreath
     /// Warm-hit short-suffix finishing-prompt claim: a waiting text prompt with
     /// an active prefix-reuse plan (`prefixReusePlan != nil`, `numComputedTokens > 0`)
     /// whose remaining uncached suffix is at most `finishingLaneMaxTokens`

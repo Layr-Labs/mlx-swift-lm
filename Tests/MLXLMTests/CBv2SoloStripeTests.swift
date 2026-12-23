@@ -243,14 +243,14 @@ final class CBv2PartialPrefillCapTests: XCTestCase {
         _ = CBv2SchedSim.confirm(scheduler, plan: p1)
 
         let a = scheduler.running[0]
-        a.isPaused = true
+        a.isBackpressured = true
         let p2 = scheduler.plan()
         XCTAssertEqual(
             p2.assignments.map(\.numTokens), [512],
             "paused A holds no slot: B admits and progresses")
         _ = CBv2SchedSim.confirm(scheduler, plan: p2)
 
-        a.isPaused = false
+        a.isBackpressured = false
         // Both A and B are now mid-prefill (transient over-membership), but
         // each subsequent step assigns prompt work to exactly ONE of them.
         for _ in 0 ..< 2 {

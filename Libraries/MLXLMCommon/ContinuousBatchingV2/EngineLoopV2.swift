@@ -3625,7 +3625,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             } else {
                 scheduler.resume(id)
                 scheduler.record(for: id)?.recordResumed(now: now)
-                recurrentStates[id]?.setPaused(false)
+                recurrentStates[id]?.setPaused(scheduler.record(for: id)?.isPaused ?? false)
                 // Clear the backpressure lease and grant a fresh progress
                 // window — the paused interval was not the engine's fault.
                 if var lease = leasesByID[id] {
@@ -3710,6 +3710,11 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
         processCancellations(now: stepNow)
         processLeaseExpiry(now: stepNow)
+        for id in scheduler.updateShortAnswersFirst(now: stepNow) {
+            // As for a slow reader (`setPaused`): a waiting row must not keep its
+            // last step's whole recurrent batch alive.
+            recurrentStates[id]?.setPaused(scheduler.record(for: id)?.isPaused ?? false)
+        }
         pruneStalePrefillSlices()
         // Process memory pressure reclaims retained free KV segments.
         (backend as? PagedKVBackend)?.pool.releaseRetainedSegmentsIfRequested()
@@ -7831,14 +7836,14 @@ public final class EngineLoopV2: @unchecked Sendable {
         var expired: [(CBv2RequestID, CBv2TerminalCause)] = []
         for rec in scheduler.running {
             if let cause = leasesByID[rec.id]?.expiredCause(
-                now: now, isRunning: true, isPaused: rec.isPaused)
+                now: now, isRunning: true, isPaused: rec.isBackpressured)
             {
                 expired.append((rec.id, cause))
             }
         }
         for rec in scheduler.waiting {
             if let cause = leasesByID[rec.id]?.expiredCause(
-                now: now, isRunning: false, isPaused: rec.isPaused)
+                now: now, isRunning: false, isPaused: rec.isBackpressured)
             {
                 expired.append((rec.id, cause))
             }
@@ -8318,7 +8323,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// Engine-queue-synchronized snapshot of paused (backpressured) rows.
     /// Blocks until the current step boundary; test/telemetry use only.
     func pausedIDsSnapshot() -> Set<CBv2RequestID> {
-        engineQueue.sync { Set(scheduler.running.filter(\.isPaused).map(\.id)) }
+        engineQueue.sync { Set(scheduler.running.filter(\.isBackpressured).map(\.id)) }
     }
 
     // MARK: Gauges

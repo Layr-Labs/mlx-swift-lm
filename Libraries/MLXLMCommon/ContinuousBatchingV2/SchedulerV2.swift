@@ -74,9 +74,12 @@ public final class CBv2ScheduledRequest {
     /// Samples launched but not yet confirmed on the host.
     public internal(set) var pendingSamples: Int = 0
     public internal(set) var status: CBv2RequestStatus = .waiting
-    /// Backpressure: slot retained, scheduling skipped until the consumer
-    /// drains its event stream.
-    public internal(set) var isPaused: Bool = false
+    /// Slot retained, scheduling skipped: until the consumer drains its event
+    /// stream, or while a short answer writes first.
+    public var isPaused: Bool { isBackpressured || shortAnswersFirst.holdsStill }
+    /// The consumer doesn't drain its event stream.
+    internal var isBackpressured = false
+    internal var shortAnswersFirst = CBv2ShortAnswersFirstState()
     /// Time this prompt has sat out for another engine's (`CBv2PromptRoom`),
     /// and since when it does now.
     internal var roomGivenNanos: UInt64 = 0
@@ -216,7 +219,8 @@ public final class CBv2ScheduledRequest {
 /// (lowest priority / youngest victim, requeued front) as the capacity
 /// backstop.
 public final class SchedulerV2 {
-    public let config: CBv2SchedulerConfig
+    /// Changed only by tests.
+    public internal(set) var config: CBv2SchedulerConfig
     /// Opt-in fair batch formation policy (`CBv2FairBatchPolicy`). Nil (the
     /// default) runs the parent planning path unchanged.
     public let fairBatchPolicy: CBv2FairBatchPolicy?
@@ -447,6 +451,11 @@ public final class SchedulerV2 {
     /// Prompt tokens short requests have read past the oldest long prompt since
     /// its last cell (`CBv2SchedulerConfig.arrivalOrderShortPromptTokens`).
     private(set) var arrivalOrderPassedTokens = 0
+    /// Whether a request waits while short answers begin
+    /// (`updateShortAnswersFirst`): image jobs write thousands of tokens.
+    var isLongJob: (CBv2ScheduledRequest) -> Bool = { $0.request.multimodal != nil }
+    /// Waits begun so far.
+    var shortAnswersFirstWaits = 0
     private(set) var fairShareState = CBv2FairShareState()
     private var fairTurn: UInt64 = 0
 
@@ -2939,10 +2948,10 @@ public final class SchedulerV2 {
 
     /// Backpressure: retain the slot, skip scheduling until resumed.
     public func pause(_ id: CBv2RequestID) {
-        byID[id]?.isPaused = true
+        byID[id]?.isBackpressured = true
         if mixedFinishingClaim?.id == id { mixedFinishingClaim = nil }
     }
-    public func resume(_ id: CBv2RequestID) { byID[id]?.isPaused = false }
+    public func resume(_ id: CBv2RequestID) { byID[id]?.isBackpressured = false }
 
     // MARK: Chained-decode eligibility
 
@@ -3098,6 +3107,9 @@ public final class SchedulerV2 {
         let priority = rec.request.priority
         let idx: Int
         if preemptedRequeue {
+            // Only a running request waits for a short answer: in the queue
+            // nothing would end its wait, and admission passes it over.
+            rec.shortAnswersFirst.leavesTheRunning()
             idx = waiting.firstIndex { $0.request.priority <= priority } ?? waiting.count
         } else {
             idx = waiting.firstIndex { $0.request.priority < priority } ?? waiting.count

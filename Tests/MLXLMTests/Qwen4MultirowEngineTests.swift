@@ -1608,6 +1608,92 @@ struct Qwen4MultirowEngineTests {
         #expect(actual == expected)
     }
 
+    /// Short answers write first: two image jobs that write together wait while a
+    /// text that joins them writes its first tokens alone, then all three go on.
+    /// Every request keeps the tokens it has alone, greedy and seeded, with
+    /// drafts and without.
+    @Test(arguments: [16, 256], [true, false])
+    func testShortAnswersWriteFirstAndEveryRowKeepsItsTokens(budget: Int, drafts: Bool) async throws {
+        let target = model(budget: budget)
+        let seeded = CBv2SamplingParams(temperature: 0.8, topP: 0.95, topK: 20, seed: 4242)
+        let jobs = [
+            imageRequest(801, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 240, target: target),
+            imageRequest(
+                802, length: 70, spans: [2 ..< 14, 18 ..< 34], delta: -23, maxTokens: 260, sampling: seeded,
+                target: target),
+        ]
+        let texts = [
+            textRequest(811, length: 23, maxTokens: 90), textRequest(812, length: 50, maxTokens: 50, sampling: seeded),
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in jobs + texts {
+            let plain = try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+            expected[request.id] = plain.outputs[request.id]?.tokens
+            #expect(expected[request.id]?.count == request.maxTokens)
+        }
+        // Off; one long wait; waits broken by a common step every 5 ms.
+        for (first, breath) in [(0, nil), (40, nil), (40, .milliseconds(5))] as [(Int, Duration?)] {
+            let engine = try imageEngine(target, rows: 4, drafts: drafts, onlyAlone: false)
+            let loop = engine.loopForTesting
+            loop.onEngineQueueSync {
+                loop.scheduler.config.shortAnswersFirstTokens = first
+                loop.scheduler.config.shortAnswersFirstBreath = breath
+                loop.scheduler.config.arrivalOrderShortPromptTokens = 16_384
+                loop.scheduler.fixedPrefillChunkGrid = chunk
+                loop.scheduler.disarmsSoloStripe = true
+            }
+            let beside = try engine.submit(jobs[1])
+            let second = Task { await cbv2SchedCollect(beside, timeoutSeconds: 120).tokens }
+            var written: [Int] = []
+            var joined: [(id: CBv2RequestID, task: Task<[Int], Never>)] = []
+            for await event in try engine.submit(jobs[0]) {
+                if case .delta(_, let tokens, _) = event { written.append(contentsOf: tokens) }
+                // One text joins, the other later, after the jobs have gone on.
+                if joined.count < texts.count, written.count >= 80 + 70 * joined.count {
+                    let text = texts[joined.count]
+                    let stream = try engine.submit(text)
+                    joined.append((text.id, Task { await cbv2SchedCollect(stream, timeoutSeconds: 120).tokens }))
+                }
+                if case .finished = event { break }
+            }
+            var actual = [jobs[0].id: written, jobs[1].id: await second.value]
+            for item in joined { actual[item.id] = await item.task.value }
+            let waits = loop.onEngineQueueSync { loop.scheduler.shortAnswersFirstWaits }
+            #expect(first == 0 ? waits == 0 : waits >= 2, "\(waits) waits")
+            await engine.shutdown()
+            for (id, tokens) in expected {
+                let part = zip(actual[id] ?? [], tokens).enumerated().first { $1.0 != $1.1 }?.offset
+                #expect(actual[id] == tokens, "\(id) first=\(first) breath=\(breath.map { "\($0)" } ?? "none") drafts=\(drafts): parts at \(part ?? -1)")
+            }
+        }
+    }
+
+    /// Memory runs out while an image job waits for a text: back in the queue it no
+    /// longer waits. Once there is room again it goes on, and both keep the tokens
+    /// they have alone.
+    @Test(arguments: [true, false])
+    func testAWaitingJobThatLosesItsMemoryGoesOn(drafts: Bool) async throws {
+        let target = model(budget: 256)
+        let job = imageRequest(805, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 200, target: target)
+        var text = textRequest(815, length: 23, maxTokens: 220)
+        text.priority = 1
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [job, text] {
+            let plain = try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+            expected[request.id] = plain.outputs[request.id]?.tokens
+        }
+        let grid = chunk
+        let actual = try await runOutOfMemory(
+            target, job: job, text: text, drafts: drafts,
+            prepare: {
+                $0.config.shortAnswersFirstTokens = 200
+                $0.config.arrivalOrderShortPromptTokens = 16_384
+                $0.fixedPrefillChunkGrid = grid
+                $0.disarmsSoloStripe = true
+            }, isDue: \.isPaused)
+        #expect(actual == expected)
+    }
+
     /// The switch off: an image request never carries or drafts and holds the
     /// text request beside it plain while it decodes, as before; same tokens.
     @Test func testImageRequestsSwitchOffKeepsTheEarlierPlans() async throws {

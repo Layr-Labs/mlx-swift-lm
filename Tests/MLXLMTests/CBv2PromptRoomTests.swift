@@ -99,7 +99,7 @@ struct CBv2PromptRoomTests {
                 maxConcurrentRequests: 4, maxBatchedTokensPerStep: 64, prefillChunkSize: 8,
                 maxWaiting: 4, enablePrefixCache: false))
         let row = try scheduler.enqueue(request(1, prompt: 24, tokens: 2))
-        row.isPaused = true
+        row.isBackpressured = true
         let (plan, began) = scheduler.plan(givingRoom: true, limit: 400 * Self.ms, now: Self.ms)
         #expect(plan.assignments.isEmpty && began == 0 && row.isPaused)
         #expect(row.roomSinceNanos == nil)

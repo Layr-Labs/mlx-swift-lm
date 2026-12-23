@@ -116,8 +116,8 @@ extension SchedulerV2 {
                 row.roomSinceNanos = nil
             }
         }
-        for row in held { row.isPaused = true }
-        defer { for row in held { row.isPaused = false } }
+        for row in held { row.isBackpressured = true }
+        defer { for row in held { row.isBackpressured = false } }
         return (plan(), began)
     }
 }
