@@ -694,4 +694,8 @@ extension Inkling2DSparkDrafter {
         stateLimits = .init(promptRows: 2_048, requests: 8)
         return self
     }
+
+    /// A test's grant, or 1 GiB while the bounded state is on: its constant part alone is more
+    /// than the tiny models' grants, and rows that wait for room make another schedule.
+    static func roomForTests(_ bytes: Int) -> Int { boundedRowsEnabled ? 1 << 30 : bytes }
 }
