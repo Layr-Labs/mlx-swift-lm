@@ -292,10 +292,13 @@ struct Gemma4MTPDrafterFusedTests {
             }
         }
         #expect(log.values == [true])
-        #expect(
-            Gemma4MTPDrafterFused.supports(
-                drafter.preProjection(inputs), model: drafter.model,
-                textConfig: drafter.config.textConfig))
+        // `supports` reads the switch too, which no profile sets.
+        Gemma4MTPDrafterFused.$enabledOverride.withValue(true) {
+            #expect(
+                Gemma4MTPDrafterFused.supports(
+                    drafter.preProjection(inputs), model: drafter.model,
+                    textConfig: drafter.config.textConfig))
+        }
     }
 
     @Test func qualifiedDrafterWithPreparedMaskArrayKeepsBits() throws {

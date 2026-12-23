@@ -80,7 +80,7 @@ extension KernelTests {
         /// Super's dense prefill projections at a 2,048-token chunk, then
         /// partial row tiles.
         @Test(
-            .enabled(if: naxDenseLane),
+            .enabled(if: naxDenseLane && ModelOptNAXDenseLinear.mlxTF32Enabled),
             arguments: [
                 (2048, 4096, 18560, false, false),  // Mamba in_proj
                 (2048, 8192, 4096, false, false),  // Mamba out_proj
@@ -105,7 +105,9 @@ extension KernelTests {
         }
 
         /// Every swept plan issues the same tensor ops in the same order.
-        @Test(.enabled(if: naxDenseLane), arguments: Plan.sweep)
+        @Test(
+            .enabled(if: naxDenseLane && ModelOptNAXDenseLinear.mlxTF32Enabled),
+            arguments: Plan.sweep)
         func everyPlanMatchesCurrentGraphPath(plan: Plan) throws {
             for nvfp4 in [false, true] {
                 let result = try ModelOptNAXDenseLinear.compareWithReference(

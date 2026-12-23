@@ -22,6 +22,13 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         static let modelSeed: UInt64 = 0xC0FFEE
     }
 
+    /// The head certifies one row only on a chip whose MLX row limit it does not know (GitHub's
+    /// runners): the known multi-row failures exist there and nowhere else.
+    private static var isLimitedToOneRow: Bool {
+        Gemma4CertifiedHead.safeBatchRows(
+            columns: Fixture.hiddenSize, vocabulary: Fixture.vocabSize) == 1
+    }
+
     private func requireGPU(file: StaticString = #filePath, line: UInt = #line) throws {
         try XCTSkipUnless(
             Device.defaultDevice().deviceType == .gpu,
@@ -418,7 +425,7 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: one-row limit prevents greedy certification; default off; 0.11.1",
-            strict: true,
+            enabled: Self.isLimitedToOneRow, strict: true,
             issueMatcher: { issue in
                 let text = issue.compactDescription
                 return text.hasSuffix(" - tiny fixture must allow rows up to 8")
@@ -480,7 +487,7 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: one-row limit prevents temperature certification; default off; 0.11.1",
-            strict: true,
+            enabled: Self.isLimitedToOneRow, strict: true,
             issueMatcher: { issue in
                 let text = issue.compactDescription
                 return text.contains("tiny fixture must allow rows up to 8")
@@ -547,7 +554,8 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: mixed rows fail to certify; default off; 0.11.1",
-            strict: true, issueMatcher: { $0.compactDescription.hasPrefix("XCTAssertGreaterThan failed") })
+            enabled: Self.isLimitedToOneRow, strict: true,
+            issueMatcher: { $0.compactDescription.hasPrefix("XCTAssertGreaterThan failed") })
         #endif
         XCTAssertGreaterThan(certified, 0)
         // With the temperature sub-switch off, a mixed batch must fall back.
@@ -717,7 +725,7 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: exact stage unavailable for multi-row projection; default off; 0.11.1",
-            strict: true,
+            enabled: Self.isLimitedToOneRow, strict: true,
             issueMatcher: { $0.compactDescription.contains("XCTUnwrap failed")
                 && $0.compactDescription.contains("paddedIds") })
         #endif
@@ -870,7 +878,7 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: engine certifies no multi-row greedy steps; default off; 0.11.1",
-            strict: true,
+            enabled: Self.isLimitedToOneRow, strict: true,
             issueMatcher: { issue in
                 let text = issue.compactDescription
                 return text.hasSuffix(" - engine must certify greedy steps")
