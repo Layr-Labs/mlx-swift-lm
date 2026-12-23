@@ -5891,7 +5891,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPSecondDraftFirst {
                 recentHighTokens: state.recentHighTokens, requestState: state, depth: 2).token,
             residual: output.residual[0..., (output.residual.dim(1) - 1)..., 0...], mixed: mixed)
         prefold.second = second
-        return second.arrays + state.cacheRoots
+        return second.arrays + state.handOutCacheRoots()
     }
 
     /// The next round will most likely copy its drafts and has no use for the head's.
