@@ -228,6 +228,17 @@ public enum Qwen4ExpMultirow {
     /// Multirow decode rows or MTP cohort verify windows `[B, T, ...]`:
     /// `2 ... maximumRows` rows of `1 ... maximumWindow` tokens. Qwen4 has no
     /// packed prefill, so a multirow call is never a prompt chunk.
+    /// `DARKBLOOM_QWEN4_COHORT_ONE_WINDOW=1`: a verify window of several requests with two to
+    /// four rows together runs its mixers, projections and experts as one request's window of
+    /// that many rows. None of them looks at another row, and each launch is checked bit for bit
+    /// at load, so a row's values don't depend on whose it is. Attention and GDN stay per request.
+    static let oneWindowEnabled =
+        Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_COHORT_ONE_WINDOW"] == "1"
+
+    static func asOneWindow(rows: Int, width: Int) -> Bool {
+        oneWindowEnabled && rows > 1 && width > 1 && rows * width <= 4
+    }
+
     static func isMultirowWindow(_ x: MLXArray) -> Bool {
         x.ndim >= 2 && (2 ... maximumRows).contains(x.dim(0))
             && (1 ... maximumWindow).contains(x.dim(1))

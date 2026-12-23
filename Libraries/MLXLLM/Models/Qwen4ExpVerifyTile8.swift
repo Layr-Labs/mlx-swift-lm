@@ -209,12 +209,17 @@ final class Qwen4ExpVerifyTile8: @unchecked Sendable {
             guard x.ndim == 3, x.dtype == .bfloat16 else { return nil }
             let (batch, width, k) = x.shape3
             let n = k == 2048 ? 12_352 : 2048
-            guard batch == 1, width == rows, let launch = launches[k],
+            guard batch * width == rows, let launch = launches[k],
                 Qwen4ExpAffineQMV.isEnabled(environment: environment),
                 let (weight, scales, biases) = packed(q, k: k, n: n)
             else { return nil }
-            let outputs = launch([x, weight, scales, biases])
-            return outputs.count == 1 ? checked(outputs[0], rows: rows, n: n) : nil
+            // Several requests' rows (`Qwen4ExpMultirow.asOneWindow`) are one window here.
+            let one = batch == 1 ? x : x.reshaped([1, rows, k])
+            let outputs = launch([one, weight, scales, biases])
+            guard outputs.count == 1, let y = checked(outputs[0], rows: rows, n: n) else {
+                return nil
+            }
+            return batch == 1 ? y : y.reshaped([batch, width, n])
         }
     }
 

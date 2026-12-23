@@ -57,6 +57,14 @@ extension KernelTests {
             #expect(Qwen4ExpTextModel.cohortSeeds(one).asArray(Int32.self) == [-1, -1, -1])
         }
 
+        @Test func onlySmallWindowsOfSeveralRequestsAreOneWindow() {
+            let on = Qwen4ExpMultirow.oneWindowEnabled
+            #expect(Qwen4ExpMultirow.asOneWindow(rows: 2, width: 2) == on)
+            for (rows, width) in [(1, 4), (2, 1), (4, 1), (2, 3), (3, 2)] {
+                #expect(!Qwen4ExpMultirow.asOneWindow(rows: rows, width: width))
+            }
+        }
+
         #if DEBUG
         /// The rows of several requests, searched as one request's, give the full head's tokens.
         @Test(.enabled(if: Qwen4ExpHCPrefillNax.available))

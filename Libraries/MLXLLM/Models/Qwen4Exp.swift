@@ -923,6 +923,9 @@ final class Qwen4ExpGatedResidual: Module {
             Qwen4ExpHyperConnectionCompile.isEnabled()
         else { return nil }
         let window = hyper.reshaped(1, hyper.dim(0) * hyper.dim(1), hyper.dim(2))
+        if Qwen4ExpMultirow.asOneWindow(rows: hyper.dim(0), width: hyper.dim(1)) {
+            return fusedPlan(window)
+        }
         guard let choice = foldedUpmix,
             Qwen4ExpHCFused.foldedShape(
                 batch: hyper.dim(0), columns: hyper.dim(1), width: choice.width)
@@ -3907,6 +3910,11 @@ final class Qwen4ExpDecoderLayer: Module {
                 rows.append(mlp(x[index ..< index + 1]))
             }
             return concatenated(rows, axis: 0)
+        }
+        if Qwen4ExpMultirow.asOneWindow(rows: x.dim(0), width: x.dim(1)) {
+            let rows = x.reshaped([1, -1, x.dim(2)])
+            return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(rows) }
+                .reshaped(x.shape)
         }
         return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }
     }
@@ -7264,9 +7272,13 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
     }
 
     private func withVerifyWindow<T>(_ tokens: MLXArray, _ body: () -> T) -> T {
-        gdnReadiness.withWindow {
+        let window =
+            model.exactMultirow && tokens.ndim == 2
+                && Qwen4ExpMultirow.asOneWindow(rows: tokens.dim(0), width: tokens.dim(1))
+            ? tokens.reshaped([1, -1]) : tokens
+        return gdnReadiness.withWindow {
             Qwen4ExpEnvironment.$modelSnapshot.withValue(kernelEnvironment) {
-                hcWindow.withWindow(tokens) { verifyTile8.withWindow(tokens) { body() } }
+                hcWindow.withWindow(window) { verifyTile8.withWindow(window) { body() } }
             }
         }
     }
