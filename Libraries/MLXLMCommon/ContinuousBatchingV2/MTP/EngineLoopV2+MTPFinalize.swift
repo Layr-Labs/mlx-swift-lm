@@ -1005,11 +1005,16 @@ extension EngineLoopV2 {
             settleGrammar(prefixes)
         }
 
-        if let source = verify.naturalGrammar {
-            let grammarRows = outcomes.filter { $0.rec.request.tokenConstraint != nil }
-            let settled = CBv2StepProfiler.time("v2.mtp.grammar.natural") {
-                mtpConfirmNaturalConstrainedPrefixes(
-                    verify: verify, source: source,
+        if verify.grammarFollowsTargets {
+            if verify.stepGrammarFailures != nil {
+                mtp.recordControllerFallback("grammar_drawn_in_step")
+            }
+            let grammarRows = outcomes.filter {
+                $0.rec.request.tokenConstraint != nil && $0.metadata.freeSpan == nil
+            }
+            let settled = CBv2StepProfiler.time("v2.mtp.grammar.targeted") {
+                mtpConfirmTargetedConstrainedPrefixes(
+                    verify: verify,
                     rows: grammarRows.map {
                         CBv2MTPGrammarRow(
                             batchIndex: $0.batchIndex, context: Self.samplerRow($0.rec),
@@ -1018,14 +1023,14 @@ extension EngineLoopV2 {
                                 $0 == Int(CBv2NonFiniteLogits.invalidTarget)
                             })
                     },
-                    natural: grammarRows.map(\.targets),
+                    targets: grammarRows.map(\.targets),
                     draftPacket: Array(host.prefix(draftCount)), commonLimit: commonEmitted,
                     independentWidths: perRowWidth)
             }
             for id in settled.refused {
                 mtp.recordControllerFallback("grammar_refused_target")
                 if let state = verify.rows.first(where: { $0.id == id })?.assistantState {
-                    source.dropPrefold(requestState: state)
+                    verify.naturalGrammar?.dropPrefold(requestState: state)
                 }
             }
             settleGrammar(settled.prefixes)

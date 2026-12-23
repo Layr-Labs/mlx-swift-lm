@@ -2352,8 +2352,14 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     /// `qwen4_moe`: a greedy constrained row is verified by the target's own
     /// token wherever its grammar allows it (`CBv2MTPNaturalGrammarSource`).
     /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_NATURAL=1`; off by default. Read once.
-    static let grammarNatural = 
+    static let grammarNatural =
         ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_GRAMMAR_NATURAL"] == "1"
+
+    /// `qwen4_moe`: constrained rows are drawn inside the verify step, under
+    /// masks built from the step's own drafts (`CBv2MTPStepGrammarSource`).
+    /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_STEP_MASKS=1`; off by default. Read once.
+    static let grammarStepMasks =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_GRAMMAR_STEP_MASKS"] == "1"
 
     static func enabledUnlessOff(
         _ key: String,
@@ -5621,6 +5627,12 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             return
         }
         state.clearAll()
+    }
+}
+
+extension Qwen4ExpInlineMTPAssistant: CBv2MTPStepGrammarSource {
+    public var masksGrammarInStep: Bool {
+        Self.grammarStepMasks && Self.isMoETarget(modelType: target.configuration.modelType)
     }
 }
 

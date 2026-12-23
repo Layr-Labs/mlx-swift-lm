@@ -231,8 +231,14 @@ final class CBv2MTPRoundInFlight {
         /// for its constrained draws (`mtpNaturalGrammarSource`); there are no
         /// `constraintLogits` then.
         var naturalGrammar: (any CBv2MTPNaturalGrammarSource)? = nil
+        /// Set when the constrained rows were drawn inside the step
+        /// (`mtpMaskStepGrammar`): what each position's mask raised, by row.
+        var stepGrammarFailures: [CBv2RequestID: [String?]]? = nil
         /// Whether finalize settles a row's tokens under its grammar.
-        var settlesGrammar: Bool { constraintLogits != nil || naturalGrammar != nil }
+        var settlesGrammar: Bool { constraintLogits != nil || grammarFollowsTargets }
+        /// Whether a constrained row's committed tokens are its target tokens
+        /// (a refused natural token drops its row's fold at finalize).
+        var grammarFollowsTargets: Bool { naturalGrammar != nil || stepGrammarFailures != nil }
         /// Lazy [B, 1+k, K] int32 target top-K ids per verify position, for
         /// shortlisted drafting next round. nil when the drafter did not opt
         /// in or verification ran on the serial oracle.
@@ -652,6 +658,9 @@ final class CBv2MTPRoundDriver {
     /// Test-only: overrides
     /// `CBv2MTPNaturalGrammarSource.verifiesGrammarNaturally`. Nil in production.
     var naturalGrammarForTesting: Bool?
+    /// Test-only: overrides `CBv2MTPStepGrammarSource.masksGrammarInStep`.
+    /// Nil in production.
+    var stepGrammarForTesting: Bool?
     /// Test-only replacement for the drafter's
     /// `constrainedRowsMaximumDraftRows`. Nil in production.
     var constrainedRowsMaximumDraftRowsForTesting: Int?

@@ -192,32 +192,9 @@ final class CBv2TokenConstraintSampler {
             anyMasked = true
             let consumed = row.consumed + (speculative ? 1 : 0)
             let remaining = max(0, row.constraint.maxTokens - consumed)
-            let key =
-                row.failure == nil
-                ? row.constraint.maskCacheKey(state: row.state, remainingTokens: remaining)
-                : nil
-            var failure: String?
-            if let key, let cached = row.masks.lookup(key, vocab: vocab) {
-                maskCacheHitCount += 1
-                rowMasks.append(cached)
-            } else {
-                var allowed =
-                    row.failure == nil
-                    ? row.constraint.allowedTokenIDs(
-                        state: row.state, remainingTokens: remaining)
-                    : []
-                if allowed.isEmpty || allowed.contains(where: { $0 < 0 || $0 >= vocab }) {
-                    failure = CBv2TokenConstraintFailure.impossibleState
-                    allowed = [row.constraint.fallbackTokenID]
-                }
-                let mask = Self.deviceMask(allowed: allowed, vocab: vocab)
-                maskBuildCount += 1
-                #if DEBUG
-                maskBuildsByRow[id, default: 0] += 1
-                #endif
-                if let key, failure == nil { row.masks.insert(key, mask) }
-                rowMasks.append(mask)
-            }
+            let (rowMask, failure) = hardMask(
+                &row, id: id, state: row.state, remaining: remaining, vocab: vocab)
+            rowMasks.append(rowMask)
             if speculative {
                 row.speculation = Speculation(
                     state: row.state, consumed: row.consumed, failure: failure)
@@ -234,6 +211,36 @@ final class CBv2TokenConstraintSampler {
         let mask = rowMasks.count == 1 ? rowMasks[0] : concatenated(rowMasks, axis: 0)
         let broadcastMask = logits.ndim == 3 ? mask.expandedDimensions(axis: 1) : mask
         return which(broadcastMask, logits, MLXArray(-Float.infinity).asType(logits.dtype))
+    }
+
+    /// The mask of `row` in `state` with `remaining` output tokens left, and
+    /// the failure it raises (the fallback token alone is allowed then).
+    /// Latches nothing.
+    private func hardMask(
+        _ row: inout RowState, id: CBv2RequestID, state: Int, remaining: Int, vocab: Int
+    ) -> (mask: MLXArray, failure: String?) {
+        let key =
+            row.failure == nil
+            ? row.constraint.maskCacheKey(state: state, remainingTokens: remaining) : nil
+        if let key, let cached = row.masks.lookup(key, vocab: vocab) {
+            maskCacheHitCount += 1
+            return (cached, nil)
+        }
+        var allowed =
+            row.failure == nil
+            ? row.constraint.allowedTokenIDs(state: state, remainingTokens: remaining) : []
+        var failure: String?
+        if allowed.isEmpty || allowed.contains(where: { $0 < 0 || $0 >= vocab }) {
+            failure = CBv2TokenConstraintFailure.impossibleState
+            allowed = [row.constraint.fallbackTokenID]
+        }
+        let mask = Self.deviceMask(allowed: allowed, vocab: vocab)
+        maskBuildCount += 1
+        #if DEBUG
+        maskBuildsByRow[id, default: 0] += 1
+        #endif
+        if let key, failure == nil { row.masks.insert(key, mask) }
+        return (mask, failure)
     }
 
     /// `[1, vocab]` bool, true exactly at `allowed`. An out-of-range id
@@ -267,71 +274,114 @@ final class CBv2TokenConstraintSampler {
     ) -> [CBv2ConstrainedColumnPreview]? {
         precondition(drafts.count == descriptions.count * depth)
         guard !descriptions.isEmpty else { return nil }
-        var constraints: [any CBv2TokenConstraint] = []
-        var states: [Int?] = []
-        constraints.reserveCapacity(descriptions.count)
-        states.reserveCapacity(descriptions.count)
-        for description in descriptions {
-            guard let row = rows[description.id], row.failure == nil,
-                row.consumed == description.outputTokens.count,
-                row.constraint.allowsSpeculativeGrammarPreview
+        var walks: [(masks: [MLXArray?], failures: [String?])] = []
+        walks.reserveCapacity(descriptions.count)
+        for (index, description) in descriptions.enumerated() {
+            guard rows[description.id]?.consumed == description.outputTokens.count,
+                let walk = previewWalk(
+                    id: description.id, drafts: drafts[(index * depth) ..< ((index + 1) * depth)],
+                    columns: columns, vocab: vocab)
             else { return nil }
-            constraints.append(row.constraint)
-            states.append(row.state)
+            walks.append(walk)
         }
-        var previews: [CBv2ConstrainedColumnPreview] = []
-        previews.reserveCapacity(columns)
+        return (0 ..< columns).map { column in
+            let masks = walks.map { $0.masks[column] }
+            let combined: MLXArray? =
+                masks.contains { $0 != nil }
+                ? concatenated(masks.map { $0 ?? open(vocab: vocab) }, axis: 0) : nil
+            return CBv2ConstrainedColumnPreview(
+                mask: combined, failures: walks.map { $0.failures[column] })
+        }
+    }
+
+    /// One row's hard masks for `columns` verified positions along `drafts`,
+    /// each with the budget it has there; nil where the position stays open:
+    /// its state is left unmasked, or a refused draft or a failed mask ends the
+    /// walk before it. `failures` holds what each mask raises. Latches nothing.
+    private func previewWalk(
+        id: CBv2RequestID, drafts: ArraySlice<Int>, columns: Int, vocab: Int
+    ) -> (masks: [MLXArray?], failures: [String?])? {
+        guard var row = rows[id], row.failure == nil, row.constraint.allowsSpeculativeGrammarPreview
+        else { return nil }
+        defer { rows[id] = row }
+        var masks = [MLXArray?](repeating: nil, count: columns)
+        var failures = [String?](repeating: nil, count: columns)
+        var state = row.state
         for column in 0 ..< columns {
-            var rowMasks: [MLXArray] = []
-            rowMasks.reserveCapacity(descriptions.count)
-            var failures = [String?](repeating: nil, count: descriptions.count)
-            var anyMasked = false
-            var draftAdmitted = [Bool](repeating: false, count: descriptions.count)
-            for index in descriptions.indices {
-                let constraint = constraints[index]
-                guard let state = states[index] else {
-                    rowMasks.append(open(vocab: vocab))
-                    continue
-                }
-                let draft = column < depth ? drafts[index * depth + column] : 0
-                if constraint.leavesUnmasked(state: state) {
-                    rowMasks.append(open(vocab: vocab))
-                    draftAdmitted[index] = true
-                    continue
-                }
-                anyMasked = true
-                let consumed = descriptions[index].outputTokens.count + column
-                let remaining = max(0, constraint.maxTokens - consumed)
-                var allowed = constraint.allowedTokenIDs(
-                    state: state, remainingTokens: remaining)
-                var failure: String?
-                if allowed.isEmpty || allowed.contains(where: { $0 < 0 || $0 >= vocab }) {
-                    failure = CBv2TokenConstraintFailure.impossibleState
-                    allowed = [constraint.fallbackTokenID]
-                }
-                rowMasks.append(Self.deviceMask(allowed: allowed, vocab: vocab))
-                maskBuildCount += 1
-                #if DEBUG
-                maskBuildsByRow[descriptions[index].id, default: 0] += 1
-                #endif
-                draftAdmitted[index] = allowed.contains(draft)
-                failures[index] = failure
-                if failure != nil { states[index] = nil }
+            let remaining = max(0, row.constraint.maxTokens - row.consumed - column)
+            if !row.constraint.leavesUnmasked(state: state) {
+                let built = hardMask(
+                    &row, id: id, state: state, remaining: remaining, vocab: vocab)
+                masks[column] = built.mask
+                failures[column] = built.failure
+                if built.failure != nil { break }
             }
-            let mask: MLXArray? =
-                anyMasked
-                ? (rowMasks.count == 1 ? rowMasks[0] : concatenated(rowMasks, axis: 0)) : nil
-            previews.append(CBv2ConstrainedColumnPreview(mask: mask, failures: failures))
-            guard column < depth else { continue }
-            for index in descriptions.indices {
-                guard let state = states[index] else { continue }
-                let draft = drafts[index * depth + column]
-                let next = constraints[index].previewNextState(state: state, tokenID: draft)
-                if next == nil, column + 1 < columns, draftAdmitted[index] { return nil }
-                states[index] = next
+            guard column + 1 < columns else { break }
+            let draft = drafts[drafts.startIndex + column]
+            guard let next = row.constraint.previewNextState(state: state, tokenID: draft) else {
+                // An admitted draft without a transition would leave the next
+                // position open although the walk reaches it.
+                let admitted = Self.admits(
+                    draft, constraint: row.constraint, state: state, remaining: remaining,
+                    vocab: vocab)
+                if admitted { return nil }
+                break
             }
+            state = next
         }
-        return previews
+        return (masks, failures)
+    }
+
+    /// `mask` for every position of a verify window `[B, W, vocab]`: a row in
+    /// `spans` keeps its confirmed state's mask at every position, as `mask`
+    /// gives it there; every other constrained row takes at position `j` the
+    /// mask of the state that its first `j` drafts lead to (`previewNextState`)
+    /// with the budget it has there. `failures` holds what each of these masks
+    /// raises. A position behind a refused draft stays open: the walk that
+    /// accepts drafts ends before it. nil where a row cannot be previewed.
+    func maskWindow(
+        _ logits: MLXArray, requestIDs: [CBv2RequestID], spans: Set<CBv2RequestID>,
+        drafts: [[Int]]
+    ) -> (logits: MLXArray, failures: [CBv2RequestID: [String?]])? {
+        precondition(logits.ndim == 3 && logits.dim(0) == requestIDs.count)
+        let width = logits.dim(1)
+        let vocab = logits.dim(2)
+        var masks: [MLXArray] = []
+        masks.reserveCapacity(requestIDs.count * width)
+        var failures: [CBv2RequestID: [String?]] = [:]
+        var anyMasked = false
+        for (index, id) in requestIDs.enumerated() {
+            guard var row = rows[id] else {
+                masks.append(contentsOf: repeatElement(open(vocab: vocab), count: width))
+                continue
+            }
+            if spans.contains(id) {
+                var mask = open(vocab: vocab)
+                if Self.masks(row) {
+                    let remaining = max(0, row.constraint.maxTokens - row.consumed)
+                    let built = hardMask(
+                        &row, id: id, state: row.state, remaining: remaining, vocab: vocab)
+                    if let failure = built.failure { row.failure = failure }
+                    mask = built.mask
+                    anyMasked = true
+                }
+                row.speculation = nil
+                row.successorFailure = nil
+                rows[id] = row
+                masks.append(contentsOf: repeatElement(mask, count: width))
+                continue
+            }
+            guard drafts[index].count == width - 1,
+                let walk = previewWalk(
+                    id: id, drafts: drafts[index][...], columns: width, vocab: vocab)
+            else { return nil }
+            anyMasked = anyMasked || walk.masks.contains { $0 != nil }
+            masks.append(contentsOf: walk.masks.map { $0 ?? open(vocab: vocab) })
+            failures[id] = walk.failures
+        }
+        guard anyMasked else { return (logits, failures) }
+        let mask = concatenated(masks, axis: 0).reshaped([requestIDs.count, width, vocab])
+        return (which(mask, logits, MLXArray(-Float.infinity).asType(logits.dtype)), failures)
     }
 
     /// Confirm one batched column exactly as the serial non-speculative
@@ -364,17 +414,21 @@ final class CBv2TokenConstraintSampler {
     /// that `mask` would build there. False for a row that has failed or whose
     /// allowed set is no valid one: only `mask` latches a failure.
     func admits(_ token: Int, id: CBv2RequestID, vocab: Int) -> Bool {
-        guard let row = rows[id], row.failure == nil, token >= 0, token < vocab else {
-            return false
-        }
-        if row.constraint.leavesUnmasked(state: row.state) { return true }
-        let remaining = max(0, row.constraint.maxTokens - row.consumed)
-        if let known = row.constraint.allows(
-            state: row.state, remainingTokens: remaining, tokenID: token)
-        {
+        guard let row = rows[id], row.failure == nil else { return false }
+        return Self.admits(
+            token, constraint: row.constraint, state: row.state,
+            remaining: max(0, row.constraint.maxTokens - row.consumed), vocab: vocab)
+    }
+
+    private static func admits(
+        _ token: Int, constraint: any CBv2TokenConstraint, state: Int, remaining: Int, vocab: Int
+    ) -> Bool {
+        guard token >= 0, token < vocab else { return false }
+        if constraint.leavesUnmasked(state: state) { return true }
+        if let known = constraint.allows(state: state, remainingTokens: remaining, tokenID: token) {
             return known
         }
-        let allowed = row.constraint.allowedTokenIDs(state: row.state, remainingTokens: remaining)
+        let allowed = constraint.allowedTokenIDs(state: state, remainingTokens: remaining)
         // Sorted and unique: the ends bound every id, as `mask` checks them.
         guard let first = allowed.first, let last = allowed.last, first >= 0, last < vocab else {
             return false

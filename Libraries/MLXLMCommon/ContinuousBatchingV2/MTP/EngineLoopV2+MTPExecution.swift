@@ -1905,6 +1905,7 @@ extension EngineLoopV2 {
         result.usedRectangularTarget = target.usedRectangularTarget
         result.constraintLogits = target.constraintLogits
         result.naturalGrammar = target.naturalGrammar
+        result.stepGrammarFailures = target.stepGrammarFailures
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill

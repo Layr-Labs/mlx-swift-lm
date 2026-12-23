@@ -65,21 +65,21 @@ extension EngineLoopV2 {
         return source
     }
 
-    /// `mtpSampleAndConfirmConstrainedPrefixes` for a round whose rows carry
-    /// the target's own tokens (`natural`, per row and column): the same
-    /// prefixes, in the same order of confirmation. `refused` holds the rows
-    /// of which one token was drawn under the mask instead.
-    func mtpConfirmNaturalConstrainedPrefixes(
-        verify: CBv2MTPRoundInFlight.Verify, source: any CBv2MTPNaturalGrammarSource,
-        rows: [CBv2MTPGrammarRow], natural: [[Int]], draftPacket: [Int32],
-        commonLimit: Int, independentWidths: Bool
+    /// `mtpSampleAndConfirmConstrainedPrefixes` for a round whose constrained
+    /// rows follow its target tokens (`targets`, per row and column): the same
+    /// prefixes, in the same order of confirmation. The targets are the
+    /// constrained draws (`Verify.stepGrammarFailures`), or the target's own
+    /// choices (`Verify.naturalGrammar`); `refused` holds the rows of which one
+    /// such choice was replaced by a draw under the mask.
+    func mtpConfirmTargetedConstrainedPrefixes(
+        verify: CBv2MTPRoundInFlight.Verify, rows: [CBv2MTPGrammarRow], targets: [[Int]],
+        draftPacket: [Int32], commonLimit: Int, independentWidths: Bool
     ) -> (prefixes: [CBv2RequestID: CBv2MTPGrammarPrefix], refused: Set<CBv2RequestID>) {
         guard let sampler = sampler as? any CBv2NaturalConstraintSampler else {
-            preconditionFailure("CBv2 MTP: natural grammar verification without its sampler")
+            preconditionFailure("CBv2 MTP: targeted grammar verification without its sampler")
         }
         var rows = rows
         let depth = verify.k
-        let vocabulary = source.verifiedVocabularySize
         let limit = independentWidths ? depth + 1 : commonLimit
         var prefixes = rows.map { _ in CBv2MTPGrammarPrefix() }
         var refused = Set<CBv2RequestID>()
@@ -101,11 +101,14 @@ extension EngineLoopV2 {
             for index in active {
                 let context = rows[index].context
                 let id = context.id
-                var token = natural[index][column]
-                if sampler.constraintAdmitsGreedy(token, row: context, vocabulary: vocabulary) {
+                var token = targets[index][column]
+                if let failures = verify.stepGrammarFailures {
                     sampler.confirmBatchedConstrainedColumns(
-                        [token], requestIDs: [id], maskFailures: [nil])
-                } else {
+                        [token], requestIDs: [id], maskFailures: [failures[id]?[column]])
+                } else if let source = verify.naturalGrammar,
+                    !sampler.constraintAdmitsGreedy(
+                        token, row: context, vocabulary: source.verifiedVocabularySize)
+                {
                     refused.insert(id)
                     let batch = rows[index].batchIndex
                     let logits = source.verifiedLogits(
@@ -118,6 +121,9 @@ extension EngineLoopV2 {
                     token = Int(sampled.asArray(Int32.self)[0])
                     CBv2CoreInstrumentation.recordHostSync()
                     sampler.confirmSampledTokens([token], requestIDs: [id])
+                } else {
+                    sampler.confirmBatchedConstrainedColumns(
+                        [token], requestIDs: [id], maskFailures: [nil])
                 }
                 prefixes[index].tokens.append(token)
                 rows[index].context.outputTokens.append(token)

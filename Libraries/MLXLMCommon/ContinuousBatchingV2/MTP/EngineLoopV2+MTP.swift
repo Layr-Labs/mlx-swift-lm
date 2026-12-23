@@ -298,10 +298,9 @@ extension EngineLoopV2 {
             // Only where the committed tokens are the window's target tokens
             // (`verify.targetTokens`): not under typical acceptance (accepted
             // drafts need not be the target's) nor for a grammar-verified row
-            // (its committed prefix is re-sampled under the grammar), unless the
-            // target's tokens stand for it (`naturalGrammar`: a refused one
-            // drops its row's fold at finalize); a free span's targets are
-            // already masked.
+            // (its committed prefix is re-sampled under the grammar), unless it
+            // follows the targets (`grammarFollowsTargets`); a free span's
+            // targets are already masked.
             if let verify = graph.verify, !verify.rows.isEmpty, !verify.hasAcceptMask, !verify.hasSiblingFlag,
                 let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 Self.mtpPrefoldsWindow(
@@ -309,7 +308,7 @@ extension EngineLoopV2 {
                 verify.rows.allSatisfy({ row in
                     row.assistantState != nil
                         && Self.mtpPrefoldsRow(
-                            constrained: verify.naturalGrammar == nil
+                            constrained: !verify.grammarFollowsTargets
                                 && scheduler.record(for: row.id)?.request
                                     .tokenConstraint != nil,
                             freeSpan: row.freeSpan != nil)

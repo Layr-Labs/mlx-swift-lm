@@ -59,6 +59,7 @@ extension EngineLoopV2 {
     ) throws -> (
         scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
         constraintLogits: MLXArray?, naturalGrammar: (any CBv2MTPNaturalGrammarSource)?,
+        stepGrammarFailures: [CBv2RequestID: [String?]]?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
         policyTopTwo: (ids: MLXArray, values: MLXArray)?,
         cacheInnerState: [MLXArray],
@@ -107,6 +108,10 @@ extension EngineLoopV2 {
             && rows.contains {
                 $0.rec.request.tokenConstraint != nil && mtpFreeSpan($0.rec) == nil
             }
+        let masksGrammarInStep = hasConstraints && mtpMasksGrammarInStep(rows, driver: mtp)
+        // The window's logits under every position's masks, once
+        // `mtpMaskStepGrammar` has built them; no `constraintLogits` then.
+        var stepMasked: (logits: MLXArray, failures: [CBv2RequestID: [String?]])?
         var constraintColumns: [MLXArray] = []
         var constraintLogits: MLXArray?
         // Rows that request logprobs (admitted by `mtpLogprobRowEligible`)
@@ -205,7 +210,8 @@ extension EngineLoopV2 {
             _ rawLogits: MLXArray, columnOffset: Int, drafts: MLXArray?
         ) -> (scores: MLXArray, accept: MLXArray?) {
             let logits =
-                spanSampler?.maskFreeSpanVerification(rawLogits, requestIDs: verifyIDs)
+                stepMasked?.logits
+                ?? spanSampler?.maskFreeSpanVerification(rawLogits, requestIDs: verifyIDs)
                 ?? rawLogits
             guard useTargetPrefix else {
                 return (argMax(logits, axis: -1).asType(.int32), nil)
@@ -554,6 +560,10 @@ extension EngineLoopV2 {
                     greedy: Array(repeating: true, count: tokens.dim(0) * tokens.dim(1)),
                     temperature: nil, noise: nil)
             }()
+            if masksGrammarInStep, draftBlock == nil {
+                // Ahead of the layers, so that they finish first.
+                asyncEval(Array(columns.dropFirst()))
+            }
             let output: (logits: MLXArray, lastHidden: MLXArray)
             if let recurrentModel {
                 // Capture-verify: ONE transaction per row spans the whole
@@ -722,7 +732,13 @@ extension EngineLoopV2 {
             if let nativePagedWork, let windowWork {
                 try nativePagedWork.closeWindow(windowWork)
             }
-            if hasConstraints { constraintLogits = output.logits }
+            if masksGrammarInStep, draftBlock == nil {
+                stepMasked = try mtpMaskStepGrammar(
+                    output.logits,
+                    layers: [output.lastHidden] + eagerCacheInnerState(caches) + capturedInnerState,
+                    columns: columns, rows: rows)
+            }
+            if hasConstraints, stepMasked == nil { constraintLogits = output.logits }
             if logprobK > 0 { windowLogits = output.logits }
             if let certified, let targets = certified.tokens, let flags = certified.nonFinite {
                 // `output.logits` is a placeholder; tokens and flags are the
@@ -776,7 +792,7 @@ extension EngineLoopV2 {
                 nonFinite = nil
                 joined = picked
             } else if !needsPolicyTopTwo && !useTargetPrefix && spanSampler == nil,
-                useParallelArgMax, output.logits.ndim == 3,
+                stepMasked == nil, useParallelArgMax, output.logits.ndim == 3,
                 let picked = CBv2ParallelArgMax.pick(
                     output.logits.reshaped([
                         output.logits.dim(0) * output.logits.dim(1), output.logits.dim(2),
@@ -811,7 +827,7 @@ extension EngineLoopV2 {
                         topTwo.values.reshaped([batch, width, 2]).asType(.float32)
                     )
                 }
-                if useTargetPrefix || spanSampler != nil {
+                if useTargetPrefix || spanSampler != nil || stepMasked != nil {
                     let drafts: MLXArray? =
                         typicalDelta != nil
                         ? (draftBlock ?? concatenated(Array(columns.dropFirst()), axis: 1)) : nil
@@ -853,8 +869,8 @@ extension EngineLoopV2 {
             deferredNonFinite = nil
         }
         return (
-            scores, deferredNonFinite, accept, hidden, constraintLogits, naturalGrammar, shortlist,
-            policyTopTwo,
+            scores, deferredNonFinite, accept, hidden, constraintLogits, naturalGrammar,
+            stepMasked?.failures, shortlist, policyTopTwo,
             eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
             logprobs, joined, activationWindow, useRectangular
         )

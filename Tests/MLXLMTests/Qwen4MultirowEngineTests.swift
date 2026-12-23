@@ -416,18 +416,21 @@ struct Qwen4MultirowEngineTests {
 
     /// Refuses about a quarter of the vocabulary at every position, so the
     /// target's own choice is sometimes allowed and sometimes not. No token is
-    /// allowed at `deadState`. `answers`: tells one token without the set.
+    /// allowed at `deadState`. `answers`: tells one token without the set and
+    /// previews its states, except those behind `blindState`.
     private final class SieveGrammar: CBv2TokenConstraint, @unchecked Sendable {
         let mode: CBv2TokenConstraintMode = .required
         let initialState = 0
         let fallbackTokenID = 0
         let maxTokens = 24
         let deadState: Int?
+        let blindState: Int?
         let answers: Bool
 
-        init(answers: Bool, deadState: Int? = nil) {
+        init(answers: Bool, deadState: Int? = nil, blindState: Int? = nil) {
             self.answers = answers
             self.deadState = deadState
+            self.blindState = blindState
         }
 
         private func admits(_ token: Int, _ state: Int) -> Bool {
@@ -444,6 +447,87 @@ struct Qwen4MultirowEngineTests {
 
         func nextState(state: Int, tokenID: Int) -> Int? {
             admits(tokenID, state) ? state + 1 : nil
+        }
+
+        var allowsSpeculativeGrammarPreview: Bool { answers }
+
+        func previewNextState(state: Int, tokenID: Int) -> Int? {
+            state == blindState ? nil : nextState(state: state, tokenID: tokenID)
+        }
+
+        func maskCacheKey(state: Int, remainingTokens: Int) -> Int? {
+            answers && remainingTokens > 0 && state != deadState ? state % 4 : nil
+        }
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_STEP_MASKS`: constrained rows drawn inside
+    /// the step, greedy and sampled (seeded and not), beside plain rows and
+    /// each other, emit the tokens and the finish reason of plain decode, and
+    /// the rounds behind them start from folded drafts. A round whose drafts
+    /// cannot be previewed (`blind`) samples at finalize instead, although its
+    /// layers are submitted already.
+    @Test(arguments: [Float(0), 1], [1, 2, 3])
+    func testStepMaskedGrammarRowsMatchRowsAlone(_ temperature: Float, _ rows: Int) async throws {
+        let target = model(budget: 16)
+        func request(
+            _ id: UInt64, _ prompt: [Int], dead: Int? = nil, blind: Int? = nil,
+            stop: Set<Int> = [0], seed: UInt64? = nil, constrained: Bool = true
+        ) -> CBv2Request {
+            .init(
+                id: .init(id), promptTokens: prompt,
+                sampling: .init(
+                    temperature: temperature, topP: 0.95, topK: temperature > 0 ? 20 : 0,
+                    seed: seed),
+                maxTokens: 24, stopTokens: stop,
+                tokenConstraint: constrained
+                    ? SieveGrammar(answers: true, deadState: dead, blindState: blind) : nil)
+        }
+        let prompt = [1, 3, 6, 10, 16, 22, 29]
+        let other = [5, 9, 14, 20, 27]
+        let first = try await tokensAlone([request(991, prompt, seed: 7)], target: target)[
+            .init(991)]
+        let stop = try #require(first?.dropFirst(6).first)
+        let cohorts: [[CBv2Request]] = [
+            [
+                request(991, prompt, seed: 7), request(992, other),
+                request(993, [2, 4, 8], seed: 3, constrained: false),
+            ],
+            [request(991, prompt, stop: [0, stop], seed: 7)] + requests().prefix(2),
+            [
+                request(991, prompt, dead: 9, blind: 4, seed: 7),
+                request(993, other, constrained: false), request(992, [2, 4, 8], blind: 11),
+            ],
+        ].map { Array($0.prefix(rows)) }
+        for cohort in cohorts {
+            var outputs: [[CBv2RequestID: CBv2SchedCollected]] = []
+            for mtp in [false, true] {
+                let engine = try engine(
+                    target: target, rows: mtp ? rows : 1, mtp: mtp, prefold: true, grammar: true)
+                let driver = engine.loopForTesting.mtp
+                driver?.cohortMaximumDraftRowsForTesting = .some(nil)
+                driver?.constrainedRowsDraftOnlyAloneForTesting = false
+                driver?.stepGrammarForTesting = true
+                let folds = Qwen4ExpPrefoldInvocation.snapshot()
+                let streams = try cohort.map { (id: $0.id, stream: try engine.submit($0)) }
+                var collected: [CBv2RequestID: CBv2SchedCollected] = [:]
+                for item in streams {
+                    collected[item.id] = await cbv2SchedCollect(item.stream, timeoutSeconds: 60)
+                }
+                outputs.append(collected)
+                if let metrics = engine.mtpMetricsSnapshot() {
+                    #expect(metrics.draftedTokens > 0)
+                    #expect((metrics.controllerFallbacks["grammar_drawn_in_step"] ?? 0) > 0)
+                    let after = Qwen4ExpPrefoldInvocation.snapshot()
+                    #expect(after.consumed > folds.consumed, "folded rounds")
+                }
+                await engine.shutdown()
+            }
+            for request in cohort {
+                let (alone, together) = (outputs[0][request.id], outputs[1][request.id])
+                #expect(alone?.tokens.isEmpty == false)
+                #expect(together?.tokens == alone?.tokens, "\(request.id)")
+                #expect(together?.finishReason == alone?.finishReason, "\(request.id)")
+            }
         }
     }
 
@@ -527,6 +611,55 @@ struct Qwen4MultirowEngineTests {
             let refused = metrics.controllerFallbacks["grammar_refused_target"] ?? 0
             #expect((refused > 0) == expected, "\(sampling) \(refused)")
             await engine.shutdown()
+        }
+    }
+
+    /// `maskWindow` gives every position of a window the mask that `mask`
+    /// builds there once the drafts before it are confirmed, and the open one
+    /// behind a refused draft or a failed mask; a span row keeps its first.
+    @Test func testAWindowsMasksAreThoseOfItsConfirmedDrafts() throws {
+        let (first, second) = (CBv2RequestID(995), CBv2RequestID(996))
+        let logits = MLXRandom.normal([3, 4, 64], key: MLXRandom.key(5)).asType(.bfloat16)
+        for (outputs, drafts) in [
+            ([], [2, 3, 4]), ([2, 3], [4, 6, 7]), ([2], [1, 3, 4]), ([2, 3], [4, 4, 6]),
+        ] as [([Int], [Int])] {
+            let grammar = SieveGrammar(answers: true, deadState: 5)
+            func row(_ id: CBv2RequestID, _ outputs: [Int]) -> CBv2SamplerRow {
+                .init(
+                    id: id, params: .init(temperature: 0), promptTokens: [1],
+                    outputTokens: outputs, tokenConstraint: grammar, maxTokens: 24)
+            }
+            let sampler = CBv2TokenConstraintSampler()
+            sampler.configure([row(first, outputs), row(second, outputs)])
+            let window = try #require(
+                sampler.maskWindow(
+                    logits, requestIDs: [first, .init(997), second], spans: [second],
+                    drafts: [drafts, [0, 0, 0], drafts]))
+            let raised = try #require(window.failures[first])
+            #expect(window.failures.count == 1)
+            let twin = CBv2TokenConstraintSampler()
+            var open = false
+            for column in 0 ..< 4 {
+                func bits(_ x: MLXArray) -> [Float] { x.asType(.float32).asArray(Float.self) }
+                let got = window.logits[0..., column, 0...]
+                #expect(bits(got[1]) == bits(logits[1, column]))
+                twin.configure([row(second, outputs)])
+                let span = twin.mask(logits[2 ..< 3, column, 0...], requestIDs: [second])
+                #expect(bits(got[2]) == bits(span[0]))
+                let raw = logits[0 ..< 1, column, 0...]
+                if open {
+                    #expect(bits(got[0]) == bits(raw[0]) && raised[column] == nil)
+                    continue
+                }
+                twin.requestDidFinish(first)
+                twin.configure([row(first, outputs + drafts.prefix(column))])
+                #expect(bits(got[0]) == bits(twin.mask(raw, requestIDs: [first])[0]), "\(column)")
+                #expect(raised[column] == twin.failure(for: first))
+                if column < 3 {
+                    let state = outputs.count + column
+                    open = grammar.nextState(state: state, tokenID: drafts[column]) == nil
+                }
+            }
         }
     }
 

@@ -1003,6 +1003,14 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         return constraintSampler.admits(token, id: row.id, vocab: vocabulary)
     }
 
+    func maskVerifyWindow(
+        _ logits: MLXArray, rows: [CBv2SamplerRow], spans: Set<CBv2RequestID>, drafts: [[Int]]
+    ) -> (logits: MLXArray, failures: [CBv2RequestID: [String?]])? {
+        constraintSampler.configure(rows)
+        return constraintSampler.maskWindow(
+            logits, requestIDs: rows.map(\.id), spans: spans, drafts: drafts)
+    }
+
     public func reasoningBudgetFailure(for id: CBv2RequestID) -> String? {
         budgetSampler.failure(for: id)
     }
