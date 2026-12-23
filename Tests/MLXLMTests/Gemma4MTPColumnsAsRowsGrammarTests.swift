@@ -314,6 +314,37 @@ struct Gemma4MTPColumnsAsRowsGrammarTests {
         }
     }
 
+    /// `lone`: rounds of one row take the joined dispatch, rounds of two keep the
+    /// loop, and the answers are the loop's.
+    @Test func loneTakesOneRowOnly() throws {
+        let key = Gemma4MTPColumnsAsRows.environmentKey
+        for raw in ["lone", " Lone "] {
+            #expect(!Gemma4MTPColumnsAsRows.enabled(environment: [key: raw]))
+            #expect(Gemma4MTPColumnsAsRows.enabledForLoneRow(environment: [key: raw]))
+        }
+        #expect(Gemma4MTPColumnsAsRows.enabledForLoneRow(environment: [key: "1"]))
+        for environment in [[:], [key: "0"], [key: "alone"]] {
+            #expect(!Gemma4MTPColumnsAsRows.enabledForLoneRow(environment: environment))
+        }
+        let target = Gemma4TextModel(try targetConfig())
+        let model = try Gemma4AssistantDraftModel(config: drafterConfig())
+        let bound = try Gemma4CBv2MTPDrafter(drafter: model, target: target)
+        func answers(_ drafter: Gemma4CBv2MTPDrafter) -> [Bool] {
+            [1, 2, 4].map { drafter.batchesVerifyColumnsAsDecodeRows(rows: $0) }
+        }
+        #expect(answers(bound) == [false, false, false])
+        try Gemma4MTPColumnsAsRows.$loneRowOverrideForTesting.withValue(true) {
+            #expect(!bound.batchesVerifyColumnsAsDecodeRows)
+            #expect(answers(bound) == [true, false, false])
+            let forcedOff = try Gemma4CBv2MTPDrafter(
+                drafter: model, target: target, batchesVerifyColumnsAsDecodeRows: false)
+            #expect(answers(forcedOff) == [false, false, false])
+        }
+        Gemma4MTPColumnsAsRows.$overrideForTesting.withValue(true) {
+            #expect(answers(bound) == [true, true, true])
+        }
+    }
+
     /// A single grammar-constrained row whose scripted drafts match the path:
     /// grammar masks compose over the batched-column logits, only committed
     /// transitions intern, and the off path dispatches no decode rows.
@@ -488,6 +519,56 @@ struct Gemma4MTPColumnsAsRowsGrammarTests {
         #expect(outputs[true] == outputs[false])
         #expect(calls[false] == 0)
         #expect((calls[true] ?? 0) > 0)
+    }
+
+    /// `lone` in the engine: a request alone takes the joined dispatch, rounds of
+    /// several requests never do, and every answer is the loop's.
+    @Test(.tags(.integration))
+    func loneRoundsAloneAttendColumnsAsRows() async throws {
+        MLXRandom.seed(0x6E54)
+        let target = Gemma4TextModel(try kvSharedTargetConfig())
+        let model = try Gemma4AssistantDraftModel(config: kvSharedDrafterConfig())
+        eval(target, model)
+        func requests() -> [CBv2Request] {
+            [80, 160, 120].enumerated().map { index, length in
+                greedyRequest(
+                    id: UInt64(40 + index),
+                    prompt: makePromptTokens(
+                        length: length, seed: UInt64(91 + index), vocabSize: vocabSize),
+                    maxTokens: 24, stopTokens: [255])
+            }
+        }
+        var answers: [Bool: [[Int]]] = [:]
+        for lone in [false, true] {
+            let drafter = try Gemma4CBv2MTPDrafter(
+                drafter: model, target: target, batchesVerifyColumnsAsDecodeRows: nil,
+                loneRow: lone)
+            func counted() -> [Int: UInt64] { CBv2WayCounts.bySize(.draftColumns) }
+            func taken(since before: [Int: UInt64]) -> [Int: UInt64] {
+                counted().merging(before) { $0 - $1 }.filter { $0.value > 0 }
+            }
+            let (alone, _) = try makeEngine(target: target, mtpDrafter: drafter)
+            var before = counted()
+            var found = [try await run(alone, requests()[0]).tokens]
+            #expect(try #require(alone.mtpMetricsSnapshot()).rectangularVerificationRounds > 0)
+            await alone.shutdown()
+            #expect(taken(since: before).keys.sorted() == (lone ? [1] : []))
+
+            let (together, _) = try makeEngine(target: target, mtpDrafter: drafter)
+            before = counted()
+            let streams = try requests().map { try together.submit($0) }
+            async let first = cbv2SchedCollect(streams[0])
+            async let second = cbv2SchedCollect(streams[1])
+            async let third = cbv2SchedCollect(streams[2])
+            found += await [first.tokens, second.tokens, third.tokens]
+            #expect(try #require(together.mtpMetricsSnapshot()).rounds > 0)
+            await together.shutdown()
+            // A request may be alone at the start or the end.
+            #expect(taken(since: before).keys.allSatisfy { lone && $0 == 1 })
+            answers[lone] = found
+        }
+        #expect(answers[true] == answers[false])
+        #expect(answers[true]?.allSatisfy { !$0.isEmpty } == true)
     }
 
     /// Seeded sampled constrained decoding keeps the same tokens with the

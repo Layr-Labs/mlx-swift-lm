@@ -2158,6 +2158,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             zeroFilledScratch: true,
             seqinfoCache: segmentDecodeReference ? nil : pool.segmentSeqinfo)
         mtpColumnsAsRowsCalls += 1
+        CBv2WayCounts.took(.draftColumns, b)
         let output = result.reshaped(b, l, qh, d).transposed(0, 2, 1, 3)
         return output.dtype == queries.dtype ? output : output.asType(queries.dtype)
     }

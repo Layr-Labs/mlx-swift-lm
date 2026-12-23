@@ -136,13 +136,15 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
     }
 
     private var columnsAsRowsOverride: Bool?
+    private var loneRowOverride: Bool?
 
     convenience init(
         drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
-        batchesVerifyColumnsAsDecodeRows: Bool?
+        batchesVerifyColumnsAsDecodeRows: Bool?, loneRow: Bool? = nil
     ) throws {
         try self.init(drafter: drafter, target: target)
         self.columnsAsRowsOverride = batchesVerifyColumnsAsDecodeRows
+        self.loneRowOverride = loneRow
     }
 
     public var batchesVerifyColumnsAsDecodeRows: Bool {
@@ -152,6 +154,13 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter {
         // Explicit Wave 4 routing, including its rollback, owns the complete window.
         if Gemma4MTPColumnsAsRows.wave4Selected || rectangularVerify { return rectangularVerify }
         return Gemma4MTPColumnsAsRows.enabled
+    }
+
+    public func batchesVerifyColumnsAsDecodeRows(rows: Int) -> Bool {
+        if batchesVerifyColumnsAsDecodeRows { return true }
+        return rows == 1 && columnsAsRowsOverride == nil && !rectangularVerify
+            && !Gemma4MTPColumnsAsRows.wave4Selected
+            && (loneRowOverride ?? Gemma4MTPColumnsAsRows.enabledForLoneRow)
     }
 
     /// Opt in with `DARKBLOOM_GEMMA4_MTP_BATCHED_ATTENTION=1/true/yes/on`:

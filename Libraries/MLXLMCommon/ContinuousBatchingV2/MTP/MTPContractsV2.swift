@@ -301,6 +301,8 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// (row, column) pairs as rows of one decode dispatch
     /// (`mtpBatchesRectangularColumnsAsRows`). Default false.
     var batchesVerifyColumnsAsDecodeRows: Bool { get }
+    /// The same for a window of so many decode rows. Default: the answer above.
+    func batchesVerifyColumnsAsDecodeRows(rows: Int) -> Bool
     /// True when this drafter may run only under `.exact` acceptance; the
     /// engine then does not activate MTP with any other rule. Default false.
     var requiresExactAcceptance: Bool { get }
@@ -380,6 +382,9 @@ extension CBv2MTPDrafter {
     public var supportsEarlyDraftSubmission: Bool { false }
     public var prefersBatchedRectangularAttention: Bool { false }
     public var batchesVerifyColumnsAsDecodeRows: Bool { false }
+    public func batchesVerifyColumnsAsDecodeRows(rows: Int) -> Bool {
+        batchesVerifyColumnsAsDecodeRows
+    }
     public var requiresExactAcceptance: Bool { false }
     public var commitsAcceptedPrefixPerRow: Bool { false }
     public var verifySortMinimumAssignments: Int? { nil }

@@ -447,7 +447,7 @@ extension EngineLoopV2 {
                 cache.mtpBatchesRectangularAttention =
                     mtp.drafter.prefersBatchedRectangularAttention
                 cache.mtpBatchesRectangularColumnsAsRows =
-                    mtp.drafter.batchesVerifyColumnsAsDecodeRows
+                    mtp.drafter.batchesVerifyColumnsAsDecodeRows(rows: rows.count)
             }
             defer {
                 for cache in serializingCaches {
