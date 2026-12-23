@@ -279,11 +279,14 @@ struct Inkling2DSparkBoundedRowsTests {
                     return Memory.peakMemory - active
                 }
                 let held = Memory.activeMemory - before
+                // The restore's own writes run while the engine waits: how long it stands still.
+                let start = ContinuousClock.now
                 let write = above { Self.feed(drafter, state, prompt - boundary) }
+                let stands = (ContinuousClock.now - start) / .milliseconds(1)
                 let rounds = (0 ..< 3).map { _ in above { Self.round(drafter, [state]) } }
                 let copy = Double(4_096 * prompt)
                 print(
-                    "[ink-price] at \(prompt): held \(held), write +\(write) = "
+                    "[ink-price] at \(prompt): held \(held), write +\(write) in \(stands) ms = "
                         + "\(Double(write) / copy) copies, rounds +\(rounds) = "
                         + "\(rounds.map { Double($0) / copy }) copies")
                 let peak = held + max(write, try #require(rounds.max()))

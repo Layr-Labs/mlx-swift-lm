@@ -2352,7 +2352,8 @@ extension KernelTests {
                     let paged = try PagedKVBackend(
                         layerKinds: kinds,
                         config: .init(
-                            capacityBytes: 16 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                            capacityBytes: Inkling2DSparkDrafter.roomForTests(16 << 20),
+                            dtype: .bfloat16, maxPrefillChunk: 32,
                             nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20,
                             layerDTypes: types))
                     let storage = paged.makeLayerCaches()
