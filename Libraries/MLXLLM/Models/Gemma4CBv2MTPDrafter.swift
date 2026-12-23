@@ -143,17 +143,19 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     private var loneRowOverride: Bool?
     private var draftsAheadOverride: Bool?
     private var wideWindowsOverride: Bool?
+    private var loneRoundCostsOverride: [Double]?
 
     convenience init(
         drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
         batchesVerifyColumnsAsDecodeRows: Bool?, loneRow: Bool? = nil,
-        draftsAhead: Bool? = nil, wideWindows: Bool? = nil
+        draftsAhead: Bool? = nil, wideWindows: Bool? = nil, loneRoundCosts: [Double]? = nil
     ) throws {
         try self.init(drafter: drafter, target: target)
         self.columnsAsRowsOverride = batchesVerifyColumnsAsDecodeRows
         self.loneRowOverride = loneRow
         self.draftsAheadOverride = draftsAhead
         self.wideWindowsOverride = wideWindows
+        self.loneRoundCostsOverride = loneRoundCosts
     }
 
     public var batchesVerifyColumnsAsDecodeRows: Bool {
@@ -286,6 +288,32 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     public var verifySortMinimumAssignments: Int? {
         (wideWindowsOverride ?? groupRounds?.wideWindows ?? Self.wideWindowsInProcess) ? 89 : nil
     }
+
+    // MARK: - Round costs without a clock
+
+    /// `DARKBLOOM_GEMMA4_MTP_ROUND_COSTS=1.60,1.83`, unset otherwise: what a round
+    /// with one draft, two drafts and so on costs in plain steps, for a request
+    /// that decodes alone. A verify window rounds differently from plain steps, so
+    /// the places where Gemma drafts decide near ties, and with measured times
+    /// they move with the load and with every faster release. Constants give the
+    /// same request the same places. They say nothing about requests that decode
+    /// together. Read once per process.
+    static let roundCostsKey = "DARKBLOOM_GEMMA4_MTP_ROUND_COSTS"
+    private static let roundCostsInProcess = roundCosts(
+        ProcessInfo.processInfo.environment[roundCostsKey])
+
+    /// One to seven numbers from 1 to 10, separated by commas; anything else is off.
+    static func roundCosts(_ raw: String?) -> [Double]? {
+        guard let raw else { return nil }
+        let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+        let costs = parts.compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard costs.count == parts.count, (1 ... 7).contains(costs.count),
+            costs.allSatisfy({ (1 ... 10).contains($0) })
+        else { return nil }
+        return costs
+    }
+
+    public var loneRoundCosts: [Double]? { loneRoundCostsOverride ?? Self.roundCostsInProcess }
 
     // MARK: - Drafts behind the running round
 

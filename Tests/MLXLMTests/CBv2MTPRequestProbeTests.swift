@@ -120,6 +120,105 @@ struct CBv2MTPRequestProbeTests {
         }
     }
 
+    /// The depths of one request's steps on an engine whose rounds cost `round` plain steps (a quarter more with a
+    /// second draft) under a clock that scatters by 3%, after `earlier` other requests. Five of eight first drafts
+    /// are kept, never a second one: 1.625 words a round, so one draft pays below 1.548 plain steps.
+    private static func places(constants: [Double]?, earlier: Int, round: Double) -> [Int] {
+        let controller = CBv2MTPDepthController(
+            maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+            loneRoundCosts: constants)
+        var state = UInt64(earlier + 1) &* 7_919
+        func nanos(_ steps: Double) -> UInt64 {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return UInt64(Double(plainNanos) * steps * (0.97 + 0.06 * Double(state >> 40) / Double(1 << 24)))
+        }
+        func request(_ id: Int, kept: [Int]) -> [Int] {
+            controller.beginWorkload(rowIDs: [CBv2RequestID(UInt64(id))])
+            var (depths, rounds) = ([Int](), 0)
+            for _ in 0 ..< 400 {
+                let decision = controller.select(plannedDecodeRows: 1, canSpeculate: true)
+                depths.append(decision.depth)
+                if decision.depth == 0 {
+                    let isolated = controller.requiresNonChainedDepthZeroProbe(decision)
+                    let wall = nanos(1)
+                    _ = controller.recordFinalizedStep(
+                        decision: decision, actualDepth: 0, wallTimeNanos: wall, costEligible: true,
+                        chained: !isolated, finalizedPlainWork: true, finalizedVerification: false)
+                    if !isolated {
+                        controller.observeCommittedDecodeInterval(decodeRowBucket: 1, wallTimeNanos: wall)
+                    }
+                } else {
+                    let accepted = min(kept[rounds % kept.count], decision.depth)
+                    rounds += 1
+                    controller.observeAcceptance(
+                        decodeRowBucket: 1, drafted: decision.depth, accepted: accepted)
+                    controller.recordCommittedVerification(
+                        decision: decision,
+                        wallTimeNanos: nanos(round * (decision.depth == 1 ? 1 : 1.25)),
+                        committedTokens: accepted + 1, rowCount: 1)
+                }
+            }
+            return depths
+        }
+        for id in 0 ..< earlier { _ = request(id + 1, kept: id % 2 == 0 ? [2, 2, 1] : [0]) }
+        return request(100, kept: [1, 0, 1, 1, 0, 1, 0, 1])
+    }
+
+    /// With constant costs a lone request drafts at the same places on a fresh engine, after other requests, and on a
+    /// slower or faster Mac; the constants decide where. With measured costs all three move them.
+    @Test func constantCostsKeepALoneRequestsPlaces() {
+        for (constants, drafts) in [([1.5, 1.9], true), ([1.6, 1.9], false)] {
+            let fresh = Self.places(constants: constants, earlier: 0, round: 1.4)
+            #expect(Array(fresh.prefix(11)) == [0, 0, 0] + Array(repeating: 2, count: 8))
+            #expect(fresh.contains(1) == drafts)
+            for (earlier, round) in [(1, 1.4), (4, 1.4), (4, 1.7), (7, 2.5)] {
+                #expect(
+                    Self.places(constants: constants, earlier: earlier, round: round) == fresh,
+                    "\(constants), \(earlier) requests before, \(round) steps a round")
+            }
+        }
+        let measured = Self.places(constants: nil, earlier: 4, round: 1.4)
+        #expect(measured != Self.places(constants: nil, earlier: 4, round: 1.7))
+        #expect(measured != Self.places(constants: nil, earlier: 0, round: 1.4))
+    }
+
+    /// Requests that decode together keep the measured costs, and one entry keeps a lone row at one draft.
+    @Test func constantCostsAreForALoneRowUpToTheirLastEntry() {
+        func company(_ constants: [Double]?) -> [CBv2MTPDepthDecision] {
+            let controller = CBv2MTPDepthController(
+                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+                loneRoundCosts: constants)
+            controller.beginWorkload(rowIDs: [CBv2RequestID(1), CBv2RequestID(2)])
+            return (0 ..< 80).map { _ in
+                let decision = controller.select(plannedDecodeRows: 2, canSpeculate: true)
+                if decision.depth == 0 {
+                    let isolated = controller.requiresNonChainedDepthZeroProbe(decision)
+                    _ = controller.recordFinalizedStep(
+                        decision: decision, actualDepth: 0, wallTimeNanos: Self.plainNanos,
+                        costEligible: true, chained: !isolated, finalizedPlainWork: true,
+                        finalizedVerification: false)
+                    controller.observeCommittedDecodeInterval(
+                        decodeRowBucket: 2, wallTimeNanos: Self.plainNanos)
+                } else {
+                    controller.observeAcceptance(
+                        decodeRowBucket: 2, drafted: decision.depth, accepted: decision.depth)
+                    controller.recordCommittedVerification(
+                        decision: decision, wallTimeNanos: Self.roundNanos(decision.depth),
+                        committedTokens: 2 * (decision.depth + 1), rowCount: 2)
+                }
+                return decision
+            }
+        }
+        #expect(company([9, 9]) == company(nil))
+        let one = CBv2MTPDepthController(
+            maxDepth: 4, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+            loneRoundCosts: [1.1])
+        for _ in 0 ..< 3 { one.observeCommittedDecodeInterval(decodeRowBucket: 1, wallTimeNanos: Self.plainNanos) }
+        let decisions = Self.run(one, rounds: 40, accepted: { $0 })
+        #expect(decisions.prefix(8).allSatisfy { $0.depth == 2 })
+        #expect(decisions.dropFirst(8).allSatisfy { $0.depth == 1 })
+    }
+
     @Test func eachRequestOpensWithItsProbeWindow() {
         let controller = Self.controller()
         Self.calibrate(controller)

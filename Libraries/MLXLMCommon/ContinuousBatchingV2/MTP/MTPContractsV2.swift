@@ -326,6 +326,10 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// width's first kernel compiles) holds the depth choice for the engine's
     /// life: the deepest depth or none. Tokens are unaffected. Default false.
     var refreshesColdCostEstimates: Bool { get }
+    /// Request-probe mode: what a round of a row that decodes alone costs, by
+    /// depth in plain steps (entry 0: one draft), instead of the engine's
+    /// measured times (`CBv2MTPDepthController.loneRoundCosts`). Default nil.
+    var loneRoundCosts: [Double]? { get }
     /// Draft positions (0-based) up to which a fully accepted round lends the
     /// next position bounded optimism in the marginal policy's per-request
     /// acceptance estimate (`CBv2MTPRequestAcceptanceState.observe`): a round
@@ -389,6 +393,7 @@ extension CBv2MTPDrafter {
     public var commitsAcceptedPrefixPerRow: Bool { false }
     public var verifySortMinimumAssignments: Int? { nil }
     public var refreshesColdCostEstimates: Bool { false }
+    public var loneRoundCosts: [Double]? { nil }
     public var fullAcceptanceOptimismLimit: Int? { nil }
 }
 

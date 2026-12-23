@@ -36,6 +36,7 @@ public enum CBv2WayCounts {
         case rowBlocks
         case weightReadsLeftOut
         case spacedStep
+        case constantRoundCosts
 
         var label: String {
             switch self {
@@ -88,6 +89,7 @@ public enum CBv2WayCounts {
             case .rowBlocks: "row-blocks(requests)"
             case .weightReadsLeftOut: "weight-reads-left-out(rows)"
             case .spacedStep: "spaced-step(tokens)"
+            case .constantRoundCosts: "constant-round-costs(drafts)"
             }
         }
     }

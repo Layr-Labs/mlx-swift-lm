@@ -1859,6 +1859,47 @@ struct CBv2MTPEngineParityTests {
         #expect(speculative.tokens == plain.tokens)
     }
 
+    /// Constant round costs on the real engine: a request drafts at the same places first after loading and again after
+    /// others. Measured costs open a fresh engine with one more window, for the depth nothing has timed yet.
+    @Test(arguments: [true, false])
+    func constantRoundCostsKeepARequestsPlacesAfterOthers(constant: Bool) async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let drafter = try Gemma4CBv2MTPDrafter(
+            drafter: fixture.drafter, target: fixture.target, batchesVerifyColumnsAsDecodeRows: nil,
+            loneRoundCosts: constant ? [1.6, 1.9] : nil)
+        let engine = makeEngine(
+            target: fixture.target, drafter: drafter, maxSpeculativeBatch: 1, maxConcurrent: 1,
+            verificationMode: .automatic, requestProbeDepth: 2, adaptiveMaxDepth: 2)
+        let prompt = makePromptTokens(length: 23, seed: 0xC0, vocabSize: vocabSize)
+        func drafted(_ id: UInt64, _ prompt: [Int]) async throws -> (tokens: [Int], rounds: [Int: Int]) {
+            let before = engine.mtpMetricsSnapshot()?.depthSelections ?? [:]
+            let answer = try await run(engine, request(id: id, prompt: prompt, maxTokens: 200))
+            let after = try #require(engine.mtpMetricsSnapshot()).depthSelections
+            return (
+                answer.tokens,
+                after.filter { $0.key > 0 }.mapValues { $0 }.merging(before.filter { $0.key > 0 }) { $0 - $1 }
+                    .filter { $0.value != 0 })
+        }
+        let first = try await drafted(1, prompt)
+        for (index, length) in [9, 40].enumerated() {
+            _ = try await drafted(
+                UInt64(2 + index), makePromptTokens(length: length, seed: UInt64(70 + index), vocabSize: vocabSize))
+        }
+        let again = try await drafted(9, prompt)
+        await engine.shutdown()
+        #expect(first.tokens == again.tokens)
+        #expect(first.rounds[2, default: 0] >= 8)
+        #expect((first.rounds == again.rounds) == constant, "\(first.rounds) \(again.rounds)")
+    }
+
+    @Test func roundCostsTakeOnlyNumbersInRange() {
+        #expect(Gemma4CBv2MTPDrafter.roundCosts("1.60,1.83") == [1.6, 1.83])
+        #expect(Gemma4CBv2MTPDrafter.roundCosts(" 1.5 , 2 ") == [1.5, 2])
+        for raw in [nil, "", "0", "off", "1.6,", "1.6;1.8", "0.9,1.8", "1.6,nan", "1,1,1,1,1,1,1,1"] {
+            #expect(Gemma4CBv2MTPDrafter.roundCosts(raw) == nil, "\(raw ?? "unset")")
+        }
+    }
+
     /// Request-probe mode under the automatic verification envelope (`B * (1 + depth) <= limit`): 8 on M3-M5 with 2-4
     /// concurrent requests, 4 on M1/M2 with 1-2. The assistant's random drafts are rejected, so ordinary decode must win
     /// after the probe and the measuring windows, and the controller never asks for a depth the envelope refuses.

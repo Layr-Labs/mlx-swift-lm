@@ -225,6 +225,12 @@ final class CBv2MTPDepthController {
     /// `CBv2MTPConfig.probedDraftTokensByDecodeRows` is set: two or more rows
     /// draft at the plan's ceiling, without probes.
     let probesLoneRowOnly: Bool
+    /// Request-probe mode, a row that decodes alone: what a round costs by
+    /// depth in plain steps (entry 0: one draft), instead of this engine's
+    /// measured times (`CBv2MTPDrafter.loneRoundCosts`). Its depths then follow
+    /// from its own drafts alone, not from the clock, earlier requests or a
+    /// fresh engine. Depths past the last entry are not chosen. nil: measured.
+    let loneRoundCosts: [Double]?
     private var buckets: [Int: BucketState] = [:]
     /// Request-probe mode: completed probe windows by outcome since the
     /// engine started: `won` (a depth beat ordinary decode), `lost` (ordinary
@@ -247,7 +253,7 @@ final class CBv2MTPDepthController {
         maxDepth: Int, fixedDepth: Int?, fixedDepthByDecodeRows: [Int]? = nil,
         maxDepthByDecodeRows: [Int]? = nil, useCommittedDecodeBaseline: Bool = false,
         exactWidthKeys: Bool = false, recordsExecutedDraftDepth: Bool = false, requestProbeDepth: Int? = nil,
-        probesLoneRowOnly: Bool = false
+        probesLoneRowOnly: Bool = false, loneRoundCosts: [Double]? = nil
     ) {
         let resolvedMax = min(max(maxDepth, 0), CBv2MTPConfig.testedMaxDraftTokens)
         self.maxDepth = resolvedMax
@@ -265,6 +271,13 @@ final class CBv2MTPDepthController {
             self.usesCommittedDecodeBaseline && resolvedMax > 0
             ? requestProbeDepth.map { min(max($0, 1), resolvedMax) } : nil
         self.probesLoneRowOnly = probesLoneRowOnly && self.requestProbeDepth != nil
+        self.loneRoundCosts =
+            self.requestProbeDepth != nil && loneRoundCosts?.isEmpty == false ? loneRoundCosts : nil
+    }
+
+    /// The constant round costs of this bucket; nil where it measures them.
+    private func constantCosts(bucket: Int) -> [Double]? {
+        bucket == 1 ? loneRoundCosts : nil
     }
 
 
@@ -498,7 +511,9 @@ final class CBv2MTPDepthController {
     /// serving then calibrates its actual chained alternative separately;
     /// stateful/legacy policies continue using the isolated baseline.
     func requiresNonChainedDepthZeroProbe(_ decision: CBv2MTPDepthDecision) -> Bool {
-        guard decision.depth == 0, decision.decodeRowBucket > 0 else { return false }
+        guard decision.depth == 0, decision.decodeRowBucket > 0,
+            constantCosts(bucket: decision.decodeRowBucket) == nil
+        else { return false }
         return buckets[decision.decodeRowBucket]?.costs[0] == nil
     }
 
@@ -534,7 +549,10 @@ final class CBv2MTPDepthController {
                 // A warmup baseline must be measured non-chained. Once it
                 // exists, completed chained target work may drive the bounded
                 // exploration cadence without polluting the cost curve.
-                guard state.costs[0] != nil, !decision.isExploration else { return false }
+                guard
+                    state.costs[0] != nil || constantCosts(bucket: decision.decodeRowBucket) != nil,
+                    !decision.isExploration
+                else { return false }
                 complete(decision, state: &state)
                 buckets[decision.decodeRowBucket] = state
                 return true
@@ -645,7 +663,7 @@ final class CBv2MTPDepthController {
             requestProbeDepth != nil ? ceiling : min(maxDepth, state.acceptance.frontier + 1, widthCap ?? maxDepth)
         let decision: CBv2MTPDepthDecision
 
-        if state.costs[0] == nil {
+        if state.costs[0] == nil, constantCosts(bucket: bucket) == nil {
             decision = CBv2MTPDepthDecision(
                 depth: 0, decodeRowBucket: bucket, reason: "warmup_baseline",
                 isExploration: true)
@@ -752,15 +770,20 @@ final class CBv2MTPDepthController {
     /// (ordinary decode after a probe) by the hysteresis. A depth whose round
     /// cost was never measured comes first, for one window (`measuring`).
     /// Only depths within the plan's ceiling are measured or chosen.
-    private func depthAfterWindow(state: BucketState) -> (depth: Int, measuring: Bool) {
-        let ceiling = min(maxDepth, state.depthCeiling ?? maxDepth)
-        guard ceiling > 0, state.acceptance.frontier > 0,
-            let plain = effectiveCost(depth: 0, state: state), plain.ewmaNanos > 0
-        else { return (0, false) }
+    /// With `constants`, those are the costs and nothing is measured.
+    private func depthAfterWindow(
+        state: BucketState, constants: [Double]?
+    ) -> (depth: Int, measuring: Bool) {
+        let ceiling = min(
+            maxDepth, state.depthCeiling ?? maxDepth, constants?.count ?? maxDepth)
+        let plain = constants == nil ? effectiveCost(depth: 0, state: state)?.ewmaNanos ?? 0 : 1
+        guard ceiling > 0, state.acceptance.frontier > 0, plain > 0 else { return (0, false) }
         func goodput(_ depth: Int) -> Double? {
-            if depth == 0 { return 1 / plain.ewmaNanos }
-            guard let round = state.roundCosts[depth], round.ewmaNanos > 0 else { return nil }
-            return state.acceptance.expectedCommitted(depth: depth) / round.ewmaNanos
+            if depth == 0 { return 1 / plain }
+            guard let round = constants?[depth - 1] ?? state.roundCosts[depth]?.ewmaNanos,
+                round > 0
+            else { return nil }
+            return state.acceptance.expectedCommitted(depth: depth) / round
         }
         if let unmeasured = (1 ... ceiling).first(where: { goodput($0) == nil }) {
             return (unmeasured, true)
@@ -792,7 +815,9 @@ final class CBv2MTPDepthController {
             return
         }
         let wasProbe = decision.reason == "probe"
-        let (next, measuring) = depthAfterWindow(state: state)
+        let constants = constantCosts(bucket: decision.decodeRowBucket)
+        let (next, measuring) = depthAfterWindow(state: state, constants: constants)
+        if constants != nil { CBv2WayCounts.took(.constantRoundCosts, next) }
         if wasProbe {
             let outcome = next == 0 ? "lost" : measuring ? "measuring" : "won"
             probeOutcomes[outcome, default: 0] += 1
