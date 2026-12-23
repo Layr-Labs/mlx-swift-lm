@@ -1916,7 +1916,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 + [targetHiddenFrontier].compactMap { $0 }
                 + roundTrustedHidden + roundTrustedTokens + roundRoots
                 + (prefold?.arrays ?? [])
-            return arrays.reduce(0) { total, array in
+            let nextCopies = caches.compactMap {
+                (($0 as? CBv2LayerCache)?.rows.first as? CBv2FullSequenceKV)?.nextCopyBytes
+            }.reduce(0, +)
+            return arrays.reduce(nextCopies) { total, array in
                 let (next, overflow) = total.addingReportingOverflow(array.nbytes)
                 return overflow ? Int.max : next
             }

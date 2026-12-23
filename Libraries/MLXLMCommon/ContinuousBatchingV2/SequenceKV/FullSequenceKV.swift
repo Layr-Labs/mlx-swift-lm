@@ -154,7 +154,10 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
 
     public var byteCount: Int {
         (keys?.nbytes ?? 0) + (values?.nbytes ?? 0)
-            + (nextCopy.map { $0.keys.nbytes + $0.values.nbytes } ?? 0)
+            + nextCopyBytes
+    }
+    package var nextCopyBytes: Int {
+        nextCopy.map { $0.keys.nbytes + $0.values.nbytes } ?? 0
     }
 
     /// Adopt newly gathered native buffers without allocating and copying a
