@@ -121,7 +121,11 @@ enum Qwen4ExpMTPNextState {
     static func estimateRows(
         window: MLXArray, rows: MLXArray, headMixed: MLXArray, targetMixer: Qwen4ExpGatedResidual
     ) -> MLXArray? {
-        guard cohortEnvEnabled, let strength = strength else { return nil }
+        guard
+            cohortEnvEnabled
+                || Qwen4ExpInlineMTPAssistant.secondDraftFloor(requests: rows.size) != nil,
+            let strength = strength
+        else { return nil }
         guard window.ndim == 3, window.dtype == .bfloat16,
             headMixed.ndim == 3, headMixed.dtype == .bfloat16,
             headMixed.dim(0) == window.dim(0), headMixed.dim(1) == 1,

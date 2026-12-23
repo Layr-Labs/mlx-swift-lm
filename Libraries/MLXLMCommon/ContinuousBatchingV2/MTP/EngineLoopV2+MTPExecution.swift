@@ -1625,6 +1625,15 @@ extension EngineLoopV2 {
                     draftSteps.removeLast(draftIndex + 1 - max(narrowed, 1))
                     break
                 }
+                if batch > 1,
+                    let narrowed = stateful.narrowedCohortDepth(
+                        requestStates: requestStates, drafted: draftIndex + 1,
+                        planned: plannedDepth),
+                    narrowed <= draftIndex + 1
+                {
+                    draftSteps.removeLast(draftIndex + 1 - max(narrowed, 1))
+                    break
+                }
             }
             if allDirect, draftSteps.count == plannedDepth, CBv2CopiedVerify.enabled,
                 let state = rowMetadata[0].assistantState as? any CBv2MTPCopyWindowState,

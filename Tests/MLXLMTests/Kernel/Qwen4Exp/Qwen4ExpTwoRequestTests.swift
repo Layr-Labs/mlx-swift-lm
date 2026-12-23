@@ -69,6 +69,19 @@ extension KernelTests {
             }
         }
 
+        @Test func secondDraftNeedsLikelyFirstDrafts() {
+            typealias Assistant = Qwen4ExpInlineMTPAssistant
+            #expect(Assistant.wantsSecond([0.9, 0.5], least: 0.7))
+            #expect(!Assistant.wantsSecond([0.9, 0.4], least: 0.7))
+            #expect(Assistant.wantsSecond([0.9, 0.3, 0.9], least: 0.7))
+            #expect(!Assistant.wantsSecond([.nan, 1], least: 0.7))
+            #expect(Assistant.secondDraftFloors(nil) == nil)
+            #expect(Assistant.secondDraftFloors("0") == nil)
+            #expect(Assistant.secondDraftFloors("0.6,0.5,0.4") == nil)
+            #expect(Assistant.secondDraftFloors("0.6") == [0.6])
+            #expect(Assistant.secondDraftFloors("0, 0.55") == [nil, 0.55])
+        }
+
         /// Random weights in the served sizes and bits, prepared as a load prepares them.
         static func madeUpModel() throws -> Qwen4ExpTextModel {
             let object: [String: Any] = [

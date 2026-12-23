@@ -625,6 +625,10 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int?
+    /// The same for a round of several requests: one depth for all. Default nil.
+    func narrowedCohortDepth(
+        requestStates: [any CBv2MTPRequestState], drafted: Int, planned: Int
+    ) -> Int?
     /// Called after ordinary-decode history observed a row, when every array
     /// the state holds comes from finished steps. A drafter may rewrite its
     /// queued history here (the same rows in the same order) and returns the
@@ -706,6 +710,9 @@ extension CBv2MTPRequestStatefulDrafter {
     public var draftShortlistSize: Int? { nil }
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int? { nil }
+    public func narrowedCohortDepth(
+        requestStates: [any CBv2MTPRequestState], drafted: Int, planned: Int
     ) -> Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],

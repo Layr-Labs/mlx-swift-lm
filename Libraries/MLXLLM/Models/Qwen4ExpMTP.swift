@@ -1684,6 +1684,8 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         /// This round's first proposal's probability when it came from the
         /// fold ahead (`draftWidthGate`).
         var roundFirstConfidence: MLXArray?
+        /// The same with several requests, until their fold ahead holds it.
+        var cohortConfidence: MLXArray?
         /// Scored columns of the listed rows without the repeats of the last
         /// id that fill their last 64-row block (`draftWidthGate`).
         var draftListDistinctColumns = 0
@@ -2172,9 +2174,16 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             productionDepthEnvironment: productionDepth,
             maximumDepthEnvironment: Self.cohortMaximumDepthEnvironment,
             rowBudgetEnvironment: Self.cohortRowBudgetEnvironment)
-        return Qwen4ExpMTPDepthPolicy.resolvedDepthCap(
+        let cap = Qwen4ExpMTPDepthPolicy.resolvedDepthCap(
             decodeRows: decodeRows, environmentCap: cappedDepth,
             policyActive: mtpDepthPolicyApplies)
+        // The caps hold several requests at one draft; `narrowedCohortDepth` then picks per round.
+        if cap == 1, Self.secondDraftFloor(requests: decodeRows) != nil,
+            Self.isMoETarget(modelType: modelType)
+        {
+            return 2
+        }
+        return cap
     }
     /// Whether the round driver records a width-gate-narrowed round's executed
     /// depth against the controller instead of rejecting the sample. True only
@@ -3817,10 +3826,20 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         var drafts = [MLXArray?](repeating: nil, count: rows)
         var headRows: [Int] = []
         headRows.reserveCapacity(rows)
+        let ownLists = Self.cohortDraftLists && rows <= 4 && !parallelPick
         for row in 0 ..< rows {
             let state = states[row]
             if chained && state.roundDraftSteps < state.roundCopy.count {
                 drafts[row] = MLXArray([Int32(state.roundCopy[state.roundDraftSteps])])
+            } else if ownLists, shortlists[row] == nil {
+                let proposal = draftToken(
+                    hidden: mixed[row ..< row + 1], shortlist: nil, chained: true,
+                    maximumHostToken: state.maximumHostToken,
+                    recentHighTokens: state.recentHighTokens, requestState: state,
+                    captureConfidence: !chained && Self.secondDraftFloor(requests: rows) != nil,
+                    depth: chained ? state.roundDraftSteps + 1 : 1)
+                drafts[row] = proposal.token
+                if !chained { state.cohortConfidence = proposal.confidence }
             } else if let shortlist = shortlists[row] {
                 drafts[row] = draftToken(
                     hidden: mixed[row ..< row + 1], shortlist: shortlist, chained: chained,
@@ -3877,6 +3896,31 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }
 
     static let cohortDrafts = enabledUnlessOff("DARKBLOOM_QWEN4_MTP_COHORT_DRAFTS")
+
+    /// `DARKBLOOM_QWEN4_MTP_COHORT_DRAFT_LISTS=1`: two to four requests score their drafts on
+    /// their own compact lists, as one request does, not together on the wide prefix. Drafts only.
+    static let cohortDraftLists =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COHORT_DRAFT_LISTS"] == "1"
+
+    /// `DARKBLOOM_QWEN4_MTP_COHORT_SECOND_DRAFT=P` or `P2,P3`: two (P2) or three (P3) requests
+    /// draft a second token in the rounds where their first drafts' probabilities average at
+    /// least this value. Needs `COHORT_DRAFT_LISTS`. Drafts only: the target verifies every one.
+    static func secondDraftFloor(requests: Int) -> Float? {
+        guard requests == 2 || requests == 3 else { return nil }
+        return secondDraftFloors.map { $0[min(requests - 2, $0.count - 1)] } ?? nil
+    }
+
+    static func secondDraftFloors(_ raw: String?) -> [Float?]? {
+        let values = (raw ?? "").split(separator: ",", omittingEmptySubsequences: false).map {
+            Float($0.trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 && $0 <= 1 ? $0 : nil }
+        }
+        return values.count > 2 || values.allSatisfy { $0 == nil } ? nil : values
+    }
+
+    private static let secondDraftFloors: [Float?]? =
+        cohortDraftLists && draftWidthGate != nil
+        ? secondDraftFloors(
+            ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COHORT_SECOND_DRAFT"]) : nil
 
     private func beginRound(
         tokens: MLXArray, hidden: MLXArray, state: RequestState,
@@ -5225,6 +5269,11 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
             state.prefold = Prefold(
                 baseOffset: bases[row], width: width,
                 draft: drafts[row], residual: chainedResidual[row ..< row + 1])
+            if let confidence = state.cohortConfidence {
+                state.prefold?.confidence = confidence
+                state.cohortConfidence = nil
+                targets.append(confidence)
+            }
             targets.append(contentsOf: state.cacheRoots)
         }
         return targets
@@ -5385,6 +5434,53 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
         guard state.cacheOffset >= offset else { return 2 }
         trim(state: state, to: offset)
         state.roundDraftSteps = 1
+        return 1
+    }
+
+    /// Several requests: one draft each unless their first drafts are likely right. Their
+    /// probabilities come from the folds ahead; where they aren't ready yet, the second draft is
+    /// built meanwhile and dropped if it isn't wanted, as with one request.
+    public func narrowedCohortDepth(
+        requestStates: [any CBv2MTPRequestState], drafted: Int, planned: Int
+    ) -> Int? {
+        let requests = requestStates.count
+        guard let least = Self.secondDraftFloor(requests: requests), planned > 1,
+            drafted == 1 || drafted == 2
+        else { return nil }
+        var states: [RequestState] = []
+        for requestState in requestStates {
+            guard let state = requestState as? RequestState, !state.isReleased,
+                state.roundInFlight, state.roundDraftSteps == drafted
+            else { return nil }
+            states.append(state)
+        }
+        let copied = states.allSatisfy { $0.roundCopy.count >= drafted }
+        if copied { return nil }
+        let known = states.compactMap(\.roundFirstConfidence)
+        guard known.count == requests else { return drop(states, drafted: drafted) }
+        if drafted == 1 {
+            guard known.allSatisfy(Self.isAvailableNow) else { return nil }
+        } else {
+            CBv2ReadbackSpin.spinUntilAvailable(known)
+        }
+        if Self.wantsSecond(known.map { $0.item(Float.self) }, least: least) {
+            return drafted == 2 ? 2 : nil
+        }
+        return drop(states, drafted: drafted)
+    }
+
+    /// A probability that isn't a number never asks for more drafts.
+    static func wantsSecond(_ probabilities: [Float], least: Float) -> Bool {
+        probabilities.reduce(0, +) >= least * Float(probabilities.count)
+    }
+
+    private func drop(_ states: [RequestState], drafted: Int) -> Int? {
+        guard drafted == 2 else { return 1 }
+        guard states.allSatisfy({ $0.cacheOffset >= $0.roundValidHistoryOffset }) else { return 2 }
+        for state in states {
+            trim(state: state, to: state.roundValidHistoryOffset)
+            state.roundDraftSteps = 1
+        }
         return 1
     }
 
