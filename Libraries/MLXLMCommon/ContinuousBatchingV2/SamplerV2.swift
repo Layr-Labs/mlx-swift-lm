@@ -146,6 +146,19 @@ public final class SamplerV2 {
         return drawn.tokens
     }
 
+    /// `sample(from:topP:)` for a verify window's rows, keyed as `verifyExponentialNoise` is.
+    func verifySample(
+        from logits: MLXArray, topP: MLXArray, greedy: MLXArray?,
+        rows: [(seed: UInt64?, id: UInt64, step: UInt64, greedy: Bool)]
+    ) -> MLXArray {
+        CBv2WayCounts.took(.topPVerify, rows.count)
+        let drawn = CBv2TopPDraw.draw(
+            x: logits, topP: topP, greedy: greedy, keys: verifyKeyWords(rows: rows))
+        countTopPReplays()
+        topPRoutes.append(drawn.route)
+        return drawn.tokens
+    }
+
     /// Counts the rows that took the replay in the draws that are finished by
     /// now. Reads only those, so it never waits for the GPU; the last draws
     /// before a pause are counted with the next one.

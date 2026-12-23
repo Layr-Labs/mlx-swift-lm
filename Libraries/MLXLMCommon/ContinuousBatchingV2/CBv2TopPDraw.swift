@@ -51,6 +51,12 @@ public enum CBv2TopPDraw {
 
     static var requested: Bool { override ?? enabledInProcess }
 
+    /// `DARKBLOOM_CBV2_TOPP_VERIFY=1`: the same draw for MTP verification's windows; off unless
+    /// it is exactly `1`.
+    public static let verifyEnvironmentKey = "DARKBLOOM_CBV2_TOPP_VERIFY"
+    static let verifyRequested =
+        ProcessInfo.processInfo.environment[verifyEnvironmentKey] == "1"
+
     /// The one width covered: 64 whole blocks of `softmax_looped` and
     /// `contiguous_scan`, and a power of two for the replay's sort.
     static let vocabulary = 262_144

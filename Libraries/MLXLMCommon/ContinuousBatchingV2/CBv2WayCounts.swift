@@ -14,7 +14,7 @@ public enum CBv2WayCounts {
         case imagePipeline, visionLayout, mixedLongRows
         case joinedPrologue, joinedGeGLU, expertFront
         case expertDown
-        case topPDraw, topPReplay
+        case topPDraw, topPVerify, topPReplay
         case draftColumns
         case draftsAhead, draftsAheadDropped
         case promptRoom, stepMasksAside
@@ -56,6 +56,7 @@ public enum CBv2WayCounts {
             case .expertFront: "expert-front(rows)"
             case .expertDown: "expert-down(rows)"
             case .topPDraw: "top-p-draw(rows)"
+            case .topPVerify: "top-p-verify(rows)"
             case .topPReplay: "top-p-replay(rows)"
             case .draftColumns: "draft-columns(requests)"
             case .draftsAhead: "drafts-ahead(requests)"

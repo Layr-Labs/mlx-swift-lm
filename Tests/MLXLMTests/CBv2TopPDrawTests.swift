@@ -159,4 +159,79 @@ struct CBv2TopPDrawTests {
             #expect(CBv2WayCounts.bySize(.topPDraw) == before)
         }
     }
+
+    /// MTP verification's windows: the tokens of the full sort for one to four requests of one to
+    /// four positions, with penalties, a bias and greedy rows beside, on the normal route and with
+    /// the replay forced, and the tokens the step draw gives position by position.
+    @Test(arguments: [false, true])
+    func verifyWindowsKeepTheirTokens(replay: Bool) throws {
+        try #require(CBv2TopPDraw.verified())
+        func total() -> UInt64 { CBv2WayCounts.bySize(.topPVerify).values.reduce(0, +) }
+        let sort = CBv2DefaultSampler(fallbackSeed: 9), draw = CBv2DefaultSampler(fallbackSeed: 9)
+        draw.enableTopPDraw(steps: false, windows: true)
+        #expect(!draw.topPDraw && draw.topPVerify && !sort.topPVerify)
+        for round in 0 ..< (replay ? 6 : 24) {
+            let b = 1 + round % 4, w = 1 + (round / 4) % 4
+            let kinds = CBv2TopPDraw.probes(seed: UInt64(31_000 + 100 * round))
+            let logits = concatenated(
+                (0 ..< b * w).map { kinds[($0 * 5 + round) % 12 ..< ($0 * 5 + round) % 12 + 1] },
+                axis: 0
+            ).reshaped([b, w, Self.vocab]).asType(.bfloat16)
+            let params = (0 ..< b).map { r -> CBv2SamplingParams in
+                var p = CBv2SamplingParams(
+                    temperature: [0.75, 1, 0, 1.3][(r + round) % 4], seed: UInt64(70 + r))
+                p.topP = [0.95, 0.9, 0.5, 1][(r + round / 2) % 4]
+                if r == 1 { p.presencePenalty = 0.4 }
+                if r == 2 { p.logitBias = [5: 3, 900: -100] }
+                return p
+            }
+            // At least one row that draws with top-p, or there is nothing to replace.
+            guard params.contains(where: { $0.temperature > 0 && $0.topP < 1 }) else { continue }
+            let ids = (0 ..< b).map { CBv2RequestID(UInt64(400 + $0)) }
+            let bases = (0 ..< b).map { 3 + 40 * $0 }
+            let before = total()
+            let want = try #require(
+                sort.mtpVerifySample(
+                    logits: logits, params: params, requestIDs: ids, stepBases: bases))
+            #expect(total() == before)
+            let got = try #require(
+                CBv2TopPDraw.$replayForTesting.withValue(replay) {
+                    draw.mtpVerifySample(
+                        logits: logits, params: params, requestIDs: ids, stepBases: bases)
+                })
+            #expect(total() == before + 1)
+            eval(want, got)
+            #expect(got.shape == [b, w] && got.dtype == want.dtype)
+            #expect(got.asArray(Int32.self) == want.asArray(Int32.self), "round \(round)")
+        }
+        Memory.clearCache()
+    }
+
+    /// Top-k, min-p, other widths and typical acceptance keep the sort in a window too.
+    @Test func otherWindowsKeepTheSort() throws {
+        try #require(CBv2TopPDraw.verified())
+        let sampler = CBv2DefaultSampler(fallbackSeed: 3)
+        sampler.enableTopPDraw(steps: false, windows: true)
+        let before = CBv2WayCounts.bySize(.topPVerify)
+        for (vocab, topK, minP) in [(Self.vocab, 40, Float(0)), (Self.vocab, 0, 0.05), (50_000, 0, 0)] {
+            var p = CBv2SamplingParams(temperature: 0.75, seed: 4)
+            p.topP = 0.95
+            p.topK = topK
+            p.minP = minP
+            eval(
+                try #require(
+                    sampler.mtpVerifySample(
+                        logits: MLXRandom.normal([1, 2, vocab], key: MLXRandom.key(4)),
+                        params: [p], requestIDs: [CBv2RequestID(1)], stepBases: [0])))
+        }
+        var p = CBv2SamplingParams(temperature: 0.75, seed: 4)
+        p.topP = 0.95
+        let typical = try #require(
+            sampler.mtpVerifyTypical(
+                logits: MLXRandom.normal([1, 2, Self.vocab], key: MLXRandom.key(5)),
+                draftIDs: MLXArray([Int32(7)]).reshaped([1, 1]), delta: 0.3, params: [p],
+                requestIDs: [CBv2RequestID(1)], stepBases: [0]))
+        eval(typical.tokens, typical.accept)
+        #expect(CBv2WayCounts.bySize(.topPVerify) == before)
+    }
 }

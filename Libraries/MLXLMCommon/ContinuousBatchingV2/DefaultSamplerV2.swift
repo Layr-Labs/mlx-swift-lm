@@ -130,14 +130,18 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
 
     /// `CBv2ModelCapabilities.topPDrawVocabulary`: the step draw of a batch with
     /// top-p and neither top-k nor min-p comes from `CBv2TopPDraw` (the same
-    /// tokens). MTP verification keeps the full sort.
+    /// tokens).
     private(set) var topPDraw = false
+    /// The same for MTP verification's windows (`verifyWindow`).
+    private(set) var topPVerify = false
 
-    /// Opts in to `topPDraw`, once, before the first step. Runs the draw's check
-    /// (`CBv2TopPDraw.verified`); if it fails, the full sort stays.
-    func enableTopPDraw() {
+    /// Opts in to `topPDraw` and `topPVerify`, once, before the first step. Runs the
+    /// draw's check (`CBv2TopPDraw.verified`); if it fails, the full sort stays.
+    func enableTopPDraw(steps: Bool = true, windows: Bool = false) {
         precondition(configuredIDs.isEmpty, "the top-p draw must be chosen before sampling")
-        topPDraw = CBv2TopPDraw.verified()
+        let verified = CBv2TopPDraw.verified()
+        topPDraw = steps && verified
+        topPVerify = windows && verified
         pipeline?.topPDraw = topPDraw
     }
 
@@ -628,6 +632,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         noiseRows.reserveCapacity(b * w)
         var anyTemperature = false
         var anyTopKPMinP = false
+        var anyTopKOrMinP = false
         for r in 0 ..< b {
             let p = params[r]
             let greedy = p.temperature < LogitsPipelineV2.greedyEpsilon
@@ -645,6 +650,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 if p.topK > 0, p.topK < vocab {
                     topKs[i] = Int32(p.topK)
                     anyTopKPMinP = true
+                    anyTopKOrMinP = true
                 }
                 if p.topP > 0, p.topP < 1 {
                     topPs[i] = p.topP
@@ -656,6 +662,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 if p.minP > 0 {
                     minPs[i] = min(p.minP, 1)
                     anyTopKPMinP = true
+                    anyTopKOrMinP = true
                 }
             }
         }
@@ -680,6 +687,16 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 ? drawn.reshaped([b, w])
                 : which(MLXArray(greedyFlags), greedyTokens, drawn).reshaped([b, w])
             return (tokens, nil)
+        }
+        // Top-p alone, as in the step draw: the same tokens without the sort. Typical
+        // acceptance reads the full probs.
+        if topPVerify, anyTopKPMinP, !anyTopKOrMinP, typical == nil, CBv2TopPDraw.covers(x) {
+            let greedy = greedyFlags.contains(true) ? MLXArray(greedyFlags) : nil
+            let drawn = sampler.verifySample(
+                from: x, topP: MLXArray(topPs).reshaped([b * w, 1]), greedy: greedy,
+                rows: noiseRows)
+            let tokens = greedy.map { which($0, greedyTokens, drawn) } ?? drawn
+            return (tokens.reshaped([b, w]), nil)
         }
         if anyTopKPMinP {
             x = LogitsPipelineV2.applyTopKTopPMinP(
