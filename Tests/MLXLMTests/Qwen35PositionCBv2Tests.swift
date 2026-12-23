@@ -26,6 +26,21 @@ final class Qwen35PositionCBv2Tests: XCTestCase {
         XCTAssertEqual(values(after), [5, 15, 25])
     }
 
+    /// A request that is read again with its answer so far: behind the prompt every
+    /// token has the position it was written at.
+    func testAnswerBehindThePromptKeepsItsDecodePositions() {
+        let prompt = MLXArray((0 ..< 18).map { Int32($0) }).reshaped([3, 1, 6])
+        let state = CBv2PositionState(promptPositionIds: prompt, decodeDeltas: [-2])
+        let written = CBv2PositionState.decodePositionIds(states: [state], cacheOffsets: [6], length: 3)!
+
+        XCTAssertEqual(values(state.promptSlice(6 ..< 9)), values(written))
+        XCTAssertEqual(values(state.promptSlice(7 ..< 9)), [5, 6, 5, 6, 5, 6])
+        let both = state.promptSlice(4 ..< 8)
+        XCTAssertEqual(both.shape, [3, 1, 4])
+        XCTAssertEqual(both.dtype, .int32)
+        XCTAssertEqual(values(both), [4, 5, 4, 5, 10, 11, 4, 5, 16, 17, 4, 5])
+    }
+
     func testRectangularDecodeUsesEachRowsDeltaAndHistory() {
         let prompt = MLXArray.zeros([3, 1, 1], dtype: .int32)
         let media = CBv2PositionState(promptPositionIds: prompt, decodeDeltas: [-2])

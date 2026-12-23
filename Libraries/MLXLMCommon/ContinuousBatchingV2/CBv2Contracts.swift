@@ -295,11 +295,21 @@ public struct CBv2PositionState: @unchecked Sendable {
         self.promptLength = promptPositionIds.dim(2)
     }
 
+    /// Positions of `range` when it is read as a prompt. A request that lost its
+    /// memory while it wrote is read again with its own answer behind the prompt:
+    /// those tokens have the positions they were written at (`decodePositionIds`).
     public func promptSlice(_ range: Range<Int>) -> MLXArray {
-        precondition(
-            range.lowerBound >= 0 && range.upperBound <= promptLength,
-            "CBv2 prompt position slice is out of bounds")
-        return promptPositionIds[0..., 0..., range]
+        precondition(range.lowerBound >= 0, "CBv2 prompt position slice is out of bounds")
+        guard range.upperBound > promptLength else { return promptPositionIds[0..., 0..., range] }
+        let answer = max(range.lowerBound, promptLength) ..< range.upperBound
+        let written = broadcast(
+            MLXArray(answer.map { Int32(clamping: $0) &+ decodeDeltas[0] })
+                .reshaped([1, 1, answer.count]),
+            to: [axisCount, 1, answer.count]
+        ).asType(promptPositionIds.dtype)
+        guard range.lowerBound < promptLength else { return written }
+        return concatenated(
+            [promptPositionIds[0..., 0..., range.lowerBound ..< promptLength], written], axis: 2)
     }
 
     public static func decodePositionIds(

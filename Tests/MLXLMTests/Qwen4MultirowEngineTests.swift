@@ -1330,6 +1330,74 @@ struct Qwen4MultirowEngineTests {
         }
     }
 
+    /// Runs `job` beside `text` and takes the memory away while the job writes, or
+    /// waits: the scheduler sends the job back to the queue, where it is read again
+    /// with what it has written. Then there is room again.
+    private func runOutOfMemory(
+        _ target: Qwen4ExpTextModel, job: CBv2Request, text: CBv2Request, drafts: Bool,
+        prepare: (SchedulerV2) -> Void = { _ in },
+        isDue: @escaping (CBv2ScheduledRequest) -> Bool = { $0.generatedTokenCount >= 70 }
+    ) async throws -> [CBv2RequestID: [Int]] {
+        let engine = try imageEngine(target, rows: 4, drafts: drafts, onlyAlone: false)
+        let loop = engine.loopForTesting
+        let admission = try #require(loop.capacity as? AdmissionV2)
+        let whole = admission.bytesCapacity
+        loop.onEngineQueueSync {
+            // This backend reserves a whole answer at once, which leaves nothing to
+            // run out of later; token by token there is.
+            loop.scheduler.reserveFullSequenceTokens = false
+            prepare(loop.scheduler)
+        }
+        let first = try engine.submit(job)
+        let task = Task { await cbv2SchedCollect(first, timeoutSeconds: 60).tokens }
+        while loop.onEngineQueueSync({ (loop.scheduler.record(for: job.id)?.generatedTokenCount ?? 0) < 66 }) {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        var written: [Int] = []
+        var isShort = false
+        var sentBack = false
+        for await event in try engine.submit(text) {
+            if case .delta(_, let tokens, _) = event { written.append(contentsOf: tokens) }
+            if case .finished = event { break }
+            loop.onEngineQueueSync {
+                if !isShort, let row = loop.scheduler.record(for: job.id), isDue(row) {
+                    // No byte more than is in use now.
+                    isShort = true
+                    admission.updateBytesCapacity(
+                        admission.snapshot(activeRequests: 0, waitingRequests: 0, activeTokens: 0).kvBytesReserved)
+                } else if isShort, !sentBack, engine.preemptionCount > 0 {
+                    sentBack = true
+                    #expect(loop.scheduler.record(for: job.id)?.isPaused == false)
+                    admission.updateBytesCapacity(whole)
+                }
+            }
+        }
+        loop.onEngineQueueSync { admission.updateBytesCapacity(whole) }
+        #expect(isShort && sentBack, "short \(isShort), sent back \(sentBack)")
+        let tokens = [job.id: await task.value, text.id: written]
+        await engine.shutdown()
+        return tokens
+    }
+
+    /// An image request that loses its memory while it writes goes back to the
+    /// queue and is read again with its answer so far, whose positions the prompt
+    /// doesn't have. It keeps the tokens it has alone.
+    @Test(arguments: [true, false])
+    func testAnImageRequestThatLosesItsMemoryKeepsItsTokens(drafts: Bool) async throws {
+        let target = model(budget: 256)
+        let job = imageRequest(805, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 200, target: target)
+        // The scheduler takes memory from the lowest priority first.
+        var text = textRequest(815, length: 23, maxTokens: 220)
+        text.priority = 1
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [job, text] {
+            let plain = try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+            expected[request.id] = plain.outputs[request.id]?.tokens
+        }
+        let actual = try await runOutOfMemory(target, job: job, text: text, drafts: drafts)
+        #expect(actual == expected)
+    }
+
     /// The switch off: an image request never carries or drafts and holds the
     /// text request beside it plain while it decodes, as before; same tokens.
     @Test func testImageRequestsSwitchOffKeepsTheEarlierPlans() async throws {
