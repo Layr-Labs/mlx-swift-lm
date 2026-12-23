@@ -1883,6 +1883,7 @@ final class Qwen4ExpAttention: Module {
         // The caller projects this window together with the next one.
         if beforeOutput, assistantRow == nil, tailAttendedRows == 0, !trims.output { return gated }
         // `o_proj`'s first weights, read beside the attention.
+        if B == 1 { Qwen4ExpWeightWarm.countLeftOut(rows: gatedRows) }
         let warmed = Qwen4ExpWeightWarm.before(
             gated, .attentionOut, weights: [oProj.weight], anchor: queries)
         if let trioProjection, B == 3, L == 2, assistantRow == nil, positionIds == nil,

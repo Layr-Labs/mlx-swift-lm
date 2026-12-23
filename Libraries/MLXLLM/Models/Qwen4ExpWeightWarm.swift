@@ -27,6 +27,8 @@
 // `DARKBLOOM_QWEN4_WEIGHT_WARM`: their mask for windows of up to three rows
 // (`0`: off at every width). `DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR`: the mask for
 // four rows, where the attention already fills the cores.
+// `DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR_ONLY=1`: windows of one to three rows read
+// nothing ahead, whatever their mask says; four rows keep theirs.
 // `DARKBLOOM_QWEN4_WEIGHT_WARM_KB`: bytes read per window.
 // `DARKBLOOM_QWEN4_WARM_ONCE`: warm packed `lm_head` payload (8 MiB) and PLE
 // `key_proj` (4 MiB) once per verify round when self-qualified at load (`0`: off).
@@ -60,6 +62,23 @@ enum Qwen4ExpWeightWarm {
     static let windows = mask("DARKBLOOM_QWEN4_WEIGHT_WARM", 11)
     static let fourRowWindows: Window =
         windows.isEmpty ? [] : mask("DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR", 55)
+
+    static let fourRowsOnlyRequested =
+        Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR_ONLY"] == "1"
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var fourRowsOnlyOverride: Bool?
+    static var fourRowsOnly: Bool { fourRowsOnlyOverride ?? fourRowsOnlyRequested }
+
+    static func selected(rows: Int) -> Window {
+        rows == 4 ? fourRowWindows : fourRowsOnly ? [] : windows
+    }
+
+    /// Counts a served window whose reads are left out. Its attention output calls
+    /// this, not `before`, which `Qwen4ExpFirstUse` also calls while loading.
+    static func countLeftOut(rows: Int) {
+        guard (1 ... 3).contains(rows), fourRowsOnly, !windows.isEmpty else { return }
+        CBv2WayCounts.took(.weightReadsLeftOut, rows)
+    }
 
     static let warmOnceEnabled: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_WARM_ONCE"]?
@@ -144,7 +163,7 @@ enum Qwen4ExpWeightWarm {
             (2 ... 4).contains(input.dim(1)), input.dtype == .bfloat16,
             anchor.ndim == 3, anchor.shape3 == input.shape3, anchor.dtype == input.dtype
         else { return original() }
-        let mask = input.dim(1) == 4 ? fourRowWindows : windows
+        let mask = selected(rows: input.dim(1))
         let shared = mask.contains(.sharedExpert)
         guard mask.contains(.mixerUp), maximumBytes >= (shared ? 4 : 2) * 1_048_576,
             Device.defaultDevice().deviceType == .gpu, ready(mixerUp, 8192, 64),
@@ -417,7 +436,7 @@ enum Qwen4ExpWeightWarm {
         _ input: MLXArray, _ window: Window, weights: [MLXArray], anchor: MLXArray
     ) -> MLXArray {
         guard input.ndim == 3, input.dim(0) == 1, (1 ... 4).contains(input.dim(1)),
-            (input.dim(1) < 4 ? windows : fourRowWindows).contains(window),
+            selected(rows: input.dim(1)).contains(window),
             (1 ... 2).contains(weights.count), Device.defaultDevice().deviceType == .gpu
         else { return input }
         let threads = groups * threadsPerGroup

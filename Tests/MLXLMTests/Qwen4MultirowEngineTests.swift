@@ -2365,8 +2365,10 @@ struct Qwen4MultirowEngineTests {
             attention.jointIndex = index
         }
         let before = Qwen4ExpJointIndexInvocation.snapshot()
+        let leftOutBefore = CBv2WayCounts.bySize(.weightReadsLeftOut)
         let alone = try await run(texts + images, together: false)
         #expect(alone == expected)
+        #expect((CBv2WayCounts.bySize(.weightReadsLeftOut) != leftOutBefore) == Qwen4ExpWeightWarm.fourRowsOnly)
         let aloneTiles = Qwen4ExpSelectTiles.calls.choices - tilesBefore.choices
         let between = Qwen4ExpJointIndexInvocation.snapshot()
         #expect(between[1] > before[1])

@@ -942,7 +942,7 @@ reapply a value at launch.
 | `DARKBLOOM_QWEN4_MTP_PAIR_SUMS_ROWS` | Select rows for paired sums. | [Qwen4ExpMagicDecodeExt](../Libraries/MLXLLM/Models/Qwen4ExpMagicDecodeExt.swift#L46) |
 | `DARKBLOOM_QWEN4_MTP_PAIR_TAIL` | Pair tail work. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L7293) |
 | `DARKBLOOM_QWEN4_MTP_PAIR_TAIL_BALANCED` | Balance tail work. | [Qwen4ExpExpertTail](../Libraries/MLXLLM/Models/Qwen4ExpExpertTail.swift#L803) |
-| `DARKBLOOM_QWEN4_MTP_PAIR_WARM` | Warm paired weights. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L128) |
+| `DARKBLOOM_QWEN4_MTP_PAIR_WARM` | Warm paired weights. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L147) |
 
 #### Prefold, priming and depth
 
@@ -1127,12 +1127,13 @@ reapply a value at launch.
 
 | Key | Purpose or restriction | SDK source |
 | --- | --- | --- |
-| `DARKBLOOM_QWEN4_WARM_ONCE` | Warm weights once. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L65) |
+| `DARKBLOOM_QWEN4_WARM_ONCE` | Warm weights once. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L84) |
 | `DARKBLOOM_QWEN4_WAVE6_KERNEL_PINS` | Pin Wave 6 kernel choices. | [Qwen4ExpKernelTable](../Libraries/MLXLMCommon/Qwen4ExpKernelTable.swift) |
 | `DARKBLOOM_QWEN4_WAVE6_PREFOLD_HEAD_SKIP` | Skip head work during Wave 6 prefold. | [Qwen4ExpWave6Gates](../Libraries/MLXLLM/Models/Qwen4ExpWave6Gates.swift#L17) |
-| `DARKBLOOM_QWEN4_WEIGHT_WARM` | Warm weights. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L60) |
-| `DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR` | Choose warm-up windows for four-row work. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L62) |
-| `DARKBLOOM_QWEN4_WEIGHT_WARM_KB` | Set the warm-up size in KiB. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L71) |
+| `DARKBLOOM_QWEN4_WEIGHT_WARM` | Warm weights. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L62) |
+| `DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR` | Choose warm-up windows for four-row work. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L64) |
+| `DARKBLOOM_QWEN4_WEIGHT_WARM_FOUR_ONLY` | Off by default; exactly `1` leaves the reads out of windows of one to three rows, whatever `DARKBLOOM_QWEN4_WEIGHT_WARM` says, and keeps those of four. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L67) |
+| `DARKBLOOM_QWEN4_WEIGHT_WARM_KB` | Set the warm-up size in KiB. | [Qwen4ExpWeightWarm](../Libraries/MLXLLM/Models/Qwen4ExpWeightWarm.swift#L90) |
 | `DARKBLOOM_QWEN4_WIRED_LIMIT` | Set the wired memory limit. | [Qwen4Exp](../Libraries/MLXLLM/Models/Qwen4Exp.swift#L20) |
 
 #### Sparse and projection experiments
