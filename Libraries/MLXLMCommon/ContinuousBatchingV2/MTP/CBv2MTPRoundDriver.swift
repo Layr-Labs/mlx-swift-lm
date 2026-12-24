@@ -824,7 +824,7 @@ final class CBv2MTPRoundDriver {
     /// back plan's marks must not classify the next plan's rows).
     func beginPlan(
         plannedDecodeRows: Int, canSpeculate: Bool,
-        rowIDs: [CBv2RequestID]? = nil, plainStepRounds: Bool = false
+        rowIDs: [CBv2RequestID]? = nil, plainStepRounds: Bool = false, draws: Bool = false
     ) {
         if let rowIDs { depthController.beginFixedGateRows(rowIDs) }
         commitPlannedDepth()
@@ -844,7 +844,8 @@ final class CBv2MTPRoundDriver {
             }
             goodputPlanRows = rowIDs
             workloadInvalidated = false
-            depthController.beginWorkload(rowIDs: rowIDs, plainStepRounds: plainStepRounds)
+            depthController.beginWorkload(
+                rowIDs: rowIDs, plainStepRounds: plainStepRounds, draws: draws)
         }
         if !roundMarks.isEmpty { roundMarks = [:] }
         if !seedMarks.isEmpty { seedMarks = [] }
@@ -2341,7 +2342,8 @@ final class CBv2MTPRoundDriver {
                 if let sample {
                     depthController.recordCommittedVerification(
                         decision: decision, wallTimeNanos: sample.wallTimeNanos,
-                        committedTokens: sample.committedTokens, rowCount: committedRows.count)
+                        committedTokens: sample.committedTokens, rowCount: committedRows.count,
+                        seedNanos: sample.seedNanos)
                 } else {
                     depthController.cancelCommittedWindow(decodeRowBucket: decision.decodeRowBucket)
                 }

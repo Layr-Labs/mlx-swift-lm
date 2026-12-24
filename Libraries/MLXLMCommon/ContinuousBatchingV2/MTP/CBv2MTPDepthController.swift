@@ -189,7 +189,7 @@ final class CBv2MTPDepthController {
         /// `recordsExecutedDraftDepth`): exploration does not pick them again.
         var narrowedDepths: Set<Int> = []
         /// Request-probe mode: one round's measured cost by depth (a window's
-        /// charged time over its charged rounds), kept across requests.
+        /// charged time over its charged rounds, `roundNanos`), kept across requests.
         var roundCosts: [Int: CostState] = [:]
         /// Request-probe mode: this request's opening probe is still due.
         var probeDue = true
@@ -231,12 +231,14 @@ final class CBv2MTPDepthController {
     /// from its own drafts alone, not from the clock, earlier requests or a
     /// fresh engine. Depths past the last entry are not chosen. nil: measured.
     let loneRoundCosts: [Double]?
-    /// Request-probe mode, a row that decodes alone: what the measured cost of a
-    /// round is multiplied by when depths are compared (entry 0: one draft; a
-    /// depth past the last entry takes the last one). When and how often costs
-    /// are measured stays the same, and so do the stored values.
-    /// `loneRoundCosts` leaves nothing measured, so it wins. nil: as measured.
-    let loneRoundCostFactors: [Double]?
+    /// Request-probe mode, a row that decodes alone: what the measured time of its
+    /// rounds is multiplied by (entry 0: one draft; a depth past the last entry
+    /// takes the last one), by whether the row draws its tokens. It enters
+    /// `roundCosts` when a window is measured, because that memory outlives the
+    /// request and the next one may be of the other kind. Plain steps, also one a
+    /// window charges before its first round, and all other stored values stay as
+    /// measured. `loneRoundCosts` leaves nothing measured, so it wins. nil: as measured.
+    let loneRoundCostFactors: [CBv2MTPRoundCostFactor]?
     private var buckets: [Int: BucketState] = [:]
     /// Request-probe mode: completed probe windows by outcome since the
     /// engine started: `won` (a depth beat ordinary decode), `lost` (ordinary
@@ -261,6 +263,8 @@ final class CBv2MTPDepthController {
     private var fixedGates: [Int: CBv2MTPFixedDepthGate] = [:]
     private var fixedGateRows: [CBv2RequestID] = []
     private var workloadRows: [CBv2RequestID] = []
+    /// Whether the row that decodes alone draws its tokens (`loneRoundCostFactors`).
+    private var workloadDraws = false
     private var lastDecision = CBv2MTPDepthDecision(
         depth: 0, decodeRowBucket: 0, reason: "inactive", isExploration: false)
 
@@ -269,7 +273,7 @@ final class CBv2MTPDepthController {
         maxDepthByDecodeRows: [Int]? = nil, useCommittedDecodeBaseline: Bool = false,
         exactWidthKeys: Bool = false, recordsExecutedDraftDepth: Bool = false, requestProbeDepth: Int? = nil,
         probesLoneRowOnly: Bool = false, loneRoundCosts: [Double]? = nil,
-        loneRoundCostFactors: [Double]? = nil
+        loneRoundCostFactors: [CBv2MTPRoundCostFactor]? = nil
     ) {
         let resolvedMax = min(max(maxDepth, 0), CBv2MTPConfig.testedMaxDraftTokens)
         self.maxDepth = resolvedMax
@@ -302,10 +306,24 @@ final class CBv2MTPDepthController {
 
     /// The factors on this bucket's measured round costs; nil where they count as measured,
     /// as plain-step rounds do.
-    private func costFactors(bucket: Int) -> [Double]? {
+    private func costFactors(bucket: Int) -> [CBv2MTPRoundCostFactor]? {
         bucket == 1 && !learnsPlainStepRounds ? loneRoundCostFactors : nil
     }
 
+    /// One round's time in a measured window, its rounds on the scale of `loneRoundCostFactors`.
+    private func roundNanos(_ window: CBv2MTPCommittedWindow) -> UInt64 {
+        let rounds = UInt64(window.timedRounds)
+        let depth = window.decision.depth
+        guard let factors = costFactors(bucket: window.decision.decodeRowBucket) else {
+            return window.wallTimeNanos / rounds
+        }
+        CBv2WayCounts.took(workloadDraws ? .scaledDrawnWindows : .scaledGreedyWindows, depth)
+        let entry = factors[min(depth, factors.count) - 1]
+        let factor = workloadDraws ? entry.drawn : entry.greedy
+        guard factor != 1 else { return window.wallTimeNanos / rounds }
+        let scaled = Double(window.wallTimeNanos - window.seedNanos) * factor
+        return UInt64((scaled + Double(window.seedNanos)) / Double(rounds))
+    }
 
     /// A bucket's empty state; request-probe mode trusts acceptance sooner
     /// and averages its first observations.
@@ -401,13 +419,16 @@ final class CBv2MTPDepthController {
 
     /// Request membership changes require a fresh ordinary baseline and fresh
     /// workload profitability. Keep only shape warmup knowledge across requests.
-    func beginWorkload(rowIDs: [CBv2RequestID], plainStepRounds: Bool = false) {
+    func beginWorkload(
+        rowIDs: [CBv2RequestID], plainStepRounds: Bool = false, draws: Bool = false
+    ) {
         guard usesCommittedDecodeBaseline else { return }
         let sameRows = Set(rowIDs) == Set(workloadRows)
         guard !sameRows || plainStepRounds != learnsPlainStepRounds else { return }
         if !rowIDs.isEmpty, plainStepRounds != learnsPlainStepRounds { changeSides() }
         guard !sameRows else { return }
         workloadRows = rowIDs
+        workloadDraws = draws
         renewBothSides(rowKey(rowIDs.count))
     }
 
@@ -466,7 +487,7 @@ final class CBv2MTPDepthController {
     @discardableResult
     func recordCommittedVerification(
         decision: CBv2MTPDepthDecision, wallTimeNanos: UInt64,
-        committedTokens: Int, rowCount: Int
+        committedTokens: Int, rowCount: Int, seedNanos: UInt64 = 0
     ) -> Bool {
         guard usesCommittedDecodeBaseline, decision.depth > 0,
             decision.depth <= maxDepth, wallTimeNanos > 0,
@@ -491,7 +512,8 @@ final class CBv2MTPDepthController {
             VerificationShape(rowCount: rowCount, depth: decision.depth)
         ).inserted
         window.observe(
-            wallTimeNanos: wallTimeNanos, committedTokens: committedTokens, warmup: warmup)
+            wallTimeNanos: wallTimeNanos, committedTokens: committedTokens, warmup: warmup,
+            seedNanos: seedNanos)
         guard window.isComplete else {
             state.committedWindow = window
             buckets[decision.decodeRowBucket] = state
@@ -500,7 +522,7 @@ final class CBv2MTPDepthController {
         state.committedWindow = nil
         if requestProbeDepth != nil, window.timedRounds > 0 {
             var round = state.roundCosts[decision.depth] ?? CostState()
-            round.observe(window.wallTimeNanos / UInt64(window.timedRounds), clampInnovation: false)
+            round.observe(roundNanos(window), clampInnovation: false)
             state.roundCosts[decision.depth] = round
         }
         var wall = state.costs[decision.depth] ?? CostState()
@@ -623,7 +645,7 @@ final class CBv2MTPDepthController {
         buckets[decodeRowBucket]?.activeDepth ?? 0
     }
 
-    /// The remembered cost of a round by depth, as measured (`roundCosts`).
+    /// The remembered cost of a round by depth, on the scale of the factors (`roundCosts`).
     func roundCostsForTesting(decodeRowBucket: Int) -> [Int: Double] {
         buckets[decodeRowBucket]?.roundCosts.mapValues(\.ewmaNanos) ?? [:]
     }
@@ -825,10 +847,9 @@ final class CBv2MTPDepthController {
     /// (ordinary decode after a probe) by the hysteresis. A depth whose round
     /// cost was never measured comes first, for one window (`measuring`).
     /// Only depths within the plan's ceiling are measured or chosen.
-    /// With `constants`, those are the costs and nothing is measured. `factors`
-    /// multiply the measured round costs, never the plain step.
+    /// With `constants`, those are the costs and nothing is measured.
     private func depthAfterWindow(
-        state: BucketState, constants: [Double]?, factors: [Double]?
+        state: BucketState, constants: [Double]?
     ) -> (depth: Int, measuring: Bool) {
         let ceiling = min(
             maxDepth, state.depthCeiling ?? maxDepth, constants?.count ?? maxDepth)
@@ -839,8 +860,7 @@ final class CBv2MTPDepthController {
             guard let round = constants?[depth - 1] ?? state.roundCosts[depth]?.ewmaNanos,
                 round > 0
             else { return nil }
-            let factor = factors.map { $0[min(depth, $0.count) - 1] } ?? 1
-            return state.acceptance.expectedCommitted(depth: depth) / (round * factor)
+            return state.acceptance.expectedCommitted(depth: depth) / round
         }
         if let unmeasured = (1 ... ceiling).first(where: { goodput($0) == nil }) {
             return (unmeasured, true)
@@ -873,11 +893,11 @@ final class CBv2MTPDepthController {
         }
         let wasProbe = decision.reason == "probe"
         let constants = constantCosts(bucket: decision.decodeRowBucket)
-        let factors = costFactors(bucket: decision.decodeRowBucket)
-        let (next, measuring) = depthAfterWindow(
-            state: state, constants: constants, factors: factors)
+        let (next, measuring) = depthAfterWindow(state: state, constants: constants)
         if constants != nil { CBv2WayCounts.took(.constantRoundCosts, next) }
-        if factors != nil, !measuring { CBv2WayCounts.took(.scaledRoundCosts, next) }
+        if costFactors(bucket: decision.decodeRowBucket) != nil, !measuring {
+            CBv2WayCounts.took(.scaledRoundCosts, next)
+        }
         if wasProbe {
             let outcome = next == 0 ? "lost" : measuring ? "measuring" : "won"
             probeOutcomes[outcome, default: 0] += 1

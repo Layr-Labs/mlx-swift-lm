@@ -440,6 +440,12 @@ extension EngineLoopV2 {
         return grammarMTPTakes(constraint) && mtpFreeSpan(rows[0]) == nil
     }
 
+    /// Whether a request draws its tokens, as the sampler decides it: by the temperature
+    /// alone. At temperature 0 top-p, top-k and min-p leave the best token the best one.
+    static func drawsTokens(_ sampling: CBv2SamplingParams) -> Bool {
+        !(sampling.temperature < LogitsPipelineV2.greedyEpsilon)
+    }
+
     /// `constrainedRowsDraftOnlyAlone`: a plan of more decode rows than
     /// `constrainedRowsMaximumDraftRows` (one, or two with a neighbour
     /// allowed) that holds a grammar-verified row cannot speculate, as when
@@ -706,7 +712,8 @@ extension EngineLoopV2 {
         CBv2StepProfiler.time("v2.plan.mtp.begin") {
             mtp.beginPlan(
                 plannedDecodeRows: rows.count, canSpeculate: canSpeculate,
-                rowIDs: rows.map(\.id), plainStepRounds: mtpVerifiesAsPlainSteps(rows))
+                rowIDs: rows.map(\.id), plainStepRounds: mtpVerifiesAsPlainSteps(rows),
+                draws: rows.count == 1 && Self.drawsTokens(rows[0].request.sampling))
         }
         let eligibleRows: [CBv2ScheduledRequest] =
             (batchRows.count == rows.count && canSpeculate)

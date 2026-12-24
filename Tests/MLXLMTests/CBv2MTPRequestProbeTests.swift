@@ -219,10 +219,13 @@ struct CBv2MTPRequestProbeTests {
 
     /// The depths of one request's steps on an engine whose rounds cost `round` plain steps (`second` times that with a
     /// second draft) under a clock that scatters by 3%, after `earlier` other requests. Five of eight first drafts
-    /// are kept, never a second one: 1.625 words a round, so one draft pays below 1.548 plain steps.
+    /// are kept, never a second one: 1.625 words a round, so one draft pays below 1.548 plain steps. `draws` says of
+    /// a request (the last one is 100) whether it draws its tokens, `slower` how much longer a round of this engine
+    /// takes by depth and kind. With `seeds` a round after a plain step is charged one more plain step, as in the engine.
     private static func places(
-        constants: [Double]?, earlier: Int, round: Double, second: Double = 1.25, factors: [Double]? = nil,
-        plainStepRounds: Bool = false
+        constants: [Double]?, earlier: Int, round: Double, second: Double = 1.25,
+        factors: [CBv2MTPRoundCostFactor]? = nil, plainStepRounds: Bool = false,
+        draws: (Int) -> Bool = { _ in false }, slower: [CBv2MTPRoundCostFactor] = [.init(1)], seeds: Bool = false
     ) -> [Int] {
         let controller = CBv2MTPDepthController(
             maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
@@ -233,8 +236,9 @@ struct CBv2MTPRequestProbeTests {
             return UInt64(Double(plainNanos) * steps * (0.97 + 0.06 * Double(state >> 40) / Double(1 << 24)))
         }
         func request(_ id: Int, kept: [Int]) -> [Int] {
+            let drawn = draws(id)
             controller.beginWorkload(
-                rowIDs: [CBv2RequestID(UInt64(id))], plainStepRounds: plainStepRounds)
+                rowIDs: [CBv2RequestID(UInt64(id))], plainStepRounds: plainStepRounds, draws: drawn)
             var (depths, rounds) = ([Int](), 0)
             for _ in 0 ..< 400 {
                 let decision = controller.select(plannedDecodeRows: 1, canSpeculate: true)
@@ -253,10 +257,12 @@ struct CBv2MTPRequestProbeTests {
                     rounds += 1
                     controller.observeAcceptance(
                         decodeRowBucket: 1, drafted: decision.depth, accepted: accepted)
+                    let entry = slower[min(decision.depth, slower.count) - 1]
+                    let seed = seeds && depths.dropLast().last == 0 ? nanos(1) : 0
+                    let steps = round * (decision.depth == 1 ? 1 : second) * (drawn ? entry.drawn : entry.greedy)
                     controller.recordCommittedVerification(
-                        decision: decision,
-                        wallTimeNanos: nanos(round * (decision.depth == 1 ? 1 : second)),
-                        committedTokens: accepted + 1, rowCount: 1)
+                        decision: decision, wallTimeNanos: seed + nanos(steps),
+                        committedTokens: accepted + 1, rowCount: 1, seedNanos: seed)
                 }
             }
             return depths
@@ -292,6 +298,10 @@ struct CBv2MTPRequestProbeTests {
         #expect(counted() > before)
     }
 
+    private static func both(_ factors: Double...) -> [CBv2MTPRoundCostFactor] {
+        factors.map { CBv2MTPRoundCostFactor($0) }
+    }
+
     /// An engine whose rounds gained 5% and 4% on its plain steps drafts, with these factors, exactly where the slower
     /// one does: on a fresh engine, after other requests, and with every scatter of the clock. Not without them.
     @Test func factorsGiveBackThePlacesOfASlowerRound() {
@@ -301,7 +311,7 @@ struct CBv2MTPRequestProbeTests {
                 let before = Self.places(
                     constants: nil, earlier: earlier, round: round * 1.05, second: 1.25 * 1.04 / 1.05)
                 #expect(
-                    Self.places(constants: nil, earlier: earlier, round: round, factors: [1.05, 1.04]) == before,
+                    Self.places(constants: nil, earlier: earlier, round: round, factors: Self.both(1.05, 1.04)) == before,
                     "\(earlier) requests before, \(round) steps a round")
                 if Self.places(constants: nil, earlier: earlier, round: round) != before { moved += 1 }
             }
@@ -313,15 +323,15 @@ struct CBv2MTPRequestProbeTests {
     @Test func factorsLeaveEverythingElseAlone() {
         for earlier in [0, 1, 4, 7] {
             let measured = Self.places(constants: nil, earlier: earlier, round: 1.4)
-            #expect(Self.places(constants: nil, earlier: earlier, round: 1.4, factors: [1, 1]) == measured)
+            #expect(Self.places(constants: nil, earlier: earlier, round: 1.4, factors: Self.both(1, 1)) == measured)
             #expect(
-                Self.places(constants: nil, earlier: earlier, round: 1.4, factors: [1.3])
-                    == Self.places(constants: nil, earlier: earlier, round: 1.4, factors: [1.3, 1.3]))
+                Self.places(constants: nil, earlier: earlier, round: 1.4, factors: Self.both(1.3))
+                    == Self.places(constants: nil, earlier: earlier, round: 1.4, factors: Self.both(1.3, 1.3)))
             #expect(
-                Self.places(constants: [1.5, 1.9], earlier: earlier, round: 1.4, factors: [2, 2])
+                Self.places(constants: [1.5, 1.9], earlier: earlier, round: 1.4, factors: Self.both(2, 2))
                     == Self.places(constants: [1.5, 1.9], earlier: earlier, round: 1.4))
         }
-        func company(_ factors: [Double]?) -> [Int] {
+        func company(_ factors: [CBv2MTPRoundCostFactor]?) -> [Int] {
             let controller = CBv2MTPDepthController(
                 maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
                 loneRoundCostFactors: factors)
@@ -340,7 +350,7 @@ struct CBv2MTPRequestProbeTests {
                 return decision.depth
             }
         }
-        #expect(company([2, 2]) == company(nil))
+        #expect(company(Self.both(2, 2)) == company(nil))
         #expect(company(nil).contains { $0 > 0 })
     }
 
@@ -348,22 +358,27 @@ struct CBv2MTPRequestProbeTests {
     /// words. The same request without them follows both.
     @Test func exactRoundsKeepTheirMeasuredCosts() {
         for earlier in [0, 1, 4, 7] {
-            func drafted(_ constants: [Double]?, _ factors: [Double]?, plain: Bool) -> [Int] {
+            func drafted(
+                _ constants: [Double]?, _ factors: [CBv2MTPRoundCostFactor]?, plain: Bool
+            ) -> [Int] {
                 Self.places(
                     constants: constants, earlier: earlier, round: 1.4, factors: factors, plainStepRounds: plain)
             }
             let exact = drafted(nil, nil, plain: true)
             #expect(exact.contains(1))
-            #expect(drafted(nil, [1.3, 1.3], plain: true) == exact)
+            #expect(drafted(nil, Self.both(1.3, 1.3), plain: true) == exact)
             #expect(drafted([1.9, 2.4], nil, plain: true) == exact)
-            #expect(!drafted(nil, [1.3, 1.3], plain: false).contains(1) || earlier == 0)
-            #expect(drafted(nil, [1.3, 1.3], plain: false) != drafted(nil, nil, plain: false))
+            #expect(!drafted(nil, Self.both(1.3, 1.3), plain: false).contains(1) || earlier == 0)
+            #expect(drafted(nil, Self.both(1.3, 1.3), plain: false) != drafted(nil, nil, plain: false))
         }
     }
 
-    /// The factors enter the comparison only: what is measured, and when, stays what it is without them.
-    @Test func factorsDoNotTouchTheMeasuredCosts() {
-        func measured(_ factors: [Double]?) -> (depths: [Int], rounds: [Int: Double], inputs: [CBv2MTPCostInput]) {
+    /// The factors enter the remembered cost of a round only: what is run, and every other stored time, stays what it is
+    /// without them.
+    @Test func factorsScaleOnlyTheRememberedRounds() {
+        func measured(_ factors: [CBv2MTPRoundCostFactor]?) -> (
+            depths: [Int], rounds: [Int: Double], inputs: [CBv2MTPCostInput]
+        ) {
             let controller = CBv2MTPDepthController(
                 maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
                 loneRoundCostFactors: factors)
@@ -373,18 +388,100 @@ struct CBv2MTPRequestProbeTests {
                 decisions.map(\.depth), controller.roundCostsForTesting(decodeRowBucket: 1),
                 controller.snapshot().costInputs)
         }
-        let (plain, scaled) = (measured(nil), measured([1.05, 1.04]))
-        #expect(plain.rounds == [1: Double(Self.roundNanos(1)), 2: Double(Self.roundNanos(2))])
+        let (plain, scaled) = (measured(nil), measured(Self.both(1.5, 1.25)))
+        #expect(plain.rounds == [1: 15_000_000, 2: 20_000_000])
+        #expect(scaled.rounds == [1: 22_500_000, 2: 25_000_000])
         #expect(scaled.depths == plain.depths)
-        #expect(scaled.rounds == plain.rounds)
         #expect(scaled.inputs == plain.inputs)
+    }
+
+    /// Two windows of one draft on a warm engine, by hand. At temperature 0: eight rounds of 10 ms and one plain step of
+    /// 6.4 ms before them, (80 * 1.25 + 6.4) / 8 = 13.3 ms. Drawn: eight of 11 ms and the same step, (88 * 1.5 + 6.4) / 8
+    /// = 17.3 ms. The second window moves the memory by 0.3 of the difference: 14.5 ms, or 16.1 ms the other way round.
+    @Test func aWindowIsScaledByTheKindOfItsRequestWithoutItsPlainStep() {
+        func remembered(_ order: [Bool], factors: [CBv2MTPRoundCostFactor]?) -> [Double] {
+            let controller = CBv2MTPDepthController(
+                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+                loneRoundCostFactors: factors)
+            func window(_ id: UInt64, drawn: Bool) {
+                controller.beginWorkload(rowIDs: [CBv2RequestID(id)], draws: drawn)
+                for index in 0 ..< 8 {
+                    let seed: UInt64 = index == 0 ? 6_400_000 : 0
+                    controller.recordCommittedVerification(
+                        decision: .init(depth: 1, decodeRowBucket: 1, reason: "goodput", isExploration: false),
+                        wallTimeNanos: seed + (drawn ? 11_000_000 : 10_000_000), committedTokens: 2, rowCount: 1,
+                        seedNanos: seed)
+                }
+                controller.invalidateWorkload()
+            }
+            window(1, drawn: false)
+            // The first window holds the round that compiles; its learning goes, the known shape stays.
+            controller.resetLearning()
+            return order.enumerated().map { index, drawn in
+                window(UInt64(index + 2), drawn: drawn)
+                return (controller.roundCostsForTesting(decodeRowBucket: 1)[1] ?? 0).rounded()
+            }
+        }
+        let kinds = [CBv2MTPRoundCostFactor(greedy: 1.25, drawn: 1.5)]
+        #expect(remembered([false, true], factors: kinds) == [13_300_000, 14_500_000])
+        #expect(remembered([true, false], factors: kinds) == [17_300_000, 16_100_000])
+        #expect(remembered([false, true], factors: nil) == [10_800_000, 11_100_000])
+        #expect(remembered([true, false], factors: nil) == [11_800_000, 11_500_000])
+    }
+
+    /// Requests of both kinds after one another: with a factor per kind the faster engine drafts exactly where the slower
+    /// one does, whichever kind came before. Not with the kinds exchanged, nor with one number for both.
+    @Test(arguments: [false, true])
+    func bothKindsDraftWhereTheSlowerEngineDrafts(lastDraws: Bool) {
+        let kinds = [CBv2MTPRoundCostFactor(greedy: 1.03, drawn: 1.09), .init(1.04)]
+        let exchanged = [CBv2MTPRoundCostFactor(greedy: 1.09, drawn: 1.03), .init(1.04)]
+        var (moved, mixed, one) = (0, 0, 0)
+        for earlier in 0 ..< 24 {
+            for round in [1.42, 1.46, 1.5] {
+                func places(_ factors: [CBv2MTPRoundCostFactor]?, slower: [CBv2MTPRoundCostFactor]) -> [Int] {
+                    Self.places(
+                        constants: nil, earlier: earlier, round: round, factors: factors,
+                        draws: { $0 == 100 ? lastDraws : $0 % 3 != 0 }, slower: slower, seeds: true)
+                }
+                let before = places(nil, slower: kinds)
+                #expect(
+                    places(kinds, slower: [.init(1)]) == before, "\(earlier) requests before, \(round) steps a round")
+                if places(nil, slower: [.init(1)]) != before { moved += 1 }
+                if places(exchanged, slower: [.init(1)]) != before { mixed += 1 }
+                if places(Self.both(1.06, 1.04), slower: [.init(1)]) != before { one += 1 }
+            }
+        }
+        #expect(moved > 0 && mixed > 0 && one > 0, "\(moved) \(mixed) \(one)")
+    }
+
+    /// The temperature alone decides the kind, as in the sampler: top-p, top-k and min-p draw nothing at temperature 0.
+    /// A provider passes 0 for a request that names none.
+    @Test func theTemperatureDecidesTheKind() {
+        for sampling in [
+            CBv2SamplingParams(temperature: 0), .init(temperature: 0, topP: 0.95, topK: 64),
+            .init(temperature: 0, minP: 0.1, seed: 7), .init(temperature: 0.000_001),
+        ] { #expect(!EngineLoopV2.drawsTokens(sampling), "\(sampling.temperature)") }
+        for sampling in [
+            CBv2SamplingParams(temperature: 1), .init(temperature: 0.01), .init(temperature: 0.75, topP: 0.95, topK: 64),
+            .init(temperature: 1, topK: 1),
+        ] { #expect(EngineLoopV2.drawsTokens(sampling), "\(sampling.temperature)") }
+    }
+
+    /// Without request-probe mode the factors are dropped when the controller is made.
+    @Test func factorsNeedTheRequestProbe() {
+        for (probe, kept) in [(nil, false), (2, true)] as [(Int?, Bool)] {
+            let controller = CBv2MTPDepthController(
+                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: probe,
+                loneRoundCostFactors: Self.both(1.5, 1.25))
+            #expect((controller.loneRoundCostFactors != nil) == kept)
+        }
     }
 
     /// The log's `scaled-round-costs(drafts)` counts every choice between multiplied costs.
     @Test func choicesFromScaledCostsAreCounted() {
         func counted() -> UInt64 { CBv2WayCounts.bySize(.scaledRoundCosts).values.reduce(0, +) }
         let before = counted()
-        _ = Self.places(constants: nil, earlier: 0, round: 1.4, factors: [1.05, 1.04])
+        _ = Self.places(constants: nil, earlier: 0, round: 1.4, factors: Self.both(1.05, 1.04))
         #expect(counted() > before)
     }
 

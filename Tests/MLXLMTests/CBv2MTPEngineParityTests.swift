@@ -1898,7 +1898,7 @@ struct CBv2MTPEngineParityTests {
         let prompt = makePromptTokens(length: 23, seed: 0xC0, vocabSize: vocabSize)
         func counted() -> UInt64 { CBv2WayCounts.bySize(.scaledRoundCosts).values.reduce(0, +) }
         var answers: [[Int]] = []
-        for factors in [nil, [1.05, 1.04]] as [[Double]?] {
+        for factors in [nil, [.init(1.05), .init(1.04)]] as [[CBv2MTPRoundCostFactor]?] {
             let drafter = try Gemma4CBv2MTPDrafter(
                 drafter: fixture.drafter, target: fixture.target, batchesVerifyColumnsAsDecodeRows: nil,
                 loneRoundCostFactors: factors)
@@ -1916,10 +1916,46 @@ struct CBv2MTPEngineParityTests {
         #expect(Set(answers).count == 1)
     }
 
+    /// Each request's windows take the factor of its own kind, counted by kind, one after the other on one engine.
+    @Test func roundCostFactorsFollowTheRequestsKind() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let drafter = try Gemma4CBv2MTPDrafter(
+            drafter: fixture.drafter, target: fixture.target, batchesVerifyColumnsAsDecodeRows: nil,
+            loneRoundCostFactors: [.init(greedy: 1.03, drawn: 1.09), .init(1.04)])
+        let engine = makeEngine(
+            target: fixture.target, drafter: drafter, maxSpeculativeBatch: 1, maxConcurrent: 1,
+            verificationMode: .automatic, requestProbeDepth: 2, adaptiveMaxDepth: 2)
+        let prompt = makePromptTokens(length: 23, seed: 0xC0, vocabSize: vocabSize)
+        func counted(_ way: CBv2WayCounts.Way) -> UInt64 { CBv2WayCounts.bySize(way).values.reduce(0, +) }
+        let requests: [(CBv2SamplingParams, draws: Bool)] = [
+            (.init(temperature: 0), false), (.init(temperature: 0.8, topP: 0.95, topK: 16, seed: 42), true),
+            (.init(temperature: 0, topP: 0.95, topK: 16), false), (.init(temperature: 1, seed: 7), true),
+        ]
+        for (index, (sampling, draws)) in requests.enumerated() {
+            let before = (counted(.scaledGreedyWindows), counted(.scaledDrawnWindows))
+            var asked = request(id: UInt64(index + 1), prompt: prompt, maxTokens: 120)
+            asked.sampling = sampling
+            _ = try await run(engine, asked)
+            let taken = (counted(.scaledGreedyWindows) - before.0, counted(.scaledDrawnWindows) - before.1)
+            #expect((taken.0 > 0) == !draws && (taken.1 > 0) == draws, "request \(index): \(taken)")
+        }
+        await engine.shutdown()
+    }
+
     @Test func roundCostFactorsTakeOnlyNumbersInRange() {
-        #expect(Gemma4CBv2MTPDrafter.roundCostFactors("1.05,1.04") == [1.05, 1.04])
-        #expect(Gemma4CBv2MTPDrafter.roundCostFactors(" 0.97 , 2 ") == [0.97, 2])
-        for raw in [nil, "", "0", "off", "1.05,", "1.05;1.04", "0.4,1", "1,2.1", "1.05,nan", "1,1,1,1,1,1,1,1"] {
+        func both(_ factors: Double...) -> [CBv2MTPRoundCostFactor] { factors.map { .init($0) } }
+        #expect(Gemma4CBv2MTPDrafter.roundCostFactors("1.05,1.04") == both(1.05, 1.04))
+        #expect(Gemma4CBv2MTPDrafter.roundCostFactors(" 0.97 , 2 ") == both(0.97, 2))
+        #expect(
+            Gemma4CBv2MTPDrafter.roundCostFactors("1.029/1.034,1.025")
+                == [.init(greedy: 1.029, drawn: 1.034), .init(1.025)])
+        #expect(
+            Gemma4CBv2MTPDrafter.roundCostFactors("1.04, 1.02 / 1.03")
+                == [.init(1.04), .init(greedy: 1.02, drawn: 1.03)])
+        for raw in [
+            nil, "", "0", "off", "1.05,", "1.05;1.04", "0.4,1", "1,2.1", "1.05,nan", "1,1,1,1,1,1,1,1", "/", "1.03/",
+            "/1.03,1", "1.03/1.04/1.05", "1.03/2.1,1", "1.03//1.04",
+        ] {
             #expect(Gemma4CBv2MTPDrafter.roundCostFactors(raw) == nil, "\(raw ?? "unset")")
         }
     }

@@ -145,14 +145,14 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     private var draftsAheadOverride: Bool?
     private var wideWindowsOverride: Bool?
     private var loneRoundCostsOverride: [Double]?
-    private var loneRoundCostFactorsOverride: [Double]?
+    private var loneRoundCostFactorsOverride: [CBv2MTPRoundCostFactor]?
     private var exactJSONOverride: Bool?
 
     convenience init(
         drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
         batchesVerifyColumnsAsDecodeRows: Bool?, loneRow: Bool? = nil,
         draftsAhead: Bool? = nil, wideWindows: Bool? = nil, loneRoundCosts: [Double]? = nil,
-        loneRoundCostFactors: [Double]? = nil, exactJSON: Bool? = nil
+        loneRoundCostFactors: [CBv2MTPRoundCostFactor]? = nil, exactJSON: Bool? = nil
     ) throws {
         try self.init(drafter: drafter, target: target)
         self.columnsAsRowsOverride = batchesVerifyColumnsAsDecodeRows
@@ -332,15 +332,29 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     /// gain more than its plain steps drafts at other places, and there near ties
     /// fall the other way. With the factors a round costs as many plain steps as
     /// in the release they were taken from; the clock still decides. They hold
-    /// for one chip and one state of the kernels. Read once per process.
+    /// for one chip and one state of the kernels. `1.05/1.06,1.04` gives a round with
+    /// one draft 1.05 in a request at temperature 0 and 1.06 in one that draws its
+    /// tokens; one number stands for both. Read once per process.
     static let roundCostFactorsKey = "DARKBLOOM_GEMMA4_MTP_ROUND_COST_FACTORS"
     private static let roundCostFactorsInProcess = roundCostFactors(
         ProcessInfo.processInfo.environment[roundCostFactorsKey])
 
-    /// One to seven numbers from 0.5 to 2, separated by commas; anything else is off.
-    static func roundCostFactors(_ raw: String?) -> [Double]? { numbers(raw, in: 0.5 ... 2) }
+    /// One to seven entries separated by commas, each one number from 0.5 to 2 or two
+    /// separated by a slash; anything else is off.
+    static func roundCostFactors(_ raw: String?) -> [CBv2MTPRoundCostFactor]? {
+        guard let raw else { return nil }
+        var factors: [CBv2MTPRoundCostFactor] = []
+        for entry in raw.split(separator: ",", omittingEmptySubsequences: false) {
+            guard
+                let kinds = numbers(entry.replacingOccurrences(of: "/", with: ","), in: 0.5 ... 2),
+                kinds.count <= 2
+            else { return nil }
+            factors.append(.init(greedy: kinds[0], drawn: kinds[kinds.count - 1]))
+        }
+        return factors.count <= 7 ? factors : nil
+    }
 
-    public var loneRoundCostFactors: [Double]? {
+    public var loneRoundCostFactors: [CBv2MTPRoundCostFactor]? {
         loneRoundCostFactorsOverride ?? Self.roundCostFactorsInProcess
     }
 

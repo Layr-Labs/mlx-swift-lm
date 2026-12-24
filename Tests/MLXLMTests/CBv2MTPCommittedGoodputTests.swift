@@ -16,7 +16,7 @@ struct CBv2MTPCommittedGoodputTests {
         let seeded = clock.observe(
             measurement: measurement(depth: 1), completedAtNanos: 124,
             isolatedWallTimeNanos: 14, rowIDs: rows, committedTokens: 2)
-        #expect(seeded == .init(wallTimeNanos: 24, committedTokens: 3))
+        #expect(seeded == .init(wallTimeNanos: 24, committedTokens: 3, seedNanos: 8))
         let continued = clock.observe(
             measurement: measurement(depth: 1), completedAtNanos: 140,
             isolatedWallTimeNanos: 14, rowIDs: rows, committedTokens: 2)

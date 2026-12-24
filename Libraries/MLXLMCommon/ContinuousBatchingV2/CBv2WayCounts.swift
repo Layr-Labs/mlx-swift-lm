@@ -40,6 +40,7 @@ public enum CBv2WayCounts {
         case scaledRoundCosts
         case exactRounds
         case bannedToken, bannedTokenWon
+        case scaledGreedyWindows, scaledDrawnWindows
 
         var label: String {
             switch self {
@@ -97,6 +98,8 @@ public enum CBv2WayCounts {
             case .exactRounds: "exact-rounds(drafts)"
             case .bannedToken: "banned-token(rows)"
             case .bannedTokenWon: "banned-token-won(rows)"
+            case .scaledGreedyWindows: "scaled-greedy-windows(drafts)"
+            case .scaledDrawnWindows: "scaled-drawn-windows(drafts)"
             }
         }
     }

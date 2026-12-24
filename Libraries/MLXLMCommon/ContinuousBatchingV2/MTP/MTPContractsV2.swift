@@ -272,6 +272,20 @@ public struct CBv2MTPRowCapture {
 /// per-row captures (padded/stacked batch KV, per-row masks, positions).
 public protocol CBv2MTPPreparedCapture: AnyObject {}
 
+/// What the measured time of a draft round is multiplied by, for a request at temperature 0
+/// and for one that draws its tokens: drawing takes a different share of a round.
+public struct CBv2MTPRoundCostFactor: Equatable, Sendable {
+    public let greedy: Double
+    public let drawn: Double
+
+    public init(greedy: Double, drawn: Double) {
+        self.greedy = greedy
+        self.drawn = drawn
+    }
+
+    public init(_ both: Double) { self.init(greedy: both, drawn: both) }
+}
+
 /// The engine's view of a drafter. Implemented in MLXLLM by an adapter over
 /// `Gemma4AssistantDraftModel` bound to the engine's target model (the
 /// adapter owns target-embedding lookup, mask construction, and greedy
@@ -343,7 +357,7 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// Request-probe mode: factors on the measured cost of a round of a row that
     /// decodes alone, by depth (`CBv2MTPDepthController.loneRoundCostFactors`).
     /// Default nil.
-    var loneRoundCostFactors: [Double]? { get }
+    var loneRoundCostFactors: [CBv2MTPRoundCostFactor]? { get }
     /// Draft positions (0-based) up to which a fully accepted round lends the
     /// next position bounded optimism in the marginal policy's per-request
     /// acceptance estimate (`CBv2MTPRequestAcceptanceState.observe`): a round
@@ -410,7 +424,7 @@ extension CBv2MTPDrafter {
     public var refreshesColdCostEstimates: Bool { false }
     public var followsInklingAdaptiveDepth: Bool { false }
     public var loneRoundCosts: [Double]? { nil }
-    public var loneRoundCostFactors: [Double]? { nil }
+    public var loneRoundCostFactors: [CBv2MTPRoundCostFactor]? { nil }
     public var fullAcceptanceOptimismLimit: Int? { nil }
 }
 
