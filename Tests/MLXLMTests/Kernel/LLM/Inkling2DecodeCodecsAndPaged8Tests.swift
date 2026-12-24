@@ -249,6 +249,46 @@ extension KernelTests {
             #expect(Inkling2BytesProjection.cachedEntryCounts(for: parts + [output]).codes == singles)
         }
 
+        /// `DARKBLOOM_INKLING2_PREFILL_UNEMBED=0`: no way to the output layer's product codes it, not
+        /// the prefill's and not the ordinary one, and the products keep their bits.
+        @Test func uncodedOutputLayerStaysUncodedOnEveryWay() throws {
+            let k = 2304
+            let w =
+                (MLXRandom.normal(
+                    [Inkling2BytesProjection.unembedRows, k], key: MLXRandom.key(940)) * 0.04)
+                .asType(.bfloat16)
+            let other = (MLXRandom.normal([1024, k], key: MLXRandom.key(941)) * 0.04).asType(.bfloat16)
+            let x = (MLXRandom.normal([1, k], key: MLXRandom.key(942)) * 0.5).asType(.bfloat16)
+            eval(w, other, x)
+            defer { Inkling2BytesProjection.invalidate(weights: [w, other]) }
+            func with<T>(_ codes: Bool, _ body: () throws -> T) rethrows -> T {
+                try Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                    try Inkling2BytesProjection.$prefillUnembedOverride.withValue(codes, operation: body)
+                }
+            }
+            let raw = try #require(
+                Inkling2DecodeSwitches.$losslessCodecOverride.withValue(false) {
+                    Inkling2Kernels.rowProduct(x, transposedWeight: w)
+                })
+            let before = Inkling2BytesProjection.residentBytes().singles
+            try with(false) {
+                #expect(Inkling2BytesProjection.prefillGemv(x, w) == nil)
+                #expect(Inkling2BytesProjection.product(x, w) == nil)
+                #expect(Inkling2BytesProjection.coded(w) == nil)
+                let plain = try #require(Inkling2Kernels.rowProduct(x, transposedWeight: w))
+                eval(raw, plain)
+                #expect(Self.bitsEqual(plain, raw))
+            }
+            #expect(Inkling2BytesProjection.residentBytes().singles == before)
+            #expect(Inkling2BytesProjection.cachedEntryCounts(for: [w]).codes == 0)
+            // Every other matrix is still coded, and so is the output layer with the switch on.
+            #expect(with(false) { Inkling2BytesProjection.product(x, other) } != nil)
+            let coded = try #require(with(true) { Inkling2BytesProjection.product(x, w) })
+            eval(coded)
+            #expect(Self.bitsEqual(coded, raw))
+            #expect(Inkling2BytesProjection.residentBytes().singles > before)
+        }
+
         @Test func bf16WindowCodecZeroUlpParityFallbackAndKillSwitch() throws {
             let k = 2304
             let w0 = (MLXRandom.normal([1024, k], key: MLXRandom.key(201)) * 0.04)

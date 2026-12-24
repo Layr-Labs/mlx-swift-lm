@@ -2660,9 +2660,14 @@ public enum Inkling2BytesProjection {
     /// `DARKBLOOM_INKLING2_CODEC_LOG=1` logs expert codec choices (diagnostics; read by the expert kernels' load path).
     static let codecLogEnabled: Bool = Inkling2DecodeSwitches.envFlag(
         "DARKBLOOM_INKLING2_CODEC_LOG", default: false)
-    /// `DARKBLOOM_INKLING2_PREFILL_UNEMBED=0` disables 0-ULP lossless `k4` prefill `lm_head` GEMV.
-    static let prefillUnembedEnabled: Bool = Inkling2DecodeSwitches.envFlag(
+    /// `DARKBLOOM_INKLING2_PREFILL_UNEMBED=0` disables 0-ULP lossless `k4` prefill `lm_head` GEMV
+    /// and leaves the output layer uncoded on every other way to its product (`coded`).
+    static let prefillUnembedRequested: Bool = Inkling2DecodeSwitches.envFlag(
         "DARKBLOOM_INKLING2_PREFILL_UNEMBED")
+    @TaskLocal static var prefillUnembedOverride: Bool? = nil
+    static var prefillUnembedEnabled: Bool { prefillUnembedOverride ?? prefillUnembedRequested }
+    /// Rows from which a matrix is the output layer: no other one has a row per token.
+    static let unembedRows = 32_768
     @TaskLocal public static var override: Bool? = nil
     public static var active: Bool {
         Inkling2DecodeSwitches.losslessCodecActive && (override ?? enabled)
@@ -2940,7 +2945,7 @@ public enum Inkling2BytesProjection {
         else { return nil }
         let n = w.dim(0)
         let k = w.dim(1)
-        guard n >= 32768, k >= 128, k % 128 == 0, x.dim(-1) == k else { return nil }
+        guard n >= unembedRows, k >= 128, k % 128 == 0, x.dim(-1) == k else { return nil }
         let rows = x.size / k
         guard rows == 1 else { return nil }
         guard let bank = coded(w, buildTile: false), let packed = bank.packed else { return nil }
@@ -2966,7 +2971,7 @@ public enum Inkling2BytesProjection {
     }
 
     private static func coded(_ w: MLXArray, buildTile: Bool) -> Inkling2BytesRows? {
-        guard active else { return nil }
+        guard active, prefillUnembedEnabled || w.dim(0) < unembedRows else { return nil }
         var added = false
         defer { if added { logResident("single \(w.dim(0)) x \(w.dim(1))") } }
         return lock.withLock {
