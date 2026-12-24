@@ -350,10 +350,12 @@ extension KernelTests {
                 }
             }
 
+            // The head has a row per token the model can write, without the padded tail.
+            let vocabulary = target.cbv2CertifiedVocabularySize
             let hidden = MLXRandom.normal([3, 3, 256], key: MLXRandom.key(5)).asType(.bfloat16)
             for (rows, fulfilled) in [(2, true), (3, false)] {
                 let offer = CBv2CertifiedTokenRequest(
-                    vocabularySize: Self.vocabulary,
+                    vocabularySize: vocabulary,
                     greedy: Array(repeating: true, count: rows * 3), temperature: nil, noise: nil,
                     bans: Array(repeating: 7, count: rows * 3))
                 let out = Inkling2Model.$certifiedBanOverride.withValue(true) {
@@ -364,7 +366,7 @@ extension KernelTests {
                     }
                 }
                 #expect(offer.isFulfilled == fulfilled, "\(rows) x 3 rows")
-                #expect(out.dim(2) == (fulfilled ? 1 : Self.vocabulary))
+                #expect(out.dim(2) == (fulfilled ? 1 : vocabulary))
             }
         }
 
