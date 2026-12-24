@@ -589,6 +589,7 @@ def:
         - "Tests/MLXLMTests/ResidualRMSNormM4GateTests.swift"
         - "Tests/MLXLMTests/ModelComponentTests.swift"
         - "Tests/MLXLMTests/WeightFileSnapshotTests.swift"
+        - "Tests/MLXLMTests/LoadWeightsTests.swift"
         - "Tests/MLXLMTests/ReasoningEventEmitterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/StopStringFilterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/VideoReaderRetryTests.swift"
