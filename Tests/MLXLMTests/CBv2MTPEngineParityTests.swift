@@ -1892,6 +1892,38 @@ struct CBv2MTPEngineParityTests {
         #expect((first.rounds == again.rounds) == constant, "\(first.rounds) \(again.rounds)")
     }
 
+    /// The drafter's factors reach the engine's controller; what the target writes stays the same.
+    @Test func roundCostFactorsReachTheEngine() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = makePromptTokens(length: 23, seed: 0xC0, vocabSize: vocabSize)
+        func counted() -> UInt64 { CBv2WayCounts.bySize(.scaledRoundCosts).values.reduce(0, +) }
+        var answers: [[Int]] = []
+        for factors in [nil, [1.05, 1.04]] as [[Double]?] {
+            let drafter = try Gemma4CBv2MTPDrafter(
+                drafter: fixture.drafter, target: fixture.target, batchesVerifyColumnsAsDecodeRows: nil,
+                loneRoundCostFactors: factors)
+            let engine = makeEngine(
+                target: fixture.target, drafter: drafter, maxSpeculativeBatch: 1, maxConcurrent: 1,
+                verificationMode: .automatic, requestProbeDepth: 2, adaptiveMaxDepth: 2)
+            let before = counted()
+            for id in 0 ..< 2 {
+                answers.append(
+                    try await run(engine, request(id: UInt64(id + 1), prompt: prompt, maxTokens: 120)).tokens)
+            }
+            await engine.shutdown()
+            if factors != nil { #expect(counted() > before) }
+        }
+        #expect(Set(answers).count == 1)
+    }
+
+    @Test func roundCostFactorsTakeOnlyNumbersInRange() {
+        #expect(Gemma4CBv2MTPDrafter.roundCostFactors("1.05,1.04") == [1.05, 1.04])
+        #expect(Gemma4CBv2MTPDrafter.roundCostFactors(" 0.97 , 2 ") == [0.97, 2])
+        for raw in [nil, "", "0", "off", "1.05,", "1.05;1.04", "0.4,1", "1,2.1", "1.05,nan", "1,1,1,1,1,1,1,1"] {
+            #expect(Gemma4CBv2MTPDrafter.roundCostFactors(raw) == nil, "\(raw ?? "unset")")
+        }
+    }
+
     @Test func roundCostsTakeOnlyNumbersInRange() {
         #expect(Gemma4CBv2MTPDrafter.roundCosts("1.60,1.83") == [1.6, 1.83])
         #expect(Gemma4CBv2MTPDrafter.roundCosts(" 1.5 , 2 ") == [1.5, 2])

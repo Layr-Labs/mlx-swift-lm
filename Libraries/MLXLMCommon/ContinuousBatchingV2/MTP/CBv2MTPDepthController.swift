@@ -231,6 +231,12 @@ final class CBv2MTPDepthController {
     /// from its own drafts alone, not from the clock, earlier requests or a
     /// fresh engine. Depths past the last entry are not chosen. nil: measured.
     let loneRoundCosts: [Double]?
+    /// Request-probe mode, a row that decodes alone: what the measured cost of a
+    /// round is multiplied by when depths are compared (entry 0: one draft; a
+    /// depth past the last entry takes the last one). When and how often costs
+    /// are measured stays the same, and so do the stored values.
+    /// `loneRoundCosts` leaves nothing measured, so it wins. nil: as measured.
+    let loneRoundCostFactors: [Double]?
     private var buckets: [Int: BucketState] = [:]
     /// Request-probe mode: completed probe windows by outcome since the
     /// engine started: `won` (a depth beat ordinary decode), `lost` (ordinary
@@ -253,7 +259,8 @@ final class CBv2MTPDepthController {
         maxDepth: Int, fixedDepth: Int?, fixedDepthByDecodeRows: [Int]? = nil,
         maxDepthByDecodeRows: [Int]? = nil, useCommittedDecodeBaseline: Bool = false,
         exactWidthKeys: Bool = false, recordsExecutedDraftDepth: Bool = false, requestProbeDepth: Int? = nil,
-        probesLoneRowOnly: Bool = false, loneRoundCosts: [Double]? = nil
+        probesLoneRowOnly: Bool = false, loneRoundCosts: [Double]? = nil,
+        loneRoundCostFactors: [Double]? = nil
     ) {
         let resolvedMax = min(max(maxDepth, 0), CBv2MTPConfig.testedMaxDraftTokens)
         self.maxDepth = resolvedMax
@@ -273,11 +280,19 @@ final class CBv2MTPDepthController {
         self.probesLoneRowOnly = probesLoneRowOnly && self.requestProbeDepth != nil
         self.loneRoundCosts =
             self.requestProbeDepth != nil && loneRoundCosts?.isEmpty == false ? loneRoundCosts : nil
+        self.loneRoundCostFactors =
+            self.requestProbeDepth != nil && self.loneRoundCosts == nil
+                && loneRoundCostFactors?.isEmpty == false ? loneRoundCostFactors : nil
     }
 
     /// The constant round costs of this bucket; nil where it measures them.
     private func constantCosts(bucket: Int) -> [Double]? {
         bucket == 1 ? loneRoundCosts : nil
+    }
+
+    /// The factors on this bucket's measured round costs; nil where they count as measured.
+    private func costFactors(bucket: Int) -> [Double]? {
+        bucket == 1 ? loneRoundCostFactors : nil
     }
 
 
@@ -770,9 +785,10 @@ final class CBv2MTPDepthController {
     /// (ordinary decode after a probe) by the hysteresis. A depth whose round
     /// cost was never measured comes first, for one window (`measuring`).
     /// Only depths within the plan's ceiling are measured or chosen.
-    /// With `constants`, those are the costs and nothing is measured.
+    /// With `constants`, those are the costs and nothing is measured. `factors`
+    /// multiply the measured round costs, never the plain step.
     private func depthAfterWindow(
-        state: BucketState, constants: [Double]?
+        state: BucketState, constants: [Double]?, factors: [Double]?
     ) -> (depth: Int, measuring: Bool) {
         let ceiling = min(
             maxDepth, state.depthCeiling ?? maxDepth, constants?.count ?? maxDepth)
@@ -783,7 +799,8 @@ final class CBv2MTPDepthController {
             guard let round = constants?[depth - 1] ?? state.roundCosts[depth]?.ewmaNanos,
                 round > 0
             else { return nil }
-            return state.acceptance.expectedCommitted(depth: depth) / round
+            let factor = factors.map { $0[min(depth, $0.count) - 1] } ?? 1
+            return state.acceptance.expectedCommitted(depth: depth) / (round * factor)
         }
         if let unmeasured = (1 ... ceiling).first(where: { goodput($0) == nil }) {
             return (unmeasured, true)
@@ -816,8 +833,11 @@ final class CBv2MTPDepthController {
         }
         let wasProbe = decision.reason == "probe"
         let constants = constantCosts(bucket: decision.decodeRowBucket)
-        let (next, measuring) = depthAfterWindow(state: state, constants: constants)
+        let factors = costFactors(bucket: decision.decodeRowBucket)
+        let (next, measuring) = depthAfterWindow(
+            state: state, constants: constants, factors: factors)
         if constants != nil { CBv2WayCounts.took(.constantRoundCosts, next) }
+        if factors != nil, !measuring { CBv2WayCounts.took(.scaledRoundCosts, next) }
         if wasProbe {
             let outcome = next == 0 ? "lost" : measuring ? "measuring" : "won"
             probeOutcomes[outcome, default: 0] += 1

@@ -120,13 +120,15 @@ struct CBv2MTPRequestProbeTests {
         }
     }
 
-    /// The depths of one request's steps on an engine whose rounds cost `round` plain steps (a quarter more with a
+    /// The depths of one request's steps on an engine whose rounds cost `round` plain steps (`second` times that with a
     /// second draft) under a clock that scatters by 3%, after `earlier` other requests. Five of eight first drafts
     /// are kept, never a second one: 1.625 words a round, so one draft pays below 1.548 plain steps.
-    private static func places(constants: [Double]?, earlier: Int, round: Double) -> [Int] {
+    private static func places(
+        constants: [Double]?, earlier: Int, round: Double, second: Double = 1.25, factors: [Double]? = nil
+    ) -> [Int] {
         let controller = CBv2MTPDepthController(
             maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
-            loneRoundCosts: constants)
+            loneRoundCosts: constants, loneRoundCostFactors: factors)
         var state = UInt64(earlier + 1) &* 7_919
         func nanos(_ steps: Double) -> UInt64 {
             state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
@@ -154,7 +156,7 @@ struct CBv2MTPRequestProbeTests {
                         decodeRowBucket: 1, drafted: decision.depth, accepted: accepted)
                     controller.recordCommittedVerification(
                         decision: decision,
-                        wallTimeNanos: nanos(round * (decision.depth == 1 ? 1 : 1.25)),
+                        wallTimeNanos: nanos(round * (decision.depth == 1 ? 1 : second)),
                         committedTokens: accepted + 1, rowCount: 1)
                 }
             }
@@ -188,6 +190,80 @@ struct CBv2MTPRequestProbeTests {
         func counted() -> UInt64 { CBv2WayCounts.bySize(.constantRoundCosts).values.reduce(0, +) }
         let before = counted()
         _ = Self.places(constants: [1.6, 1.94], earlier: 0, round: 1.4)
+        #expect(counted() > before)
+    }
+
+    /// An engine whose rounds gained 5% and 4% on its plain steps drafts, with these factors, exactly where the slower
+    /// one does: on a fresh engine, after other requests, and with every scatter of the clock. Not without them.
+    @Test func factorsGiveBackThePlacesOfASlowerRound() {
+        var moved = 0
+        for earlier in 0 ..< 24 {
+            for round in [1.46, 1.5, 1.54] {
+                let before = Self.places(
+                    constants: nil, earlier: earlier, round: round * 1.05, second: 1.25 * 1.04 / 1.05)
+                #expect(
+                    Self.places(constants: nil, earlier: earlier, round: round, factors: [1.05, 1.04]) == before,
+                    "\(earlier) requests before, \(round) steps a round")
+                if Self.places(constants: nil, earlier: earlier, round: round) != before { moved += 1 }
+            }
+        }
+        #expect(moved > 0)
+    }
+
+    /// Factors of one change nothing, the last entry stands for deeper rounds, and constant costs win over factors.
+    @Test func factorsLeaveEverythingElseAlone() {
+        for earlier in [0, 1, 4, 7] {
+            let measured = Self.places(constants: nil, earlier: earlier, round: 1.4)
+            #expect(Self.places(constants: nil, earlier: earlier, round: 1.4, factors: [1, 1]) == measured)
+            #expect(
+                Self.places(constants: nil, earlier: earlier, round: 1.4, factors: [1.3])
+                    == Self.places(constants: nil, earlier: earlier, round: 1.4, factors: [1.3, 1.3]))
+            #expect(
+                Self.places(constants: [1.5, 1.9], earlier: earlier, round: 1.4, factors: [2, 2])
+                    == Self.places(constants: [1.5, 1.9], earlier: earlier, round: 1.4))
+        }
+        func company(_ factors: [Double]?) -> [Int] {
+            let controller = CBv2MTPDepthController(
+                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+                loneRoundCostFactors: factors)
+            controller.beginWorkload(rowIDs: [CBv2RequestID(1), CBv2RequestID(2)])
+            for _ in 0 ..< 3 {
+                controller.observeCommittedDecodeInterval(decodeRowBucket: 2, wallTimeNanos: Self.plainNanos)
+            }
+            controller.observeCost(decodeRowBucket: 2, depth: 0, wallTimeNanos: Self.plainNanos)
+            return (0 ..< 60).map { _ in
+                let decision = controller.select(plannedDecodeRows: 2, canSpeculate: true)
+                guard decision.depth > 0 else { return 0 }
+                controller.observeAcceptance(decodeRowBucket: 2, drafted: decision.depth, accepted: decision.depth)
+                controller.recordCommittedVerification(
+                    decision: decision, wallTimeNanos: Self.roundNanos(decision.depth),
+                    committedTokens: 2 * (decision.depth + 1), rowCount: 2)
+                return decision.depth
+            }
+        }
+        #expect(company([2, 2]) == company(nil))
+        #expect(company(nil).contains { $0 > 0 })
+    }
+
+    /// The factors enter the comparison only: what is measured, and when, stays what it is without them.
+    @Test func factorsDoNotTouchTheMeasuredCosts() {
+        func inputs(_ factors: [Double]?) -> [CBv2MTPCostInput] {
+            let controller = CBv2MTPDepthController(
+                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+                loneRoundCostFactors: factors)
+            _ = Self.run(controller, rounds: 40, accepted: { $0 })
+            return controller.snapshot().costInputs
+        }
+        let measured = inputs(nil)
+        #expect(measured.contains { $0.depth == 1 } && measured.contains { $0.depth == 2 })
+        #expect(inputs([1.05, 1.04]) == measured)
+    }
+
+    /// The log's `scaled-round-costs(drafts)` counts every choice between multiplied costs.
+    @Test func choicesFromScaledCostsAreCounted() {
+        func counted() -> UInt64 { CBv2WayCounts.bySize(.scaledRoundCosts).values.reduce(0, +) }
+        let before = counted()
+        _ = Self.places(constants: nil, earlier: 0, round: 1.4, factors: [1.05, 1.04])
         #expect(counted() > before)
     }
 

@@ -144,11 +144,13 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     private var draftsAheadOverride: Bool?
     private var wideWindowsOverride: Bool?
     private var loneRoundCostsOverride: [Double]?
+    private var loneRoundCostFactorsOverride: [Double]?
 
     convenience init(
         drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
         batchesVerifyColumnsAsDecodeRows: Bool?, loneRow: Bool? = nil,
-        draftsAhead: Bool? = nil, wideWindows: Bool? = nil, loneRoundCosts: [Double]? = nil
+        draftsAhead: Bool? = nil, wideWindows: Bool? = nil, loneRoundCosts: [Double]? = nil,
+        loneRoundCostFactors: [Double]? = nil
     ) throws {
         try self.init(drafter: drafter, target: target)
         self.columnsAsRowsOverride = batchesVerifyColumnsAsDecodeRows
@@ -156,6 +158,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
         self.draftsAheadOverride = draftsAhead
         self.wideWindowsOverride = wideWindows
         self.loneRoundCostsOverride = loneRoundCosts
+        self.loneRoundCostFactorsOverride = loneRoundCostFactors
     }
 
     public var batchesVerifyColumnsAsDecodeRows: Bool {
@@ -303,17 +306,39 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
         ProcessInfo.processInfo.environment[roundCostsKey])
 
     /// One to seven numbers from 1 to 10, separated by commas; anything else is off.
-    static func roundCosts(_ raw: String?) -> [Double]? {
+    static func roundCosts(_ raw: String?) -> [Double]? { numbers(raw, in: 1 ... 10) }
+
+    private static func numbers(_ raw: String?, in range: ClosedRange<Double>) -> [Double]? {
         guard let raw else { return nil }
         let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
         let costs = parts.compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
         guard costs.count == parts.count, (1 ... 7).contains(costs.count),
-            costs.allSatisfy({ (1 ... 10).contains($0) })
+            costs.allSatisfy(range.contains)
         else { return nil }
         return costs
     }
 
     public var loneRoundCosts: [Double]? { loneRoundCostsOverride ?? Self.roundCostsInProcess }
+
+    // MARK: - Round costs on an earlier release's scale
+
+    /// `DARKBLOOM_GEMMA4_MTP_ROUND_COST_FACTORS=1.05,1.04`, unset otherwise: what
+    /// the measured cost of a round with one draft, two drafts and so on is
+    /// multiplied by, for a request that decodes alone. A release whose rounds
+    /// gain more than its plain steps drafts at other places, and there near ties
+    /// fall the other way. With the factors a round costs as many plain steps as
+    /// in the release they were taken from; the clock still decides. They hold
+    /// for one chip and one state of the kernels. Read once per process.
+    static let roundCostFactorsKey = "DARKBLOOM_GEMMA4_MTP_ROUND_COST_FACTORS"
+    private static let roundCostFactorsInProcess = roundCostFactors(
+        ProcessInfo.processInfo.environment[roundCostFactorsKey])
+
+    /// One to seven numbers from 0.5 to 2, separated by commas; anything else is off.
+    static func roundCostFactors(_ raw: String?) -> [Double]? { numbers(raw, in: 0.5 ... 2) }
+
+    public var loneRoundCostFactors: [Double]? {
+        loneRoundCostFactorsOverride ?? Self.roundCostFactorsInProcess
+    }
 
     // MARK: - Drafts behind the running round
 

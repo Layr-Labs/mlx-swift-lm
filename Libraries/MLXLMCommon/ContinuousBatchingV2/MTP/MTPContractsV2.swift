@@ -330,6 +330,10 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// depth in plain steps (entry 0: one draft), instead of the engine's
     /// measured times (`CBv2MTPDepthController.loneRoundCosts`). Default nil.
     var loneRoundCosts: [Double]? { get }
+    /// Request-probe mode: factors on the measured cost of a round of a row that
+    /// decodes alone, by depth (`CBv2MTPDepthController.loneRoundCostFactors`).
+    /// Default nil.
+    var loneRoundCostFactors: [Double]? { get }
     /// Draft positions (0-based) up to which a fully accepted round lends the
     /// next position bounded optimism in the marginal policy's per-request
     /// acceptance estimate (`CBv2MTPRequestAcceptanceState.observe`): a round
@@ -394,6 +398,7 @@ extension CBv2MTPDrafter {
     public var verifySortMinimumAssignments: Int? { nil }
     public var refreshesColdCostEstimates: Bool { false }
     public var loneRoundCosts: [Double]? { nil }
+    public var loneRoundCostFactors: [Double]? { nil }
     public var fullAcceptanceOptimismLimit: Int? { nil }
 }
 

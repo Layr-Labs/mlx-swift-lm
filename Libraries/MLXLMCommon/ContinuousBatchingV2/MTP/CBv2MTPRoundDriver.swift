@@ -756,7 +756,8 @@ final class CBv2MTPRoundDriver {
             recordsExecutedDraftDepth: self.recordsExecutedDraftDepth,
             requestProbeDepth: self.config.requestProbeDepth,
             probesLoneRowOnly: self.config.probedDraftTokensByDecodeRows != nil,
-            loneRoundCosts: drafter.loneRoundCosts)
+            loneRoundCosts: drafter.loneRoundCosts,
+            loneRoundCostFactors: drafter.loneRoundCostFactors)
         self.metrics.verificationMode = self.config.verificationMode
         self.metrics.acceptance = self.config.acceptance
         self.metrics.countsPlainEmissions = emittedAccountingEnabled
