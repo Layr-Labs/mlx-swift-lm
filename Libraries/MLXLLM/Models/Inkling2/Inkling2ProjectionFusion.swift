@@ -22,6 +22,16 @@ enum Inkling2ProjectionFusion {
     @TaskLocal static var override: Bool? = nil
     static var active: Bool { (override ?? enabled) && Inkling2StageFusion.active }
 
+    /// `DARKBLOOM_INKLING2_PREP_ANY_LENGTH=1`: `prepareAll` over more than
+    /// `fixedLengthRows` rows reads the row and request counts from its input's
+    /// shape, so one compiled program serves every prompt length. Off by default:
+    /// both are compiled in, and each new length waits for its own compile. The
+    /// counts are only used as integers, so the bits are the same.
+    static let anyLengthEnabled: Bool = Inkling2Env.bool(
+        "DARKBLOOM_INKLING2_PREP_ANY_LENGTH", default: false)
+    @TaskLocal static var anyLengthOverride: Bool? = nil
+    static let fixedLengthRows = 8
+
     static let wideRow = 128
     static let simpleReductionRows = 32
     static let smallRow = 64
@@ -220,23 +230,35 @@ enum Inkling2ProjectionFusion {
         let rThrB = bits(rc.threshold)
         let kThrB = bits(qkThreshold)
         let epsB = bits(eps)
-        let tpl: [(String, any KernelTemplateArg)] = [
+        let anyLength = (anyLengthOverride ?? anyLengthEnabled) && l > fixedLengthRows
+        let types: [(String, any KernelTemplateArg)] = [
             ("T", dtype), ("S", qs.dtype), ("TW", kTaps.dtype), ("Q", kDyn.dtype),
-            ("B", b), ("L", l), ("HQ", qHeads), ("HKV", kvHeads), ("K", kernel), ("BT", bt),
-            ("NSG", nsg),
-            ("DYN", isDyn), ("HAS_PREV", hasPrev), ("TAU", tauMode), ("QTHR", qThrB),
-            ("RTHR", rThrB), ("KTHR", kThrB),
-            ("NEPS", epsB), ("CEPS", bits(clipEpsilon)), ("INV", bits(1 / Float(wideRow))),
-            ("DIV", divB), ("FLR", floorB), ("ALP", alphaB),
         ]
+        let counts: [(String, any KernelTemplateArg)] = anyLength ? [] : [("B", b), ("L", l)]
+        let tpl: [(String, any KernelTemplateArg)] =
+            types + counts + [
+                ("HQ", qHeads), ("HKV", kvHeads), ("K", kernel), ("BT", bt),
+                ("NSG", nsg),
+                ("DYN", isDyn), ("HAS_PREV", hasPrev), ("TAU", tauMode), ("QTHR", qThrB),
+                ("RTHR", rThrB), ("KTHR", kThrB),
+                ("NEPS", epsB), ("CEPS", bits(clipEpsilon)), ("INV", bits(1 / Float(wideRow))),
+                ("DIV", divB), ("FLR", floorB), ("ALP", alphaB),
+            ]
         let key = Key(
-            kind: packed ? 5 : 4, types: [dtype, qs.dtype, kTaps.dtype, kDyn.dtype],
+            kind: (packed ? 5 : 4) + (anyLength ? 2 : 0),
+            types: [dtype, qs.dtype, kTaps.dtype, kDyn.dtype],
             values: [
                 qHeads, kvHeads, kernel, b, l, (isDyn ? 2 : 0) | (hasPrev ? 1 : 0), tauMode, qThrB,
                 rThrB, kThrB, epsB, floorB, alphaB,
             ])
         let launch = launches.launch(key) {
-            let kernelVariant = packed ? prepAllPackedKVKernel : prepAllKernel
+            let kernelVariant =
+                switch (packed, anyLength) {
+                case (true, false): prepAllPackedKVKernel
+                case (false, false): prepAllKernel
+                case (true, true): prepAllPackedKVAnyLengthKernel
+                case (false, true): prepAllAnyLengthKernel
+                }
             var shapes = [
                 [b, l, qHeads, wideRow], [b, l, qHeads, rDim], [b, l, qHeads],
                 [b, l, kvHeads, wideRow], [b, kernel - 1, packed ? 2 * kvC : kvC],
@@ -381,6 +403,14 @@ enum Inkling2ProjectionFusion {
                 return l
             }
         }
+        /// Kinds launched over `rows` rows (tests).
+        func kinds(rows: Int) -> Set<Int> {
+            lock.withLock {
+                Set(
+                    launches.keys.filter { $0.values.count > 4 && $0.values[4] == rows }.map(\.kind)
+                )
+            }
+        }
     }
     static let launches = Launches()
 
@@ -498,15 +528,23 @@ enum Inkling2ProjectionFusion {
 
     static let prepAllKernel = makePrepAllKernel(packedHistory: false)
     static let prepAllPackedKVKernel = makePrepAllKernel(packedHistory: true)
+    static let prepAllAnyLengthKernel = makePrepAllKernel(packedHistory: false, anyLength: true)
+    static let prepAllPackedKVAnyLengthKernel = makePrepAllKernel(
+        packedHistory: true, anyLength: true)
 
-    private static func makePrepAllKernel(packedHistory: Bool) -> MLXFast.MLXFastKernel {
+    private static func makePrepAllKernel(
+        packedHistory: Bool, anyLength: Bool = false
+    ) -> MLXFast.MLXFastKernel {
+        // Empty keeps the compiled-in counts' text as it was.
+        let counts = anyLength ? "int B=qx_shape[0], L=qx_shape[1]; " : ""
         let historyPointer = packedHistory ? "knext + (isV ? HKV * 128 : 0)" : "isV?vnext:knext"
         let historyChannels = packedHistory ? "2 * HKV * 128" : "HKV*128"
         var outputNames = ["qy", "ry", "sy", "ky", "knext", "vy"]
         if !packedHistory { outputNames.append("vnext") }
         return MLXFast.metalKernel(
-            name: packedHistory
-                ? "inkling2_projection_prep_all_packed_kv" : "inkling2_projection_prep_all",
+            name: (packedHistory
+                ? "inkling2_projection_prep_all_packed_kv" : "inkling2_projection_prep_all")
+                + (anyLength ? "_any_length" : ""),
             inputNames: [
                 "qx", "qs", "rx", "rs", "sx", "pos", "kx", "kprev", "ktaps", "kdyn", "vx", "vprev",
                 "vtaps", "vdyn",
@@ -514,7 +552,7 @@ enum Inkling2ProjectionFusion {
             outputNames: outputNames,
             source: #"""
                 #pragma clang fp contract(off)
-                int lane=int(thread_index_in_simdgroup), chunks=(L+BT-1)/BT;
+                \#(counts)int lane=int(thread_index_in_simdgroup), chunks=(L+BT-1)/BT;
                 constexpr int STREAMS=HQ+2*HKV;
                 int sg=int(threadgroup_position_in_grid.x)*NSG+int(simdgroup_index_in_threadgroup);
                 if (sg>=B*chunks*STREAMS) return;

@@ -129,7 +129,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private var zeroSingleRowSlot: PackedConvSlot?
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
     // The current prefill visit stages this together with its two post-convolution states.
-    private var packedPrefillKV: (slot: Int, conv: MLXArray)?
+    private(set) var packedPrefillKV: (slot: Int, conv: MLXArray)?
     private(set) var stagedRoots: [MLXArray] = []
     private(set) var flushedStagedRootCount = 0
     private var pendingFlushSlots: [Int] = []
