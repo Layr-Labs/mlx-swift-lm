@@ -331,6 +331,11 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// width's first kernel compiles) holds the depth choice for the engine's
     /// life: the deepest depth or none. Tokens are unaffected. Default false.
     var refreshesColdCostEstimates: Bool { get }
+    /// True when `DARKBLOOM_INKLING2_ADAPTIVE_DEPTH` may pick this drafter's
+    /// depth below its fixed one. The switch is process-wide and other
+    /// request-stateful drafters run at a fixed depth too, so only Inkling 2's
+    /// answers true. Tokens are unaffected. Default false.
+    var followsInklingAdaptiveDepth: Bool { get }
     /// Request-probe mode: what a round of a row that decodes alone costs, by
     /// depth in plain steps (entry 0: one draft), instead of the engine's
     /// measured times (`CBv2MTPDepthController.loneRoundCosts`). Default nil.
@@ -403,6 +408,7 @@ extension CBv2MTPDrafter {
     public var verifySortMinimumAssignments: Int? { nil }
     public var verifiesLoneGrammarRowAsPlainSteps: Bool { false }
     public var refreshesColdCostEstimates: Bool { false }
+    public var followsInklingAdaptiveDepth: Bool { false }
     public var loneRoundCosts: [Double]? { nil }
     public var loneRoundCostFactors: [Double]? { nil }
     public var fullAcceptanceOptimismLimit: Int? { nil }

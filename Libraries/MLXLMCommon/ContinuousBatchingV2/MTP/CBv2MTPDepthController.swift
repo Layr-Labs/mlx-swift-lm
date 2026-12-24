@@ -1604,9 +1604,11 @@ enum CBv2MTPFastAdaptiveConfig {
         return nil
     }()
 
-    static func effectiveEnabled(maxDraftTokens: Int) -> Bool {
-        guard maxDraftTokens >= 2 else { return false }
-        return envAdaptiveDepth ?? defaultAdaptiveDepth
+    static func effectiveEnabled(
+        maxDraftTokens: Int, drafter: any CBv2MTPDrafter,
+        enabled: Bool = envAdaptiveDepth ?? defaultAdaptiveDepth
+    ) -> Bool {
+        enabled && maxDraftTokens >= 2 && drafter.followsInklingAdaptiveDepth
     }
 
     /// Lower bound on selected draft depth when output budget allows

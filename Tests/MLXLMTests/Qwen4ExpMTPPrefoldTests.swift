@@ -12,7 +12,7 @@ import Testing
 /// state first restores the ordinary state.
 @Suite("Qwen4 Lightning MTP prefold", .serialized)
 struct Qwen4ExpMTPPrefoldTests {
-    private func assistant(
+    func assistant(
         modelType: String = "qwen4_exp_text", seed: UInt64 = 8423, limit: Int? = nil
     ) throws -> Qwen4ExpInlineMTPAssistant {
         var c = Qwen4ExpTextConfiguration()

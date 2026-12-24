@@ -1443,7 +1443,8 @@ final class CBv2MTPRoundDriver {
     var usesFastAdaptiveDepth: Bool {
         if usesBurstDepth { return true }
         return usesRequestStatefulDrafter && !usesMarginalPolicy
-            && CBv2MTPFastAdaptiveConfig.effectiveEnabled(maxDraftTokens: config.maxDraftTokens)
+            && CBv2MTPFastAdaptiveConfig.effectiveEnabled(
+                maxDraftTokens: config.maxDraftTokens, drafter: drafter)
     }
 
     func fastAdaptiveDepth(
