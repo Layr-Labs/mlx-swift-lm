@@ -875,6 +875,9 @@ public final class Inkling2Model: Module, LLMModel {
         Inkling2BytesProjection.warmTiles(model)
     }
 
+    /// Bytes `prepareCodedTiles()` keeps beside the parameters, for the host's memory budget.
+    public var codedTileBytes: Int { Inkling2BytesProjection.attentionBankBytes(of: model) }
+
     private func prepareWeights() {
         let warmRouter = Inkling2ExactFP32.active && Inkling2PrefillSwitches.exactRouterActive
         let warmGateWeights = Inkling2ExactFP32.exactWeightCacheActive

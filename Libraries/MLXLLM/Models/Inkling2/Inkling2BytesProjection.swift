@@ -3149,6 +3149,17 @@ public enum Inkling2BytesProjection {
         logResident("loaded")
     }
 
+    /// Bytes the attention banks of `model` hold beside its weights: all of them after `warmTiles`,
+    /// 0 while the switch is off.
+    static func attentionBankBytes(of model: Inkling2TextModel) -> Int {
+        model.layers.reduce(0) { total, layer in
+            [attentionInputs(of: layer), [layer.attention.outputProjection.weight]].reduce(total) {
+                guard let ids = weightIdentities($1) else { return $0 }
+                return $0 + (lock.withLock { banks[ids]?.bank?.byteCount } ?? 0)
+            }
+        }
+    }
+
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`
     /// on the GPU during `LanguageModel.prepare()` with batched bit-exact verification.
     static func warm(_ model: Inkling2Model) {

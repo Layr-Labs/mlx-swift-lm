@@ -56,6 +56,7 @@ struct Inkling2PackedLoadTests {
         let loaded = Inkling2BytesProjection.residentBytes()
         #expect(loaded.tiles > before.tiles)
         #expect(loaded.rows == before.rows && loaded.singles == before.singles)
+        #expect(model.languageModel.codedTileBytes == loaded.tiles - before.tiles)
         eval(model)
 
         for (index, layer) in layers.enumerated() {
@@ -104,6 +105,17 @@ struct Inkling2PackedLoadTests {
         #expect(Inkling2BytesProjection.residentBytes().tiles == loaded.tiles, "prepared twice")
     }
 
+    /// The banks hold the weights they were built from, so they have to go with the model.
+    @Test func unloadingFreesTheTiles() throws {
+        let before = Inkling2BytesProjection.residentBytes()
+        var model: Inkling2VLM? = try Self.model()
+        try with(true) { try model?.prepare() }
+        #expect(Inkling2BytesProjection.residentBytes().tiles > before.tiles)
+        model = nil
+        let after = Inkling2BytesProjection.residentBytes()
+        #expect(after.tiles == before.tiles && after.rows == before.rows)
+    }
+
     @Test func nothingIsBuiltWithoutTheSwitch() throws {
         let model = try Self.model()
         let before = Inkling2BytesProjection.residentBytes()
@@ -114,5 +126,6 @@ struct Inkling2PackedLoadTests {
         let after = Inkling2BytesProjection.residentBytes()
         #expect(after.rows == before.rows && after.tiles == before.tiles)
         #expect(after.singles == before.singles)
+        #expect(model.languageModel.codedTileBytes == 0)
     }
 }
