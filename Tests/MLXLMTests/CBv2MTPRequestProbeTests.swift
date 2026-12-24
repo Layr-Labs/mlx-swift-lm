@@ -182,6 +182,15 @@ struct CBv2MTPRequestProbeTests {
         #expect(measured != Self.places(constants: nil, earlier: 0, round: 1.4))
     }
 
+    /// The log's `constant-round-costs(drafts)` counts every choice made from constants: a run in which it stays away
+    /// did not use them.
+    @Test func choicesFromConstantCostsAreCounted() {
+        func counted() -> UInt64 { CBv2WayCounts.bySize(.constantRoundCosts).values.reduce(0, +) }
+        let before = counted()
+        _ = Self.places(constants: [1.6, 1.94], earlier: 0, round: 1.4)
+        #expect(counted() > before)
+    }
+
     /// Requests that decode together keep the measured costs, and one entry keeps a lone row at one draft.
     @Test func constantCostsAreForALoneRowUpToTheirLastEntry() {
         func company(_ constants: [Double]?) -> [CBv2MTPDepthDecision] {
