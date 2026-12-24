@@ -446,8 +446,36 @@ struct Gemma4FusedNormsTests {
         for layer in model.modules().compactMap({ $0 as? Gemma4DecoderLayer }) {
             try #require(try layer.selfAttn.prepareFusedQKV(enabled: true))
             try #require(try layer.mlp.prepareFusedGateUp())
+            // Out of `train(false)`'s reach, and a layer compiles only without training
+            // modules (`aLoadedModelsJoinedGateUpKeepsItsLayersEager`).
+            layer.mlp.fusedGateUpProjection?.train(false)
         }
+        model.train(false)
         return model
+    }
+
+    /// In a model loaded as the app loads it (`prepare()`, then `ModelContext`'s
+    /// `train(false)`), the joined gate-up projection stays in training mode, because its
+    /// holder is no module. So its layers' feed-forward runs uncompiled, in one form or two.
+    @Test func aLoadedModelsJoinedGateUpKeepsItsLayersEager() throws {
+        let model = Gemma4TextModel(
+            try configuration(moe: true, layers: 1, hidden: 128, experts: 128, selected: 8))
+        try randomize(model, seed: 19_442)
+        quantize(model: model) { path, _ in
+            path.contains(".experts.")
+                ? (groupSize: 32, bits: 4, mode: .affine)
+                : (groupSize: 64, bits: 8, mode: .affine)
+        }
+        model.train(false)
+        let layer = try #require(model.modules().compactMap { $0 as? Gemma4DecoderLayer }.first)
+        #expect(layer.feedforwardCompilationState() != nil)
+        try #require(try layer.mlp.prepareFusedGateUp())
+        model.train(false)
+        let fused = try #require(layer.mlp.fusedGateUpProjection)
+        #expect(!layer.mlp.gateProj.training && fused.training)
+        #expect(layer.feedforwardCompilationState() == nil)
+        fused.train(false)
+        #expect(layer.feedforwardCompilationState() != nil)
     }
 
     private func checkJoinedReads(rows: Int, front: Bool, from: Int) throws {
