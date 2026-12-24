@@ -869,6 +869,12 @@ public final class Inkling2Model: Module, LLMModel {
         model.withWeightCopies { prepareWeights() }
     }
 
+    /// The one part of `prepare()` for a wrapper that serves without the others: the coded
+    /// attention tiles, where they are switched on (`Inkling2BytesProjection.warmTiles`).
+    public func prepareCodedTiles() {
+        Inkling2BytesProjection.warmTiles(model)
+    }
+
     private func prepareWeights() {
         let warmRouter = Inkling2ExactFP32.active && Inkling2PrefillSwitches.exactRouterActive
         let warmGateWeights = Inkling2ExactFP32.exactWeightCacheActive

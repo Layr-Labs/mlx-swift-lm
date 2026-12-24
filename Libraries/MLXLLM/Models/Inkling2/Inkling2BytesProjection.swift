@@ -3096,6 +3096,59 @@ public enum Inkling2BytesProjection {
         return launch([weights, predIds, predLiveRows, orderDep])[0]
     }
 
+    /// The input projections one step multiplies together, in the order it does
+    /// (`Inkling2Kernels`' prepared layer): a bank is found again only by exactly this list.
+    static func attentionInputs(of layer: Inkling2DecoderLayer) -> [MLXArray] {
+        let attn = layer.attention
+        var inputs = [
+            attn.queryProjection.weight, attn.relativeLinear.weight, attn.sinkProjection.weight,
+            attn.outputGate.weight, attn.keyProjection.weight,
+        ]
+        if layer.isFull,
+            let keys = attn.keyConvolution as? Inkling2DynamicShortConvolution,
+            let values = attn.valueConvolution as? Inkling2DynamicShortConvolution
+        {
+            inputs += [
+                keys.weightProjection, attn.valueProjection.weight, values.weightProjection,
+            ]
+        } else {
+            inputs.append(attn.valueProjection.weight)
+        }
+        return inputs
+    }
+
+    /// With `tilesOnly`: builds the attention banks at load, by the calls the first answer would
+    /// make, so that no request waits for them. Nothing else is coded, and without the switch
+    /// nothing at all. The loader prepares a model before it evaluates it, and only evaluated
+    /// weights have the identity a bank is kept under, so they are evaluated here.
+    static func warmTiles(_ model: Inkling2TextModel) {
+        guard active, tilesOnly, segPreEnabled, tileEnabled, Inkling2Kernels.narrowOperands
+        else { return }
+        func covered(_ weights: [MLXArray]) -> Bool {
+            weights.allSatisfy {
+                $0.dtype == .bfloat16 && $0.ndim == 2 && $0.dim(1) % 32 == 0
+                    && $0.dim(1) == weights[0].dim(1)
+            }
+                && weights.reduce(0) { $0 + $1.dim(0) } * weights[0].dim(1)
+                    >= minimumSegmentedElements
+        }
+        for layer in model.layers {
+            let inputs = attentionInputs(of: layer)
+            let output = layer.attention.outputProjection.weight
+            eval(inputs + [output])
+            let sizes = inputs.map { $0.dim(0) }
+            if covered(inputs), sizes.reduce(0, +) >= 4096 {
+                _ = codedBank(inputs, preSizes: sizes)
+            }
+            let n = output.dim(0)
+            if oProjPreEnabled, covered([output]), n >= 2048, n % 16 == 0 {
+                _ = codedBank([output], preSizes: [n])
+            }
+        }
+        Memory.clearCache()
+        logResident("loaded")
+    }
+
     /// Pre-encodes all BF16 attention input/output projections (and router/gate banks) of `model`
     /// on the GPU during `LanguageModel.prepare()` with batched bit-exact verification.
     static func warm(_ model: Inkling2Model) {
@@ -3103,25 +3156,8 @@ public enum Inkling2BytesProjection {
         var candidates: [(weights: [MLXArray], preSizes: [Int]?)] = []
         candidates.reserveCapacity(model.model.layers.count * 4)
         for layer in model.model.layers {
-            let attn = layer.attention
-            let q = attn.queryProjection.weight
-            let r = attn.relativeLinear.weight
-            let s = attn.sinkProjection.weight
-            let g = attn.outputGate.weight
-            let k = attn.keyProjection.weight
-            let v = attn.valueProjection.weight
-            let o = attn.outputProjection.weight
-            var attnInputs: [MLXArray] = [q, r, s, g, k]
-            if layer.isFull,
-                let kc = attn.keyConvolution as? Inkling2DynamicShortConvolution,
-                let vc = attn.valueConvolution as? Inkling2DynamicShortConvolution
-            {
-                attnInputs.append(kc.weightProjection)
-                attnInputs.append(v)
-                attnInputs.append(vc.weightProjection)
-            } else {
-                attnInputs.append(v)
-            }
+            let attnInputs = attentionInputs(of: layer)
+            let o = layer.attention.outputProjection.weight
             if attnInputs.allSatisfy({
                 $0.dtype == .bfloat16 && $0.ndim == 2 && $0.dim(1) % 32 == 0
             }) {

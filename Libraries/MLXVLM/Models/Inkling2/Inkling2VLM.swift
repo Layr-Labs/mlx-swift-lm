@@ -103,6 +103,12 @@ public final class Inkling2VLM: Module, VLMModel {
         return languageModel.forwardNoCache(nil, inputEmbedding: embeddings).logits
     }
 
+    /// `LanguageModel.prepare()`, at load: only the coded attention tiles, off by default. The text
+    /// model's other prepared weights stay unbuilt here, as before.
+    public func prepare() throws {
+        languageModel.prepareCodedTiles()
+    }
+
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
