@@ -119,7 +119,9 @@ struct Gemma4DecodeScalingOptionsTests {
         ) {
             let adapter = CBv2SteppableLanguageModelAdapter(model)
             #expect(!adapter.cbv2Capabilities.parallelArgMaxSampling)
-            #expect(adapter.cbv2Capabilities == CBv2ModelCapabilities.attentionOnly)
+            var expected = CBv2ModelCapabilities.attentionOnly
+            expected.topPDrawVocabulary = model.vocabularySize
+            #expect(adapter.cbv2Capabilities == expected)
             #expect(!adapter.cbv2WakesIdleEngine)
             #expect(!adapter.cbv2IdleWakeLongBackoff)
             #expect(!adapter.cbv2IdleWakeCoalesce)
@@ -130,6 +132,7 @@ struct Gemma4DecodeScalingOptionsTests {
             let adapter = CBv2SteppableLanguageModelAdapter(model)
             var expected = CBv2ModelCapabilities.attentionOnly
             expected.parallelArgMaxSampling = true
+            expected.topPDrawVocabulary = model.vocabularySize
             #expect(adapter.cbv2Capabilities == expected)
             #expect(adapter.cbv2WakesIdleEngine)
             #expect(adapter.cbv2IdleWakeLongBackoff)
@@ -234,7 +237,9 @@ struct Gemma4DecodeScalingOptionsTests {
             longBackoff: false, coalesce: false, mtpRowWidths: false
         ) {
             let adapter = CBv2SteppableLanguageModelAdapter(wrapper)
-            #expect(adapter.cbv2Capabilities == CBv2ModelCapabilities.attentionOnly)
+            var expected = CBv2ModelCapabilities.attentionOnly
+            expected.topPDrawVocabulary = text.vocabularySize
+            #expect(adapter.cbv2Capabilities == expected)
             #expect(!adapter.cbv2WakesIdleEngine)
             #expect(!adapter.cbv2IdleWakeLongBackoff)
             #expect(!adapter.cbv2IdleWakeCoalesce)
@@ -252,6 +257,7 @@ struct Gemma4DecodeScalingOptionsTests {
             let adapter = CBv2SteppableLanguageModelAdapter(wrapper)
             var expected = CBv2ModelCapabilities.attentionOnly
             expected.parallelArgMaxSampling = true
+            expected.topPDrawVocabulary = text.vocabularySize
             #expect(adapter.cbv2Capabilities == expected)
             #expect(adapter.cbv2Capabilities == text.cbv2Capabilities)
             #expect(adapter.cbv2WakesIdleEngine == text.cbv2WakesIdleEngine)
