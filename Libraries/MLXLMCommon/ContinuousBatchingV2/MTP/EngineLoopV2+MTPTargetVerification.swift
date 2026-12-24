@@ -542,19 +542,27 @@ extension EngineLoopV2 {
                 ? (mtp.model as? any CBv2MTPPolicyTopTwoNonFiniteProviding)
                     .flatMap { $0.cbv2MTPTopTwoNonFiniteAvailable ? $0 : nil }
                 : nil
+            // A bias that only bans one token leaves a greedy choice the model can still prove. If
+            // it declines the offer, `useTargetPrefix` scores the full logits with the bias below.
+            let bans =
+                !useTargetPrefix
+                ? nil
+                : (model as? any CBv2CertifiedTokenModel)?.certifiedBans(
+                    rows.map(\.rec.request.sampling.logitBias))
             // Only offer a placeholder when no consumer requires full logits.
             let certified: CBv2CertifiedTokenRequest? = {
                 guard Self.mtpCertifiedVerifyEnabled, !needsPolicyTopTwo,
                     mtp.config.acceptance == .exact,
                     rows.allSatisfy({ row in
                         let request = row.rec.request
-                        return request.sampling.temperature == 0 && request.sampling.logitBias.isEmpty
+                        return request.sampling.temperature == 0
+                            && (request.sampling.logitBias.isEmpty || bans != nil)
                             && !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
                             && request.reasoningBudget == nil
                     }),
                     CBv2CertifiedTokenRequest.enabled, recurrentModel != nil,
-                    !useTargetPrefix, spanSampler == nil, !hasConstraints, logprobK == 0,
-                    logitDiagnostic == nil, !mtp.usesMarginalPolicy,
+                    !useTargetPrefix || bans != nil, spanSampler == nil, !hasConstraints,
+                    logprobK == 0, logitDiagnostic == nil, !mtp.usesMarginalPolicy,
                     (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?.draftShortlistSize == nil,
                     let certifying = model as? any CBv2CertifiedTokenModel,
                     certifying.cbv2SupportsCertifiedTokens
@@ -562,7 +570,8 @@ extension EngineLoopV2 {
                 return CBv2CertifiedTokenRequest(
                     vocabularySize: certifying.cbv2CertifiedVocabularySize,
                     greedy: Array(repeating: true, count: tokens.dim(0) * tokens.dim(1)),
-                    temperature: nil, noise: nil)
+                    temperature: nil, noise: nil,
+                    bans: bans?.flatMap { Array(repeating: $0, count: tokens.dim(1)) })
             }()
             if masksGrammarInStep, draftBlock == nil {
                 // Ahead of the layers, so that they finish first.

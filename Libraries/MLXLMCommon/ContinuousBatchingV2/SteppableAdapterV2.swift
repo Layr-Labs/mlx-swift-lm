@@ -85,6 +85,10 @@ extension CBv2SteppableLanguageModelAdapter: CBv2CertifiedTokenModel {
         (model as? any CBv2CertifiedTokenModel)?.cbv2CertifiedVocabularySize ?? 0
     }
 
+    public var cbv2CertifiedBanCeiling: Float? {
+        (model as? any CBv2CertifiedTokenModel)?.cbv2CertifiedBanCeiling
+    }
+
     public func cbv2WarmCertifiedTokens() {
         (model as? any CBv2CertifiedTokenModel)?.cbv2WarmCertifiedTokens()
     }

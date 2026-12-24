@@ -258,6 +258,7 @@ extension Inkling2VLM: CBv2MTPDynamicTreeVerifying, CBv2CertifiedTokenModel {
     public var cbv2SupportsCertifiedTokens: Bool { languageModel.cbv2SupportsCertifiedTokens }
     public var cbv2SupportsPrefillCertifiedTokens: Bool { languageModel.cbv2SupportsPrefillCertifiedTokens }
     public var cbv2CertifiedVocabularySize: Int { languageModel.cbv2CertifiedVocabularySize }
+    public var cbv2CertifiedBanCeiling: Float? { languageModel.cbv2CertifiedBanCeiling }
     public func cbv2WarmCertifiedTokens() { languageModel.cbv2WarmCertifiedTokens() }
 }
 
