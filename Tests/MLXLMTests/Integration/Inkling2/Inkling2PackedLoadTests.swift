@@ -20,9 +20,10 @@ struct Inkling2PackedLoadTests {
         configuration["vision_config"] = nil
         var text = try #require(configuration["text_config"] as? [String: Any])
         text["hidden_size"] = 2_304
-        text["num_attention_heads"] = 18
-        text["num_key_value_heads"] = 18
-        text["head_dim"] = 128
+        // Tiles take rows by eights in every part, so the head count is Inkling 2 Mini's.
+        text["num_attention_heads"] = 24
+        text["num_key_value_heads"] = 24
+        text["head_dim"] = 96
         configuration["text_config"] = text
         let model = Inkling2VLM(
             try SyntheticModel.configuration(Inkling2VLMConfiguration.self, configuration))
