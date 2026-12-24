@@ -247,16 +247,21 @@ struct CBv2MTPRequestProbeTests {
 
     /// The factors enter the comparison only: what is measured, and when, stays what it is without them.
     @Test func factorsDoNotTouchTheMeasuredCosts() {
-        func inputs(_ factors: [Double]?) -> [CBv2MTPCostInput] {
+        func measured(_ factors: [Double]?) -> (depths: [Int], rounds: [Int: Double], inputs: [CBv2MTPCostInput]) {
             let controller = CBv2MTPDepthController(
                 maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
                 loneRoundCostFactors: factors)
-            _ = Self.run(controller, rounds: 40, accepted: { $0 })
-            return controller.snapshot().costInputs
+            Self.calibrate(controller)
+            let decisions = Self.run(controller, rounds: 40, accepted: { $0 })
+            return (
+                decisions.map(\.depth), controller.roundCostsForTesting(decodeRowBucket: 1),
+                controller.snapshot().costInputs)
         }
-        let measured = inputs(nil)
-        #expect(measured.contains { $0.depth == 1 } && measured.contains { $0.depth == 2 })
-        #expect(inputs([1.05, 1.04]) == measured)
+        let (plain, scaled) = (measured(nil), measured([1.05, 1.04]))
+        #expect(plain.rounds == [1: Double(Self.roundNanos(1)), 2: Double(Self.roundNanos(2))])
+        #expect(scaled.depths == plain.depths)
+        #expect(scaled.rounds == plain.rounds)
+        #expect(scaled.inputs == plain.inputs)
     }
 
     /// The log's `scaled-round-costs(drafts)` counts every choice between multiplied costs.

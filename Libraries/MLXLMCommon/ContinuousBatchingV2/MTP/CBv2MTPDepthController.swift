@@ -588,6 +588,11 @@ final class CBv2MTPDepthController {
         buckets[decodeRowBucket]?.activeDepth ?? 0
     }
 
+    /// The remembered cost of a round by depth, as measured (`roundCosts`).
+    func roundCostsForTesting(decodeRowBucket: Int) -> [Int: Double] {
+        buckets[decodeRowBucket]?.roundCosts.mapValues(\.ewmaNanos) ?? [:]
+    }
+
     func probeIntervalForTesting(decodeRowBucket: Int) -> Int {
         buckets[decodeRowBucket]?.probeInterval ?? Self.baseProbeInterval
     }
