@@ -63,7 +63,11 @@ extension EngineLoopV2 {
         mtp.draftsAhead = nil
         let (k, b) = (verify.k, verify.rows.count)
         defer { mtp.lastVerifyDepth = k }
-        guard let drafter = mtp.drafter as? any CBv2MTPAheadDrafter, drafter.draftsAhead,
+        // Behind a plain-step round always: no draft can change its words.
+        let lone = b == 1 ? scheduler.record(for: verify.rows[0].id) : nil
+        let asPlainSteps = lone.map { mtpVerifiesAsPlainSteps([$0]) } ?? false
+        guard let drafter = mtp.drafter as? any CBv2MTPAheadDrafter,
+            drafter.draftsAhead || asPlainSteps,
             let layers = mtp.captureLayers, k > 0, b > 0,
             // An adapting depth: only while it stays.
             mtp.config.fixedDraftTokens != nil || mtp.lastVerifyDepth == k,

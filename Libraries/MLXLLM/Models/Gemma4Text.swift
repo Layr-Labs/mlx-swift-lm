@@ -996,6 +996,10 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
         }
     }
 
+    var denseBanks: [Module?] {
+        (fusedQKV.fused.map { [$0] } ?? [qProj, kProj, vProj]) + [oProj]
+    }
+
     /// Project `(qRaw, kRaw, vRaw)` via the fused QKV projection when prepared,
     /// keeping `k_eq_v` (`vProj == nil`) zero-copy (`vRaw == kRaw`).
     func projectQKV(
@@ -1685,6 +1689,10 @@ class Gemma4MLP: Module, ParameterUpdateObserving {
             $0.hasPrefix("gate_proj.") || $0.hasPrefix("up_proj.")
                 || $0 == "gate_proj" || $0 == "up_proj"
         }
+    }
+
+    var denseBanks: [Module?] {
+        (fusedGateUp.fused.map { [$0] } ?? [gateProj, upProj]) + [downProj]
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -2859,6 +2867,14 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
         Gemma4FusedNorms.prepareObserverForTesting?()
         guard Gemma4FusedNorms.isEnabled else { return }
         _ = Gemma4FusedNorms.warmUp(width: config.hiddenSize, dtype: model.norm.weight.dtype)
+    }
+
+    /// The dense banks every decode step multiplies, as the forward pass holds them.
+    var plainStepBanks: [Module] {
+        let layers: [Module?] = model.layers.flatMap { layer in
+            layer.selfAttn.denseBanks + layer.mlp.denseBanks + [layer.router?.proj]
+        }
+        return (layers + [lmHead ?? model.embedTokens]).compactMap { $0 }
     }
 
     public func prepare(

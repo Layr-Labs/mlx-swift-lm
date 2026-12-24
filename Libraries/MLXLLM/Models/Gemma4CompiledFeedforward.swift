@@ -51,6 +51,12 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
 
     private let lock = NSLock()
     private var entry: Entry?
+    /// A plain-step window has the shapes of other windows and other kernels.
+    private let plainStepWindows: Gemma4CompiledFeedforwardCache?
+
+    init(plainStepWindows: Bool = true) {
+        self.plainStepWindows = plainStepWindows ? .init(plainStepWindows: false) : nil
+    }
 
     private static let enabled: Bool = {
         guard
@@ -125,6 +131,7 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
     }
 
     func invalidate() {
+        plainStepWindows?.invalidate()
         let retired = lock.withLock {
             let retired = entry
             entry = nil
@@ -146,6 +153,10 @@ final class Gemma4CompiledFeedforwardCache: CompiledTraceInvalidating {
         isExpertPrefill: Bool
     ) -> [MLXArray]? {
         guard Self.enabled, MLXHardwareInfo.isCompiledDecodeSupported else { return nil }
+        if CBv2MTPPlainStepWindow.active, let plainStepWindows {
+            return plainStepWindows.call(
+                owner, inputs, middle: middle, isExpertPrefill: isExpertPrefill)
+        }
         // Structural fallback must also retire an older trace. Otherwise an
         // adapter or unsupported replacement would retain the old weight bank.
         guard let state = owner.feedforwardCompilationState() else {

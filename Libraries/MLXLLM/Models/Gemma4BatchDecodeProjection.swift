@@ -33,7 +33,10 @@ enum Gemma4BatchDecodeProjection {
         if Gemma4PrefillProjection.applies(input) {
             return Gemma4PrefillProjection.linear(linear, input)
         }
-        guard applies(input) else { return wideWindow(linear, input) ?? linear(input) }
+        guard applies(input) else {
+            return Gemma4PlainStepProjection.linear(linear, input)
+                ?? wideWindow(linear, input) ?? linear(input)
+        }
         // Subclasses can rotate inputs, add adapters, or have another numeric
         // contract. Preserve their actual forward method instead of reading
         // base-class arrays and bypassing the override.
@@ -86,7 +89,10 @@ enum Gemma4BatchDecodeProjection {
     }
 
     static func embedding(_ embedding: Embedding, _ input: MLXArray) -> MLXArray {
-        guard applies(input) else { return embedding.asLinear(input) }
+        guard applies(input) else {
+            return Gemma4PlainStepProjection.embedding(embedding, input)
+                ?? embedding.asLinear(input)
+        }
         guard type(of: embedding) == QuantizedEmbedding.self,
             let packed = embedding as? QuantizedEmbedding, packed.globalScale == nil
         else { return perRow(input, embedding.asLinear) }

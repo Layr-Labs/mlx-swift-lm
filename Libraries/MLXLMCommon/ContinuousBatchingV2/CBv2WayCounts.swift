@@ -38,6 +38,7 @@ public enum CBv2WayCounts {
         case spacedStep
         case constantRoundCosts
         case scaledRoundCosts
+        case exactRounds
 
         var label: String {
             switch self {
@@ -92,6 +93,7 @@ public enum CBv2WayCounts {
             case .spacedStep: "spaced-step(tokens)"
             case .constantRoundCosts: "constant-round-costs(drafts)"
             case .scaledRoundCosts: "scaled-round-costs(drafts)"
+            case .exactRounds: "exact-rounds(drafts)"
             }
         }
     }

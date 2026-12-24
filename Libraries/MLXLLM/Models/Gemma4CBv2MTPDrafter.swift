@@ -102,6 +102,7 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
         rectangularVerify = Gemma4Wave4.current.rectangular(
             target.mtpConfiguration, gpu: Qwen4ExpInexactOptIn.gpuName)
         self.rowWidthOverride = nil
+        if verifiesLoneGrammarRowAsPlainSteps { checkPlainStepProducts() }
     }
 
     /// Tests inject the row-width choice instead of a process-wide override.
@@ -145,12 +146,13 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
     private var wideWindowsOverride: Bool?
     private var loneRoundCostsOverride: [Double]?
     private var loneRoundCostFactorsOverride: [Double]?
+    private var exactJSONOverride: Bool?
 
     convenience init(
         drafter: Gemma4AssistantDraftModel, target: any Gemma4MTPTarget,
         batchesVerifyColumnsAsDecodeRows: Bool?, loneRow: Bool? = nil,
         draftsAhead: Bool? = nil, wideWindows: Bool? = nil, loneRoundCosts: [Double]? = nil,
-        loneRoundCostFactors: [Double]? = nil
+        loneRoundCostFactors: [Double]? = nil, exactJSON: Bool? = nil
     ) throws {
         try self.init(drafter: drafter, target: target)
         self.columnsAsRowsOverride = batchesVerifyColumnsAsDecodeRows
@@ -159,6 +161,8 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
         self.wideWindowsOverride = wideWindows
         self.loneRoundCostsOverride = loneRoundCosts
         self.loneRoundCostFactorsOverride = loneRoundCostFactors
+        self.exactJSONOverride = exactJSON
+        if exactJSON == true { checkPlainStepProducts() }
     }
 
     public var batchesVerifyColumnsAsDecodeRows: Bool {
@@ -338,6 +342,28 @@ public final class Gemma4CBv2MTPDrafter: CBv2MTPCoupledStepDrafter, CBv2MTPAhead
 
     public var loneRoundCostFactors: [Double]? {
         loneRoundCostFactorsOverride ?? Self.roundCostFactorsInProcess
+    }
+
+    // MARK: - JSON answers that write alone
+
+    /// `DARKBLOOM_GEMMA4_MTP_EXACT_JSON=1`, off otherwise. A JSON answer that
+    /// writes alone decodes in plain steps unless its rounds are switched on, and
+    /// then its scores round as a verify window's. On, the target's dense banks
+    /// give every position of such a window the bits of its plain step
+    /// (`Gemma4PlainStepProjection`), and its drafted positions attend in one
+    /// launch and its next drafts run behind it, whatever
+    /// `batchesVerifyColumnsAsDecodeRows` and `draftsAhead` say. Read once per process.
+    static let exactJSONKey = "DARKBLOOM_GEMMA4_MTP_EXACT_JSON"
+    private static let exactJSONInProcess =
+        ProcessInfo.processInfo.environment[exactJSONKey] == "1"
+
+    public var verifiesLoneGrammarRowAsPlainSteps: Bool {
+        exactJSONOverride ?? Self.exactJSONInProcess
+    }
+
+    private func checkPlainStepProducts() {
+        guard let target = target as? Gemma4TextModel else { return }
+        Gemma4PlainStepProjection.check(target.plainStepBanks)
     }
 
     // MARK: - Drafts behind the running round

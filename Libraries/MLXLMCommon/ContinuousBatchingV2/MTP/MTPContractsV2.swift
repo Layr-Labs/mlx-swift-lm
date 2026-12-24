@@ -315,6 +315,11 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// expert while it builds this drafter's verify windows
     /// (`SwitchGLUSortScope`). nil keeps the target's own threshold.
     var verifySortMinimumAssignments: Int? { get }
+    /// True when the target computes a verify window under
+    /// `CBv2MTPPlainStepWindow` with the bits of plain steps. The engine sets it
+    /// for a grammar-verified row that decodes alone, whose columns then attend as
+    /// decode rows (`mtpBatchesRectangularColumnsAsRows`). Default false.
+    var verifiesLoneGrammarRowAsPlainSteps: Bool { get }
     /// True when the marginal depth policy keeps its measured round costs
     /// fresh (`CBv2MTPRawCostEstimator.refreshesColdEstimates`): the first
     /// isolated plain (depth-zero) step cost is a warm-up, like the first
@@ -396,6 +401,7 @@ extension CBv2MTPDrafter {
     public var requiresExactAcceptance: Bool { false }
     public var commitsAcceptedPrefixPerRow: Bool { false }
     public var verifySortMinimumAssignments: Int? { nil }
+    public var verifiesLoneGrammarRowAsPlainSteps: Bool { false }
     public var refreshesColdCostEstimates: Bool { false }
     public var loneRoundCosts: [Double]? { nil }
     public var loneRoundCostFactors: [Double]? { nil }

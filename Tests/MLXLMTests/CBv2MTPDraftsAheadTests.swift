@@ -245,6 +245,52 @@ struct CBv2MTPDraftsAheadTests {
         }
     }
 
+    /// `DARKBLOOM_GEMMA4_MTP_EXACT_JSON`: behind the rounds of a grammar row that
+    /// writes alone, and only there. Those are the words of plain steps in either number
+    /// format; other rounds promise that only where float32 matmuls stay float32.
+    @Test func exactLoneGrammarRoundsDraftAhead() async throws {
+        let (target, model) = try models()
+        let prompt = makePromptTokens(length: 40, seed: 7, vocabSize: Self.vocabulary)
+        func item(_ id: UInt64, _ grammar: Bool) -> CBv2Request {
+            var item = request(id, prompt, tokens: 40)
+            if grammar { item.tokenConstraint = CBv2QuarterConstraint(maxTokens: 40) }
+            return item
+        }
+        for exact in [false, true] {
+            let drafter = try Gemma4CBv2MTPDrafter(
+                drafter: model, target: target, batchesVerifyColumnsAsDecodeRows: nil,
+                exactJSON: exact)
+            #expect(!drafter.draftsAhead)
+            for (rows, grammar) in [(1, true), (1, false), (2, true)] {
+                func requests() -> [CBv2Request] {
+                    (0 ..< rows).map { item(UInt64(30 + $0), grammar) }
+                }
+                let plain = try engine(target, nil)
+                let expected = try await answers(plain, requests())
+                await plain.shutdown()
+                let drafting = try engine(target, drafter, constrained: true)
+                let before = counts()
+                let pairs = CBv2WayCounts.bySize(.draftsAhead)[2]
+                let found = try await answers(drafting, requests())
+                let what: Comment = "exact \(exact), \(rows) rows, grammar \(grammar)"
+                if exact && rows == 1 && grammar || !MatmulPrecision.isReducedFloat32 {
+                    #expect(found == expected, what)
+                } else if found != expected {
+                    let at = zip(found[0], expected[0]).enumerated()
+                        .first { $0.element.0 != $0.element.1 }?.offset
+                    print("[ahead-test] coarse matmuls, \(what): other word at \(at ?? -1)")
+                }
+                #expect(try #require(drafting.mtpMetricsSnapshot()).rounds > 0)
+                await drafting.shutdown()
+                #expect(CBv2WayCounts.bySize(.draftsAhead)[2] == pairs, what)
+                // Two rows that start apart leave one alone.
+                if rows == 1 {
+                    #expect((counts().taken > before.taken) == (exact && grammar))
+                }
+            }
+        }
+    }
+
     /// `Gemma4GroupRounds`: one choice turns the four parts on, a part's own
     /// switch takes it out again, and without it nothing changes. The answers are
     /// those of plain steps.

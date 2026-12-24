@@ -824,12 +824,14 @@ final class CBv2MTPRoundDriver {
     /// back plan's marks must not classify the next plan's rows).
     func beginPlan(
         plannedDecodeRows: Int, canSpeculate: Bool,
-        rowIDs: [CBv2RequestID]? = nil
+        rowIDs: [CBv2RequestID]? = nil, plainStepRounds: Bool = false
     ) {
         if let rowIDs { depthController.beginFixedGateRows(rowIDs) }
         commitPlannedDepth()
         if let rowIDs, depthController.usesCommittedDecodeBaseline {
-            let changedCohort = Set(rowIDs) != Set(goodputPlanRows)
+            let changedCohort =
+                Set(rowIDs) != Set(goodputPlanRows)
+                || (!rowIDs.isEmpty && plainStepRounds != depthController.learnsPlainStepRounds)
             if changedCohort {
                 workloadGeneration &+= 1
                 committedDecodeClock = CBv2MTPCommittedDecodeClock()
@@ -842,7 +844,7 @@ final class CBv2MTPRoundDriver {
             }
             goodputPlanRows = rowIDs
             workloadInvalidated = false
-            depthController.beginWorkload(rowIDs: rowIDs)
+            depthController.beginWorkload(rowIDs: rowIDs, plainStepRounds: plainStepRounds)
         }
         if !roundMarks.isEmpty { roundMarks = [:] }
         if !seedMarks.isEmpty { seedMarks = [] }

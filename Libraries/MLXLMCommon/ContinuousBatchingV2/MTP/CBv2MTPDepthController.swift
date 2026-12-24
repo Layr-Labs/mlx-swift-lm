@@ -248,6 +248,15 @@ final class CBv2MTPDepthController {
     }
 
     private var warmedVerificationShapes: Set<VerificationShape> = []
+
+    /// What plain-step rounds (`CBv2MTPPlainStepWindow`) learn, apart from what
+    /// all other rows learn: their rounds cost more, and one shared price would
+    /// move the draft places of the next request, whose words depend on them.
+    /// Holds the other side's state while one side decodes.
+    private var otherRounds: (buckets: [Int: BucketState], warmed: Set<VerificationShape>) = (
+        [:], []
+    )
+    private(set) var learnsPlainStepRounds = false
     /// Per-bucket acceptance gates of a fixed depth (`CBv2MTPFixedDepthGate`).
     private var fixedGates: [Int: CBv2MTPFixedDepthGate] = [:]
     private var fixedGateRows: [CBv2RequestID] = []
@@ -285,14 +294,16 @@ final class CBv2MTPDepthController {
                 && loneRoundCostFactors?.isEmpty == false ? loneRoundCostFactors : nil
     }
 
-    /// The constant round costs of this bucket; nil where it measures them.
+    /// The constant round costs of this bucket; nil where it measures them. Plain-step
+    /// rounds measure theirs: no draft place can change their words.
     private func constantCosts(bucket: Int) -> [Double]? {
-        bucket == 1 ? loneRoundCosts : nil
+        bucket == 1 && !learnsPlainStepRounds ? loneRoundCosts : nil
     }
 
-    /// The factors on this bucket's measured round costs; nil where they count as measured.
+    /// The factors on this bucket's measured round costs; nil where they count as measured,
+    /// as plain-step rounds do.
     private func costFactors(bucket: Int) -> [Double]? {
-        bucket == 1 ? loneRoundCostFactors : nil
+        bucket == 1 && !learnsPlainStepRounds ? loneRoundCostFactors : nil
     }
 
 
@@ -390,12 +401,36 @@ final class CBv2MTPDepthController {
 
     /// Request membership changes require a fresh ordinary baseline and fresh
     /// workload profitability. Keep only shape warmup knowledge across requests.
-    func beginWorkload(rowIDs: [CBv2RequestID]) {
-        guard usesCommittedDecodeBaseline, Set(rowIDs) != Set(workloadRows) else { return }
+    func beginWorkload(rowIDs: [CBv2RequestID], plainStepRounds: Bool = false) {
+        guard usesCommittedDecodeBaseline else { return }
+        let sameRows = Set(rowIDs) == Set(workloadRows)
+        guard !sameRows || plainStepRounds != learnsPlainStepRounds else { return }
+        if !rowIDs.isEmpty, plainStepRounds != learnsPlainStepRounds { changeSides() }
+        guard !sameRows else { return }
         workloadRows = rowIDs
-        let bucket = rowKey(rowIDs.count)
+        renewBothSides(rowKey(rowIDs.count))
+    }
+
+    private func changeSides() {
+        learnsPlainStepRounds.toggle()
+        for bucket in buckets.keys { buckets[bucket]?.committedWindow = nil }
+        let left = (buckets: buckets, warmed: warmedVerificationShapes)
+        (buckets, warmedVerificationShapes) = otherRounds
+        otherRounds = left
+        // The isolated plain step belongs to both: it is the same step on either
+        // side, and the first request after it does not take another one.
+        for (bucket, state) in left.buckets where buckets[bucket]?.costs[0] == nil {
+            guard let plain = state.costs[0] else { continue }
+            buckets[bucket, default: freshBucket()].costs[0] = plain
+        }
+    }
+
+    private func renewBothSides(_ bucket: Int) {
         guard bucket > 0 else { return }
         buckets[bucket] = survivingState(buckets[bucket] ?? freshBucket())
+        if let other = otherRounds.buckets[bucket] {
+            otherRounds.buckets[bucket] = survivingState(other)
+        }
     }
 
     /// Back to a fresh controller's learning: every bucket's costs, baseline,
@@ -403,6 +438,7 @@ final class CBv2MTPDepthController {
     /// shapes stay known. Idle engine only (engine queue).
     func resetLearning() {
         buckets.removeAll(keepingCapacity: false)
+        otherRounds.buckets.removeAll(keepingCapacity: false)
         workloadRows.removeAll(keepingCapacity: false)
     }
 
@@ -413,8 +449,7 @@ final class CBv2MTPDepthController {
         guard usesCommittedDecodeBaseline else { return }
         let bucket = rowKey(workloadRows.count)
         workloadRows.removeAll(keepingCapacity: true)
-        guard bucket > 0 else { return }
-        buckets[bucket] = survivingState(buckets[bucket] ?? freshBucket())
+        renewBothSides(bucket)
     }
 
     /// Invalid/cohort-changing work cannot extend a contiguous observation.

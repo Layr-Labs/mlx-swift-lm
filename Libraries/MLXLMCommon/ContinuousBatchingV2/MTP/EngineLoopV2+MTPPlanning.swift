@@ -430,6 +430,16 @@ extension EngineLoopV2 {
         rec.request.tokenConstraint != nil && mtpFreeSpan(rec) == nil
     }
 
+    /// Whether these rows' rounds are plain-step windows
+    /// (`CBv2MTPDrafter.verifiesLoneGrammarRowAsPlainSteps`): one row whose
+    /// grammar this engine verifies.
+    func mtpVerifiesAsPlainSteps(_ rows: [CBv2ScheduledRequest]) -> Bool {
+        guard rows.count == 1, let mtp, mtp.drafter.verifiesLoneGrammarRowAsPlainSteps,
+            let constraint = rows[0].request.tokenConstraint
+        else { return false }
+        return grammarMTPTakes(constraint) && mtpFreeSpan(rows[0]) == nil
+    }
+
     /// `constrainedRowsDraftOnlyAlone`: a plan of more decode rows than
     /// `constrainedRowsMaximumDraftRows` (one, or two with a neighbour
     /// allowed) that holds a grammar-verified row cannot speculate, as when
@@ -696,7 +706,7 @@ extension EngineLoopV2 {
         CBv2StepProfiler.time("v2.plan.mtp.begin") {
             mtp.beginPlan(
                 plannedDecodeRows: rows.count, canSpeculate: canSpeculate,
-                rowIDs: rows.map(\.id))
+                rowIDs: rows.map(\.id), plainStepRounds: mtpVerifiesAsPlainSteps(rows))
         }
         let eligibleRows: [CBv2ScheduledRequest] =
             (batchRows.count == rows.count && canSpeculate)

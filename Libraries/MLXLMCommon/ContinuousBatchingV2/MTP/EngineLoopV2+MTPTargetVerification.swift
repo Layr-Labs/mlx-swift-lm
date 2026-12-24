@@ -442,12 +442,16 @@ extension EngineLoopV2 {
             if logprobK > 0 { windowLogits = concatenated(logprobColumns, axis: 1) }
 
         } else {
+            let asPlainSteps =
+                recurrentModel == nil && verifyWidth > 1 && mtpVerifiesAsPlainSteps(rows.map(\.rec))
             for cache in serializingCaches {
                 cache.mtpSerializesRectangularAttention = true
                 cache.mtpBatchesRectangularAttention =
                     mtp.drafter.prefersBatchedRectangularAttention
+                // Where every position has its plain step's bits, the draft places
+                // cannot change a word: the faster attention is free to move them.
                 cache.mtpBatchesRectangularColumnsAsRows =
-                    mtp.drafter.batchesVerifyColumnsAsDecodeRows(rows: rows.count)
+                    asPlainSteps || mtp.drafter.batchesVerifyColumnsAsDecodeRows(rows: rows.count)
             }
             defer {
                 for cache in serializingCaches {
@@ -711,13 +715,16 @@ extension EngineLoopV2 {
                 precondition(
                     CBv2MTPSiblingVerifyFlag.current == nil,
                     "CBv2 sibling verification requires recurrent capture-verify target")
+                if asPlainSteps { CBv2WayCounts.took(.exactRounds, tokens.dim(1) - 1) }
                 let runForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
                     try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
                         try SwitchGLUSortScope.$minimumAssignments.withValue(
                             mtp.drafter.verifySortMinimumAssignments
                         ) {
-                            try self.checkedModelForward(phase: .mtpVerification) {
-                                mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                            try CBv2MTPPlainStepWindow.$active.withValue(asPlainSteps) {
+                                try self.checkedModelForward(phase: .mtpVerification) {
+                                    mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                                }
                             }
                         }
                     }

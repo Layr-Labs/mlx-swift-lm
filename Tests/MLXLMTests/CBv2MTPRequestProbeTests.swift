@@ -103,6 +103,103 @@ struct CBv2MTPRequestProbeTests {
         #expect(without.map(\.reason) == with.map(\.reason))
     }
 
+    /// What a request in the middle does to the next lone one.
+    enum Between { case nothing, plainStepRounds, sharedRounds, undrafted }
+
+    /// The decisions of a close request: five of eight first drafts right, two of
+    /// them with the second. At 1.6 plain steps a round with one draft does not pay
+    /// (1.625 words, 5% to spare), at under 1.547 it does.
+    private func closeRequest(after between: Between, learned: Bool) -> [CBv2MTPDepthDecision] {
+        let controller = Self.controller(maxDepth: 2)
+        let text = [1, 1.6, 1.88]
+        var compiled: Set<Int> = []
+        func cost(_ depth: Int, _ steps: [Double]) -> UInt64 {
+            UInt64(Double(Self.plainNanos) * steps[depth])
+        }
+        func serve(
+            _ id: UInt64, steps: [Double], rounds: Int, kept: [Int], plain: Bool = false,
+            drafts: Bool = true
+        ) -> [CBv2MTPDepthDecision] {
+            controller.beginWorkload(rowIDs: [CBv2RequestID(id)], plainStepRounds: plain)
+            defer { controller.invalidateWorkload() }
+            var verified = 0
+            return (0 ..< rounds).map { _ in
+                let decision = controller.select(plannedDecodeRows: 1, canSpeculate: drafts)
+                if decision.depth == 0 {
+                    let isolated = controller.requiresNonChainedDepthZeroProbe(decision)
+                    _ = controller.recordFinalizedStep(
+                        decision: decision, actualDepth: 0, wallTimeNanos: Self.plainNanos,
+                        costEligible: true, chained: !isolated, finalizedPlainWork: true,
+                        finalizedVerification: false)
+                    if !isolated, drafts {
+                        controller.observeCommittedDecodeInterval(
+                            decodeRowBucket: 1, wallTimeNanos: Self.plainNanos)
+                    }
+                } else {
+                    let right = min(kept[verified % kept.count], decision.depth)
+                    // A text's first round of a depth compiles; it is slow and not charged.
+                    let slow: UInt64 =
+                        steps == text && compiled.insert(decision.depth).inserted ? 60 : 1
+                    verified += 1
+                    controller.observeAcceptance(
+                        decodeRowBucket: 1, drafted: decision.depth, accepted: right)
+                    controller.recordCommittedVerification(
+                        decision: decision, wallTimeNanos: cost(decision.depth, steps) * slow,
+                        committedTokens: right + 1, rowCount: 1)
+                }
+                return decision
+            }
+        }
+        if learned { _ = serve(1, steps: text, rounds: 60, kept: [2]) }
+        let json = [1, 1.2, 1.3]
+        switch between {
+        case .nothing: break
+        case .plainStepRounds: _ = serve(2, steps: json, rounds: 60, kept: [2], plain: true)
+        case .sharedRounds: _ = serve(2, steps: json, rounds: 60, kept: [2])
+        case .undrafted: _ = serve(2, steps: json, rounds: 60, kept: [2], drafts: false)
+        }
+        return serve(3, steps: text, rounds: 60, kept: [2, 1, 1, 0, 0, 0, 2, 1])
+    }
+
+    /// Plain-step rounds learn apart: the request after them drafts at the places it
+    /// has without them. With one memory for both it drafts elsewhere.
+    @Test func plainStepRoundsLeaveTheNextRequestsDraftPlaces() {
+        let alone = closeRequest(after: .nothing, learned: true)
+        #expect(alone.contains { $0.depth == 2 } && alone.last?.depth == 0)
+        #expect(closeRequest(after: .plainStepRounds, learned: true) == alone)
+        #expect(closeRequest(after: .undrafted, learned: true) == alone)
+        #expect(closeRequest(after: .sharedRounds, learned: true) != alone)
+    }
+
+    /// The first request of an engine leaves its one isolated plain step to the next,
+    /// drafted or not, and its warm rounds to nobody.
+    @Test func theFirstRequestLeavesOnlyItsIsolatedStep() {
+        let undrafted = closeRequest(after: .undrafted, learned: false)
+        #expect(undrafted.first?.reason == "warmup_chained_baseline")
+        #expect(closeRequest(after: .plainStepRounds, learned: false) == undrafted)
+        #expect(closeRequest(after: .nothing, learned: false).first?.reason == "warmup_baseline")
+    }
+
+    /// Changing sides within one request keeps what each side learned about it, but
+    /// no open window.
+    @Test func aRequestThatChangesSidesKeepsBoth() {
+        let controller = Self.controller()
+        controller.beginWorkload(rowIDs: [CBv2RequestID(1)])
+        Self.calibrate(controller)
+        Self.run(controller, rounds: 3, accepted: { $0 })
+        #expect(controller.select(plannedDecodeRows: 1, canSpeculate: true).reason == "explore_window")
+        controller.beginWorkload(rowIDs: [CBv2RequestID(1)], plainStepRounds: true)
+        #expect(controller.learnsPlainStepRounds)
+        #expect(
+            controller.select(plannedDecodeRows: 1, canSpeculate: true).reason
+                == "warmup_chained_baseline")
+        // No row, no change of sides.
+        controller.beginWorkload(rowIDs: [])
+        #expect(controller.learnsPlainStepRounds)
+        controller.beginWorkload(rowIDs: [CBv2RequestID(2)])
+        #expect(!controller.learnsPlainStepRounds)
+    }
+
     @Test func theDepthTableNeedsTheProbeAndBoundsEveryWidth() {
         let table = [2, 2, 1, 1, 0]
         let config = CBv2MTPConfig(
@@ -124,7 +221,8 @@ struct CBv2MTPRequestProbeTests {
     /// second draft) under a clock that scatters by 3%, after `earlier` other requests. Five of eight first drafts
     /// are kept, never a second one: 1.625 words a round, so one draft pays below 1.548 plain steps.
     private static func places(
-        constants: [Double]?, earlier: Int, round: Double, second: Double = 1.25, factors: [Double]? = nil
+        constants: [Double]?, earlier: Int, round: Double, second: Double = 1.25, factors: [Double]? = nil,
+        plainStepRounds: Bool = false
     ) -> [Int] {
         let controller = CBv2MTPDepthController(
             maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
@@ -135,7 +233,8 @@ struct CBv2MTPRequestProbeTests {
             return UInt64(Double(plainNanos) * steps * (0.97 + 0.06 * Double(state >> 40) / Double(1 << 24)))
         }
         func request(_ id: Int, kept: [Int]) -> [Int] {
-            controller.beginWorkload(rowIDs: [CBv2RequestID(UInt64(id))])
+            controller.beginWorkload(
+                rowIDs: [CBv2RequestID(UInt64(id))], plainStepRounds: plainStepRounds)
             var (depths, rounds) = ([Int](), 0)
             for _ in 0 ..< 400 {
                 let decision = controller.select(plannedDecodeRows: 1, canSpeculate: true)
@@ -243,6 +342,23 @@ struct CBv2MTPRequestProbeTests {
         }
         #expect(company([2, 2]) == company(nil))
         #expect(company(nil).contains { $0 > 0 })
+    }
+
+    /// Plain-step rounds are compared as measured, by neither constants nor factors: no draft place changes their
+    /// words. The same request without them follows both.
+    @Test func exactRoundsKeepTheirMeasuredCosts() {
+        for earlier in [0, 1, 4, 7] {
+            func drafted(_ constants: [Double]?, _ factors: [Double]?, plain: Bool) -> [Int] {
+                Self.places(
+                    constants: constants, earlier: earlier, round: 1.4, factors: factors, plainStepRounds: plain)
+            }
+            let exact = drafted(nil, nil, plain: true)
+            #expect(exact.contains(1))
+            #expect(drafted(nil, [1.3, 1.3], plain: true) == exact)
+            #expect(drafted([1.9, 2.4], nil, plain: true) == exact)
+            #expect(!drafted(nil, [1.3, 1.3], plain: false).contains(1) || earlier == 0)
+            #expect(drafted(nil, [1.3, 1.3], plain: false) != drafted(nil, nil, plain: false))
+        }
     }
 
     /// The factors enter the comparison only: what is measured, and when, stays what it is without them.
