@@ -26,8 +26,10 @@ public enum Inkling2SiblingVerify {
         return v
     }
 
+    /// Off by default: a window of four rows adds the candidate's own key and value in another order
+    /// than the plain row, so rarely one value of its attention rounds the other way.
     private static let envEnabled: Bool = parseBoolEnv(
-        "DARKBLOOM_INKLING2_SIBLING_VERIFY", default: true)
+        "DARKBLOOM_INKLING2_SIBLING_VERIFY", default: false)
 
     /// Test-only scoped override for `DARKBLOOM_INKLING2_SIBLING_VERIFY`.
     @TaskLocal public static var enabledOverride: Bool? = nil

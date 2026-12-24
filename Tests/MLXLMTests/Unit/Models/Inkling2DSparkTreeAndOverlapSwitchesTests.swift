@@ -78,7 +78,7 @@ extension UnitTests {
                     "DARKBLOOM_INKLING2_SIBLING_VERIFY=\(on)")
             }
             if !Inkling2Env.isSet("DARKBLOOM_INKLING2_SIBLING_VERIFY") {
-                #expect(Inkling2SiblingVerify.enabled)
+                #expect(!Inkling2SiblingVerify.enabled)
             }
             Inkling2SiblingVerify.$enabledOverride.withValue(true) {
                 #expect(Inkling2SiblingVerify.enabled)
