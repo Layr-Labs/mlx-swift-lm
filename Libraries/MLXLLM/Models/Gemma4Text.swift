@@ -1414,7 +1414,9 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
             projectedValues.dtype == projectedQueries.dtype
         else { return nil }
         let (queries, k, v): (MLXArray, MLXArray, MLXArray)
-        if Gemma4FusedNorms.readsJoined, let joined = projectedKV?.joined {
+        if Gemma4FusedNorms.readsJoined, Gemma4FusedNorms.takesFewerLaunches(rows: B),
+            let joined = projectedKV?.joined
+        {
             CBv2WayCounts.took(.joinedPrologue, B)
             (queries, k, v) = Gemma4FusedNorms.attentionPrologue(
                 joined: joined, hasValues: vProj != nil,
@@ -1771,9 +1773,13 @@ public class Gemma4DecoderLayer: Module {
     var tensorParallel: Gemma4TensorParallelContext?
     private let compiledFeedforward = Gemma4CompiledFeedforwardCache()
     private let compiledFusedMiddle = Gemma4CompiledFeedforwardCache()
+    /// Steps below `Gemma4FusedNorms.takesFewerLaunches`: a holder keeps one form, and
+    /// a second request that joins or leaves would otherwise retrace every layer.
+    private let compiledLoneMiddle = Gemma4CompiledFeedforwardCache(plainStepWindows: false)
 
     var feedforwardTraceIsCompiled: Bool { compiledFeedforward.isCompiled }
     var fusedMiddleTraceIsCompiled: Bool { compiledFusedMiddle.isCompiled }
+    var loneMiddleTraceIsCompiled: Bool { compiledLoneMiddle.isCompiled }
 
     public init(
         _ config: Gemma4TextConfiguration, layerIdx: Int, forceSharedKV: Bool = false,
@@ -2032,28 +2038,38 @@ public class Gemma4DecoderLayer: Module {
             let expertRows =
                 Gemma4FusedNorms.isExpertSumEnabled && !isExpertPrefill && router.topK <= 8
             let tokens = x.dim(0) * x.dim(1)
+            let fewerLaunches = Gemma4FusedNorms.takesFewerLaunches(rows: x.dim(0))
             let joinedGeGLU =
-                exactGeGLU && Gemma4FusedNorms.readsJoined && mlp.hasFusedGateUp
+                fewerLaunches && exactGeGLU && Gemma4FusedNorms.readsJoined && mlp.hasFusedGateUp
                 && tokens * mlp.gateProj.shape.0 <= ExactGeGLU.maximumElements
             if joinedGeGLU { CBv2WayCounts.took(.joinedGeGLU, x.dim(0)) }
-            let expertFront =
+            // Both kernels are checked in the first step whatever its rows, so a second
+            // request that joins later doesn't wait for it.
+            let frontReady =
                 exactGeGLU && expertRows
                 && experts.map {
                     GeGLUExpertFront.prepare(
                         $0.switchGLU, assignments: tokens * router.topK, dtype: x.dtype)
                 } == true
+            let downReady =
+                frontReady
+                && experts.map { GeGLUExpertFront.prepareDown($0.switchGLU, dtype: x.dtype) }
+                    == true
+            if !fewerLaunches, Gemma4FusedNorms.readsJoined || frontReady {
+                CBv2WayCounts.took(.keptLaunches, x.dim(1))
+            }
+            let expertFront = fewerLaunches && frontReady
             if expertFront { CBv2WayCounts.took(.expertFront, x.dim(0)) }
             if tokens >= 8, SwitchGLUSortScope.minimumAssignments != nil {
                 CBv2WayCounts.took(.wideWindows, tokens)
             }
-            let expertDown =
-                expertFront
-                && experts.map { GeGLUExpertFront.prepareDown($0.switchGLU, dtype: x.dtype) } == true
+            let expertDown = fewerLaunches && downReady
             if expertDown { CBv2WayCounts.took(.expertDown, x.dim(0)) }
             let middle = Gemma4CompiledFeedforwardCache.Middle(
                 routing: routing, expertRows: expertRows, exactGeGLU: exactGeGLU,
                 joinedGeGLU: joinedGeGLU, expertFront: expertFront, expertDown: expertDown)
-            if let outputs = compiledFusedMiddle.call(
+            let compiledMiddle = fewerLaunches ? compiledFusedMiddle : compiledLoneMiddle
+            if let outputs = compiledMiddle.call(
                 self, norms, middle: middle, isExpertPrefill: isExpertPrefill)
             {
                 (dense, expertOutput) = (outputs[0], outputs[1])

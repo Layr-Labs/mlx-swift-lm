@@ -410,40 +410,65 @@ struct Gemma4FusedNormsTests {
     /// launches.
     @Test(arguments: [1, 2, 3, 4, 8], [false, true])
     func joinedReadsAreTakenAndKeepLogits(rows: Int, front: Bool) throws {
-        guard verified else { return }
-        let takesFront = front && rows < 8
-        let built = Launches()
+        try checkJoinedReads(rows: rows, front: front, from: 1)
+    }
+
+    /// `DARKBLOOM_GEMMA4_FEWER_LAUNCHES_FROM_ROWS=2`: a lone request keeps the launches
+    /// it has without them, two and more take all of them; the logits stay.
+    @Test(arguments: [1, 2, 3])
+    func aLoneRequestKeepsItsLaunches(rows: Int) throws {
+        try checkJoinedReads(rows: rows, front: true, from: 2)
+    }
+
+    @Test func fewerLaunchesRowsReadsOnlyOneToEight() {
+        let key = "DARKBLOOM_GEMMA4_FEWER_LAUNCHES_FROM_ROWS"
+        for value in ["1", "2", "8"] {
+            #expect(Gemma4FusedNorms.fewerLaunchesRows(environment: [key: value]) == Int(value))
+        }
+        for value in ["", "0", "9", "-2", "2.0", "two"] {
+            #expect(Gemma4FusedNorms.fewerLaunchesRows(environment: [key: value]) == 1)
+        }
+        #expect(Gemma4FusedNorms.fewerLaunchesRows(environment: [:]) == 1)
+    }
+
+    /// A small model with experts, quantized as the served build; the front covers `hidden` 2816.
+    private func expertModel(layers: Int, hidden: Int, seed: UInt64) throws -> Gemma4TextModel {
         let model = Gemma4TextModel(
             try configuration(
-                moe: true, layers: 1, hidden: front ? 2816 : 128, experts: 128, selected: 8))
-        try randomize(model, seed: 19_438)
+                moe: true, layers: layers, hidden: hidden, experts: 128, selected: 8))
+        try randomize(model, seed: seed)
         quantize(model: model) { path, _ in
             path.contains(".experts.")
                 ? (groupSize: 32, bits: 4, mode: .affine)
                 : (groupSize: 64, bits: 8, mode: .affine)
         }
         model.train(false)
+        for layer in model.modules().compactMap({ $0 as? Gemma4DecoderLayer }) {
+            try #require(try layer.selfAttn.prepareFusedQKV(enabled: true))
+            try #require(try layer.mlp.prepareFusedGateUp())
+        }
+        return model
+    }
+
+    private func checkJoinedReads(rows: Int, front: Bool, from: Int) throws {
+        guard verified else { return }
+        let takes = rows >= from
+        let takesFront = takes && front && rows < 8
+        let built = Launches()
+        let model = try expertModel(layers: 1, hidden: front ? 2816 : 128, seed: 19_438)
         let layer = try #require(model.modules().compactMap { $0 as? Gemma4DecoderLayer }.first)
-        try #require(try layer.selfAttn.prepareFusedQKV(enabled: true))
-        try #require(try layer.mlp.prepareFusedGateUp())
         func decode(_ joined: Bool) -> (logits: Data, recorded: [Data], taken: [UInt64]) {
             func counts() -> [UInt64] {
                 [.joinedPrologue, .joinedGeGLU, .expertFront, .expertDown].map {
                     CBv2WayCounts.bySize($0)[rows] ?? 0
                 }
             }
-            return Gemma4FusedNorms.$joinedReadsOverride.withValue(joined) {
-                GeGLUExpertFront.$enabledOverride.withValue(joined && front) {
-                    GeGLUExpertFront.$downEnabledOverride.withValue(joined && front) {
-                        GeGLUExpertFront.$launchObserverForTesting.withValue({ built.add("front") })
-                        {
-                            GeGLUExpertFront.$downLaunchObserverForTesting.withValue(
-                                { built.add("down") }
-                            ) {
-                                ExactGeGLU.$joinedLaunchObserverForTesting.withValue(
-                                    { built.add("geglu") }, operation: step)
-                            }
-                        }
+            return withParts(joined, front: front, from: from) {
+                GeGLUExpertFront.$launchObserverForTesting.withValue({ built.add("front") }) {
+                    GeGLUExpertFront.$downLaunchObserverForTesting.withValue({ built.add("down") })
+                    {
+                        ExactGeGLU.$joinedLaunchObserverForTesting.withValue(
+                            { built.add("geglu") }, operation: step)
                     }
                 }
             }
@@ -460,13 +485,181 @@ struct Gemma4FusedNormsTests {
         }
         let separate = decode(false)
         #expect(built.names.isEmpty)
+        let kept = CBv2WayCounts.bySize(.keptLaunches)[1] ?? 0
         let joined = decode(true)
-        #expect(built.names == (takesFront ? ["front", "down", "geglu"] : ["geglu"]))
+        #expect((CBv2WayCounts.bySize(.keptLaunches)[1] ?? 0) - kept == (takes ? 0 : 1))
+        #expect(
+            built.names
+                == (takesFront ? ["front", "down", "geglu"] : takes ? ["geglu"] : []))
         let again = decode(false)
         #expect(separate.taken == [0, 0, 0, 0] && again.taken == [0, 0, 0, 0])
-        #expect(joined.taken == [1, 1, takesFront ? 1 : 0, takesFront ? 1 : 0])
+        #expect(
+            joined.taken == [takes, takes, takesFront, takesFront].map { $0 ? 1 : 0 })
         #expect(joined.recorded == separate.recorded && joined.recorded.count == 3)
         #expect(joined.logits == separate.logits && again.logits == separate.logits)
+        if from > 1 {
+            #expect(layer.loneMiddleTraceIsCompiled == !takes)
+            #expect(layer.fusedMiddleTraceIsCompiled == takes)
+        }
+    }
+
+    private func withParts<R>(_ on: Bool, front: Bool, from: Int, _ body: () throws -> R) rethrows
+        -> R
+    {
+        try Gemma4FusedNorms.$joinedReadsOverride.withValue(on) {
+            try Gemma4FusedNorms.$fewerLaunchesRowsOverride.withValue(from) {
+                try GeGLUExpertFront.$enabledOverride.withValue(on && front) {
+                    try GeGLUExpertFront.$downEnabledOverride.withValue(
+                        on && front, operation: body)
+                }
+            }
+        }
+    }
+
+    /// A lone request's draft round is one row of two or three words: it keeps its launches as a
+    /// plain step does. A window checked as plain steps has the same shape and still takes the
+    /// parts. Either way the bits are those without them.
+    @Test(arguments: [1, 2, 3], [false, true])
+    func aLoneWindowKeepsItsLaunchesUnlessItIsCheckedAsPlainSteps(
+        words: Int, asPlainSteps: Bool
+    ) throws {
+        guard verified else { return }
+        let model = try expertModel(layers: 1, hidden: 2816, seed: 19_441)
+        let layer = try #require(model.modules().compactMap { $0 as? Gemma4DecoderLayer }.first)
+        let ways: [CBv2WayCounts.Way] = [.joinedPrologue, .joinedGeGLU, .expertFront, .expertDown]
+        func window(on: Bool, from: Int) -> (logits: Data, taken: [UInt64], kept: UInt64) {
+            func counts() -> [UInt64] {
+                ways.map { CBv2WayCounts.bySize($0)[1] ?? 0 }
+                    + [CBv2WayCounts.bySize(.keptLaunches)[words] ?? 0]
+            }
+            let before = counts()
+            let logits = withParts(on, front: true, from: from) {
+                CBv2MTPPlainStepWindow.$active.withValue(asPlainSteps) {
+                    let cache = RecordingCache(
+                        layerIndex: 0,
+                        kind: CBv2LayerKind(
+                            attention: .full, headDim: 64, kvHeads: 1, queryHeads: 2),
+                        offsets: MLXArray([Int32(37)]))
+                    let tokens = (0 ..< words).map { Int32(7 + 5 * $0) }
+                    return bytes(model(MLXArray(tokens).reshaped(1, words), cache: [cache]))
+                }
+            }
+            let taken = zip(counts(), before).map { $0 - $1 }
+            return (logits, Array(taken.dropLast()), taken.last!)
+        }
+        let without = window(on: false, from: 2)
+        #expect(without.taken == [0, 0, 0, 0] && without.kept == 0)
+        let lone = window(on: true, from: 2)
+        #expect(lone.taken == (asPlainSteps ? [1, 1, 1, 1] : [0, 0, 0, 0]))
+        #expect(lone.kept == (asPlainSteps ? 0 : 1))
+        #expect(layer.loneMiddleTraceIsCompiled == !asPlainSteps)
+        let every = window(on: true, from: 1)
+        #expect(every.taken == [1, 1, 1, 1] && every.kept == 0)
+        #expect(lone.logits == without.logits && every.logits == without.logits)
+    }
+
+    /// One model whose steps go from one request to several and back, as when others join and
+    /// leave: every step writes the bits it writes without the parts, at the same rows.
+    @Test func stepsThatChangeTheirRowsKeepTheirBits() throws {
+        guard verified else { return }
+        let model = try expertModel(layers: 1, hidden: 2816, seed: 19_440)
+        let layer = try #require(model.modules().compactMap { $0 as? Gemma4DecoderLayer }.first)
+        func steps(on: Bool, from: Int) -> [Data] {
+            withParts(on, front: true, from: from) {
+                [1, 2, 1, 3, 1, 2].enumerated().map { index, rows in
+                    let cache = RecordingCache(
+                        layerIndex: 0,
+                        kind: CBv2LayerKind(
+                            attention: .full, headDim: 64, kvHeads: 1, queryHeads: 2),
+                        offsets: MLXArray((0 ..< rows).map { Int32(37 + index + 1_021 * $0) }))
+                    let tokens = (0 ..< rows).map { Int32((7 + 5 * $0 + 11 * index) % 64) }
+                    return bytes(model(MLXArray(tokens).reshaped(rows, 1), cache: [cache]))
+                }
+            }
+        }
+        let separate = steps(on: false, from: 1)
+        #expect(steps(on: true, from: 1) == separate)
+        #expect(steps(on: true, from: 2) == separate)
+        #expect(layer.loneMiddleTraceIsCompiled && layer.fusedMiddleTraceIsCompiled)
+    }
+
+    /// The engine: one request writes, a second joins it and leaves again. Neither's words
+    /// depend on the parts, on the rows they start from or on the company, and with `2` no
+    /// step of one request takes them.
+    @Test func aSecondRequestJoiningAndLeavingChangesNoWord() async throws {
+        guard verified else { return }
+        let model = try expertModel(layers: 2, hidden: 2816, seed: 19_439)
+        let kinds = model.cbv2LayerKinds
+        let ways: [CBv2WayCounts.Way] = [.joinedPrologue, .joinedGeGLU, .expertFront, .expertDown]
+        func counts(_ rows: Int) -> [UInt64] { ways.map { CBv2WayCounts.bySize($0)[rows] ?? 0 } }
+        func request(_ id: UInt64, _ prompt: [Int], _ words: Int) -> CBv2Request {
+            CBv2Request(
+                id: CBv2RequestID(id), promptTokens: prompt,
+                sampling: CBv2SamplingParams(temperature: 0), maxTokens: words)
+        }
+        let long = (0 ..< 24).map { ($0 * 5 + 1) % 64 }
+        let short = (0 ..< 9).map { ($0 * 11 + 3) % 64 }
+
+        func run(on: Bool, from: Int, company: Bool) async throws
+            -> (long: [Int], short: [Int], alone: [UInt64], together: [UInt64])
+        {
+            let scope: @Sendable (() -> Void) -> Void = { step in
+                Gemma4FusedNorms.$enabledOverride.withValue(true) {
+                    self.withParts(on, front: true, from: from, step)
+                }
+            }
+            let engine = try EngineLoopV2.$stepTaskLocalScopeForTesting.withValue(scope) {
+                let pages = try PagedKVBackend(
+                    layerKinds: kinds,
+                    config: PagedKVPoolConfig(
+                        capacityBytes: 64 << 20, dtype: .bfloat16, maxPrefillChunk: 16,
+                        nominalMaxSequenceLength: 512, segmentSizeBytes: 2 * 16 * 2 * 64 * 4))
+                return EngineV2(
+                    model: CBv2SteppableLanguageModelAdapter(model), layerKinds: kinds,
+                    backend: pages,
+                    cacheProvider: CBv2LayerCacheBank(caches: pages.makeLayerCaches()),
+                    schedulerConfig: CBv2SchedulerConfig(
+                        maxConcurrentRequests: 2, maxBatchedTokensPerStep: 256,
+                        prefillChunkSize: 16, maxWaiting: 4))
+            }
+            let before = (counts(1), counts(2))
+            var words: [Int] = []
+            var joined: [Int] = []
+            var events = try engine.submit(request(1, long, 96)).makeAsyncIterator()
+            func read(until enough: Int) async {
+                while words.count < enough, let event = await events.next() {
+                    if case .delta(_, let tokens, _) = event { words += tokens } else { return }
+                }
+            }
+            if company {
+                await read(until: 8)
+                joined = await cbv2SchedCollect(try engine.submit(request(2, short, 12))).tokens
+            }
+            await read(until: .max)
+            if !company {
+                joined = await cbv2SchedCollect(try engine.submit(request(2, short, 12))).tokens
+            }
+            await engine.shutdown()
+            return (
+                words, joined, zip(counts(1), before.0).map { $0 - $1 },
+                zip(counts(2), before.1).map { $0 - $1 }
+            )
+        }
+
+        let plain = try await run(on: false, from: 1, company: false)
+        #expect(plain.long.count == 96 && plain.short.count == 12)
+        #expect(plain.alone == [0, 0, 0, 0] && plain.together == [0, 0, 0, 0])
+        for (on, from) in [(false, 1), (true, 1), (true, 2)] {
+            let company = try await run(on: on, from: from, company: true)
+            #expect(company.long == plain.long, "parts \(on) from \(from)")
+            #expect(company.short == plain.short, "parts \(on) from \(from)")
+            #expect(company.alone.allSatisfy { ($0 > 0) == (on && from == 1) })
+            #expect(company.together.allSatisfy { ($0 > 0) == on })
+        }
+        // One form for a lone request and one for company, so neither retraces the other's.
+        let layers = model.modules().compactMap { $0 as? Gemma4DecoderLayer }
+        #expect(layers.count == 2)
+        #expect(layers.allSatisfy { $0.loneMiddleTraceIsCompiled && $0.fusedMiddleTraceIsCompiled })
     }
 
     /// An attention output in another dtype (a float32 output projection)

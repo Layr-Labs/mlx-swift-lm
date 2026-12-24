@@ -381,6 +381,26 @@ enum Gemma4FusedNorms {
         isEnabled && (joinedReadsOverride ?? joinedReadsEnabledByEnvironment)
     }
 
+    /// `DARKBLOOM_GEMMA4_FEWER_LAUNCHES_FROM_ROWS`, 1 to 8: the fewest requests in
+    /// a step that takes the joined reads, the experts' front and their short down
+    /// projection where those are on. Unset or anything else is 1, every step. `2`
+    /// leaves a request that writes alone on the launches it had without them: how
+    /// often it drafts follows the measured price of a round against a plain step.
+    /// A window checked as plain steps (`CBv2MTPPlainStepWindow`) takes them at any
+    /// number: where it drafts changes no word.
+    static func fewerLaunchesRows(environment: [String: String]) -> Int {
+        environment["DARKBLOOM_GEMMA4_FEWER_LAUNCHES_FROM_ROWS"].flatMap(Int.init)
+            .flatMap { (1 ... 8).contains($0) ? $0 : nil } ?? 1
+    }
+    private static let fewerLaunchesRowsByEnvironment = fewerLaunchesRows(
+        environment: ProcessInfo.processInfo.environment)
+    /// A test or bench's own choice (nil: the environment's).
+    @TaskLocal static var fewerLaunchesRowsOverride: Int?
+    static func takesFewerLaunches(rows: Int) -> Bool {
+        rows >= (fewerLaunchesRowsOverride ?? fewerLaunchesRowsByEnvironment)
+            || CBv2MTPPlainStepWindow.active
+    }
+
     /// Gemma 4 attention's prologue in one kernel. For each of the `B * L`
     /// rows (row `b * L + t` sits at position `offsets[b] + t`) and head:
     /// `rope(rmsNorm(q, queryWeight))`, `rope(rmsNorm(k, keyWeight))` and
