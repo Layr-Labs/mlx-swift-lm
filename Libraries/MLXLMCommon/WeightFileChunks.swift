@@ -241,6 +241,19 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
     }
 }
 
+extension WeightFileChunkDigests {
+    /// Chunk digests measured elsewhere, 32 bytes each in file order, without block digests.
+    init(byteCount: Int, chunkSize: Int, digests: Data) {
+        precondition(
+            digests.count == (byteCount + chunkSize - 1) / chunkSize * SHA256.byteCount)
+        self.init(
+            byteCount: byteCount, chunkSize: chunkSize, digests: digests,
+            blocks: WeightFileBlockDigests(
+                byteCount: byteCount, blockSize: WeightFileBlockDigests.defaultBlockSize,
+                ranges: []))
+    }
+}
+
 /// The whole-file hasher; one task of each window updates it.
 private final class WholeFileHasher: @unchecked Sendable {
     var hasher = SHA256()
