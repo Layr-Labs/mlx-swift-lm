@@ -38,7 +38,7 @@ public final class HeldWeightTensors: @unchecked Sendable {
 
     public let path: String
     /// The digest the file must be accepted by.
-    private let sha256: SHA256.Digest
+    private let sha256: Data
     private let layout: HeldWeightLayout
     private let file: WeightFileDescriptor
     /// The file as it was when its reading began.
@@ -47,9 +47,9 @@ public final class HeldWeightTensors: @unchecked Sendable {
     private var state = State.sealed
     private var pages: [String: HeldWeightPages]
 
-    fileprivate init(
+    init(
         file: WeightFileDescriptor, status: HeldWeightFileStatus, layout: HeldWeightLayout,
-        pages: [HeldWeightPages?], sha256: SHA256.Digest
+        pages: [HeldWeightPages?], sha256: Data
     ) {
         self.path = file.path
         self.file = file
@@ -67,11 +67,15 @@ public final class HeldWeightTensors: @unchecked Sendable {
         lock.withLock { pages.values.reduce(0) { $0 + $1.byteCount } }
     }
 
+    /// Whether a load may take the tensors.
+    public var isOpen: Bool { lock.withLock { state == .open } }
+
     /// Lets a load take the tensors, once the caller has accepted the file by `sha256`. False,
     /// and still sealed, for the digest of any other read.
     @discardableResult
-    public func open(for sha256: SHA256.Digest) -> Bool {
-        lock.withLock {
+    public func open(for sha256: some Sequence<UInt8>) -> Bool {
+        let sha256 = Data(sha256)
+        return lock.withLock {
             guard state != .closed, sha256 == self.sha256 else { return false }
             state = .open
             return true
@@ -461,7 +465,8 @@ extension ChunkVerifiedWeightFile {
         let held =
             isSealed
             ? HeldWeightTensors(
-                file: file, status: status, layout: layout, pages: pages, sha256: measured.sha256)
+                file: file, status: status, layout: layout, pages: pages,
+                sha256: Data(measured.sha256))
             : nil
         return (verified, measured.sha256, held)
     }

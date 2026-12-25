@@ -20,7 +20,7 @@ extension UnitTests {
                 url = FileManager.default.temporaryDirectory.appendingPathComponent(
                     "weight-chunks-\(UUID())")
                 bytes = Data(
-                    (0 ..< size).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 9) })
+                    (0 ..< size).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 24) })
                 try bytes.write(to: url)
             }
             /// Changes one byte in place; the size stays the same.
@@ -121,7 +121,7 @@ extension UnitTests {
         func hashingAFileAndItsChunksSideBySideGivesTheSameDigests(window: Int) throws {
             let size = window == 1 ? 9000 : Self.size
             let bytes = Data(
-                (0 ..< size).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 9) })
+                (0 ..< size).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 24) })
             var serial = WeightFileChunkDigests.Builder(chunkSize: Self.chunkSize)
             var concurrent = WeightFileChunkDigests.Builder(
                 chunkSize: Self.chunkSize, expectedByteCount: size)

@@ -74,26 +74,118 @@ extension ChunkVerifiedWeightFile {
         _ file: WeightFileDescriptor, reopenURL: URL?, known: [KnownWeightFile], chunkSize: Int,
         read: @Sendable (UnsafeMutableRawBufferPointer, Int) throws -> Void
     ) throws -> PartsCheck {
-        let candidates = known.filter {
-            $0.byteCount == file.byteCount && $0.chunkSize == chunkSize
-        }
+        let candidates = candidates(for: file, in: known, chunkSize)
         guard !candidates.isEmpty else { return .unknown }
-        let digests = try chunkDigests(byteCount: file.byteCount, chunkSize: chunkSize, read: read)
+        let digests = try chunkDigests(
+            byteCount: file.byteCount, chunkSize: chunkSize,
+            places: { range, window, buffer in
+                let start = range.lowerBound - window.lowerBound
+                return [
+                    UnsafeMutableRawBufferPointer(rebasing: buffer[start ..< start + range.count])
+                ]
+            }, read: { try read($0[0], $1) })
+        guard let match = match(digests, of: file, among: candidates, chunkSize) else {
+            return .different
+        }
+        return .matched(
+            try verified(file, digests, reopenURL: reopenURL, chunkSize), known: match)
+    }
+
+    /// `checkingParts` with the file cache, that also holds those tensors of a safetensors file
+    /// whose names pass `holds`, the ones the load will take (`measuringAndHolding`). Each reader
+    /// puts its chunks where they stay and hashes them there. `held` is nil unless the file
+    /// matched and can be held; after any other result nothing of the file stays in memory.
+    public static func checkingPartsAndHolding(
+        url: URL, known: [KnownWeightFile],
+        chunkSize: Int = WeightFileChunkDigests.defaultChunkSize, holds: (String) -> Bool
+    ) throws -> (check: PartsCheck, held: HeldWeightTensors?) {
+        let file = try WeightFileDescriptor(url: url, cached: true)
+        return try checkingPartsAndHolding(
+            file, reopenURL: url, known: known, chunkSize: chunkSize, holds: holds
+        ) { try file.readFully(into: $0, at: $1) }
+    }
+
+    static func checkingPartsAndHolding(
+        _ file: WeightFileDescriptor, reopenURL: URL, known: [KnownWeightFile], chunkSize: Int,
+        holds: (String) -> Bool,
+        read: @Sendable ([UnsafeMutableRawBufferPointer], Int) throws -> Void
+    ) throws -> (check: PartsCheck, held: HeldWeightTensors?) {
+        let candidates = candidates(for: file, in: known, chunkSize)
+        guard !candidates.isEmpty else { return (.unknown, nil) }
+        guard let status = HeldWeightFileStatus(file),
+            let layout = try HeldWeightLayout(file: file, holds: holds),
+            let pages = HeldWeightReader.reserve(layout)
+        else {
+            let check = try checkingParts(
+                file, reopenURL: reopenURL, known: known, chunkSize: chunkSize
+            ) { try read([$0], $1) }
+            return (check, nil)
+        }
+        let header = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: layout.dataStart, alignment: 16)
+        defer { header.deallocate() }
+        // Every byte of the file has one place, and each reader writes only what it took.
+        nonisolated(unsafe) let (place, headerPlace) = (layout, header)
+        let digests = try chunkDigests(
+            byteCount: file.byteCount, chunkSize: chunkSize,
+            places: { range, window, buffer in
+                place.pieces(
+                    of: range, header: headerPlace, pages: pages, window: window, passing: buffer)
+            }, read: read)
+        // Read-only from the last byte to the hand-over, before any sum counts.
+        let isLayout = layout.header.withUnsafeBytes {
+            $0.count == header.count
+                && memcmp($0.baseAddress!, header.baseAddress!, header.count) == 0
+        }
+        let isSealed = isLayout && pages.allSatisfy { $0?.protect(writable: false) != false }
+        guard let match = match(digests, of: file, among: candidates, chunkSize) else {
+            return (.different, nil)
+        }
+        let checked = try verified(file, digests, reopenURL: reopenURL, chunkSize)
+        let held =
+            isSealed
+            ? HeldWeightTensors(
+                file: file, status: status, layout: layout, pages: pages, sha256: match.sha256)
+            : nil
+        return (.matched(checked, known: match), held)
+    }
+
+    /// The files of `known` that `file` can be, by its length.
+    private static func candidates(
+        for file: WeightFileDescriptor, in known: [KnownWeightFile], _ chunkSize: Int
+    ) -> [KnownWeightFile] {
+        known.filter { $0.byteCount == file.byteCount && $0.chunkSize == chunkSize }
+    }
+
+    private static func match(
+        _ digests: Data, of file: WeightFileDescriptor, among candidates: [KnownWeightFile],
+        _ chunkSize: Int
+    ) -> KnownWeightFile? {
         let sum = KnownWeightFile.partSum(
             byteCount: file.byteCount, chunkSize: chunkSize, chunkDigests: digests)
-        guard let match = candidates.first(where: { $0.partSum == sum }) else { return .different }
-        let chunks = WeightFileChunkDigests(
-            byteCount: file.byteCount, chunkSize: chunkSize, digests: digests)
-        return .matched(
-            try ChunkVerifiedWeightFile(file: file, chunks: chunks, reopenURL: reopenURL),
-            known: match)
+        return candidates.first { $0.partSum == sum }
+    }
+
+    private static func verified(
+        _ file: WeightFileDescriptor, _ digests: Data, reopenURL: URL?, _ chunkSize: Int
+    ) throws -> ChunkVerifiedWeightFile {
+        try ChunkVerifiedWeightFile(
+            file: file,
+            chunks: WeightFileChunkDigests(
+                byteCount: file.byteCount, chunkSize: chunkSize, digests: digests),
+            reopenURL: reopenURL)
     }
 
     /// The digest of every chunk in file order. Each reader takes the next few chunks not
-    /// yet taken, so a slow read holds up no other.
+    /// yet taken, so a slow read holds up no other. `places` gives the memory a range of the
+    /// file goes to: of the window being read, which `read` fills, and of each chunk in it.
+    /// The buffer it gets is the reader's own and as long as a window.
     private static func chunkDigests(
         byteCount: Int, chunkSize: Int,
-        read: @Sendable (UnsafeMutableRawBufferPointer, Int) throws -> Void
+        places: @Sendable (
+            _ range: Range<Int>, _ window: Range<Int>, _ buffer: UnsafeMutableRawBufferPointer
+        ) -> [UnsafeMutableRawBufferPointer],
+        read: @Sendable ([UnsafeMutableRawBufferPointer], Int) throws -> Void
     ) throws -> Data {
         precondition(chunkSize > 0)
         let chunkCount = (byteCount + chunkSize - 1) / chunkSize
@@ -110,15 +202,17 @@ extension ChunkVerifiedWeightFile {
             defer { buffer.deallocate() }
             while let index = reads.next() {
                 let start = index * readSize
-                let region = UnsafeMutableRawBufferPointer(
-                    rebasing: buffer[..<min(readSize, byteCount - start)])
-                do { try read(region, start) } catch { return reads.fail(error) }
-                for offset in stride(from: 0, to: region.count, by: chunkSize) {
+                let window = start ..< min(start + readSize, byteCount)
+                do { try read(places(window, window, buffer), start) } catch {
+                    return reads.fail(error)
+                }
+                for chunk in stride(from: start, to: window.upperBound, by: chunkSize) {
+                    let range = chunk ..< min(chunk + chunkSize, window.upperBound)
                     var hasher = SHA256()
-                    hasher.update(
-                        bufferPointer: UnsafeRawBufferPointer(
-                            rebasing: region[offset ..< min(offset + chunkSize, region.count)]))
-                    let slot = (start + offset) / chunkSize * SHA256.byteCount
+                    for piece in places(range, window, buffer) {
+                        hasher.update(bufferPointer: UnsafeRawBufferPointer(piece))
+                    }
+                    let slot = chunk / chunkSize * SHA256.byteCount
                     hasher.finalize().withUnsafeBytes {
                         UnsafeMutableRawBufferPointer(
                             rebasing: output[slot ..< slot + SHA256.byteCount]

@@ -919,7 +919,9 @@ public final class Inkling2Model: Module, LLMModel {
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
-    public var excludedCheckpointNamespaces: [String] { ["model.visual"] }
+    /// The checkpoint's vision tower: no load of this model reads it.
+    public static let unreadNamespaces = ["model.visual"]
+    public var excludedCheckpointNamespaces: [String] { Self.unreadNamespaces }
 
     // MARK: Checkpoint
 
