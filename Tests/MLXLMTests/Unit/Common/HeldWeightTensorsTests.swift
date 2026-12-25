@@ -70,9 +70,8 @@ extension UnitTests {
             let reader: ChunkVerifiedWeightFile
             let sha256: SHA256.Digest
             let heldTensors: HeldWeightTensors?
-            init(_ url: URL, chunkSize: Int = WeightFileChunkDigests.defaultChunkSize) throws {
-                let measured = try ChunkVerifiedWeightFile.measuringAndHolding(
-                    url: url, chunkSize: chunkSize)
+            init(_ url: URL, holds: (String) -> Bool = { _ in true }) throws {
+                let measured = try ChunkVerifiedWeightFile.measuringAndHolding(url: url, holds: holds)
                 (reader, sha256, heldTensors) = (measured.file, measured.sha256, measured.held)
             }
             var byteCount: Int { reader.byteCount }
@@ -99,14 +98,15 @@ extension UnitTests {
             return (url, source, try #require(source.heldTensors))
         }
 
-        @Test(arguments: [4096, 1 << 20, 3 << 20])
-        func theDigestsAreThoseOfAnOrdinaryRead(chunkSize: Int) throws {
+        @Test(arguments: [4096, 1 << 20, 3 << 20], [[], ["big"], ["odd", "last"], entries.map(\.name)])
+        func theDigestsAreThoseOfAnOrdinaryRead(chunkSize: Int, leftOut: [String]) throws {
+            let holds = { (name: String) in !leftOut.contains(name) }
             let folder = try Folder()
             let data = Self.file(Self.entries)
             let url = try Self.write(data, "a.safetensors", in: folder)
             let ranges = [100 ..< 9_000, 9 << 20 ..< (9 << 20) + 70_000, data.count - 5 ..< data.count]
             let held = try ChunkVerifiedWeightFile.measuringAndHolding(
-                url: url, chunkSize: chunkSize, blockRanges: ranges)
+                url: url, chunkSize: chunkSize, blockRanges: ranges, holds: holds)
             let plain = try ChunkVerifiedWeightFile.measuring(
                 url: url, chunkSize: chunkSize, blockRanges: ranges)
             #expect(held.held != nil)
@@ -149,11 +149,37 @@ extension UnitTests {
                 $0.baseAddress
             }
             #expect(address == UnsafeRawPointer(pages), "copied")
-            // What no load asked for stays until it is freed.
-            #expect(sources[0].heldTensors?.pointer(of: "odd") != nil)
-            #expect(sources[0].heldTensors?.pointer(of: "big") == nil)
-            sources[0].heldTensors?.close()
+            // What the load didn't ask for doesn't stay behind.
             #expect(sources[0].heldTensors?.pointer(of: "odd") == nil)
+            #expect(sources.allSatisfy { $0.heldTensors?.byteCount == 0 })
+        }
+
+        /// Tables that stay on disk, or a draft head loaded later: a tensor the load leaves out is
+        /// measured with its file and takes no memory; the others are taken over all the same. A
+        /// load that asks for it after all reads the files.
+        @Test(arguments: [false, true])
+        func aTensorTheLoadLeavesOutIsNeverHeld(isAskedFor: Bool) throws {
+            let folder = try Folder()
+            let table = Self.file([("table", "U8", [30_000], Self.bytes(30_000, seed: 7))])
+            let urls = [
+                try Self.write(Self.file(Self.entries), "a.safetensors", in: folder),
+                try Self.write(table, "b.safetensors", in: folder),
+            ]
+            let holds = { @Sendable (name: String) in !["big", "table", "scalar"].contains(name) }
+            let sources = try urls.map { try Source($0, holds: holds) }
+            for source in sources { source.heldTensors?.open(for: source.sha256) }
+            #expect(sources[0].heldTensors?.byteCount == 66 + 7 + HeldWeightLayout.pageSize + 72_018)
+            #expect(sources[1].heldTensors?.byteCount == 0)
+            #expect(sources[0].heldTensors?.pointer(of: "big") == nil)
+            let before = HeldWeightTensors.handOvers.loads
+            let files = zip(urls, sources).map { CheckpointFile(url: $0, source: $1) }
+            let loaded = try loadModelCheckpoint(files: files) { holds($0) || isAskedFor && $0 == "big" }
+            #expect(HeldWeightTensors.handOvers.loads == before + (isAskedFor ? 0 : 1))
+            #expect(loaded.weights.count == (isAskedFor ? 5 : 4))
+            for entry in Self.entries where loaded.weights[entry.name] != nil {
+                #expect(loaded.weights[entry.name]?.asData(access: .copy).data == entry.bytes)
+            }
+            #expect(sources.allSatisfy { $0.heldTensors?.byteCount == 0 })
         }
 
         /// Before the file is accepted there is no array and no buffer over its bytes, whatever
@@ -281,7 +307,7 @@ extension UnitTests {
             let folder = try Folder()
             let data = try #require(Self.hostile[name])
             let url = try Self.write(data, "a.safetensors", in: folder)
-            let measured = try ChunkVerifiedWeightFile.measuringAndHolding(url: url)
+            let measured = try ChunkVerifiedWeightFile.measuringAndHolding(url: url) { _ in true }
             #expect(measured.held == nil)
             #expect(measured.sha256 == SHA256.hash(data: data))
             #expect(HeldWeightLayout(header: Data(data.prefix(Self.headerCount(data))), byteCount: data.count) == nil)
@@ -358,7 +384,7 @@ extension UnitTests {
         }
 
         /// Every range of a file goes to memory of the same length, inside the pages of the
-        /// tensors it covers, in file order.
+        /// tensors it covers or, for one that isn't held, to its window's buffer, in file order.
         @Test func everyByteHasOnePlace() throws {
             let small: [Entry] = [
                 ("x", "U8", [1], Self.bytes(1, seed: 1)), ("y", "U16", [3], Self.bytes(6, seed: 2)),
@@ -366,22 +392,32 @@ extension UnitTests {
             ]
             let data = Self.file(small)
             let layout = try #require(
-                HeldWeightLayout(header: Data(data.prefix(Self.headerCount(data))), byteCount: data.count))
+                HeldWeightLayout(header: Data(data.prefix(Self.headerCount(data))), byteCount: data.count) {
+                    $0 != "y"
+                })
             let pages = try #require(HeldWeightReader.reserve(layout))
+            #expect(pages.map { $0 != nil } == [true, false, true])
             let header = UnsafeMutableRawBufferPointer.allocate(byteCount: layout.dataStart, alignment: 16)
-            defer { header.deallocate() }
+            let passing = UnsafeMutableRawBufferPointer.allocate(byteCount: data.count, alignment: 16)
+            defer {
+                header.deallocate()
+                passing.deallocate()
+            }
+            func pieces(_ range: Range<Int>) -> [UnsafeMutableRawBufferPointer] {
+                layout.pieces(
+                    of: range, header: header, pages: pages, window: 0 ..< data.count, passing: passing)
+            }
             data.withUnsafeBytes { bytes in
-                for piece in layout.pieces(of: 0 ..< data.count, header: header, pages: pages).enumerated() {
-                    let start = layout.pieces(of: 0 ..< data.count, header: header, pages: pages)[..<piece.offset]
-                        .reduce(0) { $0 + $1.count }
-                    piece.element.copyMemory(
-                        from: UnsafeRawBufferPointer(rebasing: bytes[start ..< start + piece.element.count]))
+                var start = 0
+                for piece in pieces(0 ..< data.count) {
+                    piece.copyMemory(
+                        from: UnsafeRawBufferPointer(rebasing: bytes[start ..< start + piece.count]))
+                    start += piece.count
                 }
             }
             for from in 0 ..< data.count {
                 for to in from + 1 ... min(from + 24, data.count) {
-                    let pieces = layout.pieces(of: from ..< to, header: header, pages: pages)
-                    let read = pieces.reduce(Data()) { $0 + Data(UnsafeRawBufferPointer($1)) }
+                    let read = pieces(from ..< to).reduce(Data()) { $0 + Data(UnsafeRawBufferPointer($1)) }
                     #expect(read == data[from ..< to], "\(from) ..< \(to)")
                 }
             }

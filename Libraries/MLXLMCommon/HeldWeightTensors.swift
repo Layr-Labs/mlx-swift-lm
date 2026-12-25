@@ -25,6 +25,9 @@ import Glibc
 /// Until `open(for:)` is called with the digest of exactly this read, the pages are ordinary
 /// process memory: no array and no Metal buffer refers to them and there is no way to get one.
 ///
+/// Only tensors the load will take are held: the caller says which, before the read. Any other
+/// passes through a small buffer that is used again, so it is measured and takes no memory.
+///
 /// The header decides where bytes are written, and until the file is accepted it is untrusted:
 /// `HeldWeightLayout` checks it in full before any memory is reserved, and the tensors are held
 /// only if the header that was measured is the one that was checked. Wherever anything is in
@@ -46,7 +49,7 @@ public final class HeldWeightTensors: @unchecked Sendable {
 
     fileprivate init(
         file: WeightFileDescriptor, status: HeldWeightFileStatus, layout: HeldWeightLayout,
-        pages: [HeldWeightPages], sha256: SHA256.Digest
+        pages: [HeldWeightPages?], sha256: SHA256.Digest
     ) {
         self.path = file.path
         self.file = file
@@ -54,7 +57,9 @@ public final class HeldWeightTensors: @unchecked Sendable {
         self.layout = layout
         self.sha256 = sha256
         self.pages = Dictionary(
-            uniqueKeysWithValues: zip(layout.tensors.map(\.name), pages).map { ($0, $1) })
+            uniqueKeysWithValues: zip(layout.tensors, pages).compactMap { tensor, pages in
+                pages.map { (tensor.name, $0) }
+            })
     }
 
     /// The bytes of every tensor still held.
@@ -93,8 +98,8 @@ public final class HeldWeightTensors: @unchecked Sendable {
     // MARK: Handing over
 
     /// The names a load that reads the tensors `isRead` passes takes from here; nil when it has to
-    /// read the file itself: not accepted, a tensor already taken, or a file changed since it was
-    /// measured, whose chunks the ordinary read then checks and refuses as before.
+    /// read the file itself: not accepted, a tensor not held or already taken, or a file changed
+    /// since it was measured, whose chunks the ordinary read then checks and refuses as before.
     fileprivate func namesToTake(_ isRead: (String) -> Bool) -> [String]? {
         let names = layout.tensors.map(\.name).filter(isRead)
         guard HeldWeightFileStatus(file) == status else { return nil }
@@ -126,7 +131,7 @@ public final class HeldWeightTensors: @unchecked Sendable {
     }
 
     /// The checkpoint `files` hold, taken from memory. Nil when any of them has to be read: the
-    /// load then reads them all, so everything held is freed first.
+    /// load then reads them all. Either way nothing stays held behind it.
     static func checkpoint(files: [CheckpointFile], isRead: (String) -> Bool) -> ModelCheckpoint? {
         let held = files.compactMap { ($0.source as? any HeldWeightSource)?.heldTensors }
         guard !held.isEmpty else { return nil }
@@ -134,7 +139,7 @@ public final class HeldWeightTensors: @unchecked Sendable {
         let checkpoint =
             held.count == files.count
             ? try? withLoaderThreadError { taken(from: held, isRead: isRead) } : nil
-        if checkpoint == nil { for file in held { file.close() } }
+        for file in held { file.close() }
         return checkpoint
     }
 
@@ -204,8 +209,8 @@ struct HeldWeightFileStatus: Equatable {
     }
 }
 
-/// Where each byte of a safetensors file goes: its header beside the tensors, and every tensor to
-/// the start of pages of its own.
+/// Where each byte of a safetensors file goes: its header beside the tensors, every tensor that is
+/// held to the start of pages of its own, and the others to a buffer that is used again.
 struct HeldWeightLayout {
     typealias Tensor = MappedSafetensorsIndex.Tensor
 
@@ -217,6 +222,8 @@ struct HeldWeightLayout {
     let metadata: [String: String]
     /// In file order. They cover the file behind its header without a gap and share no byte.
     let tensors: [Tensor]
+    /// Whether each of `tensors` is held.
+    let isHeld: [Bool]
     private let indexByName: [String: Int]
 
     var dataStart: Int { header.count }
@@ -225,7 +232,7 @@ struct HeldWeightLayout {
     /// Nil when the file can't be held: a header that is not one, is not complete, names a tensor
     /// twice, or describes tensors that overlap, leave a gap, are empty, or that MLX or this
     /// process can't hold as one array. An ordinary load then says what is wrong with it.
-    init?(file: WeightFileDescriptor) throws {
+    init?(file: WeightFileDescriptor, holds: (String) -> Bool = { _ in true }) throws {
         guard file.byteCount > 8 else { return nil }
         var length = UInt64(0)
         try withUnsafeMutableBytes(of: &length) { try file.readFully(into: $0, at: 0) }
@@ -235,11 +242,11 @@ struct HeldWeightLayout {
         else { return nil }
         var header = Data(count: 8 + Int(length))
         try header.withUnsafeMutableBytes { try file.readFully(into: $0, at: 0) }
-        self.init(header: header, byteCount: file.byteCount)
+        self.init(header: header, byteCount: file.byteCount, holds: holds)
     }
 
     /// `header` with its eight bytes of length, of a file of `byteCount` bytes.
-    init?(header: Data, byteCount: Int) {
+    init?(header: Data, byteCount: Int, holds: (String) -> Bool = { _ in true }) {
         let json = Data(header.dropFirst(8))
         guard
             let index = try? MappedSafetensorsIndex.parse(headerJSON: json, fileSize: byteCount),
@@ -262,6 +269,7 @@ struct HeldWeightLayout {
         self.header = header
         self.metadata = index.metadata
         self.tensors = tensors
+        isHeld = tensors.map { holds($0.name) }
         indexByName = Dictionary(
             uniqueKeysWithValues: tensors.enumerated().map { ($1.name, $0) })
     }
@@ -310,9 +318,11 @@ struct HeldWeightLayout {
     }
 
     /// The memory `range` of the file goes to, in file order: a part of `header`, then of one
-    /// tensor after the other. `range` lies in the file.
+    /// tensor after the other. `range` lies in the file and in `window`, whose bytes of tensors
+    /// that aren't held go to `passing`, a buffer of the window's length.
     func pieces(
-        of range: Range<Int>, header: UnsafeMutableRawBufferPointer, pages: [HeldWeightPages]
+        of range: Range<Int>, header: UnsafeMutableRawBufferPointer, pages: [HeldWeightPages?],
+        window: Range<Int>, passing: UnsafeMutableRawBufferPointer
     ) -> [UnsafeMutableRawBufferPointer] {
         var pieces: [UnsafeMutableRawBufferPointer] = []
         var from = range.lowerBound
@@ -334,9 +344,16 @@ struct HeldWeightLayout {
             let start = from - dataStart - tensors[low].dataOffset
             let count = min(tensors[low].byteCount - start, range.upperBound - from)
             // The layout proved this; nothing is ever written outside a tensor's own pages.
-            precondition(start >= 0 && count > 0 && start + count <= pages[low].length)
-            pieces.append(
-                UnsafeMutableRawBufferPointer(start: pages[low].pointer + start, count: count))
+            precondition(start >= 0 && count > 0)
+            if let pages = pages[low] {
+                precondition(start + count <= pages.length)
+                pieces.append(
+                    UnsafeMutableRawBufferPointer(start: pages.pointer + start, count: count))
+            } else {
+                let place = from - window.lowerBound
+                pieces.append(
+                    UnsafeMutableRawBufferPointer(rebasing: passing[place ..< place + count]))
+            }
             from += count
             low += 1
         }
@@ -415,14 +432,17 @@ extension MLXArray {
 
 extension ChunkVerifiedWeightFile {
     /// `measuring(url:chunkSize:blockRanges:cached:readsAhead:isCancelled:)` with the file cache,
-    /// reading ahead, that also holds the tensors of a safetensors file. `held` is nil when the
-    /// file or the memory does not allow it; the digests are those of the whole file either way.
+    /// reading ahead, that also holds those tensors of a safetensors file whose names pass `holds`,
+    /// the ones the load will take. `held` is nil when the file or the memory does not allow it;
+    /// the digests are those of the whole file either way.
     public static func measuringAndHolding(
         url: URL, chunkSize: Int = WeightFileChunkDigests.defaultChunkSize,
-        blockRanges: [Range<Int>] = [], isCancelled: () -> Bool = { false }
+        blockRanges: [Range<Int>] = [], holds: (String) -> Bool,
+        isCancelled: () -> Bool = { false }
     ) throws -> (file: ChunkVerifiedWeightFile, sha256: SHA256.Digest, held: HeldWeightTensors?) {
         let file = try WeightFileDescriptor(url: url, cached: true)
-        guard let status = HeldWeightFileStatus(file), let layout = try HeldWeightLayout(file: file),
+        guard let status = HeldWeightFileStatus(file),
+            let layout = try HeldWeightLayout(file: file, holds: holds),
             let pages = HeldWeightReader.reserve(layout)
         else {
             let measured = try measuring(
@@ -436,7 +456,8 @@ extension ChunkVerifiedWeightFile {
         let verified = try ChunkVerifiedWeightFile(
             file: file, chunks: measured.chunks, reopenURL: url)
         // Read-only from the last digest to the hand-over.
-        let isSealed = measured.isLayout && pages.allSatisfy { $0.protect(writable: false) }
+        let isSealed =
+            measured.isLayout && pages.allSatisfy { $0?.protect(writable: false) != false }
         let held =
             isSealed
             ? HeldWeightTensors(
@@ -450,26 +471,40 @@ extension ChunkVerifiedWeightFile {
 final class HeldWeightReader {
     private let file: WeightFileDescriptor
     private let layout: HeldWeightLayout
-    private let pages: [HeldWeightPages]
+    private let pages: [HeldWeightPages?]
     private let header: UnsafeMutableRawBufferPointer
+    /// For tensors that aren't held: one for the window being hashed, one for the one being read.
+    private var passing: [UnsafeMutableRawBufferPointer] = []
 
-    /// Pages for every tensor of `layout`; nil when the system has no memory for one.
-    static func reserve(_ layout: HeldWeightLayout) -> [HeldWeightPages]? {
-        let pages = layout.tensors.compactMap { HeldWeightPages(byteCount: $0.byteCount) }
-        return pages.count == layout.tensors.count ? pages : nil
+    /// Pages for every tensor `layout` holds; nil when the system has no memory for one.
+    static func reserve(_ layout: HeldWeightLayout) -> [HeldWeightPages?]? {
+        var pages: [HeldWeightPages?] = []
+        for (tensor, isHeld) in zip(layout.tensors, layout.isHeld) {
+            let own = isHeld ? HeldWeightPages(byteCount: tensor.byteCount) : nil
+            guard isHeld == (own != nil) else { return nil }
+            pages.append(own)
+        }
+        return pages
     }
 
-    init(file: WeightFileDescriptor, layout: HeldWeightLayout, pages: [HeldWeightPages]) {
+    init(file: WeightFileDescriptor, layout: HeldWeightLayout, pages: [HeldWeightPages?]) {
         self.file = file
         self.layout = layout
         self.pages = pages
         header = .allocate(byteCount: layout.dataStart, alignment: 16)
     }
 
-    deinit { header.deallocate() }
+    deinit {
+        header.deallocate()
+        for buffer in passing { buffer.deallocate() }
+    }
 
-    private func pieces(_ range: Range<Int>) -> [UnsafeMutableRawBufferPointer] {
-        layout.pieces(of: range, header: header, pages: pages)
+    private func pieces(_ range: Range<Int>, of window: Range<Int>, _ windowSize: Int)
+        -> [UnsafeMutableRawBufferPointer]
+    {
+        layout.pieces(
+            of: range, header: header, pages: pages, window: window,
+            passing: passing[window.lowerBound / windowSize % 2])
     }
 
     /// The digests of `WeightFileChunkDigests.measure`, computed over the places the bytes stay
@@ -489,12 +524,18 @@ final class HeldWeightReader {
         let whole = Hasher()
         let failure = Failure()
         let windowSize = max(1, (8 << 20) / chunkSize) * chunkSize
+        let passes = layout.isHeld.contains(false)
+        passing = (0 ..< 2).map { _ in
+            .allocate(byteCount: passes ? windowSize : 0, alignment: HeldWeightLayout.pageSize)
+        }
         nonisolated(unsafe) let reader = self
         let unhashed = blocks
         for offset in stride(from: 0, to: byteCount, by: windowSize) {
             if isCancelled() { throw CancellationError() }
             let window = offset ..< min(offset + windowSize, byteCount)
-            if offset == 0 { try file.readFully(into: pieces(window), at: offset) }
+            if offset == 0 {
+                try file.readFully(into: pieces(window, of: window, windowSize), at: offset)
+            }
             let next = window.upperBound ..< min(window.upperBound + windowSize, byteCount)
             let chunks = (window.count + chunkSize - 1) / chunkSize
             // Beside one another: the next window's read, the file's digest, one task a chunk.
@@ -503,16 +544,17 @@ final class HeldWeightReader {
                 case 0:
                     guard !next.isEmpty else { return }
                     do {
-                        try reader.file.readFully(into: reader.pieces(next), at: next.lowerBound)
+                        try reader.file.readFully(
+                            into: reader.pieces(next, of: next, windowSize), at: next.lowerBound)
                     } catch { failure.record(error) }
                 case 1:
-                    for piece in reader.pieces(window) {
+                    for piece in reader.pieces(window, of: window, windowSize) {
                         whole.hasher.update(bufferPointer: UnsafeRawBufferPointer(piece))
                     }
                 default:
                     let start = window.lowerBound + (task - 2) * chunkSize
                     let chunk = start ..< min(start + chunkSize, window.upperBound)
-                    let pieces = reader.pieces(chunk)
+                    let pieces = reader.pieces(chunk, of: window, windowSize)
                     var hasher = SHA256()
                     for piece in pieces {
                         hasher.update(bufferPointer: UnsafeRawBufferPointer(piece))
