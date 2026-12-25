@@ -23,8 +23,10 @@ extension UnitTests {
             deinit { try? FileManager.default.removeItem(at: url) }
         }
 
+        /// Bytes that don't repeat, so that a piece in the wrong place shows. The shift stands
+        /// outside the brackets: in Swift it would otherwise come before the product.
         private static func bytes(_ count: Int, seed: Int) -> Data {
-            Data((0 ..< count).map { UInt8(truncatingIfNeeded: ($0 &+ seed) &* 2_654_435_761 >> 11) })
+            Data((0 ..< count).map { UInt8(truncatingIfNeeded: (($0 &+ seed) &* 2_654_435_761) >> 24) })
         }
 
         /// Tensors of every size that matters: one element, less and more than a page, exactly a
