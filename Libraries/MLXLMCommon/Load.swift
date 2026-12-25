@@ -242,10 +242,12 @@ func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bo
 
 /// Only tensors whose names pass `isRead` are read. A file with a verified source is read only
 /// through it, header included; the mapped loader, which maps files by path, reads only a load
-/// with no verified file.
+/// with no verified file. Files whose tensors were held in memory when they were verified are not
+/// read again (`HeldWeightTensors`).
 func loadModelCheckpoint(files: [CheckpointFile], isRead: @escaping @Sendable (String) -> Bool)
     throws -> ModelCheckpoint
 {
+    if let held = HeldWeightTensors.checkpoint(files: files, isRead: isRead) { return held }
     if MappedWeightResidency.isEnabled(), files.allSatisfy({ $0.source == nil }),
         let mapped =
             (try? MappedWeightLoading.loadModelCheckpoint(urls: files.map(\.url), isRead: isRead))

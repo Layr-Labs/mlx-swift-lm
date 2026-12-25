@@ -231,6 +231,14 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
             digests: Data(UnsafeRawBufferPointer(digests)), blocks: measuredBlocks)
         return (chunkDigests, whole.hasher.finalize())
     }
+
+    /// Digests that `HeldWeightReader` measured: 32 bytes per chunk, in file order.
+    static func measured(
+        byteCount: Int, chunkSize: Int, digests: Data, blocks: WeightFileBlockDigests
+    ) -> WeightFileChunkDigests {
+        WeightFileChunkDigests(
+            byteCount: byteCount, chunkSize: chunkSize, digests: digests, blocks: blocks)
+    }
 }
 
 /// The whole-file hasher; one task of each window updates it.
@@ -278,7 +286,7 @@ final class WeightFileDescriptor: @unchecked Sendable {
     let path: String
     let byteCount: Int
     let identity: WeightFileIdentity
-    private let descriptor: Int32
+    let descriptor: Int32
 
     convenience init(url: URL, cached: Bool = false) throws {
         let path = url.path(percentEncoded: false)
@@ -400,7 +408,7 @@ public final class ChunkVerifiedWeightFile: WeightFileDigestSource, @unchecked S
         return (verified, measured.sha256)
     }
 
-    private init(file: WeightFileDescriptor, chunks: WeightFileChunkDigests, reopenURL: URL?)
+    init(file: WeightFileDescriptor, chunks: WeightFileChunkDigests, reopenURL: URL?)
         throws
     {
         guard file.byteCount == chunks.byteCount else {
