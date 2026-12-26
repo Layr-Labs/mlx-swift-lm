@@ -112,6 +112,16 @@ public final class HeldWeightTensors: @unchecked Sendable {
         }
     }
 
+    /// Why `namesToTake` answers nil, for the log.
+    private func refusal(_ isRead: (String) -> Bool) -> String {
+        let names = layout.tensors.map(\.name).filter(isRead)
+        let missing = lock.withLock { state == .open ? names.filter { pages[$0] == nil } : nil }
+        let file = URL(fileURLWithPath: path).lastPathComponent
+        guard let missing else { return "\(file) was not accepted" }
+        guard let first = missing.first else { return "\(file) changed since it was measured" }
+        return "\(file): \(missing.count) of \(names.count) tensors were not kept, first \(first)"
+    }
+
     /// Arrays over the pages of `names`, which belong to the arrays from here on; nil, with every
     /// page freed, when MLX would copy one.
     fileprivate func take(_ names: [String]) -> [String: MLXArray]? {
@@ -139,6 +149,10 @@ public final class HeldWeightTensors: @unchecked Sendable {
     static func checkpoint(files: [CheckpointFile], isRead: (String) -> Bool) -> ModelCheckpoint? {
         let held = files.compactMap { ($0.source as? any HeldWeightSource)?.heldTensors }
         guard !held.isEmpty else { return nil }
+        // `taken` names a closer reason, and `add` clears it.
+        handedOver.refuse(
+            held.count == files.count
+                ? "MLX reported an error" : "\(held.count) of \(files.count) files were kept")
         // A Metal or MLX error is a reason to read the files, not to end the load.
         let checkpoint =
             held.count == files.count
@@ -150,14 +164,26 @@ public final class HeldWeightTensors: @unchecked Sendable {
     private static func taken(from files: [HeldWeightTensors], isRead: (String) -> Bool)
         -> ModelCheckpoint?
     {
-        guard HeldWeightPages.areTakenOver else { return nil }
-        let names = files.compactMap { $0.namesToTake(isRead) }
-        guard names.count == files.count else { return nil }
+        guard HeldWeightPages.areTakenOver else {
+            handedOver.refuse("MLX copies kept memory here")
+            return nil
+        }
+        var names: [[String]] = []
+        for file in files {
+            guard let taken = file.namesToTake(isRead) else {
+                handedOver.refuse(file.refusal(isRead))
+                return nil
+            }
+            names.append(taken)
+        }
 
         var weights: [String: MLXArray] = [:]
         var weightMetadata: [String: [String: String]] = [:]
         for (file, names) in zip(files, names) {
-            guard let arrays = file.take(names) else { return nil }
+            guard let arrays = file.take(names) else {
+                handedOver.refuse("MLX copied a kept tensor")
+                return nil
+            }
             // As an ordinary load merges them: the later file wins.
             weights.merge(arrays) { _, new in new }
             for name in names { weightMetadata[name] = file.layout.metadata }
@@ -172,16 +198,23 @@ public final class HeldWeightTensors: @unchecked Sendable {
 
     /// Loads that took their weights from memory, and their tensors, since the process started.
     public static var handOvers: (loads: Int, tensors: Int) { handedOver.counts }
+    /// Why the last load that found kept weights read its files instead; nil when it took them or
+    /// no load found any. For the log: a file's name and a tensor's, nothing of their contents.
+    public static var refusal: String? { handedOver.lastRefusal }
     private static let handedOver = HandOverCount()
     private final class HandOverCount: @unchecked Sendable {
         private let lock = NSLock()
         private var loads = 0
         private var tensors = 0
+        private var refusal: String?
         var counts: (Int, Int) { lock.withLock { (loads, tensors) } }
+        var lastRefusal: String? { lock.withLock { refusal } }
+        func refuse(_ reason: String) { lock.withLock { refusal = reason } }
         func add(tensors count: Int) {
             lock.withLock {
                 loads += 1
                 tensors += count
+                refusal = nil
             }
         }
     }

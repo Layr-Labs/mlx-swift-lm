@@ -177,6 +177,10 @@ extension UnitTests {
             let files = zip(urls, sources).map { CheckpointFile(url: $0, source: $1) }
             let loaded = try loadModelCheckpoint(files: files) { holds($0) || isAskedFor && $0 == "big" }
             #expect(HeldWeightTensors.handOvers.loads == before + (isAskedFor ? 0 : 1))
+            #expect(
+                HeldWeightTensors.refusal
+                    == (isAskedFor
+                        ? "a.safetensors: 1 of 5 tensors were not kept, first big" : nil))
             #expect(loaded.weights.count == (isAskedFor ? 5 : 4))
             for entry in Self.entries where loaded.weights[entry.name] != nil {
                 #expect(loaded.weights[entry.name]?.asData(access: .copy).data == entry.bytes)
@@ -197,6 +201,10 @@ extension UnitTests {
             let file = CheckpointFile(url: url, source: source)
             let loaded = try loadModelCheckpoint(files: [file]) { _ in true }
             #expect(HeldWeightTensors.handOvers.loads == before, "taken without the digest")
+            #expect(HeldWeightTensors.refusal == "a.safetensors was not accepted")
+            // A load that found nothing kept, as a drafter's, leaves that reason alone.
+            _ = try loadModelCheckpoint(files: [CheckpointFile(url: url)]) { _ in true }
+            #expect(HeldWeightTensors.refusal == "a.safetensors was not accepted")
             #expect(loaded.weights.count == Self.entries.count)
             // The ordinary read has the bytes now; the held ones are gone, for good.
             #expect(held.byteCount == 0 && !held.open(for: source.sha256))
@@ -270,6 +278,7 @@ extension UnitTests {
                 #expect(throws: (any Error).self) { try loadModelCheckpoint(files: files) { _ in true } }
             }
             #expect(HeldWeightTensors.handOvers.loads == before, "taken from a changed file")
+            #expect(HeldWeightTensors.refusal == "a.safetensors changed since it was measured")
             #expect(held.byteCount == 0, "still held beside the ordinary read")
         }
 
@@ -299,6 +308,11 @@ extension UnitTests {
             let loaded = try loadModelCheckpoint(files: files) { _ in true }
             #expect(loaded.weights.count == Self.entries.count + 1)
             #expect(HeldWeightTensors.handOvers.loads == before)
+            let refusals = [
+                "sealed": "b.safetensors was not accepted", "not held": "1 of 2 files were kept",
+                "taken before": "b.safetensors was not accepted",
+            ]
+            #expect(HeldWeightTensors.refusal == refusals[reason])
             #expect(first.held.byteCount == 0)
         }
 
