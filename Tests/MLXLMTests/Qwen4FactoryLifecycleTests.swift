@@ -11,10 +11,6 @@ import XCTest
 final class Qwen4FactoryLifecycleTests: XCTestCase {
     private var binding: Qwen4ExpPLETestBinding?
 
-    /// The known load failure was recorded on GitHub's runners; with Neural Accelerators the
-    /// miniature loads.
-    private static let miniatureLoadFails = !ModelOptNAXDenseLinear.naxAvailable
-
     override func setUpWithError() throws {
         try super.setUpWithError()
         binding = Qwen4ExpPLETestBinding()
@@ -47,19 +43,6 @@ final class Qwen4FactoryLifecycleTests: XCTestCase {
     }
 
     func testBothFactoriesBindBeforeConstructAndReleaseOnTeardown() async throws {
-        #if canImport(Darwin)
-        // Register on the primary thread so XCTest matches errors thrown after suspension.
-        await MainActor.run {
-            XCTExpectFailure(
-                "Flash-Next miniature factory load: incompatible matmul dimensions; 0.11.1",
-                enabled: Self.miniatureLoadFails, strict: true,
-                issueMatcher: { issue in
-                    let text = issue.compactDescription
-                    return text.contains("[matmul]") && text.contains("(1,512,2048)")
-                        && text.contains("(64,256)")
-                })
-        }
-        #endif
         let directory = try snapshot()
         for vision in [false, true] {
             var container: ModelContainer? = try await load(directory, vision: vision)
@@ -83,19 +66,6 @@ final class Qwen4FactoryLifecycleTests: XCTestCase {
     }
 
     func testFailedTokenizerAndMissingPLEIndexReleaseBothFactoryOwners() async throws {
-        #if canImport(Darwin)
-        // Register on the primary thread so XCTest matches errors thrown after suspension.
-        await MainActor.run {
-            XCTExpectFailure(
-                "Flash-Next miniature factory load: incompatible matmul dimensions; 0.11.1",
-                enabled: Self.miniatureLoadFails, strict: true,
-                issueMatcher: { issue in
-                    let text = issue.compactDescription
-                    return text.contains("[matmul]") && text.contains("(1,512,2048)")
-                        && text.contains("(64,256)")
-                })
-        }
-        #endif
         for vision in [false, true] {
             let directory = try snapshot()
             do {
@@ -137,19 +107,6 @@ final class Qwen4FactoryLifecycleTests: XCTestCase {
     }
 
     func testFreshAndInterleavedCachesOwnPLEStateAndGenericGenerationRefuses() async throws {
-        #if canImport(Darwin)
-        // Register on the primary thread so XCTest matches errors thrown after suspension.
-        await MainActor.run {
-            XCTExpectFailure(
-                "Flash-Next miniature factory load: incompatible matmul dimensions; 0.11.1",
-                enabled: Self.miniatureLoadFails, strict: true,
-                issueMatcher: { issue in
-                    let text = issue.compactDescription
-                    return text.contains("[matmul]") && text.contains("(1,512,2048)")
-                        && text.contains("(64,256)")
-                })
-        }
-        #endif
         let container = try await load(snapshot(), vision: false)
         do {
             try await container.perform { context in
