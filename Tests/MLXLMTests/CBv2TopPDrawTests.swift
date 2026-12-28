@@ -31,9 +31,16 @@ private final class SetsConstraint: CBv2TokenConstraint, @unchecked Sendable {
     }
 }
 
+/// The load-time check refuses a GPU whose log1p could change the order of two tokens.
+@Test func topPDrawNeedsAnExactLog() {
+    print("cbv2 top-p draw: log1p exact enough \(CBv2TopPDraw.noiseFits)")
+    #expect(CBv2TopPDraw.noiseFits || !CBv2TopPDraw.verified())
+}
+
 /// The top-p draw without the sort gives every token that the full sort and the
-/// masked draw give, on its own and through the sampler.
-@Suite("CBv2 top-p draw", .serialized)
+/// masked draw give, on its own and through the sampler. A GPU whose log1p is
+/// too rough for the draw keeps the sort (`topPDrawNeedsAnExactLog`).
+@Suite("CBv2 top-p draw", .serialized, .enabled(if: CBv2TopPDraw.noiseFits))
 struct CBv2TopPDrawTests {
     static let vocab = CBv2TopPDraw.vocabulary
 

@@ -31,7 +31,8 @@ import MLXFast
 /// (3 + |2x| units) that is off by at most (12 + 4.5 d) units at depth d, and the
 /// mean depth of a row's mass is at most ln(262,144) = 12.5: 0.8e-5. Together
 /// 8.5e-5, about a third of the margin. The ratios differ by a few units in the
-/// last place of a product, a quotient and MLX's log1p, under 3e-6.
+/// last place of a product, a quotient and MLX's log1p, under 3e-6. That holds
+/// only where the GPU's log is exact near 1 (`noiseFits`).
 ///
 /// Otherwise (about 1 draw in 2,000) the same launch replays today's
 /// operations statement for statement: the order as a bitonic sort of
@@ -93,12 +94,30 @@ public enum CBv2TopPDraw {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var checked: Bool?
 
+    /// Whether MLX's log1p is as exact on this GPU as `RATIO_MARGIN` needs. The winners of a flat
+    /// row have noise near 1e-6, where log1p takes the log of a number just below 1, and not every
+    /// GPU's log keeps its digits there: on a virtual one it changed the order of two tokens whose
+    /// ratios are 0.8% apart. The full sort draws with that log, so this draw can't follow it.
+    static let noiseFits: Bool = {
+        let t = (0 ..< 4_096).map { -Float(exp2(-33 + 33 * Double($0) / 4_096)) }
+        let got = try? withError { error -> [Float] in
+            let y = log1p(MLXArray(t))
+            try error.check()
+            try checkedEval([y])
+            return y.asArray(Float.self)
+        }
+        guard let got else { return false }
+        return zip(t, got).allSatisfy {
+            abs(Double($1) / Foundation.log1p(Double($0)) - 1) <= 0x1p-17
+        }
+    }()
+
     /// Whether the launch gave today's tokens (once per process; call it at
-    /// load). A failure keeps the full sort.
+    /// load). A failure keeps the full sort, as does a GPU without `noiseFits`.
     static func verified() -> Bool {
         if let known = lock.withLock({ checked }) { return known }
         let start = DispatchTime.now().uptimeNanoseconds
-        let ok = (try? withError { try selfCheck($0) }) ?? false
+        let ok = noiseFits && ((try? withError { try selfCheck($0) }) ?? false)
         let ms = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
         lock.withLock { checked = ok }
         let result = ok ? "passed" : "FAILED, the full sort stays"
