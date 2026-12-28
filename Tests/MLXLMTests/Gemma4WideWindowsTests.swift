@@ -11,11 +11,23 @@ import Testing
 
 /// `DARKBLOOM_GEMMA4_MTP_WIDE_WINDOWS`: a verify window of 8 to 11 rows gives
 /// each row the bits it has in a step of 2 to 7 rows, in Gemma 4's dense banks
-/// (their real sizes) and in its routed experts.
+/// (their real sizes) and in its routed experts. In the dense banks only as far
+/// as the chip's row kernel reaches (`rowKernelEnds`).
 @Suite("Gemma 4 wide verify windows", .serialized)
 struct Gemma4WideWindowsTests {
     /// Requests x positions of the windows a depth table could ask for.
     static let windows = [(4, 2), (2, 4), (3, 3), (5, 2), (11, 1)]
+
+    /// From how many rows on MLX leaves the row kernel for a view with a leading
+    /// dimension too (`get_qmv_batch_limit`, for 2,049 to 4,096 inputs). M3 and
+    /// later and every Ultra keep it for all windows here. M1 and M2 leave it
+    /// earlier, and so do older families and GitHub's virtual GPU.
+    private static func rowKernelEnds(outputs: Int) -> Int {
+        let family = AffineQuantizedVectors.family()
+        if family >= 15 || AffineQuantizedVectors.architecture.hasSuffix("d") { return 12 }
+        if family >= 13 { return outputs > 4096 ? 6 : 10 }
+        return outputs > 4096 ? 10 : 12
+    }
 
     private func same(_ a: MLXArray, _ b: MLXArray) -> Bool {
         eval(a, b)
@@ -56,6 +68,8 @@ struct Gemma4WideWindowsTests {
                 Gemma4BatchDecodeProjection.linear(bank, x.reshaped(requests, positions, inputs))
             }
             #expect(window.shape == [requests, positions, outputs])
+            // Not claimed from there on: the other kernel rounds differently.
+            guard count < Self.rowKernelEnds(outputs: outputs) else { continue }
             let steps = inSteps(x) { bank($0) }
             #expect(
                 same(window.reshaped(count, 1, outputs), steps),
