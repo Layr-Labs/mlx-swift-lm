@@ -228,6 +228,42 @@ final class MiMoV26TinyMultimodalTests: XCTestCase {
         }
     }
 
+    /// A clip too short for the frontend, or past a plan limit, is the input's
+    /// typed refusal, not the native audio phase's error.
+    func testAudioPlanRefusalsAreInputErrors() throws {
+        let configuration = try MiMoV26AudioInputConfiguration.fixture()
+        func plan(frames: Int, clips: Int = 1, working: Int = 1 << 40) throws
+            -> MiMoV26AudioInputPlan
+        {
+            try MiMoV26MultimodalProcessor.audioPlan(
+                clips: Array(
+                    repeating: .init(
+                        sourceIdentity: "clip", channels: 1, frameCount: frames, sampleRate: 24000),
+                    count: clips),
+                configuration: configuration, limits: mimoAudioInputTestLimits(working: working))
+        }
+        XCTAssertThrowsError(try plan(frames: 480)) {
+            XCTAssertEqual(
+                $0 as? MiMoV26MultimodalError, .invalidInput("audio clip length or rate"))
+        }
+        XCTAssertThrowsError(try plan(frames: 960, clips: 65)) {
+            XCTAssertEqual($0 as? MiMoV26MultimodalError, .limit("audio plan"))
+        }
+        let whole = try plan(frames: 481)
+        XCTAssertEqual(whole.melFrameCounts, [3])
+        // The machine's memory ceiling is not the input's: a larger machine may
+        // take the clip.
+        XCTAssertNoThrow(try plan(frames: 481, working: whole.workingElementUpperBound))
+        XCTAssertThrowsError(try plan(frames: 481, working: whole.workingElementUpperBound - 1)) {
+            XCTAssertEqual($0 as? MiMoV26MultimodalError, .reservationRejected)
+        }
+        // Past the largest machine's memory it is.
+        let largest = MiMoV26AudioInputPlan.largestMachineElements
+        guard case .memory = MiMoV26AudioInputPlan.overWorkingCeiling(largest),
+            case .limit = MiMoV26AudioInputPlan.overWorkingCeiling(largest + 1)
+        else { return XCTFail("the refusal of a clip over any machine's memory") }
+    }
+
     func testMetadataControlsAndRequestLimitsBindThePlan() throws {
         let f = try Fixture.mediaModels()
         let a = try f.processor.plan(MiMoMediaFixture.request([.image(MiMoMediaFixture.image(50))]))

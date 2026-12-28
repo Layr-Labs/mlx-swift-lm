@@ -215,7 +215,9 @@ public enum MiMoV26EncodedAudioDecoder {
                     case .float32:
                         value = Float(bitPattern: try u32(bytes, at))
                     }
-                    guard value.isFinite else { throw Failure.nonfiniteSamples }
+                    guard value.magnitude <= MiMoV26DecodedPCM.maximumMagnitude else {
+                        throw Failure.nonfiniteSamples
+                    }
                     values[channel * plan.frameCount + frame] = value
                 }
             }

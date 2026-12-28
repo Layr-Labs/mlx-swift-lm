@@ -1300,9 +1300,8 @@ public struct GLM5NextProcessor: UserInputProcessor {
             throw GLM5NextVisionError.unsupported("video decoder format")
         }
         reader.add(output)
-        guard reader.startReading() else {
-            throw GLM5NextVisionError.invalidInput("video decoder start")
-        }
+        // A reader that cannot start says why, as one that stops early does.
+        guard reader.startReading() else { throw VideoReaderFailure(reader: reader) }
         defer { reader.cancelReading() }
         var frames: [GLM5NextRGBImage] = []
         var indices: [Int] = []

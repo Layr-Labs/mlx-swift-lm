@@ -29,9 +29,10 @@ enum Qwen4ExpVideoPreparation {
     }
 
     /// Maps a sampler or geometry failure, which the clip's bytes decide, to
-    /// `videoNotDecodable` or `imageProcessingFailure`. A frame the
-    /// presentation-time reader dropped twice keeps its sampler failure, since a
-    /// retry may read it. Other errors, such as `VideoReaderFailure`, pass through.
+    /// `videoNotDecodable` or `imageProcessingFailure`. The presentation-time
+    /// reader's `missingFrame` stays, since another Mac may read the frame
+    /// (`Qwen4ExpVideoSampler.droppedFrameFailure`). Other errors, such as
+    /// `VideoReaderFailure`, pass through.
     static func processorError(for error: any Error, byPresentationTime: Bool) -> any Error {
         if let failure = error as? Qwen4ExpVideoSampler.Failure {
             return byPresentationTime && failure == .missingFrame
