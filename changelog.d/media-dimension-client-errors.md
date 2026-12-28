@@ -14,9 +14,6 @@
 - `Gemma4Processor` counts the soft tokens of each video frame from that frame's
   own size. It used the first frame's, so a clip that changes its frame size did
   not match the tower's features.
-- `Gemma4Processor` refuses very wide and very tall media in one request
-  (`VLMError.imageProcessingFailure`) when padding them to one size takes more
-  than 2 GiB and more than four times their own size.
 - A video frame that the presentation-time reader of `Qwen3VLProcessor` drops
   twice throws `VideoReaderFailure` with the image generator's error, which says
   whether a retry may read it. The generator reports a damaged sample as a decoder

@@ -320,9 +320,9 @@ final class CBv2VideoSeamTests: XCTestCase {
         }
     }
 
-    /// A very wide and a very tall image pad to one square of the longer side
-    /// (13,440 x 13,440 at the shipped budget), so they are refused together.
-    func testVeryWideAndVeryTallImagesAreRefusedTogether() async throws {
+    /// A very wide image keeps one row of pooling cells and at most the budget's
+    /// columns (13,440 px at the shipped budget).
+    func testVeryWideImagesAreHeldToTheBudget() async throws {
         let processor = Gemma4Processor(
             try JSONDecoder().decode(
                 Gemma4ProcessorConfiguration.self,
@@ -337,30 +337,10 @@ final class CBv2VideoSeamTests: XCTestCase {
             return try await processor.prepare(
                 input: UserInput(chat: [.user("look", images: images)]))
         }
-        do {
-            _ = try await prepare([(1000, 1), (1, 1000)])
-            XCTFail("the pair was accepted")
-        } catch let error as VLMError {
-            guard case .imageProcessingFailure = error else { return XCTFail("\(error)") }
-        }
         let wide = try await prepare([(1000, 1), (2000, 2)])
         XCTAssertEqual(wide.image?.frames?.map { [$0.h, $0.w] }, [[48, 13_440], [48, 13_440]])
         let ordinary = try await prepare([(1600, 100), (100, 1600)])
         XCTAssertEqual(ordinary.image?.frames?.count, 2)
-    }
-
-    /// The bound is on what padding adds: a large batch of one shape, or of wide
-    /// and tall clips at any budget, is not refused for its size.
-    func testOnlyPaddingIsBounded() {
-        func frames(_ height: Int, _ width: Int, _ count: Int) -> [THW] {
-            [THW](repeating: THW(1, height, width), count: count)
-        }
-        XCTAssertGreaterThan(256 * 960 * 1680, Gemma4Processor.maximumPackedPixels)
-        XCTAssertTrue(Gemma4Processor.canPack(frames(960, 1680, 256)))
-        XCTAssertTrue(Gemma4Processor.canPack(frames(960, 1680, 128) + frames(1680, 960, 128)))
-        XCTAssertTrue(Gemma4Processor.canPack(frames(768, 768, 23) + frames(240, 2640, 1)))
-        XCTAssertFalse(Gemma4Processor.canPack(frames(48, 13_440, 23) + frames(13_440, 48, 1)))
-        XCTAssertFalse(Gemma4Processor.canPack(frames(768, 768, 23) + frames(48, 13_440, 1)))
     }
 
     /// A clip whose frame size changes gets each frame's own soft-token count.
