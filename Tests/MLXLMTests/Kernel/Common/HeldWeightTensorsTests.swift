@@ -7,7 +7,7 @@ import Testing
 
 @testable import MLXLMCommon
 
-extension UnitTests {
+extension KernelTests {
     /// Tensors kept in the memory a file was measured in: the same bytes as an ordinary load, no
     /// way to them before the file is accepted, and an ordinary load wherever anything is in doubt.
     @Suite(.serialized) struct HeldWeightTensorsTests {

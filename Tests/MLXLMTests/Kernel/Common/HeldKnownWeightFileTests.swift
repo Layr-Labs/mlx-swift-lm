@@ -7,7 +7,7 @@ import Testing
 
 @testable import MLXLMCommon
 
-extension UnitTests {
+extension KernelTests {
     /// A known file checked by its parts in the places its tensors stay in.
     @Suite(.serialized) struct HeldKnownWeightFileTests {
         private typealias Entry = (name: String, bytes: Data)
