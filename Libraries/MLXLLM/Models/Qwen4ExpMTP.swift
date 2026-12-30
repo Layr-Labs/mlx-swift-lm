@@ -3545,6 +3545,10 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
     }()
     static let copyStepMinimum = 3
 
+    /// The chances a request sits out after `misses` failed steps in a row: 4, 8, 16, then 32.
+    /// The shift is capped, not its result: `2 << 62` is `Int.min`.
+    static func copyStepPause(misses: Int) -> Int { 2 << min(max(misses, 0), 4) }
+
     public func planCopyStep(requestState: any CBv2MTPRequestState, limit: Int) -> Int {
         guard Self.copyStep > 0, let state = requestState as? RequestState, !state.isReleased,
             !state.roundInFlight, let copy = state.contextCopy
@@ -5056,7 +5060,7 @@ extension Qwen4ExpInlineMTPAssistant: CBv2MTPRequestStatefulDrafter, CBv2MTPSele
                 state.copyStepMisses = 0
             } else {
                 state.copyStepMisses += 1
-                state.copyStepQuiet = min(32, 2 << state.copyStepMisses)
+                state.copyStepQuiet = Self.copyStepPause(misses: state.copyStepMisses)
             }
         }
         if !state.roundCopy.isEmpty, !state.roundCopyTiny {

@@ -24,6 +24,17 @@ struct Qwen4ExpMTPContextCopyTests {
         #expect(copy.propose(limit: 4) == [114, 115, 116, 117])
     }
 
+    /// A request whose own copied steps keep failing sits out 4, 8, 16, then 32 chances, however
+    /// many failed in a row: `2 << 62` would be `Int.min`, and counting it down ends the process.
+    @Test func pauseAfterFailedCopyStepsStaysInItsRange() {
+        #expect(
+            (1 ... 6).map { Qwen4ExpInlineMTPAssistant.copyStepPause(misses: $0) }
+                == [4, 8, 16, 32, 32, 32])
+        for misses in 4 ... 100 {
+            #expect(Qwen4ExpInlineMTPAssistant.copyStepPause(misses: misses) == 32, "\(misses)")
+        }
+    }
+
     @Test func needsATwelveTokenMatch() {
         let copy = Qwen4ExpMTPContextCopy()
         copy.record((Self.stretch + [7, 7] + Array(Self.stretch.prefix(11)))[...], startingAt: 0)
