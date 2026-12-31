@@ -39,7 +39,9 @@ struct Gemma4VisionFastPathTests {
         arguments: [DType.bfloat16, .float16, .float32])
     func bitsStayTheSame(dtype: DType) throws {
         let tower = try tower(dtype)
-        for (index, (rows, columns)) in [(5, 8), (8, 5), (6, 6), (1, 40), (3, 2), (1, 1)].enumerated() {
+        for (index, (rows, columns)) in [(5, 8), (8, 5), (6, 6), (1, 40), (3, 2), (1, 1)]
+            .enumerated()
+        {
             let pixels = MLXRandom.uniform(
                 low: 0, high: 1, [1 + index % 2, 3, rows * 48, columns * 48],
                 key: MLXRandom.key(UInt64(100 + index)))
@@ -82,7 +84,9 @@ struct Gemma4VisionFastPathTests {
                 environment: value.map { [key: $0] } ?? [:], gpu: gpu)
         }
         #expect(on(nil, "applegpu_g17d"))
-        for gpu in ["applegpu_g17s", "applegpu_g16d", "applegpu_g17g", ""] { #expect(!on(nil, gpu)) }
+        for gpu in ["applegpu_g17s", "applegpu_g16d", "applegpu_g17g", ""] {
+            #expect(!on(nil, gpu))
+        }
         for gpu in ["applegpu_g17d", "applegpu_g15s"] {
             for value in ["1", " On ", "true", "yes"] { #expect(on(value, gpu)) }
             for value in ["0", "off", "", "2"] { #expect(!on(value, gpu)) }

@@ -175,15 +175,20 @@ enum Qwen4ExpHCCohort {
         for rows in checked() {
             let start = DispatchTime.now().uptimeNanoseconds
             let launch = prepare(rows: rows, weightType: mixers[0].hcNorm.weight.dtype)
-            let same = (try? withError { error in
-                try mixers.prefix(6).enumerated().allSatisfy {
-                    try agrees(launch, $0.element, seed: UInt64(83_000 + rows * 64 + $0.offset * 4), error)
-                }
-            }) ?? false
+            let same =
+                (try? withError { error in
+                    try mixers.prefix(6).enumerated().allSatisfy {
+                        try agrees(
+                            launch, $0.element, seed: UInt64(83_000 + rows * 64 + $0.offset * 4),
+                            error)
+                    }
+                }) ?? false
             if same { passed[rows] = launch }
             let ms = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
             FileHandle.standardError.write(
-                Data("[qwen4-hc-cohort] rows=\(rows) \(same ? "on" : "off, bits differ"), \(ms) ms\n".utf8))
+                Data(
+                    "[qwen4-hc-cohort] rows=\(rows) \(same ? "on" : "off, bits differ"), \(ms) ms\n"
+                        .utf8))
         }
         guard !passed.isEmpty else { return }
         for mixer in mixers { mixer.cohort = Mixer(mixer, launches: passed) }
@@ -200,7 +205,8 @@ enum Qwen4ExpHCCohort {
             MLXRandom.normal([1, launch.rows, size], key: MLXRandom.key(seed + offset))
                 .asType(.bfloat16)
         }
-        let hyper = sample(8192, 0), branch = sample(2048, 1)
+        let hyper = sample(8192, 0)
+        let branch = sample(2048, 1)
         let inject = (sigmoid(sample(4, 2)) * 2).asType(.bfloat16)
         guard let got = own.raw(launch, mixer, hyper, branch, inject) else { return false }
         var alone = [[MLXArray]](repeating: [], count: 3)

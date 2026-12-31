@@ -55,7 +55,12 @@ enum Qwen4ExpCacheAttention {
         (override ?? requested) && lock.withLock { verdicts[kind] } == true
     }
 
-    static func resetForTesting() { lock.withLock { verdicts = [:]; said = [] } }
+    static func resetForTesting() {
+        lock.withLock {
+            verdicts = [:]
+            said = []
+        }
+    }
 
     nonisolated(unsafe) private static var said: Swift.Set<String> = []
 
@@ -134,16 +139,23 @@ enum Qwen4ExpCacheAttention {
     /// The row kernels name strides; without the copy (and, for the values, without
     /// the queries) the layout they stand for is fixed.
     static func scoresSource(gqa: Int, depad: Bool, bindings: Int) -> String {
-        let segment = "row_segment[k / 4]", start = "row_start[k / 4]"
+        let segment = "row_segment[k / 4]"
+        let start = "row_start[k / 4]"
         return edit(
             Rows.pipelinedRowsSource(
                 Qwen4ExpDecodePV.scoresSource(gqa: gqa, depad: depad), keys: false,
                 values: false, scoreBank: false),
             [
-                ("size_t(batch_row) * size_t(queries_strides[0]);", "size_t(batch_row) * \(gqa * 2 * 256);"),
+                (
+                    "size_t(batch_row) * size_t(queries_strides[0]);",
+                    "size_t(batch_row) * \(gqa * 2 * 256);"
+                ),
                 ("size_t(batch_row) * size_t(selected_strides[0]);", "size_t(batch_row) * 512;"),
                 ("uint qL = uint(queries_shape[2]);", "const uint qL = 1u;"),
-                ("+ size_t(query_head_base) * size_t(queries_strides[1])", "+ size_t(query_head_base) * 256;"),
+                (
+                    "+ size_t(query_head_base) * size_t(queries_strides[1])",
+                    "+ size_t(query_head_base) * 256;"
+                ),
                 ("+ size_t(q_pos) * size_t(queries_strides[2]);", ""),
                 ("const device T* k_base = keys + int64_t(kv_head) * keys_strides[1];", request),
                 ("size_t(q_pos) * size_t(selected_strides[2]);", "0;"),
@@ -157,7 +169,8 @@ enum Qwen4ExpCacheAttention {
                 ),
                 (
                     "selected_pos[k] = k_pos;",
-                    "selected_pos[k] = k_pos;\n" + locate(bindings: bindings, segment: segment, start: start)
+                    "selected_pos[k] = k_pos;\n"
+                        + locate(bindings: bindings, segment: segment, start: start)
                 ),
                 (
                     "uint4 qw[QPT];",
@@ -182,7 +195,8 @@ enum Qwen4ExpCacheAttention {
     }
 
     static func valuesSource(gqa: Int, depad: Bool, bindings: Int) -> String {
-        let segment = "row_segment[next_buf][k / 4]", start = "row_start[next_buf][k / 4]"
+        let segment = "row_segment[next_buf][k / 4]"
+        let start = "row_start[next_buf][k / 4]"
         return edit(
             Rows.pipelinedRowsSource(
                 Qwen4ExpDecodePV.valuesTilePosSource(gqa: gqa, depad: depad), keys: false,
@@ -194,7 +208,10 @@ enum Qwen4ExpCacheAttention {
                 ),
                 ("size_t(batch_row) * size_t(selected_strides[0]);", "size_t(batch_row) * 512;"),
                 ("uint qL = uint(queries_shape[2]);", "const uint qL = 1u;"),
-                ("const device T* v_base = values + int64_t(kv_head) * values_strides[1];", request),
+                (
+                    "const device T* v_base = values + int64_t(kv_head) * values_strides[1];",
+                    request
+                ),
                 ("size_t(q_pos) * size_t(selected_strides[2]);", "0;"),
                 (
                     "alignas(16) threadgroup int selected_pos[3][BK];",
@@ -231,7 +248,8 @@ enum Qwen4ExpCacheAttention {
         + ["bounds", "value_offsets", "layout"]
 
     private static func kernels(gqa: Int, depad: Bool) -> Kernels {
-        let key = Key(gqa: gqa, depad: depad), bindings = PagedJointPages.segmentLimit
+        let key = Key(gqa: gqa, depad: depad)
+        let bindings = PagedJointPages.segmentLimit
         return lock.withLock {
             if let cached = kernels[key] { return cached }
             let suffix = "_gqa\(gqa)" + (depad ? "_depad" : "")
@@ -283,7 +301,8 @@ enum Qwen4ExpCacheAttention {
         precondition(
             !places
                 || Qwen4ExpAttentionPlaces.covers(
-                    gqa: gqa, partitions: partitions, depad: active))
+                    gqa: gqa, partitions: partitions, depad: active)
+        )
         let kernels =
             places
             ? Kernels(
@@ -410,14 +429,21 @@ enum Qwen4ExpCacheAttention {
         else { return false }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         let start = DispatchTime.now().uptimeNanoseconds
-        let same = (try? withError { fault -> Bool in
-            let alone = aloneOverride ?? aloneRequested ? [(1, 1, 8), (1, 3, 2), (1, 6, 8)] : []
-            for (requests, width, bindings) in [(3, 2, 1), (2, 1, 3), (3, 3, 8), (4, 1, 8)] + alone {
-                guard try probe(kind, requests: requests, width: width, bindings: bindings, fault: fault)
-                else { return false }
-            }
-            return true
-        }) ?? false
+        let same =
+            (try? withError { fault -> Bool in
+                let alone =
+                    aloneOverride ?? aloneRequested ? [(1, 1, 8), (1, 3, 2), (1, 6, 8)] : []
+                for (requests, width, bindings) in [(3, 2, 1), (2, 1, 3), (3, 3, 8), (4, 1, 8)]
+                    + alone
+                {
+                    guard
+                        try probe(
+                            kind, requests: requests, width: width, bindings: bindings, fault: fault
+                        )
+                    else { return false }
+                }
+                return true
+            }) ?? false
         lock.withLock { verdicts[kind] = same }
         let ms = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
         FileHandle.standardError.write(
@@ -432,20 +458,27 @@ enum Qwen4ExpCacheAttention {
         places: Bool = false
     ) throws -> Bool {
         // A segment's first page is reserved, so page `lower + 1` is its first.
-        let perSegment = 5, slots = Qwen4ExpCompactQSA.slotsPerQuery
-        let halfRows = (perSegment + 1) * 32, segmentRows = 2 * halfRows
+        let perSegment = 5
+        let slots = Qwen4ExpCompactQSA.slotsPerQuery
+        let halfRows = (perSegment + 1) * 32
+        let segmentRows = 2 * halfRows
         let seed = UInt64(9_400 + 100 * requests + 10 * width + bindings)
         let segments: [MLXArray] = (0 ..< bindings).map { i in
             let key = MLXRandom.key(seed + 1_000 + UInt64(i))
             return MLXRandom.normal([segmentRows * 256], key: key).asType(.bfloat16)
         }
-        let total = bindings * perSegment, heads = kind.gqa * Rows.kvHeads
+        let total = bindings * perSegment
+        let heads = kind.gqa * Rows.kvHeads
         // Rows of all segments laid out one after another; one more row holds zeros.
         let zeros = bindings * segmentRows
-        var tables: [[Int32]] = [], blocks: [UInt32] = [], offsets: [Int32] = [], lengths: [Int32] = []
+        var tables: [[Int32]] = []
+        var blocks: [UInt32] = []
+        var offsets: [Int32] = []
+        var lengths: [Int32] = []
         var rowsOf: [Int32] = []
         for r in 0 ..< requests {
-            let offset = 2_048 + 518 * r, end = offset + width
+            let offset = 2_048 + 518 * r
+            let end = offset + width
             // Every 40th page lies in no segment: zeros, as in the copy.
             var table: [Int32] = []
             for i in 0 ..< 400 {
@@ -455,12 +488,14 @@ enum Qwen4ExpCacheAttention {
             tables.append(table)
             lengths.append(Int32(end))
             for q in 0 ..< width {
-                let last = offset + q, complete = (last + 1) / 4
+                let last = offset + q
+                let complete = (last + 1) / 4
                 let first = complete - 510 + (r + q) % 2
                 blocks += (first ..< first + 512).map { UInt32($0) }
                 offsets += [Int32(last), Int32(end)]
-                for part in 0 ..< 4 {   // keys of both heads, then values
-                    let head = part % 2, half = part < 2 ? 0 : halfRows
+                for part in 0 ..< 4 {  // keys of both heads, then values
+                    let head = part % 2
+                    let half = part < 2 ? 0 : halfRows
                     for slot in 0 ..< slots {
                         let token = slot < 2_048 ? first * 4 + slot : complete * 4 + slot - 2_048
                         guard token <= last, token < end, table[token / 16] < Int32(total) else {
@@ -488,7 +523,9 @@ enum Qwen4ExpCacheAttention {
             blocks: blockArray, offsets: offsetArray, gqa: kind.gqa, partitions: kind.partitions,
             pipelined: true, qsaGQA8Depad: kind.depad)
         var around: [Int32] = []
-        for i in 0 ..< bindings { around += [Int32(i * perSegment - 1), Int32((i + 1) * perSegment)] }
+        for i in 0 ..< bindings {
+            around += [Int32(i * perSegment - 1), Int32((i + 1) * perSegment)]
+        }
         var starts = [Int64](repeating: Int64(halfRows * 256), count: bindings)
         let unused = PagedJointPages.segmentLimit - bindings
         around += [Int32](repeating: -1, count: 2 * unused)

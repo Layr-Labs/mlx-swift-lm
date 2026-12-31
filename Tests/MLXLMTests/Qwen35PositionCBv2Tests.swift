@@ -31,7 +31,8 @@ final class Qwen35PositionCBv2Tests: XCTestCase {
     func testAnswerBehindThePromptKeepsItsDecodePositions() {
         let prompt = MLXArray((0 ..< 18).map { Int32($0) }).reshaped([3, 1, 6])
         let state = CBv2PositionState(promptPositionIds: prompt, decodeDeltas: [-2])
-        let written = CBv2PositionState.decodePositionIds(states: [state], cacheOffsets: [6], length: 3)!
+        let written = CBv2PositionState.decodePositionIds(
+            states: [state], cacheOffsets: [6], length: 3)!
 
         XCTAssertEqual(values(state.promptSlice(6 ..< 9)), values(written))
         XCTAssertEqual(values(state.promptSlice(7 ..< 9)), [5, 6, 5, 6, 5, 6])

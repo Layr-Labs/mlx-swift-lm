@@ -1120,7 +1120,8 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                 try Qwen4ExpPrefillMoERegFast.$prepareOverride.withValue(fast) {
                     try Qwen4ExpPrefillMoENax.$wideRowsOverride.withValue(fast) {
                         XCTAssertEqual(Qwen4ExpPrefillMoERegFast.applies(tokens: 3000), fast)
-                        for (index, rows) in [128, 129, 407, 768, 769, 1500, 2047, 2048].enumerated()
+                        for (index, rows) in [128, 129, 407, 768, 769, 1500, 2047, 2048]
+                            .enumerated()
                         {
                             let second = window(rows, UInt64(9_810 + index), 0.4)
                             let pair = try XCTUnwrap(
@@ -2360,8 +2361,10 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     // Exercise a real B1 kernel decline after ordinary verification. Also run
     // with DARKBLOOM_QWEN4_GDN_STACKED_VERIFY=0 in a fresh process.
     func testSingletonGDNDeclineKeepsPLEReplay() throws {
-        try XCTSkipUnless(ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
-        try XCTSkipUnless(ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()))
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()))
         let gdn = try qwen4A3BHeadGDN(seed: 181)
         let check = Qwen4ExpGDNDeferred.selfCheck(gdn)
         XCTAssertGreaterThan(check.checked, 0)
@@ -2374,14 +2377,16 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             let ple = try KernelTests.Qwen4ExpPLEMmapTests.layer(config)
             defer { ple.releaseExternalResources() }
             let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(0)
-            let spec = CBv2RecurrentStateSpec(layers: [
-                CBv2RecurrentLayerStateSpec(
-                    modelLayerIndex: 0, convShape: [1, 3, gdn.convDim], convDType: .bfloat16,
-                    ssmShape: [1, gdn.numVHeads, 128, 128], ssmDType: .float32)
-            ] + config.cbv2RecurrentStateSpec().layers)
+            let spec = CBv2RecurrentStateSpec(
+                layers: [
+                    CBv2RecurrentLayerStateSpec(
+                        modelLayerIndex: 0, convShape: [1, 3, gdn.convDim], convDType: .bfloat16,
+                        ssmShape: [1, gdn.numVHeads, 128, 128], ssmDType: .float32)
+                ] + config.cbv2RecurrentStateSpec().layers)
             for width in 2 ... 4 {
                 let hidden = MLXArray.ones([1, width, 512], dtype: .bfloat16)
-                let pleHidden = MLXArray.ones([1, width, config.hcCount * config.hiddenSize], dtype: .bfloat16)
+                let pleHidden = MLXArray.ones(
+                    [1, width, config.hcCount * config.hiddenSize], dtype: .bfloat16)
                 let ids = MLXArray.ones([1, width], dtype: .int32)
                 for keep in 1 ... width {
                     for pleFirst in [true, false] {
@@ -2389,12 +2394,14 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                         let evaluation = try state.bind()
                         func runPLE() {
                             _ = ple.cbv2ForwardCaptured(
-                                pleHidden, inputIds: ids, recurrentState: [evaluation], addResidual: false)
+                                pleHidden, inputIds: ids, recurrentState: [evaluation],
+                                addResidual: false)
                         }
                         if pleFirst { runPLE() }
                         Qwen4ExpGDNFusedStep.$verifyOverride.withValue(false) {
-                            XCTAssertNil(gdn.qwen4DeferredVerify(
-                                hidden, modelLayerIndex: 0, recurrentState: [evaluation]))
+                            XCTAssertNil(
+                                gdn.qwen4DeferredVerify(
+                                    hidden, modelLayerIndex: 0, recurrentState: [evaluation]))
                             _ = gdn.cbv2ForwardCaptured(
                                 hidden, modelLayerIndex: 0, recurrentState: [evaluation],
                                 preferCapturedStacks: true)
@@ -2838,7 +2845,8 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                 let bank =
                     blocks == 10
                     ? stored
-                    : concatenated([stored, MLXArray.zeros([1, 6, 128], dtype: .bfloat16)], axis: 1)
+                    : concatenated(
+                        [stored, MLXArray.zeros([1, 6, 128], dtype: .bfloat16)], axis: 1)
                 let extended = Qwen4ExpPooledKeyKernel.$enabledOverride.withValue(fused) {
                     Qwen4ExpPooledIndex.extend(
                         stored: bank, storedBlocks: blocks, indexKeys: keys,

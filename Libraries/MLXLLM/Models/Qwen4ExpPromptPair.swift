@@ -90,9 +90,10 @@ enum Qwen4ExpPromptPair {
                     return false
                 }
                 let grid = CBv2PromptPieces.gridTokens
-                for (index, layer) in [layers[0], layers[layers.count / 2], layers[layers.count - 2]]
-                    .enumerated()
-                {
+                for (index, layer) in [
+                    layers[0], layers[layers.count / 2], layers[layers.count - 2],
+                ]
+                .enumerated() {
                     for (step, rows) in [CBv2PromptPieces.minimumLastTokens, 407, 1025, grid]
                         .enumerated()
                     {
@@ -101,7 +102,8 @@ enum Qwen4ExpPromptPair {
                         // The first half of the rows shares a direction, so some
                         // experts take many rows and most of the others few.
                         func window(_ rows: Int, _ key: UInt64) -> MLXArray {
-                            let noise = MLXRandom.normal([1, rows, hidden], key: MLXRandom.key(key))
+                            let noise = MLXRandom.normal(
+                                [1, rows, hidden], key: MLXRandom.key(key))
                             let common = MLXRandom.normal([1, 1, hidden], key: MLXRandom.key(7))
                             let share = (MLXArray(0 ..< rows) .< rows / 2).asType(.float32)
                                 .reshaped([1, rows, 1])
@@ -226,15 +228,15 @@ extension Qwen4ExpTextModelInner {
             }
             b = run(b, second, state, held?.1)
             switch (held?.0.rows, held?.1.rows) {
-            case let (rows?, next?):
+            case (let rows?, let next?):
                 let out = layer.promptPairMLP(rows, next)
                 a = a.replacingBranch(out.first)
                 b = b.replacingBranch(out.second)
                 if out.joint { joint += 1 }
             // Both windows set their rows aside or neither does. Should one do
             // it alone, its branch still holds the experts' input.
-            case let (rows?, nil): a = a.replacingBranch(layer.routedMLP(rows))
-            case let (nil, next?): b = b.replacingBranch(layer.routedMLP(next))
+            case (let rows?, nil): a = a.replacingBranch(layer.routedMLP(rows))
+            case (nil, let next?): b = b.replacingBranch(layer.routedMLP(next))
             case (nil, nil): break
             }
             if index < Qwen4ExpPrefillLayerSubmit.earlyLayers,

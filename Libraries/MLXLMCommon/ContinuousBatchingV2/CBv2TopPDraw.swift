@@ -134,7 +134,8 @@ public enum CBv2TopPDraw {
                 .asType(.bfloat16).asType(.float32)
         }
         func some(_ i: UInt64, _ count: Int) -> MLXArray {
-            MLXRandom.uniform(low: Float(0), high: Float(1), [1, n], key: MLXRandom.key(seed + 50 + i))
+            MLXRandom.uniform(
+                low: Float(0), high: Float(1), [1, n], key: MLXRandom.key(seed + 50 + i))
                 .< MLXArray(Float(count) / Float(n))
         }
         let low = MLXArray(-Float.infinity)
@@ -181,10 +182,12 @@ public enum CBv2TopPDraw {
     }
 
     /// Today's tokens, by today's functions.
-    static func today(_ x: MLXArray, topP: MLXArray, greedy: MLXArray, seeds: [UInt64]) -> MLXArray {
+    static func today(_ x: MLXArray, topP: MLXArray, greedy: MLXArray, seeds: [UInt64]) -> MLXArray
+    {
         let rows = x.dim(0)
         let masked = LogitsPipelineV2.applyFullSort(
-            x, topK: MLXArray([Int32](repeating: Int32(vocabulary), count: rows)).reshaped([rows, 1]),
+            x,
+            topK: MLXArray([Int32](repeating: Int32(vocabulary), count: rows)).reshaped([rows, 1]),
             topP: topP, minP: MLXArray.zeros([rows, 1], dtype: .float32))
         let uniforms = concatenated(
             seeds.map {

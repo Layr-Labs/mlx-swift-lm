@@ -81,9 +81,13 @@ extension UnitTests {
             let measured = try ChunkVerifiedWeightFile.measuring(
                 url: file.url, chunkSize: Self.chunkSize)
             let known = Self.known(file.bytes)
-            guard case .matched(let checked, let match) = try check(
-                file.url, [known], cached: cached)
-            else { Issue.record("not matched"); return }
+            guard
+                case .matched(let checked, let match) = try check(
+                    file.url, [known], cached: cached)
+            else {
+                Issue.record("not matched")
+                return
+            }
             #expect(match == known)
             #expect(match.sha256 == Data(measured.sha256))
             #expect(checked.chunkDigests == measured.file.chunkDigests)
@@ -181,7 +185,10 @@ extension UnitTests {
         @Test func aFileChangedAfterTheCheckIsRefusedWhenRead() throws {
             let file = try PatternFile(Self.pattern(Self.size))
             guard case .matched(let checked, _) = try check(file.url, [Self.known(file.bytes)])
-            else { Issue.record("not matched"); return }
+            else {
+                Issue.record("not matched")
+                return
+            }
             try Self.flip(file.url, at: 2 * Self.chunkSize + 1)
             var read = Data(count: Self.size)
             #expect(throws: WeightFileReadError.chunkMismatch(path: file.url.path, chunk: 2)) {

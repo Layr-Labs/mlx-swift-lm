@@ -1,5 +1,9 @@
 // Copyright © 2026 Eigen Labs.
 
+import Foundation
+import MLX
+import MLXLMCommon
+
 #if canImport(CryptoKit)
 import CryptoKit
 #else
@@ -10,9 +14,6 @@ import Darwin
 #else
 import Glibc
 #endif
-import Foundation
-import MLX
-import MLXLMCommon
 
 public enum GLM5NextArtifactError: Error, Equatable {
     case invalid(String)
@@ -1468,7 +1469,9 @@ private func systemRead(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: 
     #endif
 }
 
-private func systemPread(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t) -> Int {
+private func systemPread(
+    _ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t
+) -> Int {
     #if canImport(Darwin)
     Darwin.pread(fd, bytes, count, offset)
     #else

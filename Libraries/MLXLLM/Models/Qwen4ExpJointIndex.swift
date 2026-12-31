@@ -229,7 +229,8 @@ final class Qwen4ExpJointIndex {
             }
             for requests in 1 ... Self.maximumRequests {
                 for length in 1 ... Self.maximumLength {
-                    var histories: [History] = [], expected: [MLXArray] = []
+                    var histories: [History] = []
+                    var expected: [MLXArray] = []
                     let projected = random([requests, length, Self.heads + 1, Self.headDim])
                     var window: [Int32] = []
                     for request in 0 ..< requests {

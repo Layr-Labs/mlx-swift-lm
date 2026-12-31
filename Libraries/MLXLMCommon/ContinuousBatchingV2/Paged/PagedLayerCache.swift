@@ -101,8 +101,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     private func advancePositionOffsets(by length: Int, fused: MLXArray? = nil) {
         hostPositionOffsets = hostPositionOffsets.map { $0 + Int32(length) }
-        cachedPositionOffsets = fused ?? (Self.skipNoOps
-            ? MLXArray(hostPositionOffsets) : cachedPositionOffsets + Int32(length))
+        cachedPositionOffsets =
+            fused
+            ?? (Self.skipNoOps
+                ? MLXArray(hostPositionOffsets) : cachedPositionOffsets + Int32(length))
     }
     /// Times `positionOffsets` was rebuilt from host integers (test hook);
     /// must only move on batch membership changes, never inside the step loop.
@@ -1054,7 +1056,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 values: cast(kv.values, to: queries.dtype), gate: gate, scale: scale,
                 blockSize: CBv2AttentionV1.queryBlockSize)
             ?? (prefillAttend(queries: queries, kv: kv, scale: scale, sinks: nil)
-                .transposed(0, 2, 1, 3) * sigmoid(gate)).reshaped(1, queries.dim(2), -1)
+            .transposed(0, 2, 1, 3) * sigmoid(gate)).reshaped(1, queries.dim(2), -1)
         retainedPrefillKV = []
         advancePositionOffsets(by: queries.dim(2))
         return finishAttentionCall(fused)
@@ -1173,7 +1175,8 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         precondition(qwen4CanGatherSelectedBlocks(keys: keys, values: values))
         CBv2LayerSubmission.layerBoundary(layer: layerIndex, [keys, values])
         dropPrefillMirrorsForDecodeCall()
-        let row = pagedRows[0], width = keys.dim(2)
+        let row = pagedRows[0]
+        let width = keys.dim(2)
         row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
         advancePositionOffsets(by: width)
         if PagedJointSelectedGather.active, row.gatherV2, !pool.usesStepOwnedAttention,
@@ -1305,7 +1308,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             group: group, requests: requests, selected: selected, width: width)
         {
             batch.fill(rows, group: group)
-        } else {   // more segments than one launch binds
+        } else {  // more segments than one launch binds
             CBv2WayCounts.took(.splitCopy, caches.count)
             for (index, cache) in caches.enumerated() {
                 let base = index * width
@@ -1911,13 +1914,15 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             groupKey.quantization == nil, !groupKey.isAsymmetric
         else { return nil }
         let l = queries.dim(2)
-        guard rows.allSatisfy({
-            $0.pool === pool && !$0.isReleased && $0.groupKey == groupKey
-                && $0.windowSize == nil && $0.ringPages == nil
-                && $0.baseOffset == 0
-                && $0.absoluteOffset >= $0.frozenHighWater
-                && $0.absoluteOffset + l <= $0.maxLength
-        }) else { return nil }
+        guard
+            rows.allSatisfy({
+                $0.pool === pool && !$0.isReleased && $0.groupKey == groupKey
+                    && $0.windowSize == nil && $0.ringPages == nil
+                    && $0.baseOffset == 0
+                    && $0.absoluteOffset >= $0.frozenHighWater
+                    && $0.absoluteOffset + l <= $0.maxLength
+            })
+        else { return nil }
         let group = pool.group(groupKey)
         guard PagedMultiQueryAttention.enabled,
             PagedMultiQueryAttention.eligible(
@@ -2678,7 +2683,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             k.dim(0) == 1, v.dim(0) == 1,
             k.dim(3) == CBv2Qwen4CausalSoftmax.headDim, v.dim(3) == CBv2Qwen4CausalSoftmax.headDim,
             k.dim(1) > 0, k.dim(1) == v.dim(1), queries.dim(1) % k.dim(1) == 0,
-            blockSize > 8, blockSize < 1024, (tailCount == 0 || tailCount > 8),
+            blockSize > 8, blockSize < 1024, tailCount == 0 || tailCount > 8,
             keyCount <= CBv2Qwen4CausalSoftmax.maxKeys
         {
             activeQueries = multiply(MLXArray(scale, dtype: queries.dtype), queries)
@@ -3259,7 +3264,8 @@ extension PagedLayerCache {
             slots == window.slots && row.absoluteOffset == window.frontier + window.width,
             "early attention window wrote other slots than the row grants")
         lastDirectWrite = (
-            row.serial, row.absoluteOffset, row.mutationGeneration, window.fence)
+            row.serial, row.absoluteOffset, row.mutationGeneration, window.fence
+        )
         advancePositionOffsets(by: window.width, fused: view.cachedPositionOffsets)
     }
 
@@ -4218,7 +4224,9 @@ extension PagedLayerCache {
     /// Returns `nil` before any state mutation when ineligible.
     public func qwen4AttendDenseGatedPair8(
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
-    ) -> (first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache)? {
+    ) -> (
+        first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache
+    )? {
         guard PagedDirectVectorSDPA.pair8Active(queries.dtype) else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
         guard pagedRows.count == 1, queries.shape == [1, 16, 8, PagedDirectVectorSDPA.headDim],
@@ -4459,7 +4467,8 @@ extension PagedLayerCache {
         {
             if l > 1 { PagedCausalVectorVerify.record() }
             lastDirectWrite = (
-                row.serial, frontier + l, row.mutationGeneration, group.writeFence)
+                row.serial, frontier + l, row.mutationGeneration, group.writeFence
+            )
             aheadWindow?.slots = writeSlots
             advancePositionOffsets(by: l, fused: direct.nextOffsets)
             Qwen4DenseDecodeReadInvocation.record(width: l)
@@ -4669,7 +4678,8 @@ extension PagedLayerCache {
                 columns: 1, queryHeads: queries.dim(1), headDim: queries.dim(3), group: group,
                 allowSingleColumn: true)
         else { return nil }
-        let heads = queries.dim(1), width = queries.dim(3)
+        let heads = queries.dim(1)
+        let width = queries.dim(3)
         let batch = queries.transposed(0, 2, 1, 3).reshaped(1, heads, width)
         let result = PagedMultiQueryAttention.attend(
             queries: batch, row: row, group: group, sinks: nil,

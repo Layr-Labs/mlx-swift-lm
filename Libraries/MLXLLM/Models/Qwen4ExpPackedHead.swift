@@ -30,7 +30,8 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
     }()
 
     private static func envMode(_ key: String) -> (enabled: Bool, force: Bool) {
-        let raw = Qwen4ExpEnvironment.snapshot[key]?
+        let raw =
+            Qwen4ExpEnvironment.snapshot[key]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if raw == "force" { return (true, true) }
         return (["1", "true", "on", "yes", "auto", "race"].contains(raw), false)
@@ -143,10 +144,12 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         guard let ids = Self.identities(sources) else { return }
         let stream = StreamOrDevice.default
         let bank: Bank? = try? withError { error -> Bank? in
-            guard let payload = Self.pack(
-                sources, grid: (32, 8, Self.n / 4), threadGroup: (32, 8, 1),
-                outputShapes: [[Self.n / 4, 1664]], outputDTypes: [.uint32]
-            ).first else { return nil }
+            guard
+                let payload = Self.pack(
+                    sources, grid: (32, 8, Self.n / 4), threadGroup: (32, 8, 1),
+                    outputShapes: [[Self.n / 4, 1664]], outputDTypes: [.uint32]
+                ).first
+            else { return nil }
             try error.check()
             CBv2DeferredHostFill.resolveBeforeEvaluation()
             try checkedEval(payload)
@@ -167,8 +170,10 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
                 let direct = Route(tile: tile, prep: nil)
                 var inputs = [MLXArray]()
                 for (i, scale) in [Float(0.5), 4, 0.01].enumerated() {
-                    let x = (MLXRandom.normal(
-                        [1, rows, 2048], key: MLXRandom.key(UInt64(0x4844_3600 + 16 * rows + i)))
+                    let x =
+                        (MLXRandom.normal(
+                            [1, rows, 2048], key: MLXRandom.key(UInt64(0x4844_3600 + 16 * rows + i))
+                        )
                         * scale).asType(.bfloat16)
                     guard let reference = stock(x), let result = direct.run(x, payload).first,
                         result.shape == reference.shape, result.dtype == reference.dtype
@@ -212,7 +217,8 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
                         }
                         let bits = y.view(dtype: .uint16)
                         let same = all(bits .== ref.view(dtype: .uint16))
-                        let serial = all(bits .== concatenated(singles, axis: 1).view(dtype: .uint16))
+                        let serial = all(
+                            bits .== concatenated(singles, axis: 1).view(dtype: .uint16))
                         try probe.check()
                         try checkedEval([same, serial])
                         if !same.item(Bool.self) || !serial.item(Bool.self) { return false }
@@ -220,7 +226,8 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
                     return true
                 }
                 let label = "6-bit head rows=\(rows)"
-                let faster = (rows == 1 && Self.r1Mode.force) ? true : try wins(direct, over: nil, label)
+                let faster =
+                    (rows == 1 && Self.r1Mode.force) ? true : try wins(direct, over: nil, label)
                 try error.check()
                 if faster { launches[rows] = direct }
                 var prepLaunch: MLXFast.MLXFastKernel.Launch?
@@ -235,7 +242,9 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
                         guard try checkBits(candidate, probe) else { return nil }
                         for packed in [faster, !faster] {
                             let opponent = packed ? "packed" : "stock"
-                            let won = try wins(candidate, over: packed ? direct : nil, "\(label) prep vs \(opponent)")
+                            let won = try wins(
+                                candidate, over: packed ? direct : nil,
+                                "\(label) prep vs \(opponent)")
                             try probe.check()
                             guard won else { return nil }
                         }
@@ -252,18 +261,31 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
                         try probe.check()
                         var cands = [("compact", Route(tile: cTile, prep: nil, compact: true))]
                         if let prepLaunch, rows >= 2 {
-                            cands.append(("compact_prep", Route(tile: cTile, prep: prepLaunch, compact: true)))
+                            cands.append(
+                                (
+                                    "compact_prep",
+                                    Route(tile: cTile, prep: prepLaunch, compact: true)
+                                ))
                         }
-                        var best = launches[rows], bestIsCompact = false
+                        var best = launches[rows]
+                        var bestIsCompact = false
                         for (tag, cand) in cands {
                             guard try checkBits(cand, probe) else { continue }
                             if Self.compactMode.force {
-                                if !bestIsCompact { best = cand; bestIsCompact = true }
+                                if !bestIsCompact {
+                                    best = cand
+                                    bestIsCompact = true
+                                }
                                 continue
                             }
-                            let won = try wins(cand, over: best, "\(label) \(tag) vs incumbent", trials: 12, cutoff: 0.985)
+                            let won = try wins(
+                                cand, over: best, "\(label) \(tag) vs incumbent", trials: 12,
+                                cutoff: 0.985)
                             try probe.check()
-                            if won { best = cand; bestIsCompact = true }
+                            if won {
+                                best = cand
+                                bestIsCompact = true
+                            }
                         }
                         return bestIsCompact ? best : nil
                     }
@@ -286,7 +308,9 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         let prepared = widths.filter { bank?.launches[$0]?.prep != nil }
         let compactW = widths.filter { bank?.launches[$0]?.compact == true }
         FileHandle.standardError.write(
-            Data("[qwen4-packed-head] selected widths \(widths), prepared inputs \(prepared), compact \(compactW)\n".utf8))
+            Data(
+                "[qwen4-packed-head] selected widths \(widths), prepared inputs \(prepared), compact \(compactW)\n"
+                    .utf8))
         if !Self.groupRows.isEmpty {
             FileHandle.standardError.write(
                 Data("[qwen4-packed-head] group rows \(servedGroups) of \(Self.groupRows)\n".utf8))
@@ -353,7 +377,8 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         inputNames: ["x"], outputNames: ["terms"],
         source: prepSource, header: dotHeader, ensureRowContiguous: true)
 
-    private static let summedTileSource: String? = Qwen4ExpLaneSums.on("head")
+    private static let summedTileSource: String? =
+        Qwen4ExpLaneSums.on("head")
         ? Qwen4ExpLaneSums.replacingMatches(
             tileSource,
             #"_Pragma\("clang loop unroll\(full\)"\)\s*for \(int t = 0; t < TC; \+\+t\) \{\s*"#
@@ -391,31 +416,36 @@ final class Qwen4ExpPackedHead: @unchecked Sendable {
         guard let base = summedTileSource else { return nil }
         let oldK = "for (int k = 0; k < 8; ++k) {"
         let oldHoist = """
-  float xv[TC][8];
-  float sums[TC];
-  _Pragma("clang loop unroll(full)")
-  for (int t = 0; t < TC; ++t) {
-    sums[t] = load_head_input(x, t * 8 + k, lane, xv[t]);
-  }
-"""
+              float xv[TC][8];
+              float sums[TC];
+              _Pragma("clang loop unroll(full)")
+              for (int t = 0; t < TC; ++t) {
+                sums[t] = load_head_input(x, t * 8 + k, lane, xv[t]);
+              }
+            """
         let oldDot = """
-    _Pragma("clang loop unroll(full)")
-    for (int t = 0; t < TC; ++t) {
-      result[t][r] += head_dot(wf, xv[t], s, bias, sums[t]);
-    }
-"""
-        guard base.contains(oldK), base.contains(oldHoist), base.contains(oldDot) else { return nil }
-        let src = base
+                _Pragma("clang loop unroll(full)")
+                for (int t = 0; t < TC; ++t) {
+                  result[t][r] += head_dot(wf, xv[t], s, bias, sums[t]);
+                }
+            """
+        guard base.contains(oldK), base.contains(oldHoist), base.contains(oldDot) else {
+            return nil
+        }
+        let src =
+            base
             .replacingOccurrences(of: oldK, with: "#pragma clang loop unroll(disable)\n" + oldK)
             .replacingOccurrences(of: oldHoist, with: "")
-            .replacingOccurrences(of: oldDot, with: """
-    #pragma clang loop unroll(disable)
-    for (int t = 0; t < TC; ++t) {
-      float xv[8];
-      const float sum = load_head_input(x, t * 8 + k, lane, xv);
-      result[t][r] += head_dot(wf, xv, s, bias, sum);
-    }
-""")
+            .replacingOccurrences(
+                of: oldDot,
+                with: """
+                        #pragma clang loop unroll(disable)
+                        for (int t = 0; t < TC; ++t) {
+                          float xv[8];
+                          const float sum = load_head_input(x, t * 8 + k, lane, xv);
+                          result[t][r] += head_dot(wf, xv, s, bias, sum);
+                        }
+                    """)
         return MLXFast.metalKernel(
             name: "qwen4_packed_head_r4_compact", inputNames: ["x", "bank"], outputNames: ["y"],
             source: src, header: dotHeader + "\n" + Qwen4ExpLaneSums.header + "\n",

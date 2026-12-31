@@ -935,7 +935,8 @@ struct CBv2MTPEngineParityTests {
         let fixture = try makeFixture(deterministicTarget: true)
         func item(_ index: Int, constrained: Bool = true, maxTokens: Int = 12) -> CBv2Request {
             var item = request(
-                id: UInt64(8300 + index), prompt: (0 ..< 5 + 20 * index).map { 1 + ($0 * 7 + index) % 200 },
+                id: UInt64(8300 + index),
+                prompt: (0 ..< 5 + 20 * index).map { 1 + ($0 * 7 + index) % 200 },
                 maxTokens: maxTokens)
             item.stopTokens = [0]
             item.tokenConstraint = constrained ? CBv2QuarterConstraint(maxTokens: maxTokens) : nil
@@ -952,7 +953,8 @@ struct CBv2MTPEngineParityTests {
                 target: fixture.target,
                 drafter: CBv2StepMaskDrafter(
                     target: fixture.target, answers: expected.map(\.tokens),
-                    promptLengths: items.map(\.promptTokens.count), guess: .right, inStep: true, perRow: true),
+                    promptLengths: items.map(\.promptTokens.count), guess: .right, inStep: true,
+                    perRow: true),
                 verificationMode: .rectangular, constrainedSpeculation: true, needsPreview: true,
                 needsCompany: true)
             let streams = try cbv2SubmitTogether(engine, items)
@@ -976,7 +978,8 @@ struct CBv2MTPEngineParityTests {
     /// both have the tokens of the request alone. Neither drafts before the other is there. The
     /// second one is submitted when the first one's grammar confirms its fourth token.
     @Test(arguments: CBv2ScriptedGuess.allCases, [Float(0), 1])
-    func aGrammarRowJoinsInTheMiddle(_ guess: CBv2ScriptedGuess, _ temperature: Float) async throws {
+    func aGrammarRowJoinsInTheMiddle(_ guess: CBv2ScriptedGuess, _ temperature: Float) async throws
+    {
         /// Engine queue only until the first request has finished.
         final class Join: @unchecked Sendable {
             var submit: (() throws -> AsyncStream<CBv2Event>)?
@@ -993,7 +996,8 @@ struct CBv2MTPEngineParityTests {
         }
         let items = [56, 12].enumerated().map { (index: Int, maxTokens: Int) -> CBv2Request in
             var item = request(
-                id: UInt64(8400 + index), prompt: (0 ..< lengths[index]).map { 1 + ($0 * 7 + index) % 200 },
+                id: UInt64(8400 + index),
+                prompt: (0 ..< lengths[index]).map { 1 + ($0 * 7 + index) % 200 },
                 maxTokens: maxTokens)
             item.sampling = .init(
                 temperature: temperature, topP: 0.95, topK: temperature > 0 ? 40 : 0,
@@ -1358,14 +1362,16 @@ struct CBv2MTPEngineParityTests {
         let id = CBv2RequestID(7099)
         var row = CBv2SamplerRow(
             id: id, params: .init(temperature: 0, presencePenalty: 1, topLogprobs: 2),
-            promptTokens: [1], tokenConstraint: CBv2MTPPreviewDraftBranchConstraint(), maxTokens: 12)
+            promptTokens: [1], tokenConstraint: CBv2MTPPreviewDraftBranchConstraint(), maxTokens: 12
+        )
         var scores = [Float](repeating: 0, count: 3 * 64)
         scores[11] = 10
         scores[64 + 20] = 10
         scores[128 + 30] = 10
-        let batch = try #require(sampler.mtpBatchedConstrainedColumns(
-            logits: MLXArray(scores).reshaped([1, 3, 64]), rows: [row], sourceRows: [0],
-            drafts: [10, 20], depth: 2, limit: 3, stepIndex: 0))
+        let batch = try #require(
+            sampler.mtpBatchedConstrainedColumns(
+                logits: MLXArray(scores).reshaped([1, 3, 64]), rows: [row], sourceRows: [0],
+                drafts: [10, 20], depth: 2, limit: 3, stepIndex: 0))
         #expect(batch.tokens.asArray(Int32.self) == [11, 20, 30])
         #expect(sampler.takeStepLogprobs() == nil)
         #expect(sampler.confirmedConstraintState(for: id, outputTokenCount: 0) == 0)
@@ -1871,19 +1877,25 @@ struct CBv2MTPEngineParityTests {
             target: fixture.target, drafter: drafter, maxSpeculativeBatch: 1, maxConcurrent: 1,
             verificationMode: .automatic, requestProbeDepth: 2, adaptiveMaxDepth: 2)
         let prompt = makePromptTokens(length: 23, seed: 0xC0, vocabSize: vocabSize)
-        func drafted(_ id: UInt64, _ prompt: [Int]) async throws -> (tokens: [Int], rounds: [Int: Int]) {
+        func drafted(_ id: UInt64, _ prompt: [Int]) async throws -> (
+            tokens: [Int], rounds: [Int: Int]
+        ) {
             let before = engine.mtpMetricsSnapshot()?.depthSelections ?? [:]
             let answer = try await run(engine, request(id: id, prompt: prompt, maxTokens: 200))
             let after = try #require(engine.mtpMetricsSnapshot()).depthSelections
             return (
                 answer.tokens,
-                after.filter { $0.key > 0 }.mapValues { $0 }.merging(before.filter { $0.key > 0 }) { $0 - $1 }
-                    .filter { $0.value != 0 })
+                after.filter { $0.key > 0 }.mapValues { $0 }.merging(before.filter { $0.key > 0 }) {
+                    $0 - $1
+                }
+                .filter { $0.value != 0 }
+            )
         }
         let first = try await drafted(1, prompt)
         for (index, length) in [9, 40].enumerated() {
             _ = try await drafted(
-                UInt64(2 + index), makePromptTokens(length: length, seed: UInt64(70 + index), vocabSize: vocabSize))
+                UInt64(2 + index),
+                makePromptTokens(length: length, seed: UInt64(70 + index), vocabSize: vocabSize))
         }
         let again = try await drafted(9, prompt)
         await engine.shutdown()
@@ -1900,7 +1912,8 @@ struct CBv2MTPEngineParityTests {
         var answers: [[Int]] = []
         for factors in [nil, [.init(1.05), .init(1.04)]] as [[CBv2MTPRoundCostFactor]?] {
             let drafter = try Gemma4CBv2MTPDrafter(
-                drafter: fixture.drafter, target: fixture.target, batchesVerifyColumnsAsDecodeRows: nil,
+                drafter: fixture.drafter, target: fixture.target,
+                batchesVerifyColumnsAsDecodeRows: nil,
                 loneRoundCostFactors: factors)
             let engine = makeEngine(
                 target: fixture.target, drafter: drafter, maxSpeculativeBatch: 1, maxConcurrent: 1,
@@ -1908,7 +1921,9 @@ struct CBv2MTPEngineParityTests {
             let before = counted()
             for id in 0 ..< 2 {
                 answers.append(
-                    try await run(engine, request(id: UInt64(id + 1), prompt: prompt, maxTokens: 120)).tokens)
+                    try await run(
+                        engine, request(id: UInt64(id + 1), prompt: prompt, maxTokens: 120)
+                    ).tokens)
             }
             await engine.shutdown()
             if factors != nil { #expect(counted() > before) }
@@ -1926,17 +1941,23 @@ struct CBv2MTPEngineParityTests {
             target: fixture.target, drafter: drafter, maxSpeculativeBatch: 1, maxConcurrent: 1,
             verificationMode: .automatic, requestProbeDepth: 2, adaptiveMaxDepth: 2)
         let prompt = makePromptTokens(length: 23, seed: 0xC0, vocabSize: vocabSize)
-        func counted(_ way: CBv2WayCounts.Way) -> UInt64 { CBv2WayCounts.bySize(way).values.reduce(0, +) }
+        func counted(_ way: CBv2WayCounts.Way) -> UInt64 {
+            CBv2WayCounts.bySize(way).values.reduce(0, +)
+        }
         let requests: [(CBv2SamplingParams, draws: Bool)] = [
-            (.init(temperature: 0), false), (.init(temperature: 0.8, topP: 0.95, topK: 16, seed: 42), true),
-            (.init(temperature: 0, topP: 0.95, topK: 16), false), (.init(temperature: 1, seed: 7), true),
+            (.init(temperature: 0), false),
+            (.init(temperature: 0.8, topP: 0.95, topK: 16, seed: 42), true),
+            (.init(temperature: 0, topP: 0.95, topK: 16), false),
+            (.init(temperature: 1, seed: 7), true),
         ]
         for (index, (sampling, draws)) in requests.enumerated() {
             let before = (counted(.scaledGreedyWindows), counted(.scaledDrawnWindows))
             var asked = request(id: UInt64(index + 1), prompt: prompt, maxTokens: 120)
             asked.sampling = sampling
             _ = try await run(engine, asked)
-            let taken = (counted(.scaledGreedyWindows) - before.0, counted(.scaledDrawnWindows) - before.1)
+            let taken = (
+                counted(.scaledGreedyWindows) - before.0, counted(.scaledDrawnWindows) - before.1
+            )
             #expect((taken.0 > 0) == !draws && (taken.1 > 0) == draws, "request \(index): \(taken)")
         }
         await engine.shutdown()
@@ -1953,7 +1974,8 @@ struct CBv2MTPEngineParityTests {
             Gemma4CBv2MTPDrafter.roundCostFactors("1.04, 1.02 / 1.03")
                 == [.init(1.04), .init(greedy: 1.02, drawn: 1.03)])
         for raw in [
-            nil, "", "0", "off", "1.05,", "1.05;1.04", "0.4,1", "1,2.1", "1.05,nan", "1,1,1,1,1,1,1,1", "/", "1.03/",
+            nil, "", "0", "off", "1.05,", "1.05;1.04", "0.4,1", "1,2.1", "1.05,nan",
+            "1,1,1,1,1,1,1,1", "/", "1.03/",
             "/1.03,1", "1.03/1.04/1.05", "1.03/2.1,1", "1.03//1.04",
         ] {
             #expect(Gemma4CBv2MTPDrafter.roundCostFactors(raw) == nil, "\(raw ?? "unset")")
@@ -1963,7 +1985,9 @@ struct CBv2MTPEngineParityTests {
     @Test func roundCostsTakeOnlyNumbersInRange() {
         #expect(Gemma4CBv2MTPDrafter.roundCosts("1.60,1.83") == [1.6, 1.83])
         #expect(Gemma4CBv2MTPDrafter.roundCosts(" 1.5 , 2 ") == [1.5, 2])
-        for raw in [nil, "", "0", "off", "1.6,", "1.6;1.8", "0.9,1.8", "1.6,nan", "1,1,1,1,1,1,1,1"] {
+        for raw in [
+            nil, "", "0", "off", "1.6,", "1.6;1.8", "0.9,1.8", "1.6,nan", "1,1,1,1,1,1,1,1",
+        ] {
             #expect(Gemma4CBv2MTPDrafter.roundCosts(raw) == nil, "\(raw ?? "unset")")
         }
     }
@@ -2027,7 +2051,8 @@ struct CBv2MTPEngineParityTests {
         var expected: [[Int]] = []
         for (row, prompt) in prompts.enumerated() {
             expected.append(
-                try await baseline(fixture, prompt: prompt, maxTokens: 96, id: UInt64(row + 1)).tokens)
+                try await baseline(fixture, prompt: prompt, maxTokens: 96, id: UInt64(row + 1))
+                    .tokens)
         }
         let engine = makeEngine(
             target: fixture.target, drafter: try realDrafter(fixture), maxSpeculativeBatch: 4,
@@ -2041,7 +2066,8 @@ struct CBv2MTPEngineParityTests {
         }
         let company = try #require(engine.mtpMetricsSnapshot())
         #expect(company.controllerFallbacks["probed_by_rows", default: 0] > 10)
-        #expect(company.depthSelections[table[rows - 1], default: 0] > 10, "\(company.depthSelections)")
+        #expect(
+            company.depthSelections[table[rows - 1], default: 0] > 10, "\(company.depthSelections)")
         let probes = company.controllerFallbacks["probe", default: 0]
         let alone = try await run(
             engine, request(id: UInt64(rows + 1), prompt: prompts[rows], maxTokens: 96))

@@ -1132,14 +1132,21 @@ public struct CBv2SchedulerConfig: Sendable {
                 return Self(rawValue: raw) ?? .current
             }
             var arms: [Self] = []
-            if CBv2SchedulerConfig.mixedStepSinglePromptChunkOn(environment: environment) { arms.append(.mixed) }
-            if CBv2SchedulerConfig.gridPrefillFairShareOn(environment: environment) { arms.append(.grid) }
-            if CBv2FairBatchPolicy.resolved(environment: environment) != nil { arms.append(.fairbatch) }
+            if CBv2SchedulerConfig.mixedStepSinglePromptChunkOn(environment: environment) {
+                arms.append(.mixed)
+            }
+            if CBv2SchedulerConfig.gridPrefillFairShareOn(environment: environment) {
+                arms.append(.grid)
+            }
+            if CBv2FairBatchPolicy.resolved(environment: environment) != nil {
+                arms.append(.fairbatch)
+            }
             return arms.count == 1 ? arms[0] : .current
         }
     }
 
-    private static let defaultSchedulerPolicy = SchedulerPolicy.resolved(environment: ProcessInfo.processInfo.environment)
+    private static let defaultSchedulerPolicy = SchedulerPolicy.resolved(
+        environment: ProcessInfo.processInfo.environment)
     public static let envMixedStepSinglePromptChunk = defaultSchedulerPolicy == .mixed
     public static let envFixedGridPrefillFairShare = defaultSchedulerPolicy == .grid
     public var schedulerPolicy = CBv2SchedulerConfig.defaultSchedulerPolicy
@@ -1147,22 +1154,32 @@ public struct CBv2SchedulerConfig: Sendable {
     public var fairBatchPolicy: CBv2FairBatchPolicy? {
         get { schedulerPolicy == .fairbatch ? batchSettings : nil }
         set {
-            if let newValue { batchSettings = newValue; schedulerPolicy = .fairbatch }
-            else if schedulerPolicy == .fairbatch { schedulerPolicy = .current }
+            if let newValue {
+                batchSettings = newValue
+                schedulerPolicy = .fairbatch
+            } else if schedulerPolicy == .fairbatch {
+                schedulerPolicy = .current
+            }
         }
     }
     public var mixedStepSinglePromptChunk: Bool {
         get { schedulerPolicy == .mixed }
         set {
-            if newValue { schedulerPolicy = .mixed }
-            else if schedulerPolicy == .mixed { schedulerPolicy = .current }
+            if newValue {
+                schedulerPolicy = .mixed
+            } else if schedulerPolicy == .mixed {
+                schedulerPolicy = .current
+            }
         }
     }
     public var fixedGridPrefillFairShare: Bool {
         get { schedulerPolicy == .grid }
         set {
-            if newValue { schedulerPolicy = .grid }
-            else if schedulerPolicy == .grid { schedulerPolicy = .current }
+            if newValue {
+                schedulerPolicy = .grid
+            } else if schedulerPolicy == .grid {
+                schedulerPolicy = .current
+            }
         }
     }
     static func mixedStepSinglePromptChunkOn(environment: [String: String]) -> Bool {
@@ -1173,7 +1190,6 @@ public struct CBv2SchedulerConfig: Sendable {
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
-
     static func gridPrefillFairShareOn(environment: [String: String]) -> Bool {
         guard let raw = environment["DARKBLOOM_CBV2_GRID_PREFILL_FAIR_SHARE"] else {
             return false
@@ -1181,7 +1197,6 @@ public struct CBv2SchedulerConfig: Sendable {
         return ["1", "true", "yes", "on"].contains(
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
-
 
     public var fairShareDecodePolicy: CBv2FairShareDecodePolicy? = nil
     /// Direct, model-qualified opt-in to finish three cold 2048-grid prompts together.

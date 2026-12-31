@@ -122,8 +122,10 @@ struct Qwen4SelectedBlockGatherTests {
             states.append(state)
             let row = try #require(state[0] as? PagedSequenceKV)
             let kv = (0 ..< 2).map {
-                MLXRandom.normal([2, length, 256], key: MLXRandom.key(UInt64(9_800 + 2 * index + $0)))
-                    .asType(.bfloat16)
+                MLXRandom.normal(
+                    [2, length, 256], key: MLXRandom.key(UInt64(9_800 + 2 * index + $0))
+                )
+                .asType(.bfloat16)
             }
             row.write(keys: kv[0], values: kv[1])
             row.gatherV2 = true
@@ -158,7 +160,7 @@ struct Qwen4SelectedBlockGatherTests {
                         rows[$0].jointGatherRequest(
                             offset: offsets[$0], keyTokens: rows[$0].absoluteOffset)
                     }, selected: concatenated(Array(selected[0 ..< count]), axis: 1), width: width)
-                guard let joint else {   // more segments than one launch binds
+                guard let joint else {  // more segments than one launch binds
                     #expect(segmentSizeBytes < 64 << 20)
                     continue
                 }
@@ -192,15 +194,18 @@ struct Qwen4SelectedBlockGatherTests {
             defer { for state in states { backend.release(state) } }
             var layers: [PagedLayerCache] = []
             var rows: [PagedSequenceKV] = []
-            let offsets = [2_052, 4_117, 3_001], width = 2
+            let offsets = [2_052, 4_117, 3_001]
+            let width = 2
             for (index, length) in offsets.enumerated() {
                 let state = try backend.makeSequenceState(
                     layerKinds: [kind], promptLength: 0, maxLength: length + 8)
                 states.append(state)
                 let row = try #require(state[0] as? PagedSequenceKV)
                 row.gatherV2 = true
-                let kv = MLXRandom.normal([2, length, 256], key: MLXRandom.key(UInt64(9_700 + index)))
-                    .asType(.bfloat16)
+                let kv = MLXRandom.normal(
+                    [2, length, 256], key: MLXRandom.key(UInt64(9_700 + index))
+                )
+                .asType(.bfloat16)
                 row.write(keys: kv, values: kv)
                 let layer = try #require(backend.makeLayerCaches().first)
                 layer.setRetainsChunkForBorrowers(false)
@@ -221,7 +226,9 @@ struct Qwen4SelectedBlockGatherTests {
                     PagedLayerCache.qwen4UpdateAndGatherSelectedBlocks(
                         together: layers, keys: window, values: window,
                         selected: concatenated(
-                            offsets.map { Self.selectedBlocks(offset: $0, width: width, seed: nil) },
+                            offsets.map {
+                                Self.selectedBlocks(offset: $0, width: width, seed: nil)
+                            },
                             axis: 1), offsets: offsets, into: batch)
                 }
             }

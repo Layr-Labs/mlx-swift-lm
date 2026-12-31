@@ -79,7 +79,9 @@ extension SchedulerV2 {
     /// The decode-only steps to add to `owed` after a plan that read prompt
     /// tokens, taken from the long prompt's allowance. Called after the plan's
     /// optimistic advance, so an answer whose prompt this plan finishes counts.
-    func takeArrivalOrderFirstTurns(owed: Int) -> (steps: Int, undo: CBv2ArrivalOrderFirstTurnsUndo)? {
+    func takeArrivalOrderFirstTurns(owed: Int) -> (
+        steps: Int, undo: CBv2ArrivalOrderFirstTurnsUndo
+    )? {
         guard owed < config.arrivalOrderFirstTurns, let long = firstTurnsLong else { return nil }
         let begun = CBv2SchedulerConfig.arrivalOrderFirstTurnsAnswerTokens
         // Tokens the answers just begun still want; a step writes at least one.
@@ -87,7 +89,9 @@ extension SchedulerV2 {
             guard !row.isPaused, !row.cancelRequested,
                 row.numComputedTokens >= row.request.promptTokens.count
             else { return most }
-            return max(most, min(begun, row.request.maxTokens) - row.generatedTokenCount - row.pendingSamples)
+            return max(
+                most,
+                min(begun, row.request.maxTokens) - row.generatedTokenCount - row.pendingSamples)
         }
         let left =
             long.row.firstTurnsLeft

@@ -1216,7 +1216,8 @@ public struct CBv2MTPConfig: Sendable {
     /// the next verify. nil follows the process switch
     /// `DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT`. Tokens are unaffected.
     public var defersRecurrentCommits: Bool?
-    public static let envRequestProbeDepth: Int? = envSwitch("DARKBLOOM_CBV2_MTP_REQUEST_PROBE") ? 2 : nil
+    public static let envRequestProbeDepth: Int? =
+        envSwitch("DARKBLOOM_CBV2_MTP_REQUEST_PROBE") ? 2 : nil
     /// Process-level kill switch: `DARKBLOOM_CBV2_MTP=0/false/no/off`
     /// disables MTP even when the provider enables it (same convention as
     /// `DARKBLOOM_CBV2_COMPILED`). Unset or any other value: no override.

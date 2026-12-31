@@ -41,7 +41,8 @@ extension CBv2SchedulerConfig {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard let value = raw.flatMap({ Int($0) }) else { return defaultShortAnswersFirstBreath }
         if value == 0 { return nil }
-        return (50 ... 1_000).contains(value) ? .milliseconds(value) : defaultShortAnswersFirstBreath
+        return (50 ... 1_000).contains(value)
+            ? .milliseconds(value) : defaultShortAnswersFirstBreath
     }
 }
 
@@ -130,11 +131,14 @@ extension SchedulerV2 {
             }
             || (running.count < config.maxConcurrentRequests
                 && waiting.contains { !$0.isBackpressured && !$0.cancelRequested })
-        let begins = !reads && running.contains { row in
-            !row.isBackpressured && !row.cancelRequested && !isLongJob(row)
-                && row.numComputedTokens >= row.request.promptTokens.count
-                && row.generatedTokenCount < min(config.shortAnswersFirstTokens, row.request.maxTokens)
-        }
+        let begins =
+            !reads
+            && running.contains { row in
+                !row.isBackpressured && !row.cancelRequested && !isLongJob(row)
+                    && row.numComputedTokens >= row.request.promptTokens.count
+                    && row.generatedTokenCount
+                        < min(config.shortAnswersFirstTokens, row.request.maxTokens)
+            }
         var changed: [CBv2RequestID] = []
         var begun = 0
         // One job without room, and all write together: the text would share its steps
@@ -142,7 +146,9 @@ extension SchedulerV2 {
         var haveRoom = true
         if let share = config.shortAnswersFirstJobShare {
             for row in running where isLongJob(row) && row.generatedTokenCount > 0 {
-                if row.shortAnswersFirst.writesSince == nil { row.shortAnswersFirst.writesSince = now }
+                if row.shortAnswersFirst.writesSince == nil {
+                    row.shortAnswersFirst.writesSince = now
+                }
                 guard !row.isBackpressured, !row.cancelRequested,
                     row.generatedTokenCount >= CBv2ShortAnswersFirstState.firstTokensOfAJob
                 else { continue }
@@ -154,19 +160,22 @@ extension SchedulerV2 {
             }
         }
         // Waiting jobs breathe together: one step with all of them instead of one each.
-        let breathDue = config.shortAnswersFirstBreath.map { breath in
-            running.contains { row in
-                let state = row.shortAnswersFirst
-                guard let since = state.waitingSince else { return false }
-                return (state.breathedAt ?? since).duration(to: now) >= breath
-            }
-        } ?? false
+        let breathDue =
+            config.shortAnswersFirstBreath.map { breath in
+                running.contains { row in
+                    let state = row.shortAnswersFirst
+                    guard let since = state.waitingSince else { return false }
+                    return (state.breathedAt ?? since).duration(to: now) >= breath
+                }
+            } ?? false
         for row in running where isLongJob(row) {
             var state = row.shortAnswersFirst
             defer { row.shortAnswersFirst = state }
             state.breathes = false
             if let since = state.waitingSince {
-                guard !begins || !haveRoom || row.cancelRequested || since.duration(to: now) >= CBv2ShortAnswersFirstState.longestWait
+                guard
+                    !begins || !haveRoom || row.cancelRequested
+                        || since.duration(to: now) >= CBv2ShortAnswersFirstState.longestWait
                 else {
                     if breathDue {
                         state.breathes = true
@@ -180,10 +189,12 @@ extension SchedulerV2 {
                 // A wait cut short by a prompt may go on after it: the job's own account
                 // limits it. Without an account the job first writes its three times.
                 if !reads || config.shortAnswersFirstJobShare == nil {
-                    state.writesUntil = now + since.duration(to: now) * CBv2ShortAnswersFirstState.writesPerWait
+                    state.writesUntil =
+                        now + since.duration(to: now) * CBv2ShortAnswersFirstState.writesPerWait
                 }
             } else {
-                guard begins, haveRoom, !row.cancelRequested, state.writesUntil.map({ now >= $0 }) ?? true,
+                guard begins, haveRoom, !row.cancelRequested,
+                    state.writesUntil.map({ now >= $0 }) ?? true,
                     row.generatedTokenCount >= CBv2ShortAnswersFirstState.firstTokensOfAJob
                 else { continue }
                 state.waitingSince = now

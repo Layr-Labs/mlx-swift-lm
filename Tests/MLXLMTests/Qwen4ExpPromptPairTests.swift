@@ -63,7 +63,9 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
         return model
     }
 
-    private static func tokens(_ count: Int) -> [Int] { (0 ..< count).map { 1 + ($0 * 7 + 3) % 61 } }
+    private static func tokens(_ count: Int) -> [Int] {
+        (0 ..< count).map { 1 + ($0 * 7 + 3) % 61 }
+    }
 
     private struct Run {
         var hidden: [MLXArray] = []
@@ -98,7 +100,8 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
                 promptPositionIds: MLXArray(planes.flatMap { $0 }, [3, 1, length]),
                 decodeDeltas: [-11])
             rows = spans.enumerated().map { index, span in
-                (MLXRandom.normal([span.count, hidden], key: MLXRandom.key(77 + UInt64(index))) * 0.5)
+                (MLXRandom.normal([span.count, hidden], key: MLXRandom.key(77 + UInt64(index)))
+                    * 0.5)
                     .asType(.bfloat16)
             }
             eval(rows + [positions.promptPositionIds])
@@ -112,8 +115,10 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
                 guard !part.isEmpty else { return nil }
                 return (
                     .init(tokenOffset: part.lowerBound, length: part.count),
-                    rows[(part.lowerBound - span.lowerBound) ..< (part.upperBound - span.lowerBound)]
-                        .expandedDimensions(axis: 0)
+                    rows[
+                        (part.lowerBound - span.lowerBound) ..< (part.upperBound - span.lowerBound)
+                    ]
+                    .expandedDimensions(axis: 0)
                 )
             }
             let slice = positions.promptSlice(range)
@@ -247,12 +252,15 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
                 for (index, (a, b)) in zip(apart.hidden, together.hidden).enumerated() {
                     let rows = max(0, a.dim(1) - (history ?? a.dim(1)))
                     XCTAssertTrue(
-                        same(a[0..., rows..., 0...], b[0..., rows..., 0...]), "\(label) piece \(index)")
+                        same(a[0..., rows..., 0...], b[0..., rows..., 0...]),
+                        "\(label) piece \(index)")
                 }
                 XCTAssertEqual(Set(apart.middle.keys), Set(together.middle.keys), label)
                 for (layer, state) in apart.middle {
-                    XCTAssertTrue(same(state.conv!, together.middle[layer]!.conv!), "\(label) \(layer)")
-                    XCTAssertTrue(same(state.ssm!, together.middle[layer]!.ssm!), "\(label) \(layer)")
+                    XCTAssertTrue(
+                        same(state.conv!, together.middle[layer]!.conv!), "\(label) \(layer)")
+                    XCTAssertTrue(
+                        same(state.ssm!, together.middle[layer]!.ssm!), "\(label) \(layer)")
                 }
                 XCTAssertEqual(apart.state.count, together.state.count, label)
                 for (index, (a, b)) in zip(apart.state, together.state).enumerated() {
@@ -285,8 +293,10 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
                 XCTAssertTrue(same(apart.logits, together.logits), label)
                 XCTAssertEqual(Set(apart.middle.keys), Set(together.middle.keys), label)
                 for (layer, state) in apart.middle {
-                    XCTAssertTrue(same(state.conv!, together.middle[layer]!.conv!), "\(label) \(layer)")
-                    XCTAssertTrue(same(state.ssm!, together.middle[layer]!.ssm!), "\(label) \(layer)")
+                    XCTAssertTrue(
+                        same(state.conv!, together.middle[layer]!.conv!), "\(label) \(layer)")
+                    XCTAssertTrue(
+                        same(state.ssm!, together.middle[layer]!.ssm!), "\(label) \(layer)")
                 }
                 XCTAssertEqual(apart.state.count, together.state.count, label)
                 for (index, (a, b)) in zip(apart.state, together.state).enumerated() {
@@ -300,7 +310,8 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
         typealias Pair = Qwen4ExpPromptPair
         XCTAssertEqual(Pair.reach([:]), .init())
         XCTAssertEqual(Pair.reach([Pair.imagesFlag: "1"]), .init(images: true))
-        XCTAssertEqual(Pair.reach([Pair.imagesFlag: "0", Pair.besideFlag: "1024"]),
+        XCTAssertEqual(
+            Pair.reach([Pair.imagesFlag: "0", Pair.besideFlag: "1024"]),
             .init(lastTokensBesideWriters: 1024))
         for bad in ["", "yes", "-1", "2049"] {
             XCTAssertEqual(Pair.reach([Pair.besideFlag: bad]), .init(), bad)
@@ -453,7 +464,8 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
             want.append(await Self.collect(try alone.submit(ask(UInt64(id + 1), prompt))).tokens)
         }
         await alone.shutdown()
-        let engine = try engine(CompleteCheckpointFixtureStore(segmentBytes: 1 << 20), together: true)
+        let engine = try engine(
+            CompleteCheckpointFixtureStore(segmentBytes: 1 << 20), together: true)
         for round in 0 ..< 6 {
             let id = UInt64(10 + round * 10)
             let cancelled = try engine.submit(ask(id, first))
@@ -467,7 +479,10 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
             XCTAssertEqual(got, want, "round \(round)")
         }
         let reserved = engine.loopForTesting.onEngineQueueSync {
-            (engine.admissionForTesting.bytesReserved, engine.loopForTesting.recurrentStates.isEmpty)
+            (
+                engine.admissionForTesting.bytesReserved,
+                engine.loopForTesting.recurrentStates.isEmpty
+            )
         }
         XCTAssertEqual(reserved.0, 0)
         XCTAssertTrue(reserved.1)
@@ -485,7 +500,8 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
             config.arrivalOrderShortPromptTokens = 2048
             config.arrivalOrderFirstTurns = 8
         }
-        let alone = try engine(CompleteCheckpointFixtureStore(segmentBytes: 1 << 20), together: false)
+        let alone = try engine(
+            CompleteCheckpointFixtureStore(segmentBytes: 1 << 20), together: false)
         var want: [[Int]] = []
         for (id, prompt) in [long, short].enumerated() {
             want.append(await Self.collect(try alone.submit(ask(UInt64(id + 1), prompt))).tokens)
@@ -510,7 +526,10 @@ final class Qwen4ExpPromptPairTests: XCTestCase {
             XCTAssertEqual(got, want, "round \(round)")
         }
         let left = engine.loopForTesting.onEngineQueueSync {
-            (engine.admissionForTesting.bytesReserved, engine.loopForTesting.recurrentStates.isEmpty)
+            (
+                engine.admissionForTesting.bytesReserved,
+                engine.loopForTesting.recurrentStates.isEmpty
+            )
         }
         XCTAssertEqual(left.0, 0)
         XCTAssertTrue(left.1)

@@ -24,8 +24,9 @@ final class Qwen4ExpWidePromptFusionTests: XCTestCase {
         let mlp = withRandomState(MLXRandom.RandomState(seed: 43)) {
             Qwen3NextMLP(dimensions: 2048, hiddenDimensions: 512)
         }
-        mlp.update(parameters: ModuleParameters.unflattened(
-            mlp.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
+        mlp.update(
+            parameters: ModuleParameters.unflattened(
+                mlp.parameters().flattened().map { ($0.0, $0.1.asType(.bfloat16)) }))
         quantize(model: mlp, groupSize: 128, bits: 8)
         let flag = Qwen4ExpPrefillShared.wideFlag
         Qwen4ExpEnvironment.$modelSnapshot.withValue(.init([flag: "1"])) {
@@ -50,7 +51,8 @@ final class Qwen4ExpWidePromptFusionTests: XCTestCase {
         let x = Qwen4ExpPromptProbe.rows(
             8, columns: 2, key: MLXRandom.key(41), scale: 1, special: true)
         let bits = x.view(dtype: .uint16).asArray(UInt16.self)
-        XCTAssertEqual(stride(from: 0, to: 14, by: 2).map { bits[$0] },
+        XCTAssertEqual(
+            stride(from: 0, to: 14, by: 2).map { bits[$0] },
             [0, 0x8000, 1, 0x8001, 0x7f80, 0xff80, 0x7fc1])
     }
 

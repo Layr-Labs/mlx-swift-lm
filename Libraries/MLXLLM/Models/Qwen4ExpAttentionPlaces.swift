@@ -253,30 +253,30 @@ enum Qwen4ExpAttentionPlaces {
                     "fence[0] = written[0] + 1; if (layout[4] <= 0) { fence[0] = \(resident); }"
                 )
             ])
-            + """
-            constexpr int TILES = 33;
-            constexpr int PADDED = TILES * BK;
-            static_assert(BK == 64 && DC == 8, "one fragment of dimensions a part");
-            using Frag = QsaBaseMMAFrag<float>;
-            const short2 coord = Frag::get_coord(ushort(thread_index_in_simdgroup));
-            const int sm = coord.y;
-            const int sn = coord.x;
-            const int kv_head = int(threadgroup_position_in_grid.y);
-            const int part = int(threadgroup_position_in_grid.z);
-            const device float* row = score_bank + size_t((kv_head * 16 + sm) * PADDED + sn);
-            const device float* tops = score_bank + size_t((kv_head * 16 + 10) * PADDED + sm * TILES * 2);
-            const device ulong* where = (const device ulong*)(score_bank + size_t(8 * PADDED)) + (sm >> 2);
-            const ulong own = ulong((kv_head * 16 + (sm & 3)) * 256 + part * DC + sn) * sizeof(T);
-            const ushort bit = ushort(sm & 3);
+                + """
+                constexpr int TILES = 33;
+                constexpr int PADDED = TILES * BK;
+                static_assert(BK == 64 && DC == 8, "one fragment of dimensions a part");
+                using Frag = QsaBaseMMAFrag<float>;
+                const short2 coord = Frag::get_coord(ushort(thread_index_in_simdgroup));
+                const int sm = coord.y;
+                const int sn = coord.x;
+                const int kv_head = int(threadgroup_position_in_grid.y);
+                const int part = int(threadgroup_position_in_grid.z);
+                const device float* row = score_bank + size_t((kv_head * 16 + sm) * PADDED + sn);
+                const device float* tops = score_bank + size_t((kv_head * 16 + 10) * PADDED + sm * TILES * 2);
+                const device ulong* where = (const device ulong*)(score_bank + size_t(8 * PADDED)) + (sm >> 2);
+                const ulong own = ulong((kv_head * 16 + (sm & 3)) * 256 + part * DC + sn) * sizeof(T);
+                const ushort bit = ushort(sm & 3);
 
-            """
+                """
             + values(
                 word: "ulong", place: "reinterpret_cast<const device T*>((at[k] & ~15ul) + own)")
-            + """
-            device T* out = output + size_t(kv_head * 8 + sm) * 256 + size_t(part * DC + sn);
-            out[0] = static_cast<T>(O.frag_at(0, 0)[0]);
-            out[1] = static_cast<T>(O.frag_at(0, 0)[1]);
-            """
+                + """
+                device T* out = output + size_t(kv_head * 8 + sm) * 256 + size_t(part * DC + sn);
+                out[0] = static_cast<T>(O.frag_at(0, 0)[0]);
+                out[1] = static_cast<T>(O.frag_at(0, 0)[1]);
+                """
     }
 
     static func aloneValuesSource() -> String {
@@ -305,11 +305,11 @@ enum Qwen4ExpAttentionPlaces {
             + values(
                 word: "uint",
                 place: "own + size_t((tile + 1) * BK + k * 8) * size_t(values_strides[2])")
-            + """
-            device T* out = output + (size_t(kv_head * 8 + sm) * size_t(M) + size_t(q_pos)) * 256 + size_t(part * DC + sn);
-            out[0] = static_cast<T>(O.frag_at(0, 0)[0]);
-            out[1] = static_cast<T>(O.frag_at(0, 0)[1]);
-            """
+                + """
+                device T* out = output + (size_t(kv_head * 8 + sm) * size_t(M) + size_t(q_pos)) * 256 + size_t(part * DC + sn);
+                out[0] = static_cast<T>(O.frag_at(0, 0)[0]);
+                out[1] = static_cast<T>(O.frag_at(0, 0)[1]);
+                """
     }
 
     // MARK: Kernels
@@ -413,18 +413,21 @@ enum Qwen4ExpAttentionPlaces {
         guard covers(gqa: kind.gqa, partitions: kind.partitions, depad: depad), Pages.check(kind)
         else { return false }
         if let known = lock.withLock({ verdict }) { return known }
-        let same = (try? withError { fault -> Bool in
-            for (requests, width, bindings) in [
-                (3, 2, 1), (2, 1, 3), (3, 3, 8), (4, 1, 8), (2, 3, 8), (2, 4, 2), (1, 1, 8), (1, 6, 8),
-            ] {
-                guard
-                    try Pages.probe(
-                        kind, requests: requests, width: width, bindings: bindings, fault: fault,
-                        places: true)
-                else { return false }
-            }
-            return true
-        }) ?? false
+        let same =
+            (try? withError { fault -> Bool in
+                for (requests, width, bindings) in [
+                    (3, 2, 1), (2, 1, 3), (3, 3, 8), (4, 1, 8), (2, 3, 8), (2, 4, 2), (1, 1, 8),
+                    (1, 6, 8),
+                ] {
+                    guard
+                        try Pages.probe(
+                            kind, requests: requests, width: width, bindings: bindings,
+                            fault: fault,
+                            places: true)
+                    else { return false }
+                }
+                return true
+            }) ?? false
         lock.withLock { verdict = same }
         say("several requests", same)
         return same
@@ -438,41 +441,47 @@ enum Qwen4ExpAttentionPlaces {
         guard Device.defaultDevice().deviceType == .gpu else { return false }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         let slots = Qwen4ExpCompactQSA.slotsPerQuery
-        let same = (try? withError { fault -> Bool in
-            for (count, width) in [(2_052, 1), (2_055, 3), (4_441, 2), (16_389, 6), (9_002, 4)] {
-                let offset = count - width, seed = UInt64(9_700 + count + width)
-                func random(_ shape: [Int], _ part: UInt64) -> MLXArray {
-                    MLXRandom.normal(shape, key: MLXRandom.key(seed + part)).asType(.bfloat16)
+        let same =
+            (try? withError { fault -> Bool in
+                for (count, width) in [(2_052, 1), (2_055, 3), (4_441, 2), (16_389, 6), (9_002, 4)]
+                {
+                    let offset = count - width
+                    let seed = UInt64(9_700 + count + width)
+                    func random(_ shape: [Int], _ part: UInt64) -> MLXArray {
+                        MLXRandom.normal(shape, key: MLXRandom.key(seed + part)).asType(.bfloat16)
+                    }
+                    let blocks = (0 ..< width).flatMap { row -> [Int32] in
+                        let complete = (offset + row + 1) / 4
+                        // The last ones lie past the row's end.
+                        return (0 ..< 512).map {
+                            Int32($0 * complete / 512 + ($0 > 508 ? row + 1 : 0))
+                        }
+                    }
+                    let inputs = [
+                        random([1, 16, width, 256], 0), random([1, 2, width * slots, 256], 1),
+                        random([1, 2, width * slots, 256], 2),
+                        MLXArray(blocks, [1, 1, width, 512]),
+                        MLXArray([Int32(offset), Int32(count)]),
+                    ]
+                    let shape = [1, 16, width, 256]
+                    let want = $override.withValue(false) {
+                        Qwen4ExpParallelQSA.attend(
+                            inputs: inputs, queryTokens: width, outputPartitions: 4,
+                            valuePartitions: partitions, compactKV: true, outputShape: shape,
+                            dtype: .bfloat16, gqa: gqa, pipelinedValues: true, pipelinedScores: true
+                        ).output
+                    }
+                    let got = attendAlone(
+                        inputs: inputs, queryTokens: width, outputShape: shape, dtype: .bfloat16)
+                    eval(want, got)
+                    try fault.check()
+                    guard
+                        got.view(dtype: .uint16).asArray(UInt16.self)
+                            == want.view(dtype: .uint16).asArray(UInt16.self)
+                    else { return false }
                 }
-                let blocks = (0 ..< width).flatMap { row -> [Int32] in
-                    let complete = (offset + row + 1) / 4
-                    // The last ones lie past the row's end.
-                    return (0 ..< 512).map { Int32($0 * complete / 512 + ($0 > 508 ? row + 1 : 0)) }
-                }
-                let inputs = [
-                    random([1, 16, width, 256], 0), random([1, 2, width * slots, 256], 1),
-                    random([1, 2, width * slots, 256], 2), MLXArray(blocks, [1, 1, width, 512]),
-                    MLXArray([Int32(offset), Int32(count)]),
-                ]
-                let shape = [1, 16, width, 256]
-                let want = $override.withValue(false) {
-                    Qwen4ExpParallelQSA.attend(
-                        inputs: inputs, queryTokens: width, outputPartitions: 4,
-                        valuePartitions: partitions, compactKV: true, outputShape: shape,
-                        dtype: .bfloat16, gqa: gqa, pipelinedValues: true, pipelinedScores: true
-                    ).output
-                }
-                let got = attendAlone(
-                    inputs: inputs, queryTokens: width, outputShape: shape, dtype: .bfloat16)
-                eval(want, got)
-                try fault.check()
-                guard
-                    got.view(dtype: .uint16).asArray(UInt16.self)
-                        == want.view(dtype: .uint16).asArray(UInt16.self)
-                else { return false }
-            }
-            return true
-        }) ?? false
+                return true
+            }) ?? false
         lock.withLock { aloneVerdict = same }
         say("one request", same)
         return same

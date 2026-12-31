@@ -2934,7 +2934,9 @@ public enum Inkling2BytesProjection {
         guard codecLogEnabled else { return }
         let (rows, tiles, singles) = residentBytes()
         FileHandle.standardError.write(
-            Data("[inkling2-packed] \(when): rows \(rows), tiles \(tiles), singles \(singles) bytes\n".utf8))
+            Data(
+                "[inkling2-packed] \(when): rows \(rows), tiles \(tiles), singles \(singles) bytes\n"
+                    .utf8))
     }
 
     /// 0-ULP bit-exact lossless `k4` 1-row GEMV for large BF16 unembedding (`lm_head`),
@@ -3256,7 +3258,8 @@ public enum Inkling2BytesProjection {
         lock.withLock {
             for id in ids { codes.removeValue(forKey: id) }
             banks = banks.filter { key, _ in !key.contains(where: { ids.contains($0) }) }
-            tilesOnlyParts = Set(banks.filter { $0.value.bank.map { $0.packed == nil } == true }.keys.joined())
+            tilesOnlyParts = Set(
+                banks.filter { $0.value.bank.map { $0.packed == nil } == true }.keys.joined())
         }
     }
 

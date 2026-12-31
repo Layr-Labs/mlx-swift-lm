@@ -106,7 +106,8 @@ extension UnitTests {
         @Test func aLoadSaysWhetherItTimesKernels() {
             for (gpu, off, times) in [
                 ("Apple M5 Ultra", nil, false), ("Apple M5 Ultra", "0", true),
-                ("Apple M5 Max", nil, false), ("Apple M5 Max", "0", true), ("Apple M3 Ultra", nil, true),
+                ("Apple M5 Max", nil, false), ("Apple M5 Max", "0", true),
+                ("Apple M3 Ultra", nil, true),
             ] as [(String, String?, Bool)] {
                 let env = off.map { ["DARKBLOOM_QWEN4_KERNEL_CHOICE_TABLE": $0] } ?? [:]
                 Table.$override.withValue(Table.resolve(gpu: gpu, environment: env)) {
@@ -205,8 +206,12 @@ extension UnitTests {
                 else { continue }
                 let text = try String(contentsOf: url, encoding: .utf8)
                 let reads = text.matches(of: clocks).count
-                if reads > 0 || Self.otherClockReads[name] != nil { seen[name, default: 0] += reads }
-                if name != "Qwen4ExpKernelTable.swift", text.contains("Qwen4ExpKernelTrialClock.now()") {
+                if reads > 0 || Self.otherClockReads[name] != nil {
+                    seen[name, default: 0] += reads
+                }
+                if name != "Qwen4ExpKernelTable.swift",
+                    text.contains("Qwen4ExpKernelTrialClock.now()")
+                {
                     trials.insert(name)
                     #expect(text.contains("Qwen4ExpKernelTable.settled("), "\(name)")
                 }

@@ -43,11 +43,12 @@ private final class Qwen4ExpPromptLaunchCheck: @unchecked Sendable {
             return generation
         }
         let active = StreamOrDevice.default
-        let ok = (try? withError { fault -> Bool in
-            let passed = try compare(fault)
-            try fault.check()
-            return passed
-        }) ?? false
+        let ok =
+            (try? withError { fault -> Bool in
+                let passed = try compare(fault)
+                try fault.check()
+                return passed
+            }) ?? false
         let published = lock.withLock { () -> Bool in
             guard generation == current else { return false }
             if ok { stream = active }
@@ -87,7 +88,9 @@ enum Qwen4ExpHCPrefillInject {
         if Qwen4ExpAffineQMM.isEnabled(),
             Qwen4ExpAffineQMM.matchesGeometry(
                 tokens: width, inputDim: 8192, outputDim: 4, bits: 8, groupSize: 64)
-        { return nil }
+        {
+            return nil
+        }
         return CBv2Qwen4HCInjectDirect.launch(
             x: x.reshaped([-1, 8192]), weight: q.weight, scales: q.scales, biases: q.biases!,
             partitions: CBv2Qwen4HCInjectDirect.partitions(rows: width, inputs: 8192)
@@ -162,14 +165,17 @@ enum Qwen4ExpPrefillShared {
         guard x.ndim == 3, x.dim(0) == 1, x.dtype == .bfloat16 else { return nil }
         let (rows, inputs) = (x.dim(1), x.dim(2))
         guard (257 ... 1024).contains(rows), inputs == 2048, Qwen4ExpHCPrefillNax.available,
-            let gate = bank(mlp.gateProj, inputs: inputs), let up = bank(mlp.upProj, inputs: inputs),
+            let gate = bank(mlp.gateProj, inputs: inputs),
+            let up = bank(mlp.upProj, inputs: inputs),
             gate.weight.shape == up.weight.shape
         else { return nil }
         let outputs = gate.weight.dim(0)
         if Qwen4ExpAffineQMM.isEnabled(),
             Qwen4ExpAffineQMM.matchesGeometry(
                 tokens: rows, inputDim: inputs, outputDim: outputs, bits: 8, groupSize: 128)
-        { return nil }
+        {
+            return nil
+        }
         return CBv2Qwen4SharedGateUp.launch(
             x: x.reshaped([rows, inputs]), gate: gate, up: up, groupSize: 128,
             partitions: CBv2Qwen4SharedGateUp.partitions(
@@ -249,7 +255,8 @@ enum Qwen4ExpPrefillShared {
         check.qualify("qwen4-shared-gate-up") { fault in
             guard Qwen4ExpFusions.isEnabled, Qwen4ExpSharedSwiGLU.enabled() else { return false }
             for (seed, rows) in [257, 320, 384, 448, 512].enumerated() {
-                let x = (MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(301 + seed)))
+                let x =
+                    (MLXRandom.normal([1, rows, 2048], key: MLXRandom.key(UInt64(301 + seed)))
                     * Float(seed + 1)).asType(.bfloat16)
                 try fault.check()
                 guard let got = fused(mlp, x) else { return false }

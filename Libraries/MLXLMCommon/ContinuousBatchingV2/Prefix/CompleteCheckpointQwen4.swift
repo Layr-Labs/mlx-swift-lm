@@ -7,11 +7,15 @@ extension CBv2CheckpointTensorRole {
 }
 
 extension CBv2CompleteCheckpointCodec {
-    func qwen4Descriptors(in manifest: CBv2CompleteCheckpointManifest) -> [CBv2CheckpointTensorDescriptor] {
+    func qwen4Descriptors(in manifest: CBv2CompleteCheckpointManifest)
+        -> [CBv2CheckpointTensorDescriptor]
+    {
         manifest.tensors.filter { $0.role.isQwen4Indexer }
     }
 
-    func validateQwen4Descriptors(_ descriptors: [CBv2CheckpointTensorDescriptor], position: Int) throws {
+    func validateQwen4Descriptors(_ descriptors: [CBv2CheckpointTensorDescriptor], position: Int)
+        throws
+    {
         let expectedLayers = layerKinds.enumerated().compactMap { index, kind in
             kind.qwen4IndexerCompressRatio == nil ? nil : (kind.modelLayerIndex ?? index)
         }
@@ -25,18 +29,25 @@ extension CBv2CompleteCheckpointCodec {
         var cursor = 0
         for geometry in qwen4Geometries {
             let group = Array(descriptors.dropFirst(cursor).prefix { $0.layer == geometry.layer })
-            try CBv2Qwen4CheckpointTensorCodec.validate(group, position: position, geometry: geometry)
+            try CBv2Qwen4CheckpointTensorCodec.validate(
+                group, position: position, geometry: geometry)
             cursor += group.count
         }
-        guard cursor == descriptors.count else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
+        guard cursor == descriptors.count else {
+            throw CBv2CompleteCheckpointError.incompatibleCheckpoint
+        }
     }
 
-    func qwen4Descriptors(_ checkpoint: CBv2RecurrentCheckpoint) throws -> [CBv2CheckpointTensorDescriptor] {
+    func qwen4Descriptors(_ checkpoint: CBv2RecurrentCheckpoint) throws
+        -> [CBv2CheckpointTensorDescriptor]
+    {
         guard checkpoint.qwen4.count == qwen4Geometries.count else {
             throw CBv2CompleteCheckpointError.incompatibleCheckpoint
         }
         return try qwen4Geometries.flatMap { geometry in
-            guard let snapshot = checkpoint.qwen4[geometry.layer], snapshot.tokenCount == checkpoint.position else {
+            guard let snapshot = checkpoint.qwen4[geometry.layer],
+                snapshot.tokenCount == checkpoint.position
+            else {
                 throw CBv2CompleteCheckpointError.incompatibleCheckpoint
             }
             return try CBv2Qwen4CheckpointTensorCodec.descriptors(snapshot, geometry: geometry)
@@ -52,7 +63,9 @@ extension CBv2CompleteCheckpointCodec {
         rows: [CBv2SequenceKV?], position: Int, maximumPooledBlocks: Int = .max
     ) throws -> [Int: CBv2Qwen4IndexerSnapshot] {
         if qwen4Geometries.isEmpty { return [:] }
-        guard rows.count == layerKinds.count else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
+        guard rows.count == layerKinds.count else {
+            throw CBv2CompleteCheckpointError.incompatibleCheckpoint
+        }
         var snapshots: [Int: CBv2Qwen4IndexerSnapshot] = [:]
         for (index, kind) in layerKinds.enumerated() where kind.qwen4IndexerCompressRatio != nil {
             guard let row = rows[index] as? any CBv2Qwen4IndexerRow else {
@@ -67,13 +80,16 @@ extension CBv2CompleteCheckpointCodec {
 
     /// Caller holds the complete capture reservation before constructing
     /// these compact copies. No precision conversion or pooling is performed.
-    func compactQwen4(_ snapshots: [Int: CBv2Qwen4IndexerSnapshot]) throws -> [Int: CBv2Qwen4IndexerSnapshot] {
+    func compactQwen4(_ snapshots: [Int: CBv2Qwen4IndexerSnapshot]) throws -> [Int:
+        CBv2Qwen4IndexerSnapshot]
+    {
         var copies: [Int: CBv2Qwen4IndexerSnapshot] = [:]
         for geometry in qwen4Geometries {
             guard let snapshot = snapshots[geometry.layer] else {
                 throw CBv2CompleteCheckpointError.incompatibleCheckpoint
             }
-            let descriptors = try CBv2Qwen4CheckpointTensorCodec.descriptors(snapshot, geometry: geometry)
+            let descriptors = try CBv2Qwen4CheckpointTensorCodec.descriptors(
+                snapshot, geometry: geometry)
             copies[geometry.layer] = try CBv2Qwen4CheckpointTensorCodec.decode(
                 snapshot.arrays.map { MLX.where(MLXArray(true), $0, $0) },
                 descriptors: descriptors, position: snapshot.tokenCount, geometry: geometry)
@@ -82,11 +98,14 @@ extension CBv2CompleteCheckpointCodec {
     }
 
     func restoreQwen4(_ checkpoint: CBv2RecurrentCheckpoint, rows: [CBv2SequenceKV?]) throws {
-        guard rows.count == layerKinds.count else { throw CBv2CompleteCheckpointError.incompatibleCheckpoint }
+        guard rows.count == layerKinds.count else {
+            throw CBv2CompleteCheckpointError.incompatibleCheckpoint
+        }
         try validateQwen4Descriptors(qwen4Descriptors(checkpoint), position: checkpoint.position)
         for (index, kind) in layerKinds.enumerated() where kind.qwen4IndexerCompressRatio != nil {
             guard let row = rows[index] as? any CBv2Qwen4IndexerRow,
-                  let snapshot = checkpoint.qwen4[kind.modelLayerIndex ?? index] else {
+                let snapshot = checkpoint.qwen4[kind.modelLayerIndex ?? index]
+            else {
                 throw CBv2CompleteCheckpointError.incompatibleCheckpoint
             }
             try row.restoreQwen4Indexer(snapshot)

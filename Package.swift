@@ -89,8 +89,10 @@ let package = Package(
     targets: [
         .target(
             name: "MLXSpeculative",
-            dependencies: ["MLXLLM", "MLXLMCommon", .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift")],
+            dependencies: [
+                "MLXLLM", "MLXLMCommon", .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+            ],
             path: "Libraries/MLXSpeculative"
         ),
         .target(
@@ -423,7 +425,7 @@ let package = Package(
             ],
             path: "benchmarks/inkling2-mini",
             exclude: [
-                "README.md",
+                "README.md"
             ],
             sources: ["Inkling2ParityBench.swift"]
         ),
@@ -630,10 +632,12 @@ if Context.environment["MLX_SWIFT_BUILD_DOC"] == "1"
 }
 
 #if os(Linux)
-    package.dependencies.append(.package(url: "https://github.com/apple/swift-crypto.git", "3.9.0" ..< "5.0.0"))
-    for target in package.targets where ["MLXLLM", "MLXLMCommon", "BenchCBv2Core"].contains(target.name) {
-        target.dependencies.append(.product(name: "Crypto", package: "swift-crypto"))
-    }
+package.dependencies.append(
+    .package(url: "https://github.com/apple/swift-crypto.git", "3.9.0" ..< "5.0.0"))
+for target in package.targets
+where ["MLXLLM", "MLXLMCommon", "BenchCBv2Core"].contains(target.name) {
+    target.dependencies.append(.product(name: "Crypto", package: "swift-crypto"))
+}
 #endif
 
 // MLXShim builds custom kernels for the CUDA and ROCm backends of MLX. It is

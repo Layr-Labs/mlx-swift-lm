@@ -239,7 +239,8 @@ enum Qwen4ExpGDNPrefill {
                 keyHeads: gdn.numKHeads, valueHeads: gdn.numVHeads, keyDim: gdn.headKDim,
                 valueDim: gdn.headVDim)
         }
-        func recur(_ p: (q: MLXArray, k: MLXArray, v: MLXArray), a: MLXArray, b: MLXArray,
+        func recur(
+            _ p: (q: MLXArray, k: MLXArray, v: MLXArray), a: MLXArray, b: MLXArray,
             state: MLXArray
         ) -> (MLXArray, MLXArray)? {
             PromptDelta(q: p.q, k: p.k, v: p.v, a: a, b: b, state: state).update(gdn)
@@ -353,52 +354,76 @@ enum Qwen4ExpGDNPrefill {
         }
         if Qwen4ExpGDNHalfOut.joinEnabled { Qwen4ExpGDNHalfOut.preCheckJoin(gdn.outProj) }
         var lines = [String]()
-        let ok = (try? withError { error -> Bool in
-            for (i, warm) in [false, true].enumerated() {
-                let x = (MLXRandom.normal([1, 512, gdn.hiddenSize], key: MLXRandom.key(UInt64(6100 + i))) * 0.5)
-                    .asType(.bfloat16)
-                var states: [CBv2RecurrentLayerState?] = [nil]
-                if warm {
-                    let conv = (MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim], key: MLXRandom.key(6200)) * 0.5).asType(.bfloat16)
-                    let ssm = MLXRandom.normal([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim], key: MLXRandom.key(6201)) * 0.1
-                    states = [CBv2RecurrentLayerState(conv: conv, ssm: ssm)]
-                }
-                guard let whole = $splitOverride.withValue(false, operation: { recurrent(gdn, x, states: states) }),
-                    let wc = whole.states.first?.conv, let ws = whole.states.first?.ssm
-                else { lines.append("warm=\(warm): unavailable"); return false }
-                // In-only form, and the full form where its out kernel passed.
-                for full in Qwen4ExpGDNHalfOut.verified ? [false, true] : [false] {
-                    guard
-                        let split = $splitFullOverride.withValue(full, operation: {
-                            splitRecurrent(gdn, x, states: states, tieStates: false)
-                        }),
-                        let sc = split.states.first?.conv, let ss = split.states.first?.ssm
-                    else { lines.append("warm=\(warm) full=\(full): unavailable"); return false }
-                    try error.check()
-                    var same = try sameBits([split.output, sc, ss], [whole.output, wc, ws])
-                    if !same, full, Qwen4ExpGDNHalfOut.joinVerified {
-                        Qwen4ExpGDNHalfOut.joinVerified = false
-                        lines.append("warm=\(warm) full=true join: DIFFERENT, join off")
-                        if let again = $splitFullOverride.withValue(true, operation: {
-                            splitRecurrent(gdn, x, states: states, tieStates: false)
-                        }),
-                            let againConv = again.states.first?.conv,
-                            let againSsm = again.states.first?.ssm
-                        {
-                            try error.check()
-                            same = try sameBits(
-                                [again.output, againConv, againSsm], [whole.output, wc, ws])
-                        }
+        let ok =
+            (try? withError { error -> Bool in
+                for (i, warm) in [false, true].enumerated() {
+                    let x =
+                        (MLXRandom.normal(
+                            [1, 512, gdn.hiddenSize], key: MLXRandom.key(UInt64(6100 + i))) * 0.5)
+                        .asType(.bfloat16)
+                    var states: [CBv2RecurrentLayerState?] = [nil]
+                    if warm {
+                        let conv =
+                            (MLXRandom.normal(
+                                [1, gdn.convKernelSize - 1, gdn.convDim], key: MLXRandom.key(6200))
+                            * 0.5).asType(.bfloat16)
+                        let ssm =
+                            MLXRandom.normal(
+                                [1, gdn.numVHeads, gdn.headVDim, gdn.headKDim],
+                                key: MLXRandom.key(6201)) * 0.1
+                        states = [CBv2RecurrentLayerState(conv: conv, ssm: ssm)]
                     }
-                    lines.append("warm=\(warm) full=\(full): " + (same ? "same" : "DIFFERENT"))
-                    if !same {
-                        if full { Qwen4ExpGDNHalfOut.verified = false; continue }
+                    guard
+                        let whole = $splitOverride.withValue(
+                            false, operation: { recurrent(gdn, x, states: states) }),
+                        let wc = whole.states.first?.conv, let ws = whole.states.first?.ssm
+                    else {
+                        lines.append("warm=\(warm): unavailable")
                         return false
                     }
+                    // In-only form, and the full form where its out kernel passed.
+                    for full in Qwen4ExpGDNHalfOut.verified ? [false, true] : [false] {
+                        guard
+                            let split = $splitFullOverride.withValue(
+                                full,
+                                operation: {
+                                    splitRecurrent(gdn, x, states: states, tieStates: false)
+                                }),
+                            let sc = split.states.first?.conv, let ss = split.states.first?.ssm
+                        else {
+                            lines.append("warm=\(warm) full=\(full): unavailable")
+                            return false
+                        }
+                        try error.check()
+                        var same = try sameBits([split.output, sc, ss], [whole.output, wc, ws])
+                        if !same, full, Qwen4ExpGDNHalfOut.joinVerified {
+                            Qwen4ExpGDNHalfOut.joinVerified = false
+                            lines.append("warm=\(warm) full=true join: DIFFERENT, join off")
+                            if let again = $splitFullOverride.withValue(
+                                true,
+                                operation: {
+                                    splitRecurrent(gdn, x, states: states, tieStates: false)
+                                }),
+                                let againConv = again.states.first?.conv,
+                                let againSsm = again.states.first?.ssm
+                            {
+                                try error.check()
+                                same = try sameBits(
+                                    [again.output, againConv, againSsm], [whole.output, wc, ws])
+                            }
+                        }
+                        lines.append("warm=\(warm) full=\(full): " + (same ? "same" : "DIFFERENT"))
+                        if !same {
+                            if full {
+                                Qwen4ExpGDNHalfOut.verified = false
+                                continue
+                            }
+                            return false
+                        }
+                    }
                 }
-            }
-            return true
-        }) ?? false
+                return true
+            }) ?? false
         splitVerified = ok
         if !Qwen4ExpGDNHalfOut.verified {
             if Qwen4ExpGDNHalfOut.v2Mode != "off" { Qwen4ExpGDNHalfOut.useV2 = false }
@@ -406,12 +431,13 @@ enum Qwen4ExpGDNPrefill {
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(
-            Data(("[qwen4-gdn-split-rows] load-time check against the whole window: "
-                + (ok ? "ok" : "failed, off") + "; " + lines.joined(separator: "; ")
-                + "; full form \(Qwen4ExpGDNHalfOut.verified ? "on" : "off")"
-                + "; join \(Qwen4ExpGDNHalfOut.joinVerified ? "on" : "off")"
-                + String(format: "; %.0f ms", ms)
-                + "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n").utf8))
+            Data(
+                ("[qwen4-gdn-split-rows] load-time check against the whole window: "
+                    + (ok ? "ok" : "failed, off") + "; " + lines.joined(separator: "; ")
+                    + "; full form \(Qwen4ExpGDNHalfOut.verified ? "on" : "off")"
+                    + "; join \(Qwen4ExpGDNHalfOut.joinVerified ? "on" : "off")"
+                    + String(format: "; %.0f ms", ms)
+                    + "; switches \(splitRows ? "on" : "off")/\(splitFull ? "on" : "off")\n").utf8))
         if ok { PromptDelta.prepare(gdn) }
     }
 
@@ -469,8 +495,8 @@ enum Qwen4ExpGDNPrefillPrework {
         let sliding: Int
     }
     private static let launchLock = NSLock()
-    nonisolated(unsafe) private static var launchCache:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] =
+        [:]
     nonisolated(unsafe) private static var scale128Cached: MLXArray?
 
     private static func scale128() -> MLXArray {
@@ -507,9 +533,10 @@ enum Qwen4ExpGDNPrefillPrework {
             guard outputs.count == 4 else { return nil }
             return (outputs[0], outputs[1], outputs[2], outputs[3])
         }
-        guard let base = apply(
-            convState: convState, qkv: qkv, weight: weight, bias: bias,
-            keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim, valueDim: valueDim)
+        guard
+            let base = apply(
+                convState: convState, qkv: qkv, weight: weight, bias: bias,
+                keyHeads: keyHeads, valueHeads: valueHeads, keyDim: keyDim, valueDim: valueDim)
         else { return nil }
         return (base.q, base.k, base.v, nil)
     }
@@ -537,63 +564,69 @@ enum Qwen4ExpGDNPrefillPrework {
             gdn.conv1d.bias == nil, gdn.conv1d.weight.shape == [8192, 4, 1],
             gdn.conv1d.weight.dtype == .bfloat16
         else { return }
-        let passed = (try? withError { error -> Bool in
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            let scale = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
-            var inputs = [[MLXArray]]()
-            for (i, t) in [512, 512, 512, 68].enumerated() {
-                let key = MLXRandom.split(key: MLXRandom.key(UInt64(9320 + i)), into: 2)
-                let fused = MLXRandom.normal([1, t, 12_352], key: key[0]).asType(.bfloat16)
-                let st = i == 0 ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
-                    : MLXRandom.normal([1, 3, 8192], key: key[1]).asType(.bfloat16)
-                let args = [st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale]
-                try error.check()
-                try checkedEval(args)
-                let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: 0)
-                let got = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: 1)
-                try error.check()
-                guard ref.count == 4, try Qwen4ExpGDNPrefill.sameBits(got, ref) else {
-                    return false
+        let passed =
+            (try? withError { error -> Bool in
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                let scale = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
+                var inputs = [[MLXArray]]()
+                for (i, t) in [512, 512, 512, 68].enumerated() {
+                    let key = MLXRandom.split(key: MLXRandom.key(UInt64(9320 + i)), into: 2)
+                    let fused = MLXRandom.normal([1, t, 12_352], key: key[0]).asType(.bfloat16)
+                    let st =
+                        i == 0
+                        ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
+                        : MLXRandom.normal([1, 3, 8192], key: key[1]).asType(.bfloat16)
+                    let args = [st, fused[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, scale]
+                    try error.check()
+                    try checkedEval(args)
+                    let ref = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: 0)
+                    let got = csOutputs(args, keyHeads: 16, valueHeads: 32, probe: 1)
+                    try error.check()
+                    guard ref.count == 4, try Qwen4ExpGDNPrefill.sameBits(got, ref) else {
+                        return false
+                    }
+                    if t == 512 { inputs.append(args) }
                 }
-                if t == 512 { inputs.append(args) }
-            }
-            try error.check()
-            let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                "GDN sliding prework", outputs: 4
-            ) { sliding, i in
-                let result = csOutputs(
-                    inputs[i], keyHeads: 16, valueHeads: 32, probe: sliding ? 1 : 0)
                 try error.check()
-                return result
-            }
-            try error.check()
-            return faster
-        }) ?? false
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "GDN sliding prework", outputs: 4
+                ) { sliding, i in
+                    let result = csOutputs(
+                        inputs[i], keyHeads: 16, valueHeads: 32, probe: sliding ? 1 : 0)
+                    try error.check()
+                    return result
+                }
+                try error.check()
+                return faster
+            }) ?? false
         var wonV2 = false
         var v2Note = ""
         if slideV2Mode != "off" {
             // Same four probes as the base sliding check: zero and warm states
             // at 512 rows plus a short 68-row window.
-            let v2Exact = (try? withError { error -> Bool in
-                CBv2DeferredHostFill.resolveBeforeEvaluation()
-                let sc = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
-                for (i, t) in [512, 512, 512, 68].enumerated() {
-                    let ks = MLXRandom.split(key: MLXRandom.key(UInt64(9350 + i)), into: 2)
-                    let f = MLXRandom.normal([1, t, 12_352], key: ks[0]).asType(.bfloat16)
-                    let st =
-                        i == 0
-                        ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
-                        : MLXRandom.normal([1, 3, 8192], key: ks[1]).asType(.bfloat16)
-                    let a = [st, f[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, sc]
-                    try error.check()
-                    try checkedEval(a)
-                    let r = csOutputs(a, keyHeads: 16, valueHeads: 32, probe: 0)
-                    let g = csOutputs(a, keyHeads: 16, valueHeads: 32, probe: 2)
-                    try error.check()
-                    guard r.count == 4, try Qwen4ExpGDNPrefill.sameBits(g, r) else { return false }
-                }
-                return true
-            }) ?? false
+            let v2Exact =
+                (try? withError { error -> Bool in
+                    CBv2DeferredHostFill.resolveBeforeEvaluation()
+                    let sc = MLXArray(pow(Float(128), -0.5)).asType(.bfloat16).reshaped([1])
+                    for (i, t) in [512, 512, 512, 68].enumerated() {
+                        let ks = MLXRandom.split(key: MLXRandom.key(UInt64(9350 + i)), into: 2)
+                        let f = MLXRandom.normal([1, t, 12_352], key: ks[0]).asType(.bfloat16)
+                        let st =
+                            i == 0
+                            ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
+                            : MLXRandom.normal([1, 3, 8192], key: ks[1]).asType(.bfloat16)
+                        let a = [st, f[0..., 0..., 0 ..< 8192], gdn.conv1d.weight, sc]
+                        try error.check()
+                        try checkedEval(a)
+                        let r = csOutputs(a, keyHeads: 16, valueHeads: 32, probe: 0)
+                        let g = csOutputs(a, keyHeads: 16, valueHeads: 32, probe: 2)
+                        try error.check()
+                        guard r.count == 4, try Qwen4ExpGDNPrefill.sameBits(g, r) else {
+                            return false
+                        }
+                    }
+                    return true
+                }) ?? false
             if Qwen4PrefillSelectorActivation.deterministicSelection(
                 mode: slideV2Mode, exact: v2Exact, qualified: true
             ) {
@@ -749,52 +782,52 @@ enum Qwen4ExpGDNPrefillPrework {
         header: csHeader, ensureRowContiguous: false)
 
     private static let slidingSource = """
-            constexpr int D = 128;
-            const uint lane = thread_index_in_simdgroup;
-            const uint t0 = 4 * threadgroup_position_in_grid.y;
-            const uint head = threadgroup_position_in_grid.z;
-            const uint S = uint(xin_shape[1]);
-            const uint C = uint(2 * HK + HV) * D;
-            const uint c0 = head * D + lane * 4;
-            T tile[4][4];
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < 4; ++i) {
-                const uint c = c0 + uint(i);
-                T rows[7], taps[4];
-                for (int j = 0; j < 4; ++j) {
-                    taps[j] = w[c * w_strides[0] + j * w_strides[1]];
-                }
-                for (int j = 0; j < 7; ++j) {
-                    const uint r = t0 + uint(j);
-                    rows[j] = r < 3
-                        ? st[r * st_strides[1] + c * st_strides[2]]
-                        : xin[(r - 3) * xin_strides[1] + c * xin_strides[2]];
-                }
-                if (t0 + 4 == S) {
-                    for (int j = 0; j < 3; ++j) cs[j * C + c] = rows[4 + j];
-                }
-                for (int u = 0; u < 4; ++u) {
-                    float acc = 0.0;
-                    for (int j = 0; j < 4; ++j) {
-                        acc += static_cast<float>(rows[u + j]) * taps[j];
-                    }
-                    const T conv = static_cast<T>(acc);
-                    const T sig = Qwen4PreworkSigmoid()(conv);
-                    tile[u][i] = conv * sig;
-                }
+        constexpr int D = 128;
+        const uint lane = thread_index_in_simdgroup;
+        const uint t0 = 4 * threadgroup_position_in_grid.y;
+        const uint head = threadgroup_position_in_grid.z;
+        const uint S = uint(xin_shape[1]);
+        const uint C = uint(2 * HK + HV) * D;
+        const uint c0 = head * D + lane * 4;
+        T tile[4][4];
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 4; ++i) {
+            const uint c = c0 + uint(i);
+            T rows[7], taps[4];
+            for (int j = 0; j < 4; ++j) {
+                taps[j] = w[c * w_strides[0] + j * w_strides[1]];
             }
-            #pragma clang loop unroll(full)
+            for (int j = 0; j < 7; ++j) {
+                const uint r = t0 + uint(j);
+                rows[j] = r < 3
+                    ? st[r * st_strides[1] + c * st_strides[2]]
+                    : xin[(r - 3) * xin_strides[1] + c * xin_strides[2]];
+            }
+            if (t0 + 4 == S) {
+                for (int j = 0; j < 3; ++j) cs[j * C + c] = rows[4 + j];
+            }
             for (int u = 0; u < 4; ++u) {
-                const size_t row = size_t(t0 + uint(u));
-                const thread T* x = tile[u];
-                if (head >= uint(2 * HK)) {
-                    device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
-                    for (int i = 0; i < 4; i++) { dst[i] = x[i]; }
-                    continue;
+                float acc = 0.0;
+                for (int j = 0; j < 4; ++j) {
+                    acc += static_cast<float>(rows[u + j]) * taps[j];
                 }
-                \(qkStore)
+                const T conv = static_cast<T>(acc);
+                const T sig = Qwen4PreworkSigmoid()(conv);
+                tile[u][i] = conv * sig;
             }
-            """
+        }
+        #pragma clang loop unroll(full)
+        for (int u = 0; u < 4; ++u) {
+            const size_t row = size_t(t0 + uint(u));
+            const thread T* x = tile[u];
+            if (head >= uint(2 * HK)) {
+                device T* dst = vn + (row * HV + (head - 2 * HK)) * D + lane * 4;
+                for (int i = 0; i < 4; i++) { dst[i] = x[i]; }
+                continue;
+            }
+            \(qkStore)
+        }
+        """
 
     /// VEC: tiles past the first (the only one that reads the conv state)
     /// load each window row's four channels and each channel's four taps as
@@ -1146,9 +1179,11 @@ private struct PromptDelta {
         CBv2DeferredHostFill.resolveBeforeEvaluation()
         var winners = [Int: Launch]()
         for t in [256, 512] {
-            guard let probes = try? withError({ error in
-                try samples(layer, t, error)
-            }), probes.count == 3 else { continue }
+            guard
+                let probes = try? withError({ error in
+                    try samples(layer, t, error)
+                }), probes.count == 3
+            else { continue }
             var prior = "incumbent"
             for lanes in [8, 16] {
                 do {
@@ -1167,7 +1202,8 @@ private struct PromptDelta {
                             // Always compare to the unmodified recurrence, even for the second trial.
                             guard try Qwen4ExpGDNPrefill.sameBits(got, probe.reference) else {
                                 let msg = "T=\(t) lanes=\(lanes) probe=\(i) mismatch, off"
-                                FileHandle.standardError.write(Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
+                                FileHandle.standardError.write(
+                                    Data("[qwen4-gdn-prompt-xor] \(msg)\n".utf8))
                                 return nil
                             }
                         }
@@ -1212,19 +1248,25 @@ private struct PromptDelta {
         var continuation: (conv: MLXArray, state: MLXArray)?
         for i in 0 ..< 3 {
             let seed = UInt64(27100 + t * 10 + i * 3)
-            let x = (MLXRandom.normal([1, t, 2048], key: MLXRandom.key(seed))
+            let x =
+                (MLXRandom.normal([1, t, 2048], key: MLXRandom.key(seed))
                 * Float(i + 1) * 0.5).asType(.bfloat16)
-            let conv = continuation?.conv ?? (i == 0
-                ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
-                : MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(seed + 1)).asType(.bfloat16))
-            let state = continuation?.state ?? (i == 0
-                ? MLXArray.zeros([1, 32, 128, 128], dtype: .float32)
-                : MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(seed + 2)) * 0.1)
+            let conv =
+                continuation?.conv
+                ?? (i == 0
+                    ? MLXArray.zeros([1, 3, 8192], dtype: .bfloat16)
+                    : MLXRandom.normal([1, 3, 8192], key: MLXRandom.key(seed + 1)).asType(.bfloat16))
+            let state =
+                continuation?.state
+                ?? (i == 0
+                    ? MLXArray.zeros([1, 32, 128, 128], dtype: .float32)
+                    : MLXRandom.normal([1, 32, 128, 128], key: MLXRandom.key(seed + 2)) * 0.1)
             let p = layer.projectInputs(x, B: 1, S: t)
-            guard let z = Qwen4ExpGDNPrefillPrework.applyWithConvState(
-                convState: conv, qkv: p.qkv, weight: layer.conv1d.weight,
-                bias: layer.conv1d.bias, keyHeads: 16, valueHeads: 32,
-                keyDim: 128, valueDim: 128)
+            guard
+                let z = Qwen4ExpGDNPrefillPrework.applyWithConvState(
+                    convState: conv, qkv: p.qkv, weight: layer.conv1d.weight,
+                    bias: layer.conv1d.bias, keyHeads: 16, valueHeads: 32,
+                    keyDim: 128, valueDim: 128)
             else { return [] }
             let w = PromptDelta(q: z.q, k: z.k, v: z.v, a: p.a, b: p.b, state: state)
             try error.check()

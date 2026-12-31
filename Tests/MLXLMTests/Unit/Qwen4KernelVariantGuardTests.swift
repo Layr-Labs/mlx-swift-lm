@@ -313,9 +313,18 @@ extension UnitTests {
                         + "the load-time comparison compiles all three",
                     owner: "PREFILL",
                     relies: [
-                        ("Qwen4ExpHCPrefillDown.swift", "guard (449 ... 2048).contains(rows) else { return nil }"),
-                        ("Qwen4ExpHCPrefillDown.swift", "while split < 4, tiles * split * 2 <= 256"),
-                        ("Qwen4ExpHCPrefillDown.swift", "static let wideChecks = [449, 480, 513, 700, 1024, 1025, 1601, 2048]"),
+                        (
+                            "Qwen4ExpHCPrefillDown.swift",
+                            "guard (449 ... 2048).contains(rows) else { return nil }"
+                        ),
+                        (
+                            "Qwen4ExpHCPrefillDown.swift",
+                            "while split < 4, tiles * split * 2 <= 256"
+                        ),
+                        (
+                            "Qwen4ExpHCPrefillDown.swift",
+                            "static let wideChecks = [449, 480, 513, 700, 1024, 1025, 1601, 2048]"
+                        ),
                         (
                             "Qwen4ExpHCPrefillDown.swift",
                             "CBv2Qwen4HCInjectDirect.partitions(rows: rows, inputs: 8192)"

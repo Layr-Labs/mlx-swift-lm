@@ -43,8 +43,7 @@ enum Qwen4ExpPooledKeyKernel {
     }
 
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var launches:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var launches: [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
 
     static func isActive(_ dtype: DType) -> Bool {
         if let enabledOverride { return enabledOverride }
@@ -95,47 +94,48 @@ enum Qwen4ExpPooledKeyKernel {
     /// compared with itself.
     static func matchesOps(_ attention: Qwen4ExpAttention, source: Source) -> Bool {
         let dtype = source.weight.dtype
-        return (try? withError { error -> Bool in
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            var checks: [MLXArray] = []
-            for (index, first) in [0, 2_044, 131_068, 262_112].enumerated() {
-                let seed = UInt64(0x504b_0000 + index * 4)
-                // Magnitudes spread over 2^±12, so the order of the sum shows.
-                let spread = pow(
-                    MLXArray(Float(2)),
-                    MLXRandom.uniform(
-                        low: Float(-12), high: Float(12), [1, 32, 128],
-                        key: MLXRandom.key(seed + 1)))
-                let normal = MLXRandom.normal([1, 32, 128], key: MLXRandom.key(seed))
-                let positions = MLXArray((0 ..< 32).map { Int32(first + $0) }, [1, 32])
-                for keys in [normal.asType(dtype), (normal * spread).asType(dtype)] {
-                    for (start, stop) in [(0, 1), (5, 6), (6, 8), (1, 4), (4, 8)] {
-                        guard
-                            let fused = $enabledOverride.withValue(
-                                true,
-                                operation: {
-                                    apply(
-                                        indexKeys: keys, positions: positions, source: source,
-                                        compressRatio: 4, startBlock: start, stopBlock: stop)
-                                })
-                        else { return false }
-                        let ops = Qwen4ExpGatheredQSA.poolCompletedIndexKeys(
-                            indexKeys: keys, indexPositionIds: positions, compressRatio: 4,
-                            indexKeyNorm: { attention.indexer.kLayerNorm($0) },
-                            applyIndexRope: { states, positions in
-                                attention.mrope.apply(
-                                    queries: states, keys: states, positionIds: positions
-                                ).0
-                            }, startBlock: start, stopBlock: stop)
-                        checks.append(
-                            all(fused.view(dtype: .uint16) .== ops.view(dtype: .uint16)))
+        return
+            (try? withError { error -> Bool in
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                var checks: [MLXArray] = []
+                for (index, first) in [0, 2_044, 131_068, 262_112].enumerated() {
+                    let seed = UInt64(0x504b_0000 + index * 4)
+                    // Magnitudes spread over 2^±12, so the order of the sum shows.
+                    let spread = pow(
+                        MLXArray(Float(2)),
+                        MLXRandom.uniform(
+                            low: Float(-12), high: Float(12), [1, 32, 128],
+                            key: MLXRandom.key(seed + 1)))
+                    let normal = MLXRandom.normal([1, 32, 128], key: MLXRandom.key(seed))
+                    let positions = MLXArray((0 ..< 32).map { Int32(first + $0) }, [1, 32])
+                    for keys in [normal.asType(dtype), (normal * spread).asType(dtype)] {
+                        for (start, stop) in [(0, 1), (5, 6), (6, 8), (1, 4), (4, 8)] {
+                            guard
+                                let fused = $enabledOverride.withValue(
+                                    true,
+                                    operation: {
+                                        apply(
+                                            indexKeys: keys, positions: positions, source: source,
+                                            compressRatio: 4, startBlock: start, stopBlock: stop)
+                                    })
+                            else { return false }
+                            let ops = Qwen4ExpGatheredQSA.poolCompletedIndexKeys(
+                                indexKeys: keys, indexPositionIds: positions, compressRatio: 4,
+                                indexKeyNorm: { attention.indexer.kLayerNorm($0) },
+                                applyIndexRope: { states, positions in
+                                    attention.mrope.apply(
+                                        queries: states, keys: states, positionIds: positions
+                                    ).0
+                                }, startBlock: start, stopBlock: stop)
+                            checks.append(
+                                all(fused.view(dtype: .uint16) .== ops.view(dtype: .uint16)))
+                        }
                     }
                 }
-            }
-            try error.check()
-            try checkedEval(checks)
-            return checks.allSatisfy { $0.item(Bool.self) }
-        }) ?? false
+                try error.check()
+                try checkedEval(checks)
+                return checks.allSatisfy { $0.item(Bool.self) }
+            }) ?? false
     }
 
     /// Load-time bit check (`matchesOps`). A mismatch, a declined case or an

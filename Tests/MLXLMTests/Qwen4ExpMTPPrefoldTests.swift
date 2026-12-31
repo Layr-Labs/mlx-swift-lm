@@ -326,305 +326,323 @@ struct Qwen4ExpMTPPrefoldTests {
     }
 
     #if DEBUG
-        // Replay only the last seven pairs plus the carry in both banks.
-        // In the reference, remove the oldest early. In the candidate the
-        // round owns that pair until finalize or discard.
-        @Test func boundedColdTrioPreservesNextDraftAndHistory() throws {
-            try checkColdTrio(limit: 8, histories: [17, 25, 29])
-        }
+    // Replay only the last seven pairs plus the carry in both banks.
+    // In the reference, remove the oldest early. In the candidate the
+    // round owns that pair until finalize or discard.
+    @Test func boundedColdTrioPreservesNextDraftAndHistory() throws {
+        try checkColdTrio(limit: 8, histories: [17, 25, 29])
+    }
 
-        @Test(
-            .enabled(
-                if: ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1"
-                    && ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_B3_COLD_TEST"] == "1"))
-        func boundedColdTrioAt512() throws {
-            try #require(Device.defaultDevice().deviceType == .gpu)
-            try #require(Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra")
-            try #require(GPU.deviceInfo().architecture == "applegpu_g17d")
-            try checkColdTrio(limit: 512, histories: [4118, 4118, 4118])
-            try checkColdDiscardAt512()
-        }
+    @Test(
+        .enabled(
+            if: ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1"
+                && ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_B3_COLD_TEST"] == "1"))
+    func boundedColdTrioAt512() throws {
+        try #require(Device.defaultDevice().deviceType == .gpu)
+        try #require(Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra")
+        try #require(GPU.deviceInfo().architecture == "applegpu_g17d")
+        try checkColdTrio(limit: 512, histories: [4118, 4118, 4118])
+        try checkColdDiscardAt512()
+    }
 
-        private func checkColdDiscardAt512() throws {
-            let a = try assistant(modelType: "qwen4_moe_text", limit: 512)
-            a.prefoldStorage.forTesting = true
-            a.prefoldStorage.coldForTesting = true
-            let states = (0 ..< 3).map { _ in a.makeRequestState() }
-            defer { for state in states { a.releaseRequestState(state) } }
-            var expected: [(tokens: MLXArray, hidden: MLXArray, base: Int)] = []
-            var windows: [Window] = []
-            for (i, state) in states.enumerated() {
-                let count = 4118 + i
-                let t = ids(count, seed: i)
-                let h = hidden(count, 0.1 + Float(i) * 0.01)
-                a.observeCommittedTarget(.init(tokens: t, hidden: h), requestState: state)
-                let row = try typed(state)
-                try #require(row.backlogInputCount == 512)
-                let base = row.logicalInputBase
-                #expect(base == count - 513)
-                let carry = MLXArray([Int32(9 + i)]).reshaped(1, 1)
-                let carryHidden = hidden(1, 0.2 + Float(i) * 0.01)
-                expected.append((
+    private func checkColdDiscardAt512() throws {
+        let a = try assistant(modelType: "qwen4_moe_text", limit: 512)
+        a.prefoldStorage.forTesting = true
+        a.prefoldStorage.coldForTesting = true
+        let states = (0 ..< 3).map { _ in a.makeRequestState() }
+        defer { for state in states { a.releaseRequestState(state) } }
+        var expected: [(tokens: MLXArray, hidden: MLXArray, base: Int)] = []
+        var windows: [Window] = []
+        for (i, state) in states.enumerated() {
+            let count = 4118 + i
+            let t = ids(count, seed: i)
+            let h = hidden(count, 0.1 + Float(i) * 0.01)
+            a.observeCommittedTarget(.init(tokens: t, hidden: h), requestState: state)
+            let row = try typed(state)
+            try #require(row.backlogInputCount == 512)
+            let base = row.logicalInputBase
+            #expect(base == count - 513)
+            let carry = MLXArray([Int32(9 + i)]).reshaped(1, 1)
+            let carryHidden = hidden(1, 0.2 + Float(i) * 0.01)
+            expected.append(
+                (
                     concatenated([t[0..., (count - 512)...], carry], axis: 1),
-                    concatenated([h[0..., base ..< (count - 1), 0...], carryHidden], axis: 1), base))
-                let draftIDs = draft(a, state, carry: carry, carryHidden: carryHidden, steps: 1)
-                #expect(row.roundSkippedColdInputCount == 1)
-                #expect(row.logicalInputBase == base && row.cacheOffset == 512)
-                windows.append(window(draftIDs, accepted: i % 2, scale: 0.3))
-            }
-            let proposals = try #require(batchedPrefold(a, windows, states))
-            try checkedEval(proposals)
-            for (i, state) in states.enumerated() {
-                let row = try typed(state)
-                #expect(row.logicalInputBase == expected[i].base)
-                a.discardRound(requestState: state)
-                #expect(row.logicalInputBase == expected[i].base)
-                #expect(row.prefold == nil && row.cacheOffset == 0 && row.backlogInputCount == 513)
-                let tokensMatch = try sameColdBits(concatenated(row.backlogTokens, axis: 1), expected[i].tokens)
-                let hiddenMatch = try sameColdBits(concatenated(row.backlogHidden, axis: 1), expected[i].hidden)
-                #expect(tokensMatch && hiddenMatch)
-            }
+                    concatenated([h[0..., base ..< (count - 1), 0...], carryHidden], axis: 1), base
+                ))
+            let draftIDs = draft(a, state, carry: carry, carryHidden: carryHidden, steps: 1)
+            #expect(row.roundSkippedColdInputCount == 1)
+            #expect(row.logicalInputBase == base && row.cacheOffset == 512)
+            windows.append(window(draftIDs, accepted: i % 2, scale: 0.3))
         }
+        let proposals = try #require(batchedPrefold(a, windows, states))
+        try checkedEval(proposals)
+        for (i, state) in states.enumerated() {
+            let row = try typed(state)
+            #expect(row.logicalInputBase == expected[i].base)
+            a.discardRound(requestState: state)
+            #expect(row.logicalInputBase == expected[i].base)
+            #expect(row.prefold == nil && row.cacheOffset == 0 && row.backlogInputCount == 513)
+            let tokensMatch = try sameColdBits(
+                concatenated(row.backlogTokens, axis: 1), expected[i].tokens)
+            let hiddenMatch = try sameColdBits(
+                concatenated(row.backlogHidden, axis: 1), expected[i].hidden)
+            #expect(tokensMatch && hiddenMatch)
+        }
+    }
 
-        /// `SECOND_DRAFT_FIRST`: the second draft submitted right after a round is finalized is
-        /// the ordinary second step's, bit for bit, and so is everything the head keeps, whether
-        /// the next round takes it over, stops at one draft, is discarded or never comes; also
-        /// where the head keeps its history in two copies in turn (`accepted` from 3 on).
-        @Test(arguments: 0 ... 5, ["taken", "one draft", "discarded", "observed"])
-        func theSecondDraftAheadIsTheOrdinaryOne(accepted: Int, next: String) throws {
-            let inTurn = accepted > 2, accepted = accepted % 3
-            defer { A.historyInTurnForTesting = nil }
-            func appends() -> UInt64 {
-                CBv2WayCounts.bySize(.historyInTurn).values.reduce(0, +)
-            }
-            A.historyInTurnForTesting = false
-            let a = try assistant(modelType: "qwen4_moe_text", seed: 77)
-            a.prefoldStorage.forTesting = true
-            a.prefoldStorage.secondDraftFirstForTesting = true
-            // The history's kind is set when a state is made.
-            var states = [a.makeRequestState()]
-            A.historyInTurnForTesting = inTurn
-            states.append(a.makeRequestState())
-            defer { for state in states { a.releaseRequestState(state) } }
-            let rows = try states.map(typed)
-            let drafts = round(a, states[0])
-            let before = appends()
-            #expect(round(a, states[1]) == drafts)
-            var target = drafts + [5]
-            if accepted < 2 { target[accepted] = (target[accepted] + 1) % 128 }
-            let window = hidden(3, 0.3), draftIDs = MLXArray(drafts).reshaped([1, 2])
+    /// `SECOND_DRAFT_FIRST`: the second draft submitted right after a round is finalized is
+    /// the ordinary second step's, bit for bit, and so is everything the head keeps, whether
+    /// the next round takes it over, stops at one draft, is discarded or never comes; also
+    /// where the head keeps its history in two copies in turn (`accepted` from 3 on).
+    @Test(arguments: 0 ... 5, ["taken", "one draft", "discarded", "observed"])
+    func theSecondDraftAheadIsTheOrdinaryOne(accepted: Int, next: String) throws {
+        let inTurn = accepted > 2
+        let accepted = accepted % 3
+        defer { A.historyInTurnForTesting = nil }
+        func appends() -> UInt64 {
+            CBv2WayCounts.bySize(.historyInTurn).values.reduce(0, +)
+        }
+        A.historyInTurnForTesting = false
+        let a = try assistant(modelType: "qwen4_moe_text", seed: 77)
+        a.prefoldStorage.forTesting = true
+        a.prefoldStorage.secondDraftFirstForTesting = true
+        // The history's kind is set when a state is made.
+        var states = [a.makeRequestState()]
+        A.historyInTurnForTesting = inTurn
+        states.append(a.makeRequestState())
+        defer { for state in states { a.releaseRequestState(state) } }
+        let rows = try states.map(typed)
+        let drafts = round(a, states[0])
+        let before = appends()
+        #expect(round(a, states[1]) == drafts)
+        var target = drafts + [5]
+        if accepted < 2 { target[accepted] = (target[accepted] + 1) % 128 }
+        let window = hidden(3, 0.3)
+        let draftIDs = MLXArray(drafts).reshaped([1, 2])
+        for state in states {
+            try checkedEval(
+                #require(
+                    a.prefoldVerifyWindow(
+                        targetHidden: window, targetTokens: MLXArray(target).reshaped([1, 3]),
+                        draftTokens: draftIDs, requestState: state)))
+            a.finalizeRound(
+                requestState: state, confirmedInputTokens: 1 + accepted,
+                committedDraftTokens: draftIDs[0..., 0 ..< accepted],
+                committedTargetHidden: window[0..., 0 ..< accepted, 0...])
+        }
+        // Only where the last round was planned with a second draft.
+        #expect(a.secondDraftTargets(requestState: states[1]) == nil)
+        rows[1].plansSecondDraft = true
+        try checkedEval(#require(a.secondDraftTargets(requestState: states[1])))
+        #expect(a.secondDraftTargets(requestState: states[1]) == nil, "once a round")
+        // Four appends in, this row is the first the small history takes in turn.
+        #expect((appends() > before) == inTurn)
+        #expect(rows[1].cacheOffset == rows[0].cacheOffset + 1)
+        #expect(rows[1].committedInputCount == rows[0].committedInputCount)
+
+        if next == "observed" {
             for state in states {
-                try checkedEval(
-                    #require(
-                        a.prefoldVerifyWindow(
-                            targetHidden: window, targetTokens: MLXArray(target).reshaped([1, 3]),
-                            draftTokens: draftIDs, requestState: state)))
-                a.finalizeRound(
-                    requestState: state, confirmedInputTokens: 1 + accepted,
-                    committedDraftTokens: draftIDs[0..., 0 ..< accepted],
-                    committedTargetHidden: window[0..., 0 ..< accepted, 0...])
+                a.observeCommittedTarget(
+                    .init(tokens: ids(2, seed: 3), hidden: hidden(2, 0.5)), requestState: state)
             }
-            // Only where the last round was planned with a second draft.
-            #expect(a.secondDraftTargets(requestState: states[1]) == nil)
-            rows[1].plansSecondDraft = true
-            try checkedEval(#require(a.secondDraftTargets(requestState: states[1])))
-            #expect(a.secondDraftTargets(requestState: states[1]) == nil, "once a round")
-            // Four appends in, this row is the first the small history takes in turn.
-            #expect((appends() > before) == inTurn)
-            #expect(rows[1].cacheOffset == rows[0].cacheOffset + 1)
-            #expect(rows[1].committedInputCount == rows[0].committedInputCount)
-
-            if next == "observed" {
-                for state in states {
-                    a.observeCommittedTarget(
-                        .init(tokens: ids(2, seed: 3), hidden: hidden(2, 0.5)), requestState: state)
+        } else {
+            var steps: [[MLXArray]] = [[], []]
+            for (i, state) in states.enumerated() {
+                var token = MLXArray([target[accepted]]).reshaped([1, 1])
+                var h = window[0..., accepted ..< accepted + 1, 0...]
+                for _ in 0 ..< (next == "one draft" ? 1 : 2) {
+                    let step = a.draftStep(
+                        tokens: token, hidden: h, shortlist: nil, requestState: state)
+                    steps[i] += [step.tokens, step.hidden]
+                    token = step.tokens.reshaped([1, 1])
+                    h = step.hidden
                 }
+                try checkedEval(steps[i] + a.evaluationTargets(for: state))
+            }
+            for (x, y) in zip(steps[0], steps[1]) { #expect(try sameColdBits(x, y)) }
+            #expect(rows[0].roundDraftSteps == rows[1].roundDraftSteps)
+            #expect(rows[0].roundValidHistoryOffset == rows[1].roundValidHistoryOffset)
+            if next == "discarded" {
+                for state in states { a.discardRound(requestState: state) }
             } else {
-                var steps: [[MLXArray]] = [[], []]
-                for (i, state) in states.enumerated() {
-                    var token = MLXArray([target[accepted]]).reshaped([1, 1])
-                    var h = window[0..., accepted ..< accepted + 1, 0...]
-                    for _ in 0 ..< (next == "one draft" ? 1 : 2) {
-                        let step = a.draftStep(
-                            tokens: token, hidden: h, shortlist: nil, requestState: state)
-                        steps[i] += [step.tokens, step.hidden]
-                        token = step.tokens.reshaped([1, 1])
-                        h = step.hidden
-                    }
-                    try checkedEval(steps[i] + a.evaluationTargets(for: state))
+                // The next window folds over whatever row the round didn't use.
+                let count = rows[0].roundDraftSteps
+                let made = concatenated(
+                    (0 ..< count).map { steps[0][2 * $0].reshaped([1, 1]) }, axis: 1)
+                let after = concatenated([made, MLXArray([Int32(8)]).reshaped([1, 1])], axis: 1)
+                for state in states {
+                    try checkedEval(
+                        #require(
+                            a.prefoldVerifyWindow(
+                                targetHidden: hidden(count + 1, 0.6), targetTokens: after,
+                                draftTokens: made, requestState: state)))
+                    a.finalizeRound(
+                        requestState: state, confirmedInputTokens: count + 1,
+                        committedDraftTokens: made,
+                        committedTargetHidden: hidden(count + 1, 0.6)[0..., 0 ..< count, 0...])
                 }
-                for (x, y) in zip(steps[0], steps[1]) { #expect(try sameColdBits(x, y)) }
-                #expect(rows[0].roundDraftSteps == rows[1].roundDraftSteps)
-                #expect(rows[0].roundValidHistoryOffset == rows[1].roundValidHistoryOffset)
-                if next == "discarded" {
-                    for state in states { a.discardRound(requestState: state) }
-                } else {
-                    // The next window folds over whatever row the round didn't use.
-                    let count = rows[0].roundDraftSteps
-                    let made = concatenated(
-                        (0 ..< count).map { steps[0][2 * $0].reshaped([1, 1]) }, axis: 1)
-                    let after = concatenated([made, MLXArray([Int32(8)]).reshaped([1, 1])], axis: 1)
-                    for state in states {
-                        try checkedEval(
-                            #require(
-                                a.prefoldVerifyWindow(
-                                    targetHidden: hidden(count + 1, 0.6), targetTokens: after,
-                                    draftTokens: made, requestState: state)))
-                        a.finalizeRound(
-                            requestState: state, confirmedInputTokens: count + 1,
-                            committedDraftTokens: made,
-                            committedTargetHidden: hidden(count + 1, 0.6)[0..., 0 ..< count, 0...])
-                    }
-                }
-            }
-            #expect(rows[0].cacheOffset == rows[1].cacheOffset)
-            #expect(rows[0].committedInputCount == rows[1].committedInputCount)
-            #expect(rows[0].backlogInputCount == rows[1].backlogInputCount)
-            for (x, y) in zip(try activeColdHistory(rows[0]), try activeColdHistory(rows[1])) {
-                #expect(try sameColdBits(x, y))
             }
         }
-
-        // Compare active bytes only. Capacity and unused storage can differ.
-        private func activeColdHistory(_ row: A.RequestState) throws -> [MLXArray] {
-            let layer = try #require(row.caches.first as? CBv2LayerCache)
-            let sequence = try #require(layer.rows.first as? CBv2FullSequenceKV)
-            let snapshot = sequence.snapshot()
-            let n = row.cacheOffset
-            try #require(snapshot.offset == n && layer.rows.count == 1)
-            var active = [snapshot.keys, snapshot.values]
-            let keys = try #require(layer.qwen4IndexKeys)
-            let positions = try #require(layer.qwen4IndexPositionIds)
-            try #require(keys.ndim == 3 && keys.dim(1) >= n)
-            try #require(positions.ndim >= 1 && positions.dim(-1) >= n)
-            try #require((layer.qwen4IndexTokenCount ?? keys.dim(1)) == n)
-            active.append(keys[0..., ..<n, 0...])
-            active.append(positions[.ellipsis, ..<n])
-            let blocks = layer.qwen4PooledIndexBlocks
-            if blocks > 0 {
-                let pooled = try #require(layer.qwen4PooledIndexKeys)
-                try #require(pooled.ndim == 3 && pooled.dim(1) >= blocks && blocks <= n / 4)
-                active.append(pooled[0..., ..<blocks, 0...])
-            }
-            return active
+        #expect(rows[0].cacheOffset == rows[1].cacheOffset)
+        #expect(rows[0].committedInputCount == rows[1].committedInputCount)
+        #expect(rows[0].backlogInputCount == rows[1].backlogInputCount)
+        for (x, y) in zip(try activeColdHistory(rows[0]), try activeColdHistory(rows[1])) {
+            #expect(try sameColdBits(x, y))
         }
+    }
 
-        private func sameColdBits(_ a: MLXArray, _ b: MLXArray) throws -> Bool {
-            guard a.dtype == b.dtype, a.shape == b.shape else { return false }
-            func bits(_ x: MLXArray) -> MLXArray {
-                if x.dtype == .bfloat16 || x.dtype == .float16 { return x.view(dtype: .uint16) }
-                if x.dtype == .float32 { return x.view(dtype: .uint32) }
-                return x
-            }
-            return try Qwen4ExpExpertFront.matches([bits(a)], [bits(b)])
+    // Compare active bytes only. Capacity and unused storage can differ.
+    private func activeColdHistory(_ row: A.RequestState) throws -> [MLXArray] {
+        let layer = try #require(row.caches.first as? CBv2LayerCache)
+        let sequence = try #require(layer.rows.first as? CBv2FullSequenceKV)
+        let snapshot = sequence.snapshot()
+        let n = row.cacheOffset
+        try #require(snapshot.offset == n && layer.rows.count == 1)
+        var active = [snapshot.keys, snapshot.values]
+        let keys = try #require(layer.qwen4IndexKeys)
+        let positions = try #require(layer.qwen4IndexPositionIds)
+        try #require(keys.ndim == 3 && keys.dim(1) >= n)
+        try #require(positions.ndim >= 1 && positions.dim(-1) >= n)
+        try #require((layer.qwen4IndexTokenCount ?? keys.dim(1)) == n)
+        active.append(keys[0..., ..<n, 0...])
+        active.append(positions[.ellipsis, ..<n])
+        let blocks = layer.qwen4PooledIndexBlocks
+        if blocks > 0 {
+            let pooled = try #require(layer.qwen4PooledIndexKeys)
+            try #require(pooled.ndim == 3 && pooled.dim(1) >= blocks && blocks <= n / 4)
+            active.append(pooled[0..., ..<blocks, 0...])
         }
+        return active
+    }
 
-        private func checkColdTrio(limit: Int, histories: [Int]) throws {
-            let assistant = try assistant(modelType: "qwen4_moe_text", limit: limit)
-            assistant.prefoldStorage.forTesting = true
-            for mask in 0 ..< 8 {
-                let folded = histories.map { _ in assistant.makeRequestState() }
-                let reference = histories.map { _ in assistant.makeRequestState() }
-                defer { for state in folded + reference { assistant.releaseRequestState(state) } }
-                var windows: [Window] = []
-                for (i, count) in histories.enumerated() {
-                    let t = ids(count, seed: i)
-                    let h = hidden(count, 0.1 + 0.01 * Float(i))
-                    assistant.observeCommittedTarget(.init(tokens: t, hidden: h), requestState: folded[i])
-                    assistant.observeCommittedTarget(
-                        .init(tokens: t[0..., (count - limit)...], hidden: h[0..., (count - limit)..., 0...]),
-                        requestState: reference[i])
-                    let carry = MLXArray([Int32(9 + i)])
-                    let residual = hidden(1, 0.2 + 0.01 * Float(i))
-                    let idsA = draft(
-                        assistant, folded[i], carry: carry, carryHidden: residual, steps: 1)
-                    let idsB = draft(
-                        assistant, reference[i], carry: carry, carryHidden: residual, steps: 1)
-                    #expect(idsA == idsB)
-                    let row = try typed(folded[i])
-                    #expect(row.roundSkippedColdInputCount == 1 && row.cacheOffset == limit)
-                    #expect(row.logicalInputBase == count - limit - 1 && row.committedInputCount == count)
-                    windows.append(window(idsA, accepted: (mask >> i) & 1, scale: 0.3 + 0.01 * Float(i)))
-                }
-                assistant.prefoldStorage.coldForTesting = false
+    private func sameColdBits(_ a: MLXArray, _ b: MLXArray) throws -> Bool {
+        guard a.dtype == b.dtype, a.shape == b.shape else { return false }
+        func bits(_ x: MLXArray) -> MLXArray {
+            if x.dtype == .bfloat16 || x.dtype == .float16 { return x.view(dtype: .uint16) }
+            if x.dtype == .float32 { return x.view(dtype: .uint32) }
+            return x
+        }
+        return try Qwen4ExpExpertFront.matches([bits(a)], [bits(b)])
+    }
+
+    private func checkColdTrio(limit: Int, histories: [Int]) throws {
+        let assistant = try assistant(modelType: "qwen4_moe_text", limit: limit)
+        assistant.prefoldStorage.forTesting = true
+        for mask in 0 ..< 8 {
+            let folded = histories.map { _ in assistant.makeRequestState() }
+            let reference = histories.map { _ in assistant.makeRequestState() }
+            defer { for state in folded + reference { assistant.releaseRequestState(state) } }
+            var windows: [Window] = []
+            for (i, count) in histories.enumerated() {
+                let t = ids(count, seed: i)
+                let h = hidden(count, 0.1 + 0.01 * Float(i))
+                assistant.observeCommittedTarget(
+                    .init(tokens: t, hidden: h), requestState: folded[i])
+                assistant.observeCommittedTarget(
+                    .init(
+                        tokens: t[0..., (count - limit)...],
+                        hidden: h[0..., (count - limit)..., 0...]),
+                    requestState: reference[i])
+                let carry = MLXArray([Int32(9 + i)])
+                let residual = hidden(1, 0.2 + 0.01 * Float(i))
+                let idsA = draft(
+                    assistant, folded[i], carry: carry, carryHidden: residual, steps: 1)
+                let idsB = draft(
+                    assistant, reference[i], carry: carry, carryHidden: residual, steps: 1)
+                #expect(idsA == idsB)
+                let row = try typed(folded[i])
+                #expect(row.roundSkippedColdInputCount == 1 && row.cacheOffset == limit)
+                #expect(
+                    row.logicalInputBase == count - limit - 1 && row.committedInputCount == count)
+                windows.append(
+                    window(idsA, accepted: (mask >> i) & 1, scale: 0.3 + 0.01 * Float(i)))
+            }
+            assistant.prefoldStorage.coldForTesting = false
+            #expect(batchedPrefold(assistant, windows, folded) == nil)
+            assistant.prefoldStorage.coldForTesting = true
+            let first = try typed(folded[0])
+            first.roundCopy = [9]
+            #expect(batchedPrefold(assistant, windows, folded) == nil)
+            first.roundCopy = []
+            first.roundStepCopied = true
+            #expect(batchedPrefold(assistant, windows, folded) == nil)
+            first.roundStepCopied = false
+            for invalid in [0, 2] {
+                first.roundSkippedColdInputCount = invalid
                 #expect(batchedPrefold(assistant, windows, folded) == nil)
-                assistant.prefoldStorage.coldForTesting = true
-                let first = try typed(folded[0])
-                first.roundCopy = [9]
-                #expect(batchedPrefold(assistant, windows, folded) == nil)
-                first.roundCopy = []
-                first.roundStepCopied = true
-                #expect(batchedPrefold(assistant, windows, folded) == nil)
-                first.roundStepCopied = false
-                for invalid in [0, 2] {
-                    first.roundSkippedColdInputCount = invalid
-                    #expect(batchedPrefold(assistant, windows, folded) == nil)
-                    first.roundSkippedColdInputCount = 1
-                }
-                #expect(batchedPrefold(assistant, windows, [folded[0], folded[1], folded[1]]) == nil)
-                for state in folded {
-                    let row = try typed(state)
-                    #expect(row.cacheOffset == limit && row.prefold == nil)
-                }
-                let a = try #require(batchedPrefold(assistant, windows, folded))
-                let b = try #require(batchedPrefold(assistant, windows, reference))
-                try checkedEval(a + b)
-                for i in histories.indices {
-                    finalize(assistant, folded[i], windows[i])
-                    finalize(assistant, reference[i], windows[i])
-                    let row = try typed(folded[i])
-                    let ref = try typed(reference[i])
-                    #expect(row.logicalInputBase == histories[i] - limit)
-                    #expect(row.committedInputCount == histories[i] + windows[i].accepted)
-                    #expect(row.cacheOffset == limit + 1 + windows[i].accepted && row.cacheOffset == ref.cacheOffset)
-                    let cache = try activeColdHistory(row)
-                    let expected = try activeColdHistory(ref)
-                    #expect(cache.count == expected.count)
-                    for (lhs, rhs) in zip(cache, expected) {
-                        let same = try sameColdBits(lhs, rhs)
-                        #expect(same)
-                    }
-                }
-                let aNext = try #require(assistant.draftRowsStep(
-                    tokens: windows.map(\.carry), hiddens: windows.map(\.carryHidden),
-                    shortlists: [nil, nil, nil], requestStates: folded))
-                let bNext = try #require(assistant.draftRowsStep(
-                    tokens: windows.map(\.carry), hiddens: windows.map(\.carryHidden),
-                    shortlists: [nil, nil, nil], requestStates: reference))
-                for i in histories.indices {
-                    #expect(aNext.tokens[i] === a[i])
-                    #expect(aNext.tokens[i].item(Int32.self) == bNext.tokens[i].item(Int32.self))
-                    let same = try sameColdBits(aNext.hiddens[i], bNext.hiddens[i])
+                first.roundSkippedColdInputCount = 1
+            }
+            #expect(batchedPrefold(assistant, windows, [folded[0], folded[1], folded[1]]) == nil)
+            for state in folded {
+                let row = try typed(state)
+                #expect(row.cacheOffset == limit && row.prefold == nil)
+            }
+            let a = try #require(batchedPrefold(assistant, windows, folded))
+            let b = try #require(batchedPrefold(assistant, windows, reference))
+            try checkedEval(a + b)
+            for i in histories.indices {
+                finalize(assistant, folded[i], windows[i])
+                finalize(assistant, reference[i], windows[i])
+                let row = try typed(folded[i])
+                let ref = try typed(reference[i])
+                #expect(row.logicalInputBase == histories[i] - limit)
+                #expect(row.committedInputCount == histories[i] + windows[i].accepted)
+                #expect(
+                    row.cacheOffset == limit + 1 + windows[i].accepted
+                        && row.cacheOffset == ref.cacheOffset)
+                let cache = try activeColdHistory(row)
+                let expected = try activeColdHistory(ref)
+                #expect(cache.count == expected.count)
+                for (lhs, rhs) in zip(cache, expected) {
+                    let same = try sameColdBits(lhs, rhs)
                     #expect(same)
                 }
-                for state in folded + reference { assistant.discardRound(requestState: state) }
             }
+            let aNext = try #require(
+                assistant.draftRowsStep(
+                    tokens: windows.map(\.carry), hiddens: windows.map(\.carryHidden),
+                    shortlists: [nil, nil, nil], requestStates: folded))
+            let bNext = try #require(
+                assistant.draftRowsStep(
+                    tokens: windows.map(\.carry), hiddens: windows.map(\.carryHidden),
+                    shortlists: [nil, nil, nil], requestStates: reference))
+            for i in histories.indices {
+                #expect(aNext.tokens[i] === a[i])
+                #expect(aNext.tokens[i].item(Int32.self) == bNext.tokens[i].item(Int32.self))
+                let same = try sameColdBits(aNext.hiddens[i], bNext.hiddens[i])
+                #expect(same)
+            }
+            for state in folded + reference { assistant.discardRound(requestState: state) }
         }
+    }
 
-        @Test func boundedColdTrioDiscardRestoresWholeBacklog() throws {
-            let assistant = try assistant(modelType: "qwen4_moe_text", limit: 8)
-            assistant.prefoldStorage.forTesting = true
-            assistant.prefoldStorage.coldForTesting = true
-            let cohort = (0 ..< 3).map { _ in assistant.makeRequestState() }
-            defer { for state in cohort { assistant.releaseRequestState(state) } }
-            let windows = cohort.enumerated().map { i, state in
-                window(round(assistant, state, history: 25, seed: i, steps: 1),
-                       accepted: i % 2, scale: 0.3)
-            }
-            let targets = try #require(batchedPrefold(assistant, windows, cohort))
-            try checkedEval(targets)
-            for (i, state) in cohort.enumerated() {
-                assistant.discardRound(requestState: state)
-                let row = try typed(state)
-                #expect(row.cacheOffset == 0 && row.logicalInputBase == 16)
-                #expect(row.prefold == nil && row.backlogInputCount == 9 && row.committedInputCount == 25)
-                _ = draft(assistant, state, carry: MLXArray([Int32(10 + i)]),
-                          carryHidden: hidden(1, 0.25), steps: 1)
-                #expect(row.roundSkippedColdInputCount == 2 && row.cacheOffset == 8)
-            }
-            #expect(batchedPrefold(assistant, windows, cohort) == nil)
-            for state in cohort { assistant.discardRound(requestState: state) }
+    @Test func boundedColdTrioDiscardRestoresWholeBacklog() throws {
+        let assistant = try assistant(modelType: "qwen4_moe_text", limit: 8)
+        assistant.prefoldStorage.forTesting = true
+        assistant.prefoldStorage.coldForTesting = true
+        let cohort = (0 ..< 3).map { _ in assistant.makeRequestState() }
+        defer { for state in cohort { assistant.releaseRequestState(state) } }
+        let windows = cohort.enumerated().map { i, state in
+            window(
+                round(assistant, state, history: 25, seed: i, steps: 1),
+                accepted: i % 2, scale: 0.3)
         }
+        let targets = try #require(batchedPrefold(assistant, windows, cohort))
+        try checkedEval(targets)
+        for (i, state) in cohort.enumerated() {
+            assistant.discardRound(requestState: state)
+            let row = try typed(state)
+            #expect(row.cacheOffset == 0 && row.logicalInputBase == 16)
+            #expect(
+                row.prefold == nil && row.backlogInputCount == 9 && row.committedInputCount == 25)
+            _ = draft(
+                assistant, state, carry: MLXArray([Int32(10 + i)]),
+                carryHidden: hidden(1, 0.25), steps: 1)
+            #expect(row.roundSkippedColdInputCount == 2 && row.cacheOffset == 8)
+        }
+        #expect(batchedPrefold(assistant, windows, cohort) == nil)
+        for state in cohort { assistant.discardRound(requestState: state) }
+    }
     #endif
 
     // MARK: - Cohort prefold edge cases

@@ -132,7 +132,9 @@ extension UnitTests {
             let key = "DARKBLOOM_CBV2_ARRIVAL_ORDER_LEDGER_ROOM"
             #expect(parse([:]))
             for on in ["", "1", "on", "x"] { #expect(parse([key: on]), "\(on)") }
-            for off in ["0", "false", "no", "off", " OFF "] { #expect(!parse([key: off]), "\(off)") }
+            for off in ["0", "false", "no", "off", " OFF "] {
+                #expect(!parse([key: off]), "\(off)")
+            }
         }
 
         /// Without room for it, the short prompt waits and the long one is read

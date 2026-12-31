@@ -48,7 +48,8 @@ package struct Qwen4ExpKernelTable: Equatable, Sendable {
         guard let answer = table.answer(label) else { return nil }
         let how = table.choices[label] == nil ? "not listed, kept" : "pinned"
         FileHandle.standardError.write(
-            Data("[qwen4-kernel-choice] \(label) \(how) \(answer ? "selected" : "original")\n".utf8))
+            Data("[qwen4-kernel-choice] \(label) \(how) \(answer ? "selected" : "original")\n".utf8)
+        )
         return answer
     }
 

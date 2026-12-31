@@ -520,7 +520,9 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
     static func prewarmExtendedContextKV(model: Inkling2DSparkModel) -> Int {
         guard CBv2PrewarmAll.enabled else { return 0 }
         let c = model.configuration
-        guard (1...16384).contains(c.featureWidth), (1...16).contains(c.numHiddenLayers) else { return 0 }
+        guard (1 ... 16384).contains(c.featureWidth), (1 ... 16).contains(c.numHiddenLayers) else {
+            return 0
+        }
         var warmed = 0
         for m in [8, 32] {
             for li in 0 ..< c.numHiddenLayers {
@@ -547,9 +549,11 @@ public final class Inkling2DSparkDrafter: CBv2MTPRequestStatefulDrafter, @unchec
         vBufs: [MLXArray],
         earlyContextEnabled: Bool
     ) -> (siblingWarmed: Bool, earlyContextWarmed: Int) {
-        guard CBv2PrewarmAll.enabled, Inkling2SiblingVerify.enabled, Inkling2DecodeSwitches.paged8Active,
-            (1...16384).contains(model.configuration.featureWidth),
-            kWarm == 2 || kWarm == 3, model.canUseFusedSpec3 else {
+        guard CBv2PrewarmAll.enabled, Inkling2SiblingVerify.enabled,
+            Inkling2DecodeSwitches.paged8Active,
+            (1 ... 16384).contains(model.configuration.featureWidth),
+            kWarm == 2 || kWarm == 3, model.canUseFusedSpec3
+        else {
             return (false, 0)
         }
         let c = model.configuration

@@ -1,11 +1,12 @@
 // Copyright © 2026 Eigen Labs.
 
+import Foundation
+
 #if canImport(CryptoKit)
 import CryptoKit
 #else
 import Crypto
 #endif
-import Foundation
 
 /// A weight file whose SHA-256 is known beforehand, with a sum over its chunk digests.
 ///
@@ -182,9 +183,10 @@ extension ChunkVerifiedWeightFile {
     /// The buffer it gets is the reader's own and as long as a window.
     private static func chunkDigests(
         byteCount: Int, chunkSize: Int,
-        places: @Sendable (
-            _ range: Range<Int>, _ window: Range<Int>, _ buffer: UnsafeMutableRawBufferPointer
-        ) -> [UnsafeMutableRawBufferPointer],
+        places:
+            @Sendable (
+                _ range: Range<Int>, _ window: Range<Int>, _ buffer: UnsafeMutableRawBufferPointer
+            ) -> [UnsafeMutableRawBufferPointer],
         read: @Sendable ([UnsafeMutableRawBufferPointer], Int) throws -> Void
     ) throws -> Data {
         precondition(chunkSize > 0)

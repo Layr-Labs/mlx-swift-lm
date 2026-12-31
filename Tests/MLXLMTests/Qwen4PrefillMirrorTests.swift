@@ -935,7 +935,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
             Mirror.withAhead(rows: 2_048) {
                 let ahead = Mirror.ahead!
                 for layer in 1 ... 5 {
-                    Mirror.layerBoundary(MLXArray.ones([4]) * layer, rangeBytes: Mirror.shortRangeBytes)
+                    Mirror.layerBoundary(
+                        MLXArray.ones([4]) * layer, rangeBytes: Mirror.shortRangeBytes)
                     XCTAssertEqual(ahead.outputs.count, min(layer, 2))
                 }
                 Mirror.layerBoundary(MLXArray.ones([4]), rangeBytes: Mirror.shortRangeBytes + 1)
@@ -948,7 +949,8 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
             for tokens in [2_049, 16_384, 131_072] {
                 let range = tokens * spec.bytesPerToken
                 let alive = range <= Mirror.shortRangeBytes ? 3 * range : range
-                XCTAssertGreaterThanOrEqual((tokens + spec.tokenPadding) * spec.bytesPerToken, alive)
+                XCTAssertGreaterThanOrEqual(
+                    (tokens + spec.tokenPadding) * spec.bytesPerToken, alive)
             }
         }
     }
@@ -1787,8 +1789,10 @@ extension Qwen4PrefillMirrorTests {
             cold.write(keys: kv20.0.squeezed(axis: 0), values: kv20.1.squeezed(axis: 0))
             XCTAssertFalse(cache.hasLivePrefillMirror(for: cold), "same frontier, stale generation")
             for charged in [false, true] {
-                XCTAssertFalse(Qwen4ExpPrefillMirror.admits(
-                    cache, keys: kv20.0, charged: charged, environment: [:], physicalMemory: 64 << 30))
+                XCTAssertFalse(
+                    Qwen4ExpPrefillMirror.admits(
+                        cache, keys: kv20.0, charged: charged, environment: [:],
+                        physicalMemory: 64 << 30))
             }
         }
     }
@@ -1882,7 +1886,8 @@ extension Qwen4PrefillMirrorTests {
                         indexQueries: indexQueries,
                         cache: cache, offset: item.offset, indexerHeadDim: 128,
                         indexKeyNorm: { $0 }, applyIndexRope: { states, _ in states },
-                        decodeSelector: true, selectorV2: selectorV2, modelType: "", fusedGather: true,
+                        decodeSelector: true, selectorV2: selectorV2, modelType: "",
+                        fusedGather: true,
                         decodeCore: true, decodeQK: true,
                         incrementalDecode: false, environment: [:]))
                 eval([tiled] + cache.innerState())

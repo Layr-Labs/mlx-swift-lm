@@ -22,7 +22,8 @@ import MLX
 ///
 /// Off unless `DARKBLOOM_QWEN4_JOINT_KV=1`.
 package enum PagedJointSelectedGather {
-    package static let requested = Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_JOINT_KV"] == "1"
+    package static let requested =
+        Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_JOINT_KV"] == "1"
     /// Tests only (nil: the environment's choice).
     @TaskLocal package static var override: Bool?
     /// Tests only: the request whose reservation is refused.
@@ -173,7 +174,8 @@ package enum PagedJointSelectedGather {
             grid: (256, 1, queries * blocksPerQuery), threadGroup: (256, 1, 1),
             outputShapes: [
                 headsFirst
-                    ? [2, 1, 2, queries * slotsPerQuery, 256] : [2, queries, 2, slotsPerQuery, 256],
+                    ? [2, 1, 2, queries * slotsPerQuery, 256]
+                    : [2, queries, 2, slotsPerQuery, 256],
                 [1],
             ],
             outputDTypes: [dtype, .int32], stream: stream)
@@ -219,7 +221,9 @@ package enum PagedJointSelectedGather {
         let results = launch(
             storage: storage, bounds: metadata.bounds, valueOffsets: metadata.valueOffsets,
             tables: requests.map(\.plan.table), selected: selected,
-            windows: requests.flatMap { [Int32($0.offset), Int32($0.keyTokens), Int32($0.length)] },
+            windows: requests.flatMap {
+                [Int32($0.offset), Int32($0.keyTokens), Int32($0.length)]
+            },
             width: width, headsFirst: headsFirst, previous: group.writeFence, dtype: group.dtype)
         let fence = complete(
             [results[1]], grid: (1, 1, 1), threadGroup: (1, 1, 1),
@@ -243,21 +247,22 @@ package enum PagedJointSelectedGather {
     package static func check() -> Bool {
         if let known = lock.withLock({ verdict }) { return known }
         guard Device.defaultDevice().deviceType == .gpu else { return false }
-        let passed = (try? withError { fault -> Bool in
-            for (requests, width, bindings) in [
-                (1, 1, 1), (3, 2, 1), (1, 3, 4), (2, 2, 4), (3, 1, 4), (4, 1, 4), (3, 2, 8),
-                (1, 1, 17), (3, 3, 17),
-            ] {
-                for headsFirst in requests == 1 ? [false, true] : [false] {
-                    guard
-                        try probe(
-                            requests: requests, width: width, bindings: bindings,
-                            headsFirst: headsFirst, fault: fault)
-                    else { return false }
+        let passed =
+            (try? withError { fault -> Bool in
+                for (requests, width, bindings) in [
+                    (1, 1, 1), (3, 2, 1), (1, 3, 4), (2, 2, 4), (3, 1, 4), (4, 1, 4), (3, 2, 8),
+                    (1, 1, 17), (3, 3, 17),
+                ] {
+                    for headsFirst in requests == 1 ? [false, true] : [false] {
+                        guard
+                            try probe(
+                                requests: requests, width: width, bindings: bindings,
+                                headsFirst: headsFirst, fault: fault)
+                        else { return false }
+                    }
                 }
-            }
-            return true
-        }) ?? false
+                return true
+            }) ?? false
         lock.withLock { verdict = passed }
         return passed
     }
@@ -266,41 +271,51 @@ package enum PagedJointSelectedGather {
         requests: Int, width: Int, bindings: Int, headsFirst: Bool, fault: ErrorBox
     ) throws -> Bool {
         // A segment's first page is reserved, so page `lower + 1` is its first.
-        let pagesPerSegment = 5, half = (pagesPerSegment + 1) * 2 * 16 * 256
+        let pagesPerSegment = 5
+        let half = (pagesPerSegment + 1) * 2 * 16 * 256
         let pages = (0 ..< bindings).map { i in
             MLXRandom.normal([2 * half], key: MLXRandom.key(UInt64(8_110 + i))).asType(.bfloat16)
         }
         let bounds = MLXArray(
-            (0 ..< bindings).flatMap { [Int32($0 * pagesPerSegment - 1), Int32(($0 + 1) * pagesPerSegment)] })
+            (0 ..< bindings).flatMap {
+                [Int32($0 * pagesPerSegment - 1), Int32(($0 + 1) * pagesPerSegment)]
+            })
         let values = MLXArray(Array(repeating: Int64(half), count: bindings))
         let total = Int32(bindings * pagesPerSegment)
-        var tables: [[Int32]] = [], windows: [Int32] = [], blocks: [Int32] = []
+        var tables: [[Int32]] = []
+        var windows: [Int32] = []
+        var blocks: [Int32] = []
         for r in 0 ..< requests {
             let offset = 2_048 + 517 * r + r
             tables.append((0 ..< 400).map { (Int32($0) * 7 + Int32(3 * r)) % total })
             windows += [Int32(offset), Int32(offset + width), Int32(offset + width)]
-            for q in 0 ..< width {   // the last ones are not complete yet for this query
+            for q in 0 ..< width {  // the last ones are not complete yet for this query
                 let complete = (offset + q + 1) / 4
                 blocks += (0 ..< 512).map { Int32($0 + complete - 510 + (r + q) % 2) }
             }
         }
         let got = launch(
-            storage: pages, bounds: bounds, valueOffsets: values, tables: tables.map { MLXArray($0) },
+            storage: pages, bounds: bounds, valueOffsets: values,
+            tables: tables.map { MLXArray($0) },
             selected: MLXArray(blocks, [1, requests * width, 512]), windows: windows, width: width,
             headsFirst: headsFirst, previous: MLXArray([Int32(0)]), dtype: .bfloat16)
         eval(got)
-        try fault.check()   // a kernel that failed has no bytes to read
+        try fault.check()  // a kernel that failed has no bytes to read
         let raw = pages.map { $0.view(dtype: .uint16).asArray(UInt16.self) }
         let out = got[0].view(dtype: .uint16).asArray(UInt16.self)
-        let queries = requests * width, plane = queries * 2 * slotsPerQuery * 256
+        let queries = requests * width
+        let plane = queries * 2 * slotsPerQuery * 256
         for r in 0 ..< requests {
             for q in 0 ..< width {
-                let last = Int(windows[3 * r]) + q, end = Int(windows[3 * r + 1])
-                let all = r * width + q, complete = (last + 1) / 4
+                let last = Int(windows[3 * r]) + q
+                let end = Int(windows[3 * r + 1])
+                let all = r * width + q
+                let complete = (last + 1) / 4
                 for slot in 0 ..< slotsPerQuery {
                     let token =
                         slot < 2_048
-                        ? Int(blocks[all * 512 + slot / 4]) * 4 + slot % 4 : complete * 4 + slot - 2_048
+                        ? Int(blocks[all * 512 + slot / 4]) * 4 + slot % 4
+                        : complete * 4 + slot - 2_048
                     let visible = token >= 0 && token <= last && token < end
                     for h in 0 ..< 2 {
                         let at =

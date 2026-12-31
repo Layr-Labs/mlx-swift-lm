@@ -783,8 +783,11 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static let decodeCommandBufferOperationsKey = "DARKBLOOM_INKLING2_DECODE_CB_OPS"
     static let decodeCommandBufferOperations = resolvedDecodeOperations()
 
-    static func resolvedDecodeOperations(environment: [String: String] = Inkling2Env.current) -> Int? {
-        commandBufferOperations(Inkling2Env.raw(decodeCommandBufferOperationsKey, environment: environment))
+    static func resolvedDecodeOperations(environment: [String: String] = Inkling2Env.current)
+        -> Int?
+    {
+        commandBufferOperations(
+            Inkling2Env.raw(decodeCommandBufferOperationsKey, environment: environment))
     }
 
     public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {

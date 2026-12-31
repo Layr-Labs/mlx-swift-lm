@@ -86,7 +86,8 @@ extension SchedulerV2 {
             let long = (reading + queued).first(where: { $0.remainingTokens > limit })
         else { return nil }
         let shortReadable =
-            reading.contains { $0.remainingTokens <= limit } || arrivalOrderAdmitsShort(limit: limit)
+            reading.contains { $0.remainingTokens <= limit }
+            || arrivalOrderAdmitsShort(limit: limit)
         return CBv2ArrivalOrderTurn(
             long: long, longFirst: !shortReadable || arrivalOrderPassedTokens >= limit,
             shortLimit: limit)
@@ -136,7 +137,9 @@ extension SchedulerV2 {
 
     /// Puts the rows still waiting back in `order`; none may have joined since.
     func restoreWaitingOrder(_ order: [ObjectIdentifier: Int]) {
-        waiting.sort { (order[ObjectIdentifier($0)] ?? .max) < (order[ObjectIdentifier($1)] ?? .max) }
+        waiting.sort {
+            (order[ObjectIdentifier($0)] ?? .max) < (order[ObjectIdentifier($1)] ?? .max)
+        }
     }
 
     /// `arrivalOrderPassedTokens` after a plan that read `long` tokens of the

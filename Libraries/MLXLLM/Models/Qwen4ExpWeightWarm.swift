@@ -52,7 +52,8 @@ enum Qwen4ExpWeightWarm {
     }
 
     private static func mask(_ key: String, _ fallback: Int) -> Window {
-        let raw = Qwen4ExpEnvironment.snapshot[key]?
+        let raw =
+            Qwen4ExpEnvironment.snapshot[key]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if ["off", "false", "no"].contains(raw) { return [] }
         return Window(rawValue: Int(raw) ?? fallback)
@@ -117,7 +118,8 @@ enum Qwen4ExpWeightWarm {
             var template: [(String, any KernelTemplateArg)] = [("LINES0", span.first)]
             if span.second > 0 { template.append(("LINES1", span.second)) }
             let threads = groups * threadsPerGroup
-            let source = span.checkLayoutOnDevice ? viewKernel : (span.second > 0 ? pairKernel : kernel)
+            let source =
+                span.checkLayoutOnDevice ? viewKernel : (span.second > 0 ? pairKernel : kernel)
             let built = source.prepare(
                 template: template, grid: (threads, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
                 outputShapes: [[threads / 32]], outputDTypes: [.uint32])
@@ -199,7 +201,10 @@ enum Qwen4ExpWeightWarm {
             inputNames: ["weight0", "weight1", "anchor"],
             outputNames: ["sink"], source: source(banks: 2), ensureRowContiguous: true
         ).prepare(
-            template: [("LINES0", 16384 as any KernelTemplateArg), ("LINES1", 16384 as any KernelTemplateArg)],
+            template: [
+                ("LINES0", 16384 as any KernelTemplateArg),
+                ("LINES1", 16384 as any KernelTemplateArg),
+            ],
             grid: (threads, 1, 1), threadGroup: (threadsPerGroup, 1, 1),
             outputShapes: [[threads / 32]], outputDTypes: [.uint32])
     }()
@@ -306,45 +311,54 @@ enum Qwen4ExpWeightWarm {
             if candidates.count >= 6 { break }
         }
         guard candidates.count >= 3 else { return }
-        let selected = (try? withError { error -> Bool in
-            var inputs: [(branch: MLXArray, hyper: MLXArray, injection: MLXArray)] = []
-            for i in 0 ..< candidates.count {
-                let b = (MLXRandom.normal([1, 4, 2048], key: MLXRandom.key(UInt64(0x5741_0000 + i)))
-                    * 0.5).asType(.bfloat16)
-                let h = (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(UInt64(0x5741_0100 + i)))
-                    * 0.5).asType(.bfloat16)
-                let inj = (MLXRandom.normal([1, 4, 4], key: MLXRandom.key(UInt64(0x5741_0200 + i)))
-                    * 0.5).asType(.bfloat16)
-                inputs.append((b, h, inj))
-            }
-            try checkedEval(inputs.flatMap { [$0.branch, $0.hyper, $0.injection] })
-            var offset = 0
-            let wins = try Qwen4ExpKernelChoice.preferAlternative(
-                "attn mixer up warm (W=4)", outputs: 1, timeGraphConstruction: false
-            ) { alt, i in
-                let idx = (offset + i) % candidates.count
-                if i == 2 { offset = (offset + 3) % candidates.count }
-                let c = candidates[idx]
-                let inp = inputs[idx]
-                guard c.hc.canInjectThenProject(
-                    branch: inp.branch, hyper: inp.hyper, injection: inp.injection)
-                else { return [] }
-                let (_, mixed, _) = c.hc.injectThenProject(
-                    branch: inp.branch, hyper: inp.hyper, injection: inp.injection)
-                let warmed =
-                    alt
-                    ? beforeAttnIn(
-                        mixed, mixerUp: c.up, weights: [c.proj.weight], anchor: inp.branch,
-                        forceProbe: true)
-                    : before(mixed, .inProjection, weights: [c.proj.weight], anchor: inp.branch)
-                return [Qwen4ExpAffineQMM.apply(c.proj, warmed)]
-            }
-            try error.check()
-            return wins
-        }) ?? false
+        let selected =
+            (try? withError { error -> Bool in
+                var inputs: [(branch: MLXArray, hyper: MLXArray, injection: MLXArray)] = []
+                for i in 0 ..< candidates.count {
+                    let b =
+                        (MLXRandom.normal(
+                            [1, 4, 2048], key: MLXRandom.key(UInt64(0x5741_0000 + i)))
+                        * 0.5).asType(.bfloat16)
+                    let h =
+                        (MLXRandom.normal(
+                            [1, 4, 8192], key: MLXRandom.key(UInt64(0x5741_0100 + i)))
+                        * 0.5).asType(.bfloat16)
+                    let inj =
+                        (MLXRandom.normal([1, 4, 4], key: MLXRandom.key(UInt64(0x5741_0200 + i)))
+                        * 0.5).asType(.bfloat16)
+                    inputs.append((b, h, inj))
+                }
+                try checkedEval(inputs.flatMap { [$0.branch, $0.hyper, $0.injection] })
+                var offset = 0
+                let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                    "attn mixer up warm (W=4)", outputs: 1, timeGraphConstruction: false
+                ) { alt, i in
+                    let idx = (offset + i) % candidates.count
+                    if i == 2 { offset = (offset + 3) % candidates.count }
+                    let c = candidates[idx]
+                    let inp = inputs[idx]
+                    guard
+                        c.hc.canInjectThenProject(
+                            branch: inp.branch, hyper: inp.hyper, injection: inp.injection)
+                    else { return [] }
+                    let (_, mixed, _) = c.hc.injectThenProject(
+                        branch: inp.branch, hyper: inp.hyper, injection: inp.injection)
+                    let warmed =
+                        alt
+                        ? beforeAttnIn(
+                            mixed, mixerUp: c.up, weights: [c.proj.weight], anchor: inp.branch,
+                            forceProbe: true)
+                        : before(mixed, .inProjection, weights: [c.proj.weight], anchor: inp.branch)
+                    return [Qwen4ExpAffineQMM.apply(c.proj, warmed)]
+                }
+                try error.check()
+                return wins
+            }) ?? false
         lock.withLock { attnMixerUpSelected = selected }
         FileHandle.standardError.write(
-            Data("[qwen4-weight-warm] attn-mixer-up self-check: \(selected ? "selected" : "kept original")\n".utf8))
+            Data(
+                "[qwen4-weight-warm] attn-mixer-up self-check: \(selected ? "selected" : "kept original")\n"
+                    .utf8))
     }
 
     /// Self-qualify one-shot `lm_head` packed payload (8 MiB) and PLE
@@ -361,63 +375,81 @@ enum Qwen4ExpWeightWarm {
         if let headQ = lmHead as? QuantizedLinear, let biases = headQ.biases,
             let payload = packedHead.warmablePayload(for: lmHead, rows: 4)
         {
-            let headSelected = (try? withError { error -> Bool in
-                let res = (0 ..< 3).map { i in
-                    (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(UInt64(0x5742_0000 + i))) * 0.5)
-                        .asType(.bfloat16)
-                }
-                try checkedEval(res)
-                let wins = try Qwen4ExpKernelChoice.preferAlternative(
-                    "warm packed head (8MB, W=4)", outputs: 1, timeGraphConstruction: false
-                ) { alt, i in
-                    let r = res[i]
-                    let mixed = mixer.mix(r)
-                    let inp = alt ? warmPackedHead(mixed, payload: payload, anchor: r, forceProbe: true) : mixed
-                    guard let out = packedHead.apply(headQ, x: inp, biases: biases) else { return [] }
-                    return [out]
-                }
-                try error.check()
-                return wins
-            }) ?? false
+            let headSelected =
+                (try? withError { error -> Bool in
+                    let res = (0 ..< 3).map { i in
+                        (MLXRandom.normal(
+                            [1, 4, 8192], key: MLXRandom.key(UInt64(0x5742_0000 + i))) * 0.5)
+                            .asType(.bfloat16)
+                    }
+                    try checkedEval(res)
+                    let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                        "warm packed head (8MB, W=4)", outputs: 1, timeGraphConstruction: false
+                    ) { alt, i in
+                        let r = res[i]
+                        let mixed = mixer.mix(r)
+                        let inp =
+                            alt
+                            ? warmPackedHead(mixed, payload: payload, anchor: r, forceProbe: true)
+                            : mixed
+                        guard let out = packedHead.apply(headQ, x: inp, biases: biases) else {
+                            return []
+                        }
+                        return [out]
+                    }
+                    try error.check()
+                    return wins
+                }) ?? false
             lock.withLock { warmPackedHeadSelected = headSelected }
             FileHandle.standardError.write(
-                Data("[qwen4-weight-warm] packed-head-8mb self-check: \(headSelected ? "selected" : "kept original")\n".utf8))
+                Data(
+                    "[qwen4-weight-warm] packed-head-8mb self-check: \(headSelected ? "selected" : "kept original")\n"
+                        .utf8))
         }
         if let ple = pleLayer?.ple,
             ple.keyProj.weight.dtype == .uint32,
             ple.keyProj.weight.nbytes >= 4 * 1_048_576
         {
-            let pleSelected = (try? withError { error -> Bool in
-                let inDim = (ple.keyProj as? QuantizedLinear).map { $0.weight.dim(1) * 32 / $0.bits }
-                    ?? ple.keyProj.weight.dim(1)
-                let h = (0 ..< 3).map { i in
-                    (MLXRandom.normal([1, 4, 8192], key: MLXRandom.key(UInt64(0x5743_0000 + i))) * 0.5)
-                        .asType(.bfloat16)
-                }
-                let emb = (0 ..< 3).map { i in
-                    (MLXRandom.normal([1, 4, inDim], key: MLXRandom.key(UInt64(0x5743_0100 + i))) * 0.5)
-                        .asType(.bfloat16)
-                }
-                try checkedEval(h + emb)
-                let wins = try Qwen4ExpKernelChoice.preferAlternative(
-                    "warm ple key_proj (4MB, W=4)", outputs: 1, timeGraphConstruction: false
-                ) { alt, i in
-                    let x = alt
-                        ? warmPLEKeyProj(emb[i], weight: ple.keyProj.weight, anchor: h[i], forceProbe: true)
-                        : emb[i]
-                    return [Qwen4ExpAffineQMM.apply(ple.keyProj, x)]
-                }
-                try error.check()
-                return wins
-            }) ?? false
+            let pleSelected =
+                (try? withError { error -> Bool in
+                    let inDim =
+                        (ple.keyProj as? QuantizedLinear).map { $0.weight.dim(1) * 32 / $0.bits }
+                        ?? ple.keyProj.weight.dim(1)
+                    let h = (0 ..< 3).map { i in
+                        (MLXRandom.normal(
+                            [1, 4, 8192], key: MLXRandom.key(UInt64(0x5743_0000 + i))) * 0.5)
+                            .asType(.bfloat16)
+                    }
+                    let emb = (0 ..< 3).map { i in
+                        (MLXRandom.normal(
+                            [1, 4, inDim], key: MLXRandom.key(UInt64(0x5743_0100 + i))) * 0.5)
+                            .asType(.bfloat16)
+                    }
+                    try checkedEval(h + emb)
+                    let wins = try Qwen4ExpKernelChoice.preferAlternative(
+                        "warm ple key_proj (4MB, W=4)", outputs: 1, timeGraphConstruction: false
+                    ) { alt, i in
+                        let x =
+                            alt
+                            ? warmPLEKeyProj(
+                                emb[i], weight: ple.keyProj.weight, anchor: h[i], forceProbe: true)
+                            : emb[i]
+                        return [Qwen4ExpAffineQMM.apply(ple.keyProj, x)]
+                    }
+                    try error.check()
+                    return wins
+                }) ?? false
             lock.withLock { warmPLEKeyProjSelected = pleSelected }
             FileHandle.standardError.write(
-                Data("[qwen4-weight-warm] ple-key-proj-4mb self-check: \(pleSelected ? "selected" : "kept original")\n".utf8))
+                Data(
+                    "[qwen4-weight-warm] ple-key-proj-4mb self-check: \(pleSelected ? "selected" : "kept original")\n"
+                        .utf8))
         }
     }
 
     private static func mixerLaunch(shared: Bool) -> MLXFast.MLXFastKernel.Launch {
-        let lines: [(String, any KernelTemplateArg)] = shared
+        let lines: [(String, any KernelTemplateArg)] =
+            shared
             ? [("LINES0", 16384), ("LINES1", 8192), ("LINES2", 8192)] : [("LINES0", 16384)]
         let threads = groups * threadsPerGroup
         return MLXFast.metalKernel(
@@ -449,7 +481,8 @@ enum Qwen4ExpWeightWarm {
         let second = weights.count == 2 ? lines(weights[1], budget: budget) : 0
         guard first >= threads, weights.count == 1 || second >= threads else { return input }
         let plan = launch(Span(first: first, second: second, checkLayoutOnDevice: view))
-        let outputs = weights.count == 1
+        let outputs =
+            weights.count == 1
             ? plan([weights[0], anchor]) : plan([weights[0], weights[1], anchor])
         guard outputs.count == 1 else { return input }
         return depends(input: input, dependencies: outputs)
@@ -470,13 +503,13 @@ enum Qwen4ExpWeightWarm {
                 }
                 """
             }.joined()
-            + """
+                + """
 
-            folded = simd_xor(folded);
-            if (simd_is_first()) {
-              sink[tid / 32u] = folded;
-            }
-            """
+                folded = simd_xor(folded);
+                if (simd_is_first()) {
+                  sink[tid / 32u] = folded;
+                }
+                """
     }
 
     private static let viewKernel = MLXFast.metalKernel(

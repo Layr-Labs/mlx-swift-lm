@@ -2,6 +2,7 @@ import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
+
 #if canImport(os)
 import os
 #endif
@@ -153,7 +154,8 @@ enum Qwen4ExpLayerSubmission {
         guard native.count == caches.count,
             native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
         else { return nil }
-        guard !(batchSize == 1 && sequenceWidth == 1 && plainSingleCBForModelInProcess(modelType)) else {
+        guard !(batchSize == 1 && sequenceWidth == 1 && plainSingleCBForModelInProcess(modelType))
+        else {
             return nil
         }
         let batch = batchEvery(
@@ -250,7 +252,9 @@ enum Qwen4ExpLayerSubmission {
                     // boundary, never wait. A ready branch or probe error submits.
                     if verifyLayersLeft > 0, layersSinceSubmit < 3, let oldest = recent.0 {
                         var ready = false
-                        if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready { return false }
+                        if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready {
+                            return false
+                        }
                     }
                 }
             }
@@ -296,7 +300,8 @@ public enum Qwen4ExpLayerSubmissionInvocation {
     #if canImport(os)
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4LayerSubmission")
     #else
-    private static let logger = LinuxLogger(subsystem: "darkbloom", category: "Qwen4LayerSubmission")
+    private static let logger = LinuxLogger(
+        subsystem: "darkbloom", category: "Qwen4LayerSubmission")
     #endif
     private static let diagnoseFirst =
         Qwen4ExpEnvironment.snapshot[

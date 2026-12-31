@@ -608,10 +608,13 @@ public final class Inkling2TextModel: Module {
             && Inkling2Diagnostics.section == nil
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
         // Smaller lazy graphs, same prompt grid and asynchronous Metal submissions.
-        let bounded = isLongPrefill && Inkling2PrefillStep.active && engine != nil
-            && (Self.boundPrefillOverride ?? (Self.boundedPrefillEnabled && Self.boundPrefill(
-                batch: inputs.dim(0), length: inputs.dim(1), width: inputs.dim(2),
-                dtype: inputs.dtype)))
+        let bounded =
+            isLongPrefill && Inkling2PrefillStep.active && engine != nil
+            && (Self.boundPrefillOverride
+                ?? (Self.boundedPrefillEnabled
+                    && Self.boundPrefill(
+                        batch: inputs.dim(0), length: inputs.dim(1), width: inputs.dim(2),
+                        dtype: inputs.dtype)))
         let stride = bounded ? 4 : Self.prefillEarlyStride
 
         func run(

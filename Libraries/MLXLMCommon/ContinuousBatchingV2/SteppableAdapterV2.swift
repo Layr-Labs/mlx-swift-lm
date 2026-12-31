@@ -28,7 +28,8 @@ public final class CBv2SteppableLanguageModelAdapter: CBv2SteppableModel,
 
     /// The wrapped model's decode command-buffer limits, if it declares any.
     public var usesInklingCommandBufferOverrides: Bool {
-        (model as? CBv2DecodeCommandBufferLimitsProviding)?.usesInklingCommandBufferOverrides ?? false
+        (model as? CBv2DecodeCommandBufferLimitsProviding)?.usesInklingCommandBufferOverrides
+            ?? false
     }
 
     public var decodeCommandBufferLimits: GPU.CommandBufferLimits? {

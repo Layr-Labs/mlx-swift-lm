@@ -3,13 +3,14 @@
 // Finalize-time target-authoritative acceptance, streaming, and KV rollback.
 
 import Cmlx
+import Foundation
+import MLX
+
 #if canImport(Darwin)
 import Darwin
 #else
 import Glibc
 #endif
-import Foundation
-import MLX
 
 extension EngineLoopV2 {
     static let deferRecurrentDropEnabled: Bool = CBv2MTPEnv.bool(
@@ -1352,7 +1353,8 @@ extension EngineLoopV2 {
                                 deferredRecurrentCommits.append {
                                     do { try evaluation.commit(keepPositions: keep) } catch {
                                         preconditionFailure(
-                                            "CBv2 captured MTP finalization failed for \(id): \(error)")
+                                            "CBv2 captured MTP finalization failed for \(id): \(error)"
+                                        )
                                     }
                                 }
                             } else {

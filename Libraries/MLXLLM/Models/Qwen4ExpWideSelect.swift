@@ -397,9 +397,11 @@ enum Qwen4ExpWideSelect {
             kernel: scoreKernel(bindings: operands.bindings, blocks: subtileBlocks),
             longBank: longBank, bitmap: bitmap,
             stream: !bitmap && longBank == nil && keyMajorBank == nil
-                && (streamEnabled ?? (Qwen4ExpSelectorStream.enabledInProcess()
-                    && Qwen4ExpSelectorStream.verifiedBatched(
-                        dtype: operands.dtype, bindings: operands.bindings))))
+                && (streamEnabled
+                    ?? (Qwen4ExpSelectorStream.enabledInProcess()
+                        && Qwen4ExpSelectorStream.verifiedBatched(
+                            dtype: operands.dtype, bindings: operands.bindings)))
+        )
     }
 
     /// `Qwen4ExpSelectTiles`' scores, and its choice where that covers every row.
@@ -429,15 +431,19 @@ enum Qwen4ExpWideSelect {
         let totalRows = operands.totalQueries
         let groups = threadgroupsPerRow(
             maxBlocks: operands.maxBlocks, subtilesPerSimdgroup: subtilesPerSimdgroup)
-        let scores = stream ? Qwen4ExpSelectorStream.batchedScores(operands) : kernel(
-            [operands.queries] + operands.keys + [operands.params],
-            template: [("T", operands.dtype)],
-            grid: (groups * scoreThreads, operands.rows, 1),
-            threadGroup: (scoreThreads, 1, 1),
-            outputShapes: [[1, totalRows, operands.maxBlocks]],
-            outputDTypes: [.float32])[0]
-        if let longBank, let selected = Qwen4ExpLongTopK.current?.select(
-            scores, operands, bank: longBank, wide: true)
+        let scores =
+            stream
+            ? Qwen4ExpSelectorStream.batchedScores(operands)
+            : kernel(
+                [operands.queries] + operands.keys + [operands.params],
+                template: [("T", operands.dtype)],
+                grid: (groups * scoreThreads, operands.rows, 1),
+                threadGroup: (scoreThreads, 1, 1),
+                outputShapes: [[1, totalRows, operands.maxBlocks]],
+                outputDTypes: [.float32])[0]
+        if let longBank,
+            let selected = Qwen4ExpLongTopK.current?.select(
+                scores, operands, bank: longBank, wide: true)
         {
             return (scores, selected)
         }
@@ -654,11 +660,14 @@ extension Qwen4ExpWideSelect {
     ) -> Bool {
         // Match the two reviewed W41-11 profiles. Explicit off, malformed tokens,
         // implicit wide stacks and conflicting modes keep the parent.
-        let permitted = wide ? environment[environmentKey] == "1"
+        let permitted =
+            wide
+            ? environment[environmentKey] == "1"
             : environment[environmentKey] == nil
         guard permitted, environment["DARKBLOOM_QWEN4_PLAIN_LONGCTX_STACK"] == nil,
             environment[Qwen4ExpBlockBitmap.key] == nil,
-            c.layerTypes.count == 40, c.layerTypes.enumerated().allSatisfy({
+            c.layerTypes.count == 40,
+            c.layerTypes.enumerated().allSatisfy({
                 $0.element == ($0.offset % 4 == 3 ? "qwen_sparse_attention" : "linear_attention")
             })
         else { return false }
@@ -805,59 +814,63 @@ extension Qwen4ExpWideSelect {
         width: Int, counts: [Int], subtiles: Int = defaultSubtilesPerSimdgroup,
         tied: Bool = false, wide: Bool = true
     ) -> Bool {
-        guard wide || (width == 1 && subtiles == defaultSubtilesPerSimdgroup), keyMajorShape(
-            rows: counts.count, width: width, bindings: 4, dtype: .bfloat16, blocks: counts)
+        guard wide || (width == 1 && subtiles == defaultSubtilesPerSimdgroup),
+            keyMajorShape(
+                rows: counts.count, width: width, bindings: 4, dtype: .bfloat16, blocks: counts)
         else { return false }
-        return (try? withError { fault -> Bool in
-            var queries: [MLXArray] = []
-            var pools: [MLXArray] = []
-            var offsets: [Int] = []
-            for (r, count) in counts.enumerated() {
-                let seed = UInt64(0xB300 + width * 17 + r * 3)
-                let shape = [1, width, 4, 128]
-                queries.append(tied && r == 1
-                    ? MLXArray.zeros(shape, dtype: .bfloat16)
-                    : MLXRandom.normal(shape, key: MLXRandom.key(seed)).asType(.bfloat16))
-                let bank = MLXRandom.normal(
-                    [1, count + 13, 128], key: MLXRandom.key(seed + 1)
-                ).asType(.bfloat16)
-                pools.append(bank[0..., 0 ..< count, 0...])
-                offsets.append(count * 4 - width + r - (r == 2 ? 11 : 0))
-            }
-            let op = Qwen4ExpBatchedSparseSelect.operands(
-                indexQueries: queries, pooled: pools, maskQOffsets: offsets)
-            guard keyMajorEligible(op) else { return false }
-            typealias ResultPair = (scores: MLXArray, selected: MLXArray)
-            let ref: ResultPair
-            let trial: ResultPair
-            if wide {
-                ref = select(op, subtilesPerSimdgroup: subtiles)
-                trial = selectScored(op, subtilesPerSimdgroup: subtiles, kernel: keyMajorKernel, longBank: nil)
-            } else {
-                ref = Qwen4ExpBatchedSparseSelect.select(op)
-                let scores = plainKeyMajorScores(op)
-                trial = (scores, Qwen4ExpBatchedSparseSelect.narrowSelection(scores, op))
-            }
-            try fault.check()
-            try checkedEval(ref.selected)
-            try checkedEval(trial.selected)
-            for (r, n) in counts.enumerated() {
-                let positions = (r * width) ..< ((r + 1) * width)
-                let a = ref.scores[0, positions, 0 ..< n]
-                let b = trial.scores[0, positions, 0 ..< n]
-                try checkedEval(a)
-                try checkedEval(b)
-                let x = a.asArray(Float.self).map(\.bitPattern)
-                let y = b.asArray(Float.self).map(\.bitPattern)
-                guard x.count == n * width && x == y
-                else { return false }
-            }
-            try fault.check()
-            let baseline = ref.selected.asArray(Int32.self)
-            let candidate = trial.selected.asArray(Int32.self)
-            try fault.check()
-            return baseline.count == 3 * width * 512 && baseline == candidate
-        }) ?? false
+        return
+            (try? withError { fault -> Bool in
+                var queries: [MLXArray] = []
+                var pools: [MLXArray] = []
+                var offsets: [Int] = []
+                for (r, count) in counts.enumerated() {
+                    let seed = UInt64(0xB300 + width * 17 + r * 3)
+                    let shape = [1, width, 4, 128]
+                    queries.append(
+                        tied && r == 1
+                            ? MLXArray.zeros(shape, dtype: .bfloat16)
+                            : MLXRandom.normal(shape, key: MLXRandom.key(seed)).asType(.bfloat16))
+                    let bank = MLXRandom.normal(
+                        [1, count + 13, 128], key: MLXRandom.key(seed + 1)
+                    ).asType(.bfloat16)
+                    pools.append(bank[0..., 0 ..< count, 0...])
+                    offsets.append(count * 4 - width + r - (r == 2 ? 11 : 0))
+                }
+                let op = Qwen4ExpBatchedSparseSelect.operands(
+                    indexQueries: queries, pooled: pools, maskQOffsets: offsets)
+                guard keyMajorEligible(op) else { return false }
+                typealias ResultPair = (scores: MLXArray, selected: MLXArray)
+                let ref: ResultPair
+                let trial: ResultPair
+                if wide {
+                    ref = select(op, subtilesPerSimdgroup: subtiles)
+                    trial = selectScored(
+                        op, subtilesPerSimdgroup: subtiles, kernel: keyMajorKernel, longBank: nil)
+                } else {
+                    ref = Qwen4ExpBatchedSparseSelect.select(op)
+                    let scores = plainKeyMajorScores(op)
+                    trial = (scores, Qwen4ExpBatchedSparseSelect.narrowSelection(scores, op))
+                }
+                try fault.check()
+                try checkedEval(ref.selected)
+                try checkedEval(trial.selected)
+                for (r, n) in counts.enumerated() {
+                    let positions = (r * width) ..< ((r + 1) * width)
+                    let a = ref.scores[0, positions, 0 ..< n]
+                    let b = trial.scores[0, positions, 0 ..< n]
+                    try checkedEval(a)
+                    try checkedEval(b)
+                    let x = a.asArray(Float.self).map(\.bitPattern)
+                    let y = b.asArray(Float.self).map(\.bitPattern)
+                    guard x.count == n * width && x == y
+                    else { return false }
+                }
+                try fault.check()
+                let baseline = ref.selected.asArray(Int32.self)
+                let candidate = trial.selected.asArray(Int32.self)
+                try fault.check()
+                return baseline.count == 3 * width * 512 && baseline == candidate
+            }) ?? false
     }
 
     static func keyMajorEligible(_ op: Qwen4ExpBatchedSparseSelect.Operands) -> Bool {
@@ -879,9 +892,10 @@ extension Qwen4ExpWideSelect {
         for width in (wide ? [1, 2] : [1]) {
             for grid in (wide ? [1, 2] : [defaultSubtilesPerSimdgroup]) {
                 for counts in [[513, 576, 547], [8_193, 8_189, 8_151], [75_044, 75_010, 75_006]] {
-                    guard keyMajorParity(
-                        width: width, counts: counts, subtiles: grid,
-                        tied: counts[0] == 513, wide: wide)
+                    guard
+                        keyMajorParity(
+                            width: width, counts: counts, subtiles: grid,
+                            tied: counts[0] == 513, wide: wide)
                     else { return false }
                 }
             }
@@ -897,7 +911,8 @@ extension Qwen4ExpWideSelect {
         bank: Int, op: Qwen4ExpBatchedSparseSelect.Operands, wide: Bool
     ) {
         let stamp = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        let line = "CBV2_QSA_K_FIRST_V2 wide=\(wide ? 1 : 0) planned_rows=3 width=\(op.queryTokens)"
+        let line =
+            "CBV2_QSA_K_FIRST_V2 wide=\(wide ? 1 : 0) planned_rows=3 width=\(op.queryTokens)"
             + " bank=\(bank) blocks=\(op.blocks[0]),\(op.blocks[1]),\(op.blocks[2])"
             + " unix_us=\(stamp)\n"
         try? FileHandle.standardError.write(contentsOf: Data(line.utf8))

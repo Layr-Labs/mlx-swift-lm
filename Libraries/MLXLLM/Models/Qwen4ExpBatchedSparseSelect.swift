@@ -315,8 +315,9 @@ enum Qwen4ExpBatchedSparseSelect {
         bitmap: Bool = false, score3Bank: ObjectIdentifier? = nil, joined: MLXArray? = nil
     ) -> (scores: MLXArray, selected: MLXArray) {
         select(
-            operands(indexQueries: indexQueries, pooled: pooled, maskQOffsets: maskQOffsets,
-                     overlays: overlays, joined: joined),
+            operands(
+                indexQueries: indexQueries, pooled: pooled, maskQOffsets: maskQOffsets,
+                overlays: overlays, joined: joined),
             wide: wide, wideAdaptive: wideAdaptive, batchedHeadpack: batchedHeadpack,
             keyMajorBank: keyMajorBank,
             longBank: longBank, bitmap: bitmap, score3Bank: score3Bank)
@@ -380,7 +381,8 @@ enum Qwen4ExpBatchedSparseSelect {
             threadGroup: (Qwen4ExpDecodeSelector.scoreThreads, 1, 1),
             outputShapes: [[1, totalQueries, operands.maxBlocks]], outputDTypes: [.float32])[0]
         if !wide, !bitmap, !wideAdaptive, longBank == nil, keyMajorBank == nil,
-            let score3Bank, let selected = Qwen4ExpScore3.current?.rank(scores, operands, bank: score3Bank)
+            let score3Bank,
+            let selected = Qwen4ExpScore3.current?.rank(scores, operands, bank: score3Bank)
         {
             return (scores, selected)
         }
@@ -392,9 +394,12 @@ enum Qwen4ExpBatchedSparseSelect {
                 rows: operands.rows, width: operands.queryTokens, blocks: operands.blocks,
                 partitions: partitions)
             {
-                return (scores, Qwen4ExpWideSelect.reduceBlocks(
-                    scores: scores, counts: operands.rowBlocks, totalRows: totalQueries,
-                    partitions: partitions, replacement: kernel))
+                return (
+                    scores,
+                    Qwen4ExpWideSelect.reduceBlocks(
+                        scores: scores, counts: operands.rowBlocks, totalRows: totalQueries,
+                        partitions: partitions, replacement: kernel)
+                )
             }
         }
         let selected =
@@ -411,7 +416,8 @@ enum Qwen4ExpBatchedSparseSelect {
     }
 
     static func narrowSelection(_ scores: MLXArray, _ operands: Operands) -> MLXArray {
-        narrowBlocks(scores: scores, counts: operands.rowBlocks, totalQueries: operands.totalQueries)
+        narrowBlocks(
+            scores: scores, counts: operands.rowBlocks, totalQueries: operands.totalQueries)
     }
 
     static func narrowBlocks(scores: MLXArray, counts: MLXArray, totalQueries: Int) -> MLXArray {
@@ -440,7 +446,7 @@ enum Qwen4ExpBatchedSparseSelect {
             let count = total - base
             if count > 0, let overlays = operands.overlays, row < overlays.count {
                 merged.append(
-                    concatenated([key, overlays[row][0..., 0..., 0..<count, 0...]], axis: 2))
+                    concatenated([key, overlays[row][0..., 0..., 0 ..< count, 0...]], axis: 2))
             } else {
                 merged.append(key)
             }

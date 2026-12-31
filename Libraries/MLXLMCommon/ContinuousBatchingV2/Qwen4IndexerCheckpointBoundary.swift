@@ -9,8 +9,7 @@ extension CBv2Qwen4IndexerRow {
     /// where later rows have pooled more since.
     public func snapshotQwen4Indexer(
         at position: Int, compressRatio: Int, maximumPooledBlocks: Int = .max
-    ) throws -> CBv2Qwen4IndexerSnapshot
-    {
+    ) throws -> CBv2Qwen4IndexerSnapshot {
         guard position > 0, position <= absoluteOffset, compressRatio > 0 else {
             throw CBv2Qwen4IndexerSnapshotError.incompatible(
                 "Qwen4 checkpoint boundary is outside committed history")
@@ -24,12 +23,15 @@ extension CBv2Qwen4IndexerRow {
                 "Qwen4 pooled frontier includes an incomplete micro-block")
         }
         let blocks = min(current.pooledIndexBlocks, position / compressRatio, maximumPooledBlocks)
-        let keys = current.indexKeys[0..., 0..<position, 0...]
-        let positions = current.positionIds.ndim == 2
-            ? current.positionIds[0..., 0..<position]
-            : current.positionIds[0..., 0..., 0..<position]
-        let pooled = blocks == 0 ? nil : current.pooledIndexKeys.map { $0[0..., 0..<blocks, 0...] }
-        return .init(tokenCount: position, indexKeys: keys, positionIds: positions,
-                     pooledIndexKeys: pooled, pooledIndexBlocks: blocks)
+        let keys = current.indexKeys[0..., 0 ..< position, 0...]
+        let positions =
+            current.positionIds.ndim == 2
+            ? current.positionIds[0..., 0 ..< position]
+            : current.positionIds[0..., 0..., 0 ..< position]
+        let pooled =
+            blocks == 0 ? nil : current.pooledIndexKeys.map { $0[0..., 0 ..< blocks, 0...] }
+        return .init(
+            tokenCount: position, indexKeys: keys, positionIds: positions,
+            pooledIndexKeys: pooled, pooledIndexBlocks: blocks)
     }
 }

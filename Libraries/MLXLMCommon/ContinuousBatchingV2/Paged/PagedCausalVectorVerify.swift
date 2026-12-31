@@ -51,7 +51,8 @@ enum PagedCausalVectorVerify {
     ) -> Bool {
         guard override ?? enabled, layerEligible, (2 ... 8).contains(width), kvHeads > 0,
             queryHeads % kvHeads == 0, width * (queryHeads / kvHeads) <= maximumQuerySimdgroups,
-            keys >= width, keys <= maximumKeys || (twoPass && twoPassCovers(width: width, keys: keys)),
+            keys >= width,
+            keys <= maximumKeys || (twoPass && twoPassCovers(width: width, keys: keys)),
             columnLengths.count == width
         else { return false }
         return columnLengths.enumerated().allSatisfy { t, column in

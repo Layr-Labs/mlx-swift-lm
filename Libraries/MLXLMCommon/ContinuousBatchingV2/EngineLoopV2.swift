@@ -24,6 +24,7 @@
 import Cmlx
 import Foundation
 import MLX
+
 #if canImport(os)
 import os
 #endif
@@ -1813,7 +1814,8 @@ public final class EngineLoopV2: @unchecked Sendable {
             .flatMap { $0.enabled ? CBv2EngineProfiler(configuration: $0) : nil }
         scheduler.layerSlicedPrefillMaxPendingChunks =
             CBv2LayerSlicedPrefillConfig.maxPendingChunks
-        let slicingLayers = (model as? any CBv2LayerSlicedPrefillSteppableModel)?
+        let slicingLayers =
+            (model as? any CBv2LayerSlicedPrefillSteppableModel)?
             .cbv2PrefillLayerCount ?? 0
         scheduler.layerSlicedPrefillEnabled =
             slicingLayers > 1 && CBv2LayerSlicedPrefillConfig.layers > 0
@@ -3995,11 +3997,14 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
         engineProfiler.endProfile(.plan, startedAt: profilePlanStart)
         if !plan.preemptions.isEmpty { applyPlannedPreemptions(plan.preemptions, now: stepNow) }
-        guard !plan.assignments.isEmpty || pendingPrefillSlices.contains(where: { id, pending in
-            guard let rec = scheduler.record(for: id) else { return false }
-            return pending.owns(rec) && !rec.isPaused && !rec.cancelRequested
-                && scheduler.layerSlicedPrefillPending.contains(id)
-        }) else {
+        guard
+            !plan.assignments.isEmpty
+                || pendingPrefillSlices.contains(where: { id, pending in
+                    guard let rec = scheduler.record(for: id) else { return false }
+                    return pending.owns(rec) && !rec.isPaused && !rec.cancelRequested
+                        && scheduler.layerSlicedPrefillPending.contains(id)
+                })
+        else {
             engineProfiler.noteProfileEvent(.planEmpty)
             flushPendingMTPPostFinalize()
             publishGauges()
@@ -4098,7 +4103,8 @@ public final class EngineLoopV2: @unchecked Sendable {
             CBv2PromptRoom.shared.publish(scheduler.newestPromptArrival, of: ObjectIdentifier(self))
         }
         if config.announcesRequests {
-            CBv2PromptRoom.shared.publish(hasRequests: scheduler.hasWork, of: ObjectIdentifier(self))
+            CBv2PromptRoom.shared.publish(
+                hasRequests: scheduler.hasWork, of: ObjectIdentifier(self))
         }
     }
 
@@ -5473,11 +5479,13 @@ public final class EngineLoopV2: @unchecked Sendable {
                     scheduler.layerSlicedPrefillPending.contains(id),
                     ensureKVState(rec) != nil
                 else {
-                    cbv2LayerSliceLog("mixed pending dropped start=\(pending.start) count=\(pending.count)")
+                    cbv2LayerSliceLog(
+                        "mixed pending dropped start=\(pending.start) count=\(pending.count)")
                     continue
                 }
                 if plan.assignments.contains(where: { $0.id == id }) {
-                    cbv2LayerSliceLog("mixed pending ALSO assigned start=\(pending.start) count=\(pending.count)")
+                    cbv2LayerSliceLog(
+                        "mixed pending ALSO assigned start=\(pending.start) count=\(pending.count)")
                 }
                 work.append(
                     RowWork(
@@ -5874,7 +5882,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                     rec: rec, hasMultimodal: visionChunk, hasPositions: positions != nil,
                     count: row.count, hasDecodeCompany: !decodeRows.isEmpty)
             {
-                cbv2LayerSliceLog("mixed slice start=\(row.start) count=\(row.count) cont=\(sliceContinuation) decodeRows=\(decodeRows.count) work=\(work.count) samples=\(row.samples)")
+                cbv2LayerSliceLog(
+                    "mixed slice start=\(row.start) count=\(row.count) cont=\(sliceContinuation) decodeRows=\(decodeRows.count) work=\(work.count) samples=\(row.samples)"
+                )
                 let sliced = try runLayerSliceForward(
                     rec: rec, inputs: inputs, caches: caches, positionIds: positions,
                     requirement: requirement, forMTPHistory: false,

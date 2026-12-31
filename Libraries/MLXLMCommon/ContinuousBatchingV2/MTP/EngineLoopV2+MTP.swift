@@ -218,7 +218,8 @@ extension EngineLoopV2 {
                 sampledReadback: graph.sampledReadback,
                 evalTargets: graph.prefillEvalTargets,
                 computedRanges: Dictionary(
-                    uniqueKeysWithValues: completed
+                    uniqueKeysWithValues:
+                        completed
                         .filter { !graph.unfinishedSliceIDs.contains($0.rec.id) }
                         .map { ($0.rec.id, $0.start ..< ($0.start + $0.count)) }),
                 wallStartedNanos: wallStartedNanos)
@@ -330,7 +331,8 @@ extension EngineLoopV2 {
             // (its committed prefix is re-sampled under the grammar), unless it
             // follows the targets (`grammarFollowsTargets`); a free span's
             // targets are already masked.
-            if let verify = graph.verify, !verify.rows.isEmpty, !verify.hasAcceptMask, !verify.hasSiblingFlag,
+            if let verify = graph.verify, !verify.rows.isEmpty, !verify.hasAcceptMask,
+                !verify.hasSiblingFlag,
                 let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 Self.mtpPrefoldsWindow(
                     rows: verify.rows.count, perRowCommit: stateful.commitsAcceptedPrefixPerRow),
@@ -354,12 +356,14 @@ extension EngineLoopV2 {
                     func fold() -> [MLXArray]? {
                         guard states.count == verify.rows.count else { return nil }
                         if verify.k == 1, states.count == 3, verify.usedRectangularTarget,
-                            mtp.config.acceptance == .exact, let selection = verify.prefoldSelection,
+                            mtp.config.acceptance == .exact,
+                            let selection = verify.prefoldSelection,
                             let source = stateful as? any CBv2Accept3Source
                         {
                             return source.prefoldAccept3(
                                 targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
-                                draftTokens: verify.draftIDs, requestStates: states, selection: selection)
+                                draftTokens: verify.draftIDs, requestStates: states,
+                                selection: selection)
                         }
                         return stateful.prefoldVerifyWindows(
                             targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
@@ -377,7 +381,9 @@ extension EngineLoopV2 {
                             perRow: stateful.commitsAcceptedPrefixPerRow,
                             copied: states.contains { stateful.roundUsesCopiedDrafts($0) },
                             constrained: verify.rows.contains { row in
-                                guard let r = scheduler.record(for: row.id)?.request else { return true }
+                                guard let r = scheduler.record(for: row.id)?.request else {
+                                    return true
+                                }
                                 return r.tokenConstraint != nil || row.freeSpan != nil
                                     || r.multimodal != nil || r.positionState != nil
                                     || r.sampling.temperature != 0 || r.sampling.topLogprobs != 0
@@ -385,7 +391,8 @@ extension EngineLoopV2 {
                                     || CBv2MTPVerifyPenalties.appliesAny(r.sampling)
                             })
                     {
-                        let scope = CBv2ThreeRowPrefold.Scope(graphEvents: verify.activationWindow?.graphEvents)
+                        let scope = CBv2ThreeRowPrefold.Scope(
+                            graphEvents: verify.activationWindow?.graphEvents)
                         targets = CBv2ThreeRowPrefold.$scope.withValue(scope) { fold() }
                     } else {
                         targets = fold()

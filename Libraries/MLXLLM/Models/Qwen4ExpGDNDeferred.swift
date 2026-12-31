@@ -85,7 +85,8 @@ enum Qwen4ExpGDNDeferred {
     static func options(hk: Int, hv: Int, channels: Int, steps: Int)
         -> (replay: Bool, packed: Set<Int>)
     {
-        let key = ReplayKey(hk: hk, hv: hv, channels: channels,
+        let key = ReplayKey(
+            hk: hk, hv: hv, channels: channels,
             rps: Qwen4ExpGDNFusedStep.rowsPerSimdgroup)
         guard let selection, selection.key == key else { return (false, []) }
         return (selection.replay && (2 ... 8).contains(steps), selection.packed[steps] ?? [])
@@ -110,7 +111,8 @@ enum Qwen4ExpGDNDeferred {
     // Decide staging from the window, never from a layer's kernel eligibility.
     // A singleton may pass ordinary verification even with stacked verify off.
     static func replayWindow(rows: Int, positions: Int) -> Bool {
-        rows == 1 ? active(positions: positions)
+        rows == 1
+            ? active(positions: positions)
             : Qwen4ExpGDNMultirowDeferred.compactStaging(rows: rows, steps: positions)
     }
 
@@ -179,7 +181,8 @@ enum Qwen4ExpGDNDeferred {
         vec: Bool, replay: Bool = false, packed: Bool = false, carry: Bool = false,
         row: Bool = false
     ) -> MLXFast.MLXFastKernel? {
-        let source = packed
+        let source =
+            packed
             ? Qwen4ExpGDNPackedWindow.source(carry: carry) : deferredSource(vec: vec)
         guard let source,
             var src = replay ? deferredReplaySource(source, packed: packed) : source
@@ -189,7 +192,8 @@ enum Qwen4ExpGDNDeferred {
             guard packed, let spaced = Qwen4ExpSpacing.stepSource(src) else { return nil }
             src = spaced
         }
-        let suffix = (packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : ""))
+        let suffix =
+            (packed ? (carry ? "_packed_prefix" : "_packed") : (vec ? "_vec" : ""))
             + (row ? "_spaced" : "")
         return MLXFast.metalKernel(
             name: "qwen4_gdn_window_step_deferred" + (replay ? "_replay" : "") + suffix,
@@ -208,7 +212,8 @@ enum Qwen4ExpGDNDeferred {
     private static let stepKernelPacked = makeStepKernel(vec: true, packed: true)
     private static let stepReplayKernel = makeStepKernel(vec: false, replay: true)
     private static let stepReplayKernelVec = makeStepKernel(vec: true, replay: true)
-    private static let stepReplayKernelPacked = makeStepKernel(vec: true, replay: true, packed: true)
+    private static let stepReplayKernelPacked = makeStepKernel(
+        vec: true, replay: true, packed: true)
     private static let stepReplayKernelPrefix = makeStepKernel(
         vec: true, replay: true, packed: true, carry: true)
     // The packed three on the projection's own rows (`Qwen4ExpSpacing`).
@@ -272,7 +277,8 @@ enum Qwen4ExpGDNDeferred {
     }
 
     static func deferredReplaySource(_ source: String, packed: Bool) -> String? {
-        let anchor = packed
+        let anchor =
+            packed
             ? "threadgroup_barrier(mem_flags::mem_threadgroup); // inputs ready"
             : "for (int s = 0; s < S; ++s) {"
         guard source.components(separatedBy: anchor).count == 2 else { return nil }
@@ -361,17 +367,21 @@ enum Qwen4ExpGDNDeferred {
         let steps = qkv.dim(1)
         let channels = qkv.dim(2)
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
-        let usePacked = packed && vec && (2 ... 4).contains(steps)
+        let usePacked =
+            packed && vec && (2 ... 4).contains(steps)
             && Qwen4ExpGDNPackedWindow.covers(hk: keyHeads, hv: valueHeads, rps: rps)
         let carry = usePacked && Qwen4ExpGDNPackedWindow.canCarry(steps: steps, previous: prevKeep)
         let tapeSteps = steps + (carry ? prevKeep : 0)
-        let spaced = usePacked && Qwen4ExpSpacing.takesStep(
-            row, steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels)
-        guard let kernel = spaced
-            ? (carry ? stepReplayKernelPrefixSpaced : stepReplayKernelSpaced)
-            : usePacked
-            ? (carry ? stepReplayKernelPrefix : stepReplayKernelPacked)
-            : (vec ? stepReplayKernelVec : stepReplayKernel)
+        let spaced =
+            usePacked
+            && Qwen4ExpSpacing.takesStep(
+                row, steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels)
+        guard
+            let kernel = spaced
+                ? (carry ? stepReplayKernelPrefixSpaced : stepReplayKernelSpaced)
+                : usePacked
+                    ? (carry ? stepReplayKernelPrefix : stepReplayKernelPacked)
+                    : (vec ? stepReplayKernelVec : stepReplayKernel)
         else { return nil }
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let launch = cachedStepLaunch(
@@ -401,10 +411,11 @@ enum Qwen4ExpGDNDeferred {
                 ],
                 outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
         }
-        var inputs = (spaced ? [row!] : [qkv, z, a, b]) + [
-            convState, convWeight, baseSSM, aLog, dtBias, qScale.reshaped([1]),
-            normWeight, epsilon, contiguous(prevTape), contiguous(prevTapeGB),
-        ]
+        var inputs =
+            (spaced ? [row!] : [qkv, z, a, b]) + [
+                convState, convWeight, baseSSM, aLog, dtBias, qScale.reshaped([1]),
+                normWeight, epsilon, contiguous(prevTape), contiguous(prevTapeGB),
+            ]
         if spaced { CBv2WayCounts.took(.spacedStep, steps) }
         if usePacked { inputs.append(keepScalars[prevKeep - 1]) }
         let o = launch(inputs)
@@ -434,13 +445,17 @@ enum Qwen4ExpGDNDeferred {
         let steps = qkv.dim(1)
         let channels = qkv.dim(2)
         let rps = Qwen4ExpGDNFusedStep.rowsPerSimdgroup
-        let usePacked = packed && vec && (2 ... 4).contains(steps)
+        let usePacked =
+            packed && vec && (2 ... 4).contains(steps)
             && Qwen4ExpGDNPackedWindow.covers(hk: keyHeads, hv: valueHeads, rps: rps)
-        let spaced = usePacked && Qwen4ExpSpacing.takesStep(
-            row, steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels)
-        guard let kernel = spaced
-            ? stepKernelSpaced
-            : usePacked ? stepKernelPacked : (vec ? stepKernelVec : stepKernel)
+        let spaced =
+            usePacked
+            && Qwen4ExpSpacing.takesStep(
+                row, steps: steps, keyHeads: keyHeads, valueHeads: valueHeads, channels: channels)
+        guard
+            let kernel = spaced
+                ? stepKernelSpaced
+                : usePacked ? stepKernelPacked : (vec ? stepKernelVec : stepKernel)
         else { return nil }
         let epsilon = ResidualRMSNorm.Constants.shared.epsilon(eps)
         let launch = cachedStepLaunch(
@@ -467,9 +482,10 @@ enum Qwen4ExpGDNDeferred {
                 outputDTypes: [.bfloat16, .bfloat16, .float32, .bfloat16, .float32])
         }
         if spaced { CBv2WayCounts.took(.spacedStep, steps) }
-        let o = launch((spaced ? [row!] : [qkv, z, a, b]) + [
-            convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon,
-        ])
+        let o = launch(
+            (spaced ? [row!] : [qkv, z, a, b]) + [
+                convState, convWeight, ssm, aLog, dtBias, qScale.reshaped([1]), normWeight, epsilon,
+            ])
         guard o.count == 5 else { return nil }
         return Step(
             normed: o[0], convStack: o[1], stateFinal: o[2], tape: o[3], tapeGB: o[4])
@@ -742,7 +758,8 @@ enum Qwen4ExpGDNDeferred {
             normed: o[0][0..., 4 ..< 8], convStack: o[1][0..., 4 ..< 8], stateFinal: o[2],
             tape: o[3][0..., 4 ..< 8], tapeGB: o[4][0..., 4 ..< 8],
             pairBase: (ssm, o[3], o[4]))
-        return PairStep(normed: o[0], normedSums: useSums ? o[5] : nil, first: first, second: second)
+        return PairStep(
+            normed: o[0], normedSums: useSums ? o[5] : nil, first: first, second: second)
     }
 
     /// Every output of `pairStep`, bit for bit, against two ordinary four-row
@@ -752,62 +769,66 @@ enum Qwen4ExpGDNDeferred {
         let hv = gdn.numVHeads
         let channels = gdn.convDim
         let qScale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
-        return (try? withError { error -> Bool in
-            let scales: [(input: Float, state: Float)] = [(1, 0.1), (4, 1), (0.05, 0)]
-            for (i, scale) in scales.enumerated() {
-                func rnd(_ shape: [Int], _ k: Int, _ factor: Float) -> MLXArray {
-                    let key: MLXArray = MLXRandom.key(UInt64(0x5053_0000 + i * 16 + k))
-                    let noise: MLXArray = MLXRandom.normal(shape, key: key)
-                    return noise * factor
-                }
-                let end = channels + hv * 128
-                let projection = rnd([1, 8, end + 2 * hv], 1, scale.input).asType(.bfloat16)
-                let conv = rnd([1, 3, channels], 2, scale.input).asType(.bfloat16)
-                let state = rnd([1, hv, 128, 128], 3, scale.state).asType(.float32)
-                try checkedEval([projection, conv, state])
-                let qkv = projection[0..., 0..., 0 ..< channels]
-                let z = projection[0..., 0..., channels ..< end].reshaped(1, 8, hv, 128)
-                let b = projection[0..., 0..., end ..< (end + hv)]
-                let a = projection[0..., 0..., (end + hv) ..< (end + 2 * hv)]
-                func single(_ rows: Range<Int>, _ conv: MLXArray, _ state: MLXArray) -> Step? {
-                    step(
-                        qkv: qkv[0..., rows], z: z[0..., rows], a: a[0..., rows],
-                        b: b[0..., rows], convState: conv, convWeight: gdn.conv1d.weight,
-                        ssm: state, aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale,
-                        normWeight: gdn.norm.weight, eps: gdn.norm.eps,
-                        keyHeads: gdn.numKHeads, valueHeads: hv, vec: true)
-                }
-                guard let first = single(0 ..< 4, conv, state),
-                    let second = single(
-                        4 ..< 8, first.convStack.reshaped(4, 3, channels)[3 ..< 4],
-                        first.stateFinal),
-                    let pair = pairStep(
-                        gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state)
-                else { return false }
-                try error.check()
-                var expected = first.outputs + second.outputs
-                var actual = pair.first.outputs + pair.second.outputs
-                if let sums = pair.normedSums {
-                    guard let refSums = Qwen4ExpVerifyTile8.referenceLaneSums(
-                        pair.normed.reshaped(1, 8, -1))
-                    else { return false }
-                    expected.append(refSums)
-                    actual.append(sums)
-                }
-                if let pb = pair.second.pairBase {
-                    for keep in 1 ... 3 {
-                        expected.append(
-                            fold(base: first.stateFinal, tape: second.tape,
-                                tapeGB: second.tapeGB, keep: keep, valueHeads: hv))
-                        actual.append(
-                            fold(base: pb.base, tape: pb.tape8,
-                                tapeGB: pb.tapeGB8, keep: 4 + keep, valueHeads: hv))
+        return
+            (try? withError { error -> Bool in
+                let scales: [(input: Float, state: Float)] = [(1, 0.1), (4, 1), (0.05, 0)]
+                for (i, scale) in scales.enumerated() {
+                    func rnd(_ shape: [Int], _ k: Int, _ factor: Float) -> MLXArray {
+                        let key: MLXArray = MLXRandom.key(UInt64(0x5053_0000 + i * 16 + k))
+                        let noise: MLXArray = MLXRandom.normal(shape, key: key)
+                        return noise * factor
                     }
+                    let end = channels + hv * 128
+                    let projection = rnd([1, 8, end + 2 * hv], 1, scale.input).asType(.bfloat16)
+                    let conv = rnd([1, 3, channels], 2, scale.input).asType(.bfloat16)
+                    let state = rnd([1, hv, 128, 128], 3, scale.state).asType(.float32)
+                    try checkedEval([projection, conv, state])
+                    let qkv = projection[0..., 0..., 0 ..< channels]
+                    let z = projection[0..., 0..., channels ..< end].reshaped(1, 8, hv, 128)
+                    let b = projection[0..., 0..., end ..< (end + hv)]
+                    let a = projection[0..., 0..., (end + hv) ..< (end + 2 * hv)]
+                    func single(_ rows: Range<Int>, _ conv: MLXArray, _ state: MLXArray) -> Step? {
+                        step(
+                            qkv: qkv[0..., rows], z: z[0..., rows], a: a[0..., rows],
+                            b: b[0..., rows], convState: conv, convWeight: gdn.conv1d.weight,
+                            ssm: state, aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale,
+                            normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                            keyHeads: gdn.numKHeads, valueHeads: hv, vec: true)
+                    }
+                    guard let first = single(0 ..< 4, conv, state),
+                        let second = single(
+                            4 ..< 8, first.convStack.reshaped(4, 3, channels)[3 ..< 4],
+                            first.stateFinal),
+                        let pair = pairStep(
+                            gdn, qkv: qkv, z: z, a: a, b: b, convState: conv, ssm: state)
+                    else { return false }
+                    try error.check()
+                    var expected = first.outputs + second.outputs
+                    var actual = pair.first.outputs + pair.second.outputs
+                    if let sums = pair.normedSums {
+                        guard
+                            let refSums = Qwen4ExpVerifyTile8.referenceLaneSums(
+                                pair.normed.reshaped(1, 8, -1))
+                        else { return false }
+                        expected.append(refSums)
+                        actual.append(sums)
+                    }
+                    if let pb = pair.second.pairBase {
+                        for keep in 1 ... 3 {
+                            expected.append(
+                                fold(
+                                    base: first.stateFinal, tape: second.tape,
+                                    tapeGB: second.tapeGB, keep: keep, valueHeads: hv))
+                            actual.append(
+                                fold(
+                                    base: pb.base, tape: pb.tape8,
+                                    tapeGB: pb.tapeGB8, keep: 4 + keep, valueHeads: hv))
+                        }
+                    }
+                    guard bitEqual(expected, actual) else { return false }
                 }
-                guard bitEqual(expected, actual) else { return false }
-            }
-            return true
-        }) ?? false
+                return true
+            }) ?? false
     }
 
     // MARK: staging
@@ -843,17 +864,18 @@ enum Qwen4ExpGDNDeferred {
     // together so a probe needs one GPU wait instead of one per array.
     private static func bitEqual(_ lhs: [MLXArray], _ rhs: [MLXArray]) -> Bool {
         guard !lhs.isEmpty, lhs.count == rhs.count else { return false }
-        return (try? withError { error -> Bool in
-            var checks = [MLXArray]()
-            for (x, y) in zip(lhs, rhs) {
-                guard x.shape == y.shape, x.dtype == y.dtype else { return false }
-                let word: DType = x.dtype.size == 4 ? .uint32 : .uint16
-                checks.append(arrayEqual(x.view(dtype: word), y.view(dtype: word)))
-            }
-            try error.check()
-            try checkedEval(checks)
-            return checks.allSatisfy { $0.item(Bool.self) }
-        }) ?? false
+        return
+            (try? withError { error -> Bool in
+                var checks = [MLXArray]()
+                for (x, y) in zip(lhs, rhs) {
+                    guard x.shape == y.shape, x.dtype == y.dtype else { return false }
+                    let word: DType = x.dtype.size == 4 ? .uint32 : .uint16
+                    checks.append(arrayEqual(x.view(dtype: word), y.view(dtype: word)))
+                }
+                try error.check()
+                try checkedEval(checks)
+                return checks.allSatisfy { $0.item(Bool.self) }
+            }) ?? false
     }
 
     // Both timed paths see projectInputs' fused [qkv, z, b, a] strides,
@@ -863,89 +885,97 @@ enum Qwen4ExpGDNDeferred {
         conv: MLXArray, states: [MLXArray], scale: MLXArray, reference: Step,
         previous: Step? = nil, keep: Int = 0
     ) -> Bool {
-        let s = qkv.dim(1), c = qkv.dim(2), hv = gdn.numVHeads
+        let s = qkv.dim(1)
+        let c = qkv.dim(2)
+        let hv = gdn.numVHeads
         let carry = Qwen4ExpGDNPackedWindow.canCarry(steps: s, previous: keep)
-        return (try? withError { error -> Bool in
-            let projection = concatenated([qkv, z.reshaped(1, s, hv * 128), b, a], axis: 2)
-            try error.check()
-            let end = c + hv * 128
-            let qkvView = projection[0..., 0..., 0 ..< c]
-            let zView = projection[0..., 0..., c ..< end].reshaped(1, s, hv, 128)
-            let bView = projection[0..., 0..., end ..< (end + hv)]
-            let aView = projection[0..., 0..., (end + hv) ..< (end + 2 * hv)]
-            try error.check()
+        return
+            (try? withError { error -> Bool in
+                let projection = concatenated([qkv, z.reshaped(1, s, hv * 128), b, a], axis: 2)
+                try error.check()
+                let end = c + hv * 128
+                let qkvView = projection[0..., 0..., 0 ..< c]
+                let zView = projection[0..., 0..., c ..< end].reshaped(1, s, hv, 128)
+                let bView = projection[0..., 0..., end ..< (end + hv)]
+                let aView = projection[0..., 0..., (end + hv) ..< (end + 2 * hv)]
+                try error.check()
 
-            func run(_ packed: Bool, _ i: Int, row: MLXArray? = nil) -> Step? {
-                guard states.indices.contains(i) else { return nil }
-                if let previous {
-                    return stepWithPrevReplay(
+                func run(_ packed: Bool, _ i: Int, row: MLXArray? = nil) -> Step? {
+                    guard states.indices.contains(i) else { return nil }
+                    if let previous {
+                        return stepWithPrevReplay(
+                            qkv: qkvView, z: zView, a: aView, b: bView, convState: conv,
+                            convWeight: gdn.conv1d.weight, baseSSM: states[i],
+                            prevTape: previous.tape, prevTapeGB: previous.tapeGB, prevKeep: keep,
+                            aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
+                            normWeight: gdn.norm.weight, eps: gdn.norm.eps,
+                            keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: packed,
+                            row: row)
+                    }
+                    return step(
                         qkv: qkvView, z: zView, a: aView, b: bView, convState: conv,
-                        convWeight: gdn.conv1d.weight, baseSSM: states[i],
-                        prevTape: previous.tape, prevTapeGB: previous.tapeGB, prevKeep: keep,
-                        aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: scale,
-                        normWeight: gdn.norm.weight, eps: gdn.norm.eps,
-                        keyHeads: gdn.numKHeads, valueHeads: hv, vec: true, packed: packed,
-                        row: row)
+                        convWeight: gdn.conv1d.weight, ssm: states[i], aLog: gdn.aLog,
+                        dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
+                        eps: gdn.norm.eps, keyHeads: gdn.numKHeads, valueHeads: hv,
+                        vec: true, packed: packed, row: row)
                 }
-                return step(
-                    qkv: qkvView, z: zView, a: aView, b: bView, convState: conv,
-                    convWeight: gdn.conv1d.weight, ssm: states[i], aLog: gdn.aLog,
-                    dtBias: gdn.dtBias, qScale: scale, normWeight: gdn.norm.weight,
-                    eps: gdn.norm.eps, keyHeads: gdn.numKHeads, valueHeads: hv,
-                    vec: true, packed: packed, row: row)
-            }
 
-            // Release the warm outputs before sampling. The first state
-            // also has a reference with separate inputs.
-            do {
-                var expected = reference.outputs
-                var actual = [MLXArray]()
-                for i in states.indices {
-                    guard let original = run(false, i), let candidate = run(true, i) else { return false }
-                    try error.check()
-                    if i == 0 { actual += original.outputs }
-                    if carry, let previous {
-                        expected += [
-                            original.normed, original.convStack, original.stateFinal,
-                            concatenated([previous.tape[0..., 0 ..< keep], original.tape], axis: 1),
-                            concatenated([previous.tapeGB[0..., 0 ..< keep], original.tapeGB], axis: 1),
-                        ]
-                    } else {
-                        expected += original.outputs
-                    }
-                    actual += candidate.outputs
-                }
-                try error.check()
-                guard bitEqual(expected, actual) else { return false }
-            }
-            if Qwen4ExpSpacing.stepAsked {
-                // A failure in here drops the new form only, never the step it replaces.
-                let same = (try? withError { error -> Bool in
-                    var pairs = (present: [MLXArray](), spaced: [MLXArray]())
+                // Release the warm outputs before sampling. The first state
+                // also has a reference with separate inputs.
+                do {
+                    var expected = reference.outputs
+                    var actual = [MLXArray]()
                     for i in states.indices {
-                        guard let present = run(true, i),
-                            let spaced = Qwen4ExpSpacing.$checking.withValue(
-                                true, operation: { run(true, i, row: projection) })
-                        else { return false }
-                        pairs.present += present.outputs
-                        pairs.spaced += spaced.outputs
+                        guard let original = run(false, i), let candidate = run(true, i) else {
+                            return false
+                        }
+                        try error.check()
+                        if i == 0 { actual += original.outputs }
+                        if carry, let previous {
+                            expected += [
+                                original.normed, original.convStack, original.stateFinal,
+                                concatenated(
+                                    [previous.tape[0..., 0 ..< keep], original.tape], axis: 1),
+                                concatenated(
+                                    [previous.tapeGB[0..., 0 ..< keep], original.tapeGB], axis: 1),
+                            ]
+                        } else {
+                            expected += original.outputs
+                        }
+                        actual += candidate.outputs
                     }
                     try error.check()
-                    return bitEqual(pairs.present, pairs.spaced)
-                }) ?? false
-                Qwen4ExpSpacing.noteStep(same)
-            }
+                    guard bitEqual(expected, actual) else { return false }
+                }
+                if Qwen4ExpSpacing.stepAsked {
+                    // A failure in here drops the new form only, never the step it replaces.
+                    let same =
+                        (try? withError { error -> Bool in
+                            var pairs = (present: [MLXArray](), spaced: [MLXArray]())
+                            for i in states.indices {
+                                guard let present = run(true, i),
+                                    let spaced = Qwen4ExpSpacing.$checking.withValue(
+                                        true, operation: { run(true, i, row: projection) })
+                                else { return false }
+                                pairs.present += present.outputs
+                                pairs.spaced += spaced.outputs
+                            }
+                            try error.check()
+                            return bitEqual(pairs.present, pairs.spaced)
+                        }) ?? false
+                    Qwen4ExpSpacing.noteStep(same)
+                }
 
-            // Full acceptance needs no concatenation. Give stock that cheaper
-            // case even when the candidate always pays to prepend the prefix.
-            return try Qwen4ExpKernelChoice.preferAlternative(
-                "packed GDN width=\(s) keep=\(keep) carry=\(carry)", outputs: 5
-            ) { packed, i in
-                let result = run(packed, i)
-                try error.check()
-                return result?.outputs ?? []
-            }
-        }) ?? false
+                // Full acceptance needs no concatenation. Give stock that cheaper
+                // case even when the candidate always pays to prepend the prefix.
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    "packed GDN width=\(s) keep=\(keep) carry=\(carry)", outputs: 5
+                ) { packed, i in
+                    let result = run(packed, i)
+                    try error.check()
+                    return result?.outputs ?? []
+                }
+            }) ?? false
     }
 
     /// Compares, on this model's own GDN parameters and random inputs, the
@@ -965,7 +995,8 @@ enum Qwen4ExpGDNDeferred {
         let hk = gdn.numKHeads
         let channels = gdn.convDim
         let scale = Qwen35DecodeFusions.qkScales(headDim: gdn.headKDim, dtype: .bfloat16).k
-        let key = ReplayKey(hk: hk, hv: hv, channels: channels,
+        let key = ReplayKey(
+            hk: hk, hv: hv, channels: channels,
             rps: Qwen4ExpGDNFusedStep.rowsPerSimdgroup)
         let probePacked: Bool = {
             guard vectorState, Qwen4ExpGDNPackedWindow.enabled,
@@ -1017,9 +1048,11 @@ enum Qwen4ExpGDNDeferred {
                             base: base, tape: deferred.tape, tapeGB: deferred.tapeGB, keep: keep,
                             valueHeads: hv))
                 }
-                let expected = [reference.normed, reference.convStack] + (1 ... s).map { keep in
-                    reference.stateStack[0..., (keep - 1) ..< keep].reshaped(1, hv, 128, 128)
-                }
+                let expected =
+                    [reference.normed, reference.convStack]
+                    + (1 ... s).map { keep in
+                        reference.stateStack[0..., (keep - 1) ..< keep].reshaped(1, hv, 128, 128)
+                    }
                 let actual = [deferred.normed, deferred.convStack] + folds + [deferred.stateFinal]
                 if !bitEqual(expected, actual) { failed += 1 }
                 if probePacked, vec, s <= 4, failed == 0,
@@ -1056,9 +1089,11 @@ enum Qwen4ExpGDNDeferred {
                 let chainGB = prevStep.tapeGB
                 eval(chainTape, chainGB)
                 for s in 2 ... 8 {
-                    let qkv2 = (MLXRandom.normal([1, s, channels], key: MLXRandom.key(UInt64(8800 + s))))
+                    let qkv2 =
+                        (MLXRandom.normal([1, s, channels], key: MLXRandom.key(UInt64(8800 + s))))
                         .asType(.bfloat16)
-                    let z2 = (MLXRandom.normal([1, s, hv, 128], key: MLXRandom.key(UInt64(8810 + s))))
+                    let z2 =
+                        (MLXRandom.normal([1, s, hv, 128], key: MLXRandom.key(UInt64(8810 + s))))
                         .asType(.bfloat16)
                     let a2 = (MLXRandom.normal([1, s, hv], key: MLXRandom.key(UInt64(8820 + s))))
                         .asType(.bfloat16)
@@ -1108,10 +1143,12 @@ enum Qwen4ExpGDNDeferred {
             }
         }
         if fusedReplayEnabled && !replayOK { packed.removeAll() }
-        let pairOK = ordinaryOK && probePacked && pairEnabled
+        let pairOK =
+            ordinaryOK && probePacked && pairEnabled
             && Qwen4ExpCopyPrefix.adjacentLayers > 0 && pairSelfCheck(gdn)
-        readiness.publish(ordinaryOK
-            ? Selection(key: key, replay: replayOK, packed: packed, pair: pairOK) : nil)
+        readiness.publish(
+            ordinaryOK
+                ? Selection(key: key, replay: replayOK, packed: packed, pair: pairOK) : nil)
         return (checked, failed)
     }
 }
@@ -1123,7 +1160,10 @@ extension Qwen4ExpTextModel {
         guard Qwen4ExpGDNDeferred.enabledByEnvironment,
             let layer = model.layers.first(where: { $0.linearAttn != nil }),
             let gdn = layer.linearAttn
-        else { gdnReadiness.publish(nil); return }
+        else {
+            gdnReadiness.publish(nil)
+            return
+        }
         let start = DispatchTime.now().uptimeNanoseconds
         let result = Qwen4ExpGDNDeferred.selfCheck(
             gdn, vectorState: layer.vecGDNState, readiness: gdnReadiness)
@@ -1166,8 +1206,10 @@ extension Qwen35GatedDeltaNet {
         }
         guard ticket.used else { return nil }
         func slice(_ rows: Range<Int>) -> PairedProjection {
-            (p.qkv[0..., rows, 0...], p.z[0..., rows, 0..., 0...],
-             p.b[0..., rows, 0...], p.a[0..., rows, 0...])
+            (
+                p.qkv[0..., rows, 0...], p.z[0..., rows, 0..., 0...],
+                p.b[0..., rows, 0...], p.a[0..., rows, 0...]
+            )
         }
         let left = slice(0 ..< 4)
         let right = slice(4 ..< 8)
@@ -1243,7 +1285,8 @@ extension Qwen35GatedDeltaNet {
             state?.ssm ?? MLXArray.zeros([1, numVHeads, headVDim, headKDim], dtype: .float32)
         let qScale = Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k
         let vec = Qwen4ExpGDNVecState.scope
-        let options = vec
+        let options =
+            vec
             ? Qwen4ExpGDNDeferred.options(
                 hk: numKHeads, hv: numVHeads, channels: convDim, steps: S)
             : (replay: false, packed: Set<Int>())
@@ -1299,10 +1342,11 @@ extension Qwen35GatedDeltaNet {
                 kept + [ssmState]
             }
         // A prepended prefix is already charged in the materialized tape.
-        let prefixBytes = pending.map {
-            !carried && $0.keep < Qwen4ExpGDNDeferred.maxFusedReplayKeep
-                ? ($0.keep + S) * (tape.nbytes + tapeGB.nbytes) / S : 0
-        } ?? 0
+        let prefixBytes =
+            pending.map {
+                !carried && $0.keep < Qwen4ExpGDNDeferred.maxFusedReplayKeep
+                    ? ($0.keep + S) * (tape.nbytes + tapeGB.nbytes) / S : 0
+            } ?? 0
         let strictBytes = strictRoots.reduce(prefixBytes) { $0 + $1.nbytes }
         let fullRetainedRoots = deferSSM ? strictRoots : [convStack]
         let fullRetainedBytes = deferSSM ? strictBytes : convStack.nbytes
@@ -1332,16 +1376,25 @@ extension Qwen35GatedDeltaNet {
                     } else if useFusedReplay, let pending,
                         pending.keep + keep <= Qwen4ExpGDNDeferred.maxFusedReplayKeep
                     {
-                        let combinedTape = carried ? tape : contiguous(
-                            concatenated([pending.tape[0..., 0 ..< pending.keep], tape], axis: 1))
-                        let combinedGB = carried ? tapeGB : contiguous(
-                            concatenated([pending.tapeGB[0..., 0 ..< pending.keep], tapeGB], axis: 1))
+                        let combinedTape =
+                            carried
+                            ? tape
+                            : contiguous(
+                                concatenated(
+                                    [pending.tape[0..., 0 ..< pending.keep], tape], axis: 1))
+                        let combinedGB =
+                            carried
+                            ? tapeGB
+                            : contiguous(
+                                concatenated(
+                                    [pending.tapeGB[0..., 0 ..< pending.keep], tapeGB], axis: 1))
                         let totalKeep = pending.keep + keep
                         nextSSM = Qwen4ExpGDNDeferred.fold(
                             base: pending.base, tape: combinedTape, tapeGB: combinedGB,
                             keep: totalKeep, valueHeads: valueHeads)
                         nextReplay = .init(
-                            base: pending.base, tape: combinedTape, tapeGB: combinedGB, keep: totalKeep)
+                            base: pending.base, tape: combinedTape, tapeGB: combinedGB,
+                            keep: totalKeep)
                     } else {
                         nextSSM = Qwen4ExpGDNDeferred.fold(
                             base: ssmState, tape: tape, tapeGB: tapeGB, keep: keep,

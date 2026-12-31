@@ -32,20 +32,25 @@ extension UnitTests {
 
         /// Plans until `long` has its first token. Returns the cells of it that
         /// were read when each request in `watched` ended, and the plans it took.
-        static func read(_ long: UInt64, watching watched: [UInt64], _ run: Run) -> (cells: [UInt64: Int], plans: Int) {
+        static func read(_ long: UInt64, watching watched: [UInt64], _ run: Run) -> (
+            cells: [UInt64: Int], plans: Int
+        ) {
             var ended: [UInt64: Int] = [:]
             let start = run.step
             while run.first[long] == nil, run.step - start < 5_000 {
                 run.plan()
                 for id in watched where ended[id] == nil && run.first[id] != nil {
-                    if run.scheduler.record(for: CBv2RequestID(id)) == nil { ended[id] = run.steps(long).count }
+                    if run.scheduler.record(for: CBv2RequestID(id)) == nil {
+                        ended[id] = run.steps(long).count
+                    }
                 }
             }
             return (ended, run.step - start)
         }
 
         @Test(arguments: [0, 1], [40_000, 131_072])
-        func aShortAnswerEndsWhileFewCellsOfTheLongPromptAreRead(_ index: Int, _ prompt: Int) throws {
+        func aShortAnswerEndsWhileFewCellsOfTheLongPromptAreRead(_ index: Int, _ prompt: Int) throws
+        {
             func measure(_ turns: Int) throws -> (cells: Int, plans: Int, sizes: [Int]) {
                 let run = Self.run(index, turns: turns)
                 let long = try run.add(prompt, output: 24)
@@ -56,12 +61,15 @@ extension UnitTests {
                 #expect(run.sizes(short) == [1_000])
                 return (result.cells[short] ?? run.steps(long).count, result.plans, run.sizes(long))
             }
-            let off = try measure(0), on = try measure(8)
+            let off = try measure(0)
+            let on = try measure(8)
             // Rounds of eight steps instead of one or two steps per cell.
             #expect(on.cells <= 4 && off.cells >= 6, "\(on.cells) and \(off.cells) cells")
             // The same steps, only earlier, but for the token that each cell's own
             // step would have written beside it.
-            #expect(on.plans <= off.plans + off.cells - on.cells + 1, "\(on.plans) and \(off.plans) plans")
+            #expect(
+                on.plans <= off.plans + off.cells - on.cells + 1,
+                "\(on.plans) and \(off.plans) plans")
             #expect(on.sizes == off.sizes)
             #expect(on.sizes == Order.cuts(prompt, grid: Self.cases[index].shape.grid))
         }
@@ -95,7 +103,9 @@ extension UnitTests {
             let first = try run.add(1_000, output: 400)
             while run.first[first] == nil { run.plan() }
             for _ in 0 ..< 2 { run.plan() }
-            #expect(run.scheduler.decodeOnlyStepsOwed > Self.cases[index].spacing, "added steps are owed")
+            #expect(
+                run.scheduler.decodeOnlyStepsOwed > Self.cases[index].spacing,
+                "added steps are owed")
             let second = try run.add(1_000, output: 400)
             let asked = run.step
             while run.first[second] == nil { run.plan() }
@@ -107,7 +117,9 @@ extension UnitTests {
         /// long prompt, or without arrival order.
         @Test(arguments: [0, 1])
         func otherwiseThePlansAreTheSame(_ index: Int) throws {
-            func plans(_ turns: Int, prompt: Int, written: Int, limit: Int? = Order.limit) throws -> [[Int]] {
+            func plans(_ turns: Int, prompt: Int, written: Int, limit: Int? = Order.limit) throws
+                -> [[Int]]
+            {
                 var config = Self.run(index, turns: turns).scheduler.config
                 config.arrivalOrderShortPromptTokens = limit
                 let scheduler = SchedulerV2(config: config)
@@ -118,15 +130,20 @@ extension UnitTests {
                 for _ in 0 ..< written { run.plan() }
                 let long = try run.add(prompt)
                 var seen: [[Int]] = []
-                while run.first[long] == nil { seen.append(run.plan().assignments.map(\.numTokens)) }
+                while run.first[long] == nil {
+                    seen.append(run.plan().assignments.map(\.numTokens))
+                }
                 return seen
             }
-            #expect(try plans(8, prompt: 60_000, written: 70) == plans(0, prompt: 60_000, written: 70))
-            #expect(try plans(8, prompt: 16_000, written: 5) == plans(0, prompt: 16_000, written: 5))
+            #expect(
+                try plans(8, prompt: 60_000, written: 70) == plans(0, prompt: 60_000, written: 70))
+            #expect(
+                try plans(8, prompt: 16_000, written: 5) == plans(0, prompt: 16_000, written: 5))
             #expect(
                 try plans(8, prompt: 60_000, written: 5, limit: nil)
                     == plans(0, prompt: 60_000, written: 5, limit: nil))
-            #expect(try plans(8, prompt: 60_000, written: 5) != plans(0, prompt: 60_000, written: 5))
+            #expect(
+                try plans(8, prompt: 60_000, written: 5) != plans(0, prompt: 60_000, written: 5))
         }
 
         @Test(arguments: [0, 1])
@@ -152,7 +169,8 @@ extension UnitTests {
         @Test func theSwitch() {
             func turns(_ value: String?) -> Int {
                 CBv2SchedulerConfig.arrivalOrderFirstTurns(
-                    environment: value.map { ["DARKBLOOM_CBV2_ARRIVAL_ORDER_FIRST_TURNS": $0] } ?? [:])
+                    environment: value.map { ["DARKBLOOM_CBV2_ARRIVAL_ORDER_FIRST_TURNS": $0] }
+                        ?? [:])
             }
             for off in ["0", "false", "no", "off", " OFF "] { #expect(turns(off) == 0) }
             for on in [nil, "", "1", "on", "true", "33", "-2", "x"] { #expect(turns(on) == 8) }

@@ -68,14 +68,16 @@ struct CBv2MTPRequestProbeTests {
     @Test func companyTakesItsCeilingAndALoneRowKeepsItsProbe() {
         func lone(company: Bool) -> [CBv2MTPDepthDecision] {
             let controller = CBv2MTPDepthController(
-                maxDepth: 4, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+                maxDepth: 4, fixedDepth: nil, useCommittedDecodeBaseline: true,
+                requestProbeDepth: 2,
                 probesLoneRowOnly: company)
             controller.beginWorkload(rowIDs: [CBv2RequestID(1)])
             Self.calibrate(controller)
             let decisions = Self.run(controller, rounds: 40, accepted: { _ in 1 })
             if company {
                 for (rows, ceiling) in [(2, 2), (3, 1), (4, 1)] {
-                    controller.beginWorkload(rowIDs: (0 ..< rows).map { CBv2RequestID(UInt64($0 + 1)) })
+                    controller.beginWorkload(
+                        rowIDs: (0 ..< rows).map { CBv2RequestID(UInt64($0 + 1)) })
                     for _ in 0 ..< 12 {
                         let decision = controller.select(
                             plannedDecodeRows: rows, canSpeculate: true, depthCeiling: ceiling)
@@ -86,7 +88,8 @@ struct CBv2MTPRequestProbeTests {
                             committedTokens: rows, rowCount: rows)
                     }
                 }
-                let wide = controller.select(plannedDecodeRows: 5, canSpeculate: true, depthCeiling: 0)
+                let wide = controller.select(
+                    plannedDecodeRows: 5, canSpeculate: true, depthCeiling: 0)
                 #expect(wide.depth == 0 && wide.reason == "warmup_baseline")
             }
             controller.beginWorkload(rowIDs: [CBv2RequestID(9)])
@@ -94,7 +97,8 @@ struct CBv2MTPRequestProbeTests {
                 #expect(
                     controller.select(plannedDecodeRows: 1, canSpeculate: true).reason
                         == "warmup_chained_baseline")
-                controller.observeCommittedDecodeInterval(decodeRowBucket: 1, wallTimeNanos: Self.plainNanos)
+                controller.observeCommittedDecodeInterval(
+                    decodeRowBucket: 1, wallTimeNanos: Self.plainNanos)
             }
             return decisions + Self.run(controller, rounds: 200, accepted: { $0 })
         }
@@ -187,7 +191,8 @@ struct CBv2MTPRequestProbeTests {
         controller.beginWorkload(rowIDs: [CBv2RequestID(1)])
         Self.calibrate(controller)
         Self.run(controller, rounds: 3, accepted: { $0 })
-        #expect(controller.select(plannedDecodeRows: 1, canSpeculate: true).reason == "explore_window")
+        #expect(
+            controller.select(plannedDecodeRows: 1, canSpeculate: true).reason == "explore_window")
         controller.beginWorkload(rowIDs: [CBv2RequestID(1)], plainStepRounds: true)
         #expect(controller.learnsPlainStepRounds)
         #expect(
@@ -211,7 +216,8 @@ struct CBv2MTPRequestProbeTests {
         for (fixed, probe) in [(1, 2), (nil, nil)] as [(Int?, Int?)] {
             #expect(
                 CBv2MTPConfig(
-                    enabled: true, maxDraftTokens: 4, fixedDraftTokens: fixed, requestProbeDepth: probe,
+                    enabled: true, maxDraftTokens: 4, fixedDraftTokens: fixed,
+                    requestProbeDepth: probe,
                     probedDraftTokensByDecodeRows: table
                 ).probedDraftTokensByDecodeRows == nil)
         }
@@ -225,7 +231,8 @@ struct CBv2MTPRequestProbeTests {
     private static func places(
         constants: [Double]?, earlier: Int, round: Double, second: Double = 1.25,
         factors: [CBv2MTPRoundCostFactor]? = nil, plainStepRounds: Bool = false,
-        draws: (Int) -> Bool = { _ in false }, slower: [CBv2MTPRoundCostFactor] = [.init(1)], seeds: Bool = false
+        draws: (Int) -> Bool = { _ in false }, slower: [CBv2MTPRoundCostFactor] = [.init(1)],
+        seeds: Bool = false
     ) -> [Int] {
         let controller = CBv2MTPDepthController(
             maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
@@ -233,7 +240,8 @@ struct CBv2MTPRequestProbeTests {
         var state = UInt64(earlier + 1) &* 7_919
         func nanos(_ steps: Double) -> UInt64 {
             state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-            return UInt64(Double(plainNanos) * steps * (0.97 + 0.06 * Double(state >> 40) / Double(1 << 24)))
+            return UInt64(
+                Double(plainNanos) * steps * (0.97 + 0.06 * Double(state >> 40) / Double(1 << 24)))
         }
         func request(_ id: Int, kept: [Int]) -> [Int] {
             let drawn = draws(id)
@@ -250,7 +258,8 @@ struct CBv2MTPRequestProbeTests {
                         decision: decision, actualDepth: 0, wallTimeNanos: wall, costEligible: true,
                         chained: !isolated, finalizedPlainWork: true, finalizedVerification: false)
                     if !isolated {
-                        controller.observeCommittedDecodeInterval(decodeRowBucket: 1, wallTimeNanos: wall)
+                        controller.observeCommittedDecodeInterval(
+                            decodeRowBucket: 1, wallTimeNanos: wall)
                     }
                 } else {
                     let accepted = min(kept[rounds % kept.count], decision.depth)
@@ -259,7 +268,9 @@ struct CBv2MTPRequestProbeTests {
                         decodeRowBucket: 1, drafted: decision.depth, accepted: accepted)
                     let entry = slower[min(decision.depth, slower.count) - 1]
                     let seed = seeds && depths.dropLast().last == 0 ? nanos(1) : 0
-                    let steps = round * (decision.depth == 1 ? 1 : second) * (drawn ? entry.drawn : entry.greedy)
+                    let steps =
+                        round * (decision.depth == 1 ? 1 : second)
+                        * (drawn ? entry.drawn : entry.greedy)
                     controller.recordCommittedVerification(
                         decision: decision, wallTimeNanos: seed + nanos(steps),
                         committedTokens: accepted + 1, rowCount: 1, seedNanos: seed)
@@ -309,11 +320,16 @@ struct CBv2MTPRequestProbeTests {
         for earlier in 0 ..< 24 {
             for round in [1.46, 1.5, 1.54] {
                 let before = Self.places(
-                    constants: nil, earlier: earlier, round: round * 1.05, second: 1.25 * 1.04 / 1.05)
+                    constants: nil, earlier: earlier, round: round * 1.05,
+                    second: 1.25 * 1.04 / 1.05)
                 #expect(
-                    Self.places(constants: nil, earlier: earlier, round: round, factors: Self.both(1.05, 1.04)) == before,
+                    Self.places(
+                        constants: nil, earlier: earlier, round: round,
+                        factors: Self.both(1.05, 1.04)) == before,
                     "\(earlier) requests before, \(round) steps a round")
-                if Self.places(constants: nil, earlier: earlier, round: round) != before { moved += 1 }
+                if Self.places(constants: nil, earlier: earlier, round: round) != before {
+                    moved += 1
+                }
             }
         }
         #expect(moved > 0)
@@ -323,27 +339,34 @@ struct CBv2MTPRequestProbeTests {
     @Test func factorsLeaveEverythingElseAlone() {
         for earlier in [0, 1, 4, 7] {
             let measured = Self.places(constants: nil, earlier: earlier, round: 1.4)
-            #expect(Self.places(constants: nil, earlier: earlier, round: 1.4, factors: Self.both(1, 1)) == measured)
+            #expect(
+                Self.places(constants: nil, earlier: earlier, round: 1.4, factors: Self.both(1, 1))
+                    == measured)
             #expect(
                 Self.places(constants: nil, earlier: earlier, round: 1.4, factors: Self.both(1.3))
-                    == Self.places(constants: nil, earlier: earlier, round: 1.4, factors: Self.both(1.3, 1.3)))
+                    == Self.places(
+                        constants: nil, earlier: earlier, round: 1.4, factors: Self.both(1.3, 1.3)))
             #expect(
-                Self.places(constants: [1.5, 1.9], earlier: earlier, round: 1.4, factors: Self.both(2, 2))
+                Self.places(
+                    constants: [1.5, 1.9], earlier: earlier, round: 1.4, factors: Self.both(2, 2))
                     == Self.places(constants: [1.5, 1.9], earlier: earlier, round: 1.4))
         }
         func company(_ factors: [CBv2MTPRoundCostFactor]?) -> [Int] {
             let controller = CBv2MTPDepthController(
-                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true,
+                requestProbeDepth: 2,
                 loneRoundCostFactors: factors)
             controller.beginWorkload(rowIDs: [CBv2RequestID(1), CBv2RequestID(2)])
             for _ in 0 ..< 3 {
-                controller.observeCommittedDecodeInterval(decodeRowBucket: 2, wallTimeNanos: Self.plainNanos)
+                controller.observeCommittedDecodeInterval(
+                    decodeRowBucket: 2, wallTimeNanos: Self.plainNanos)
             }
             controller.observeCost(decodeRowBucket: 2, depth: 0, wallTimeNanos: Self.plainNanos)
             return (0 ..< 60).map { _ in
                 let decision = controller.select(plannedDecodeRows: 2, canSpeculate: true)
                 guard decision.depth > 0 else { return 0 }
-                controller.observeAcceptance(decodeRowBucket: 2, drafted: decision.depth, accepted: decision.depth)
+                controller.observeAcceptance(
+                    decodeRowBucket: 2, drafted: decision.depth, accepted: decision.depth)
                 controller.recordCommittedVerification(
                     decision: decision, wallTimeNanos: Self.roundNanos(decision.depth),
                     committedTokens: 2 * (decision.depth + 1), rowCount: 2)
@@ -362,14 +385,16 @@ struct CBv2MTPRequestProbeTests {
                 _ constants: [Double]?, _ factors: [CBv2MTPRoundCostFactor]?, plain: Bool
             ) -> [Int] {
                 Self.places(
-                    constants: constants, earlier: earlier, round: 1.4, factors: factors, plainStepRounds: plain)
+                    constants: constants, earlier: earlier, round: 1.4, factors: factors,
+                    plainStepRounds: plain)
             }
             let exact = drafted(nil, nil, plain: true)
             #expect(exact.contains(1))
             #expect(drafted(nil, Self.both(1.3, 1.3), plain: true) == exact)
             #expect(drafted([1.9, 2.4], nil, plain: true) == exact)
             #expect(!drafted(nil, Self.both(1.3, 1.3), plain: false).contains(1) || earlier == 0)
-            #expect(drafted(nil, Self.both(1.3, 1.3), plain: false) != drafted(nil, nil, plain: false))
+            #expect(
+                drafted(nil, Self.both(1.3, 1.3), plain: false) != drafted(nil, nil, plain: false))
         }
     }
 
@@ -380,13 +405,15 @@ struct CBv2MTPRequestProbeTests {
             depths: [Int], rounds: [Int: Double], inputs: [CBv2MTPCostInput]
         ) {
             let controller = CBv2MTPDepthController(
-                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true,
+                requestProbeDepth: 2,
                 loneRoundCostFactors: factors)
             Self.calibrate(controller)
             let decisions = Self.run(controller, rounds: 40, accepted: { $0 })
             return (
                 decisions.map(\.depth), controller.roundCostsForTesting(decodeRowBucket: 1),
-                controller.snapshot().costInputs)
+                controller.snapshot().costInputs
+            )
         }
         let (plain, scaled) = (measured(nil), measured(Self.both(1.5, 1.25)))
         #expect(plain.rounds == [1: 15_000_000, 2: 20_000_000])
@@ -401,15 +428,18 @@ struct CBv2MTPRequestProbeTests {
     @Test func aWindowIsScaledByTheKindOfItsRequestWithoutItsPlainStep() {
         func remembered(_ order: [Bool], factors: [CBv2MTPRoundCostFactor]?) -> [Double] {
             let controller = CBv2MTPDepthController(
-                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true,
+                requestProbeDepth: 2,
                 loneRoundCostFactors: factors)
             func window(_ id: UInt64, drawn: Bool) {
                 controller.beginWorkload(rowIDs: [CBv2RequestID(id)], draws: drawn)
                 for index in 0 ..< 8 {
                     let seed: UInt64 = index == 0 ? 6_400_000 : 0
                     controller.recordCommittedVerification(
-                        decision: .init(depth: 1, decodeRowBucket: 1, reason: "goodput", isExploration: false),
-                        wallTimeNanos: seed + (drawn ? 11_000_000 : 10_000_000), committedTokens: 2, rowCount: 1,
+                        decision: .init(
+                            depth: 1, decodeRowBucket: 1, reason: "goodput", isExploration: false),
+                        wallTimeNanos: seed + (drawn ? 11_000_000 : 10_000_000), committedTokens: 2,
+                        rowCount: 1,
                         seedNanos: seed)
                 }
                 controller.invalidateWorkload()
@@ -438,14 +468,17 @@ struct CBv2MTPRequestProbeTests {
         var (moved, mixed, one) = (0, 0, 0)
         for earlier in 0 ..< 24 {
             for round in [1.42, 1.46, 1.5] {
-                func places(_ factors: [CBv2MTPRoundCostFactor]?, slower: [CBv2MTPRoundCostFactor]) -> [Int] {
+                func places(_ factors: [CBv2MTPRoundCostFactor]?, slower: [CBv2MTPRoundCostFactor])
+                    -> [Int]
+                {
                     Self.places(
                         constants: nil, earlier: earlier, round: round, factors: factors,
                         draws: { $0 == 100 ? lastDraws : $0 % 3 != 0 }, slower: slower, seeds: true)
                 }
                 let before = places(nil, slower: kinds)
                 #expect(
-                    places(kinds, slower: [.init(1)]) == before, "\(earlier) requests before, \(round) steps a round")
+                    places(kinds, slower: [.init(1)]) == before,
+                    "\(earlier) requests before, \(round) steps a round")
                 if places(nil, slower: [.init(1)]) != before { moved += 1 }
                 if places(exchanged, slower: [.init(1)]) != before { mixed += 1 }
                 if places(Self.both(1.06, 1.04), slower: [.init(1)]) != before { one += 1 }
@@ -462,7 +495,8 @@ struct CBv2MTPRequestProbeTests {
             .init(temperature: 0, minP: 0.1, seed: 7), .init(temperature: 0.000_001),
         ] { #expect(!EngineLoopV2.drawsTokens(sampling), "\(sampling.temperature)") }
         for sampling in [
-            CBv2SamplingParams(temperature: 1), .init(temperature: 0.01), .init(temperature: 0.75, topP: 0.95, topK: 64),
+            CBv2SamplingParams(temperature: 1), .init(temperature: 0.01),
+            .init(temperature: 0.75, topP: 0.95, topK: 64),
             .init(temperature: 1, topK: 1),
         ] { #expect(EngineLoopV2.drawsTokens(sampling), "\(sampling.temperature)") }
     }
@@ -471,7 +505,8 @@ struct CBv2MTPRequestProbeTests {
     @Test func factorsNeedTheRequestProbe() {
         for (probe, kept) in [(nil, false), (2, true)] as [(Int?, Bool)] {
             let controller = CBv2MTPDepthController(
-                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: probe,
+                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true,
+                requestProbeDepth: probe,
                 loneRoundCostFactors: Self.both(1.5, 1.25))
             #expect((controller.loneRoundCostFactors != nil) == kept)
         }
@@ -489,7 +524,8 @@ struct CBv2MTPRequestProbeTests {
     @Test func constantCostsAreForALoneRowUpToTheirLastEntry() {
         func company(_ constants: [Double]?) -> [CBv2MTPDepthDecision] {
             let controller = CBv2MTPDepthController(
-                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
+                maxDepth: 2, fixedDepth: nil, useCommittedDecodeBaseline: true,
+                requestProbeDepth: 2,
                 loneRoundCosts: constants)
             controller.beginWorkload(rowIDs: [CBv2RequestID(1), CBv2RequestID(2)])
             return (0 ..< 80).map { _ in
@@ -516,7 +552,9 @@ struct CBv2MTPRequestProbeTests {
         let one = CBv2MTPDepthController(
             maxDepth: 4, fixedDepth: nil, useCommittedDecodeBaseline: true, requestProbeDepth: 2,
             loneRoundCosts: [1.1])
-        for _ in 0 ..< 3 { one.observeCommittedDecodeInterval(decodeRowBucket: 1, wallTimeNanos: Self.plainNanos) }
+        for _ in 0 ..< 3 {
+            one.observeCommittedDecodeInterval(decodeRowBucket: 1, wallTimeNanos: Self.plainNanos)
+        }
         let decisions = Self.run(one, rounds: 40, accepted: { $0 })
         #expect(decisions.prefix(8).allSatisfy { $0.depth == 2 })
         #expect(decisions.dropFirst(8).allSatisfy { $0.depth == 1 })

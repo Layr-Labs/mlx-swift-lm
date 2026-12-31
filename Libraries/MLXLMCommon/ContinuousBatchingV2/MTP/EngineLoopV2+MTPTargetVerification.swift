@@ -52,7 +52,8 @@ extension EngineLoopV2 {
     /// A window position whose target logits hold NaN or infinity scores
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
-        columns: [MLXArray], draftBlock: MLXArray? = nil, rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver,
+        columns: [MLXArray], draftBlock: MLXArray? = nil, rows: [CBv2MTPRowWork],
+        driver mtp: CBv2MTPRoundDriver,
         packedTokens: MLXArray? = nil, accept3: CBv2ParallelArgMax.Accept3? = nil,
         hostVerifyTokens: [Int]? = nil,
         copyPrefixAssistantState: (any CBv2MTPRequestState)? = nil
@@ -186,7 +187,8 @@ extension EngineLoopV2 {
         let spanSampler =
             rows.contains { mtpFreeSpan($0.rec) != nil }
             ? sampler as? any CBv2FreeSpanSampler : nil
-        let verifyIDs = (useTargetPrefix || spanSampler != nil || threePair) ? rows.map(\.rec.id) : []
+        let verifyIDs =
+            (useTargetPrefix || spanSampler != nil || threePair) ? rows.map(\.rec.id) : []
         // Per-request output-step index of window position 0: the seed token
         // (already confirmed output) was drawn at index base-1, so position j
         // of the window is output index base + j.
@@ -527,7 +529,8 @@ extension EngineLoopV2 {
                         && request.positionState == nil && request.sampling.topLogprobs == 0
                 }),
                 threePair, columns.count == 2, mtp.config.acceptance == .exact,
-                verifyIDs[0] != verifyIDs[1], verifyIDs[0] != verifyIDs[2], verifyIDs[1] != verifyIDs[2],
+                verifyIDs[0] != verifyIDs[1], verifyIDs[0] != verifyIDs[2],
+                verifyIDs[1] != verifyIDs[2],
                 verifyParams.allSatisfy({
                     $0.temperature == 0 && $0.logitBias.isEmpty
                         && !CBv2MTPVerifyPenalties.appliesAny($0)
@@ -687,8 +690,11 @@ extension EngineLoopV2 {
                                 try CBv2MTPCopyPrefixScope.$current.withValue(
                                     activeCopyPrefixAdoption
                                 ) {
-                                    try CBv2MTPVerificationDraftTokens.$current.withValue(verifyDrafts) {
-                                        try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                                    try CBv2MTPVerificationDraftTokens.$current.withValue(
+                                        verifyDrafts
+                                    ) {
+                                        try CBv2CertifiedTokenRequest.$current.withValue(certified)
+                                        {
                                             try self.checkedModelForward(phase: .mtpVerification) {
                                                 recurrentModel.forwardWithHiddenCaptured(
                                                     tokens: tokens, caches: caches,
@@ -786,7 +792,8 @@ extension EngineLoopV2 {
                         && request.positionState == nil && request.sampling.topLogprobs == 0
                 }),
                 threePair, columns.count == 2, mtp.config.acceptance == .exact,
-                verifyIDs[0] != verifyIDs[1], verifyIDs[1] != verifyIDs[2], verifyIDs[0] != verifyIDs[2],
+                verifyIDs[0] != verifyIDs[1], verifyIDs[1] != verifyIDs[2],
+                verifyIDs[0] != verifyIDs[2],
                 verifyParams.allSatisfy({
                     $0.temperature == 0 && $0.logitBias.isEmpty
                         && !CBv2MTPVerifyPenalties.appliesAny($0)
@@ -876,13 +883,16 @@ extension EngineLoopV2 {
             Self.mtpWindowLogprobs(logits: $0, tokens: scores, k: logprobK)
         }
         let deferredNonFinite: MLXArray?
-        if let nonFinite, windowLogits == nil && shortlist == nil && accept == nil
-            && scores.ndim == 1 && scores.dtype == .int32
-            && nonFinite.ndim == 1 && nonFinite.dtype == .int32
+        if let nonFinite,
+            windowLogits == nil && shortlist == nil && accept == nil
+                && scores.ndim == 1 && scores.dtype == .int32
+                && nonFinite.ndim == 1 && nonFinite.dtype == .int32
         {
             deferredNonFinite = nonFinite
         } else {
-            if let nonFinite { scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite) }
+            if let nonFinite {
+                scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+            }
             deferredNonFinite = nil
         }
         return (

@@ -276,7 +276,8 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     private var fusedInProj: Linear?
     private var fusedInputSourceSignature: [MLXArray]?
     private var fusedInputPermanentlyIneligible = false
-    private static let projectionCheck = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN35_GDN_PROJECTION_CHECK"] != "0"
+    private static let projectionCheck =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN35_GDN_PROJECTION_CHECK"] != "0"
     /// Qwen4 multirow decode: the last step's batched states and the row
     /// views it staged (see `cbv2Recurrent`). Not a module parameter.
     private let qwen4RowBatch = Qwen4GDNRowBatch()
@@ -1517,7 +1518,8 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                     ?? MLXArray.zeros(
                         [1, numVHeads, headVDim, headKDim], dtype: .float32))
         }
-        let replayStacks = !exactTargetVerify && qkNormalization == .qwen4L2
+        let replayStacks =
+            !exactTargetVerify && qkNormalization == .qwen4L2
             && Qwen4ExpGDNDeferred.replayWindow(rows: B, positions: S)
         if B > 1, replayStacks,
             let normed = qwen4MultirowDeferredVerify(
@@ -1800,7 +1802,8 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                             convStack: convStack, ssmStack: ssmStack)
                     } else {
                         try evaluation.stageCaptured(
-                            modelLayerIndex: modelLayerIndex, conv: convStack, ssm: ssmStack, positions: S)
+                            modelLayerIndex: modelLayerIndex, conv: convStack, ssm: ssmStack,
+                            positions: S)
                     }
                 } catch {
                     preconditionFailure(
@@ -3280,7 +3283,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         self.model = Qwen35TextModelInner(args)
 
         if !args.tieWordEmbeddings {
-            _lmHead.wrappedValue = Linear(args.hiddenSize, args.outputHeadSize ?? args.vocabularySize, bias: false)
+            _lmHead.wrappedValue = Linear(
+                args.hiddenSize, args.outputHeadSize ?? args.vocabularySize, bias: false)
         }
 
         // Attach MTP head only when enabled and config declares MTP layers.

@@ -165,7 +165,8 @@ extension KernelTests {
             let k = 2304
             let sizes = [3072, 384, 24, 3072, 1024, 1024]
             let parts = sizes.enumerated().map {
-                (MLXRandom.normal([$0.element, k], key: MLXRandom.key(UInt64(900 + $0.offset))) * 0.04)
+                (MLXRandom.normal([$0.element, k], key: MLXRandom.key(UInt64(900 + $0.offset)))
+                    * 0.04)
                     .asType(.bfloat16)
             }
             var out = MLXRandom.normal([2304, 3072], key: MLXRandom.key(910)) * 0.04
@@ -177,15 +178,18 @@ extension KernelTests {
             let segments = parts.map { Inkling2Kernels.Segment(input: 0, weight: $0) }
             func with<T>(_ tilesOnly: Bool, _ body: () throws -> T) rethrows -> T {
                 try Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
-                    try Inkling2BytesProjection.$tilesOnlyOverride.withValue(tilesOnly, operation: body)
+                    try Inkling2BytesProjection.$tilesOnlyOverride.withValue(
+                        tilesOnly, operation: body)
                 }
             }
             func bytes(_ tilesOnly: Bool) throws -> Int {
                 Inkling2BytesProjection.invalidate(weights: parts + [output])
                 return try with(tilesOnly) {
                     let before = Inkling2BytesProjection.residentBytes()
-                    let inputs = try #require(Inkling2BytesProjection.codedBank(parts, preSizes: sizes))
-                    let one = try #require(Inkling2BytesProjection.codedBank([output], preSizes: [2304]))
+                    let inputs = try #require(
+                        Inkling2BytesProjection.codedBank(parts, preSizes: sizes))
+                    let one = try #require(
+                        Inkling2BytesProjection.codedBank([output], preSizes: [2304]))
                     #expect(inputs.packedPreTile != nil && one.packedPreTile != nil)
                     #expect((inputs.packed == nil) == tilesOnly && (one.packed == nil) == tilesOnly)
                     #expect(Inkling2BytesProjection.hasTilesOnly(parts) == tilesOnly)
@@ -225,7 +229,8 @@ extension KernelTests {
             try with(true) {
                 #expect(
                     Inkling2BytesProjection.outputGateProduct(
-                        attended: y, products: gate, offset: 3480, weight: output, outType: .bfloat16) == nil)
+                        attended: y, products: gate, offset: 3480, weight: output,
+                        outType: .bfloat16) == nil)
                 let input = Inkling2Kernels.TransformedInput.gateTails(
                     vals: vals, parts: tails, norms: [norm], eps: 1e-6)
                 #expect(
@@ -246,7 +251,8 @@ extension KernelTests {
                 eval(single, raw)
                 #expect(Self.bitsEqual(single, raw))
             }
-            #expect(Inkling2BytesProjection.cachedEntryCounts(for: parts + [output]).codes == singles)
+            #expect(
+                Inkling2BytesProjection.cachedEntryCounts(for: parts + [output]).codes == singles)
         }
 
         /// `DARKBLOOM_INKLING2_PREFILL_UNEMBED=0`: no way to the output layer's product codes it, not
@@ -257,13 +263,15 @@ extension KernelTests {
                 (MLXRandom.normal(
                     [Inkling2BytesProjection.unembedRows, k], key: MLXRandom.key(940)) * 0.04)
                 .asType(.bfloat16)
-            let other = (MLXRandom.normal([1024, k], key: MLXRandom.key(941)) * 0.04).asType(.bfloat16)
+            let other = (MLXRandom.normal([1024, k], key: MLXRandom.key(941)) * 0.04).asType(
+                .bfloat16)
             let x = (MLXRandom.normal([1, k], key: MLXRandom.key(942)) * 0.5).asType(.bfloat16)
             eval(w, other, x)
             defer { Inkling2BytesProjection.invalidate(weights: [w, other]) }
             func with<T>(_ codes: Bool, _ body: () throws -> T) rethrows -> T {
                 try Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
-                    try Inkling2BytesProjection.$prefillUnembedOverride.withValue(codes, operation: body)
+                    try Inkling2BytesProjection.$prefillUnembedOverride.withValue(
+                        codes, operation: body)
                 }
             }
             let raw = try #require(

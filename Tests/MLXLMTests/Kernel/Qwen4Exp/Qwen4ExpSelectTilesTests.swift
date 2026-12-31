@@ -53,8 +53,10 @@ extension KernelTests {
                                 return (scores, result.selected.asArray(Int32.self))
                             }
                         }
-                        let today = select(false), before = Qwen4ExpSelectTiles.calls
-                        let tiles = select(true), after = Qwen4ExpSelectTiles.calls
+                        let today = select(false)
+                        let before = Qwen4ExpSelectTiles.calls
+                        let tiles = select(true)
+                        let after = Qwen4ExpSelectTiles.calls
                         #expect(tiles.scores == today.scores, "\(blocks), \(queryTokens) rows")
                         #expect(tiles.blocks == today.blocks, "\(blocks), \(queryTokens) rows")
                         #expect(after.scores == before.scores + 1)
@@ -83,7 +85,8 @@ extension KernelTests {
                         ).selected.asArray(Int32.self)
                     }
                 }
-                let today = chosen(false, bank: nil), before = Qwen4ExpSelectTiles.calls
+                let today = chosen(false, bank: nil)
+                let before = Qwen4ExpSelectTiles.calls
                 #expect(chosen(true, bank: 0) == today, "\(queryTokens) rows")
                 #expect(Qwen4ExpSelectTiles.calls.scores == before.scores + 1)
                 #expect(Qwen4ExpSelectTiles.calls.choices == before.choices + 1)
@@ -109,7 +112,8 @@ extension KernelTests {
                         )
                     }
                 }
-                let today = try select(false), before = Qwen4ExpSelectTiles.calls
+                let today = try select(false)
+                let before = Qwen4ExpSelectTiles.calls
                 let tiles = try select(true)
                 #expect(tiles == today, "\(blocks) blocks, \(queryTokens) rows")
                 #expect(Qwen4ExpSelectTiles.calls.scores == before.scores + 1)

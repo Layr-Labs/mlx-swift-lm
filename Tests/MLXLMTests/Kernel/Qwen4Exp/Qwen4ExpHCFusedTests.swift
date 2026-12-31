@@ -90,9 +90,10 @@ extension KernelTests {
                         #expect(ok == (b == 3 && t * b == width))
                     }
                 }
-                for k in ["DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS", "DARKBLOOM_QWEN4_MTP_HEAD6",
-                    "DARKBLOOM_QWEN4_MTP_ACCEPT3", "DARKBLOOM_QWEN4_GDN_MULTIROW_DEFERRED"]
-                {
+                for k in [
+                    "DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS", "DARKBLOOM_QWEN4_MTP_HEAD6",
+                    "DARKBLOOM_QWEN4_MTP_ACCEPT3", "DARKBLOOM_QWEN4_GDN_MULTIROW_DEFERRED",
+                ] {
                     var other = env
                     other[k] = "0"
                     #expect(allowed(other, "Apple M5 Ultra", "applegpu_g17d") == nil)
@@ -110,7 +111,8 @@ extension KernelTests {
         }
 
         #if DEBUG
-        @Test(.enabled(if: ProcessInfo.processInfo.environment["DARKBLOOM_FOLD3_DEVICE_TEST"] == "1"))
+        @Test(
+            .enabled(if: ProcessInfo.processInfo.environment["DARKBLOOM_FOLD3_DEVICE_TEST"] == "1"))
         func foldedB3BothResidualFormsMatch() throws {
             try #require(Device.defaultDevice().deviceType == .gpu)
             try #require(GPU.deviceInfo().architecture == "applegpu_g17d")
@@ -761,17 +763,20 @@ extension KernelTests {
             }
             for model in ["qwen4_moe", "qwen4_moe_text", "qwen4"] {
                 for gpu in ["Apple M5 Ultra", "Apple M3 Ultra"] {
-                    #expect(Down.wideEnabled(modelType: model, gpu: gpu, environment: [:])
-                        == (model != "qwen4" && gpu == "Apple M5 Ultra"))
-                    #expect(!Down.wideEnabled(
-                        modelType: model, gpu: gpu, environment: [Down.wideFlag: "0"]))
+                    #expect(
+                        Down.wideEnabled(modelType: model, gpu: gpu, environment: [:])
+                            == (model != "qwen4" && gpu == "Apple M5 Ultra"))
+                    #expect(
+                        !Down.wideEnabled(
+                            modelType: model, gpu: gpu, environment: [Down.wideFlag: "0"]))
                 }
             }
             // Another M5 takes it only when asked to.
             for (value, on) in [(nil, false), ("0", false), ("1", true)] as [(String?, Bool)] {
-                #expect(Down.wideEnabled(
-                    modelType: "qwen4_moe_text", gpu: "Apple M5 Max",
-                    environment: value.map { [Down.wideFlag: $0] } ?? [:]) == on)
+                #expect(
+                    Down.wideEnabled(
+                        modelType: "qwen4_moe_text", gpu: "Apple M5 Max",
+                        environment: value.map { [Down.wideFlag: $0] } ?? [:]) == on)
             }
         }
 
@@ -849,11 +854,13 @@ extension KernelTests {
                 eval(folded.0, folded.1, folded.2, plain.0, plain.2, finalMixed)
                 #expect(Qwen4ExpHCFusedInvocation.prefillSnapshot() == before + 3, "\(label)")
                 // The opt-in up projection yields to the affine tile where it applies.
-                let affine = Qwen4ExpAffineQMM.isEnabled()
+                let affine =
+                    Qwen4ExpAffineQMM.isEnabled()
                     && Qwen4ExpAffineQMM.matchesGeometry(
                         tokens: tokens, inputDim: c.lowRank, outputDim: 4 * c.hidden,
                         bits: c.upBits, groupSize: 64)
-                let nax = optIn && Qwen4ExpHCPrefillNax.available
+                let nax =
+                    optIn && Qwen4ExpHCPrefillNax.available
                     && NAXKernelEnablement.provenForHost(.qwen4HCPrefillNAX)
                     && tokens >= Qwen4ExpHCPrefillNax.minimumRows && !affine
                 #expect(

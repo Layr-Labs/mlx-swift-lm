@@ -1,12 +1,13 @@
 // Copyright © 2026 Eigen Labs.
 
+import Foundation
+import MLXLMCommon
+
 #if canImport(Darwin)
 import Darwin
 #else
 import Glibc
 #endif
-import Foundation
-import MLXLMCommon
 
 /// Page-aligned tensor payload reads for an F_NOCACHE/F_RDAHEAD descriptor.
 ///
@@ -161,7 +162,9 @@ private final class ChunkCheckResult: @unchecked Sendable {
     }
 }
 
-private func systemPread(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t) -> Int {
+private func systemPread(
+    _ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t
+) -> Int {
     #if canImport(Darwin)
     Darwin.pread(fd, bytes, count, offset)
     #else

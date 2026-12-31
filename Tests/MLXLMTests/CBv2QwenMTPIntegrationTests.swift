@@ -2371,7 +2371,8 @@ struct CBv2QwenMTPIntegrationTests {
         #expect(observedModel.hiddenPositionIDs == controlModel.hiddenPositionIDs)
         if mode == .rectangular {
             withKnownIssue(
-                "Rectangular Qwen MTP tracing adds top-two reductions; 0.11.1", isIntermittent: false
+                "Rectangular Qwen MTP tracing adds top-two reductions; 0.11.1",
+                isIntermittent: false
             ) {
                 #expect(
                     observedModel.topTwoCalls == controlModel.topTwoCalls,
@@ -2380,7 +2381,8 @@ struct CBv2QwenMTPIntegrationTests {
         }
         #expect(snapshot.omittedRecords == 0)
         try withKnownIssue(
-            "Rectangular Qwen MTP omits rejected and confirmed logit records; 0.11.1", isIntermittent: false
+            "Rectangular Qwen MTP omits rejected and confirmed logit records; 0.11.1",
+            isIntermittent: false
         ) {
             #expect(snapshot.records.contains { $0.outcome == "speculative_suffix" })
             let confirmed = try #require(snapshot.records.first { $0.outcome == "confirmed" })
@@ -2390,8 +2392,13 @@ struct CBv2QwenMTPIntegrationTests {
             #expect(confirmed.topTwoIDs[0] == actual.tokens[3])
             #expect(confirmed.seedToken == actual.tokens[confirmed.outputBase - 1])
             #expect(confirmed.cacheOffset == 3 + confirmed.outputBase - 1)
-            #expect(confirmed.phase == (mode == .rectangular ? "rectangular_verify" : "serial_verify"))
-        } when: { mode == .rectangular } matching: { _ in snapshot.records.isEmpty }
+            #expect(
+                confirmed.phase == (mode == .rectangular ? "rectangular_verify" : "serial_verify"))
+        } when: {
+            mode == .rectangular
+        } matching: { _ in
+            snapshot.records.isEmpty
+        }
         #expect(try observed.takeLogitDiagnosticSnapshot()?.records.isEmpty == true)
         try observed.configureLogitDiagnostic(nil)
         #expect(try observed.takeLogitDiagnosticSnapshot() == nil)

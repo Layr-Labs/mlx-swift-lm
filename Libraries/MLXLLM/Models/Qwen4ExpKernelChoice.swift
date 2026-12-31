@@ -52,7 +52,8 @@ enum Qwen4ExpKernelChoice {
         }
         let ratio = ratios.sorted()[pairCount / 2]
         let chosen = ratio < cutoff
-        let message = "[qwen4-kernel-choice] \(label) upper median relative time "
+        let message =
+            "[qwen4-kernel-choice] \(label) upper median relative time "
             + String(format: "%.4f", ratio) + (chosen ? " selected\n" : " kept original\n")
         FileHandle.standardError.write(Data(message.utf8))
         return chosen

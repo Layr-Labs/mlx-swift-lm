@@ -21,10 +21,13 @@ struct CBv2FullSequenceKVInTurnTests {
         var generator = SystemRandomNumberGenerator()
         var longest = 0
         for step in 0 ..< 600 {
-            let back = min(rows[0].absoluteOffset, step % 3 == 0 ? Int.random(in: 0 ... 5, using: &generator) : 0)
+            let back = min(
+                rows[0].absoluteOffset,
+                step % 3 == 0 ? Int.random(in: 0 ... 5, using: &generator) : 0)
             let n = step % 50 == 7 ? 70 : Int.random(in: 1 ... 4, using: &generator)
             let shape = [1, 2, n, 16]
-            let keys = MLXRandom.normal(shape, key: MLXRandom.key(UInt64(2 * step))).asType(.bfloat16)
+            let keys = MLXRandom.normal(shape, key: MLXRandom.key(UInt64(2 * step))).asType(
+                .bfloat16)
             let values = MLXRandom.normal(shape, key: MLXRandom.key(UInt64(2 * step + 1)))
                 .asType(.bfloat16)
             let views = rows.map { row in

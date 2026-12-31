@@ -139,51 +139,55 @@ enum Qwen4ExpFinalHCFused {
         let width = mixer.hcCount * mixer.hiddenSize
         var good: Swift.Set<Int> = []
         for rows in rowWidths {
-            let same = (try? withError { fault -> Bool in
-                var checks: [MLXArray] = []
-                for (probe, scale) in [Float(0.02), 1.1, 2.5].enumerated() {
-                    func random(_ size: Int, _ salt: Int) -> MLXArray {
-                        let seed = UInt64(0x4648_5230 + 64 * rows + 4 * probe + salt)
-                        return (MLXRandom.normal([1, rows, size], key: MLXRandom.key(seed)) * scale)
-                            .asType(.bfloat16)
-                    }
-                    let hyper = random(width, 0)
-                    let branch = random(mixer.hiddenSize, 1)
-                    let injection = random(mixer.hcCount, 2)
-                    guard let plan = rowPlan(mixer, hyper, zeroInject: zeroInject) else {
-                        return false
-                    }
-                    for pending in [nil, (branch, injection)] as [(MLXArray, MLXArray)?] {
-                        guard
-                            let out = Qwen4ExpHCFused.apply(
-                                plan, hyper: hyper, pending: pending, norm: mixer.hcNorm,
-                                down: mixer.inputMixWeightDown, injection: zeroInject)
-                        else { return false }
-                        for row in 0 ..< rows {
-                            let r = row ..< row + 1
-                            var alone = hyper[0..., r]
-                            if let pending {
-                                let weighted =
-                                    pending.0[0..., r].expandedDimensions(axis: -2)
-                                    * pending.1[0..., r].expandedDimensions(axis: -1)
-                                alone = Qwen4ExpActivation.keep(
-                                    alone + weighted.reshaped(alone.shape))
-                            }
-                            for (a, b) in [
-                                (out.0[0..., r], alone),
-                                (out.1[0..., r], mixer.projectCanonical(alone).mixed),
-                            ] {
-                                guard a.shape == b.shape, a.dtype == b.dtype else { return false }
-                                checks.append(
-                                    all(a.view(dtype: .uint16) .== b.view(dtype: .uint16)))
+            let same =
+                (try? withError { fault -> Bool in
+                    var checks: [MLXArray] = []
+                    for (probe, scale) in [Float(0.02), 1.1, 2.5].enumerated() {
+                        func random(_ size: Int, _ salt: Int) -> MLXArray {
+                            let seed = UInt64(0x4648_5230 + 64 * rows + 4 * probe + salt)
+                            return
+                                (MLXRandom.normal([1, rows, size], key: MLXRandom.key(seed)) * scale)
+                                .asType(.bfloat16)
+                        }
+                        let hyper = random(width, 0)
+                        let branch = random(mixer.hiddenSize, 1)
+                        let injection = random(mixer.hcCount, 2)
+                        guard let plan = rowPlan(mixer, hyper, zeroInject: zeroInject) else {
+                            return false
+                        }
+                        for pending in [nil, (branch, injection)] as [(MLXArray, MLXArray)?] {
+                            guard
+                                let out = Qwen4ExpHCFused.apply(
+                                    plan, hyper: hyper, pending: pending, norm: mixer.hcNorm,
+                                    down: mixer.inputMixWeightDown, injection: zeroInject)
+                            else { return false }
+                            for row in 0 ..< rows {
+                                let r = row ..< row + 1
+                                var alone = hyper[0..., r]
+                                if let pending {
+                                    let weighted =
+                                        pending.0[0..., r].expandedDimensions(axis: -2)
+                                        * pending.1[0..., r].expandedDimensions(axis: -1)
+                                    alone = Qwen4ExpActivation.keep(
+                                        alone + weighted.reshaped(alone.shape))
+                                }
+                                for (a, b) in [
+                                    (out.0[0..., r], alone),
+                                    (out.1[0..., r], mixer.projectCanonical(alone).mixed),
+                                ] {
+                                    guard a.shape == b.shape, a.dtype == b.dtype else {
+                                        return false
+                                    }
+                                    checks.append(
+                                        all(a.view(dtype: .uint16) .== b.view(dtype: .uint16)))
+                                }
                             }
                         }
                     }
-                }
-                try fault.check()
-                try checkedEval(checks)
-                return checks.allSatisfy { $0.item(Bool.self) }
-            }) ?? false
+                    try fault.check()
+                    try checkedEval(checks)
+                    return checks.allSatisfy { $0.item(Bool.self) }
+                }) ?? false
             if same { good.insert(rows) }
         }
         lock.withLock { verifiedRows[ObjectIdentifier(mixer)] = good }
@@ -245,8 +249,9 @@ enum Qwen4ExpFinalHCFused {
         for (probe, (tokens, scale)) in [
             (1, Float(0.7)), (2, Float(2.5)), (3, Float(0.02)), (4, Float(1.1)),
         ].enumerated() where ok {
-            let x = (MLXRandom.normal(
-                [1, tokens, width], key: MLXRandom.key(UInt64(0x4648_4330 + probe))) * scale)
+            let x =
+                (MLXRandom.normal(
+                    [1, tokens, width], key: MLXRandom.key(UInt64(0x4648_4330 + probe))) * scale)
                 .asType(.bfloat16)
             guard
                 let plan = Qwen4ExpHCFused.plan(

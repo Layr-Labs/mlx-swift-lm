@@ -69,11 +69,13 @@ struct Inkling2PackedLoadTests {
                 attention.keyProjection.weight,
             ]
             if layer.isFull {
-                let keys = try #require(attention.keyConvolution as? Inkling2DynamicShortConvolution)
+                let keys = try #require(
+                    attention.keyConvolution as? Inkling2DynamicShortConvolution)
                 let values = try #require(
                     attention.valueConvolution as? Inkling2DynamicShortConvolution)
                 inputs += [
-                    keys.weightProjection, attention.valueProjection.weight, values.weightProjection,
+                    keys.weightProjection, attention.valueProjection.weight,
+                    values.weightProjection,
                 ]
             } else {
                 inputs.append(attention.valueProjection.weight)
@@ -82,7 +84,8 @@ struct Inkling2PackedLoadTests {
             try with(true) {
                 #expect(Inkling2BytesProjection.hasTilesOnly(inputs), "inputs of layer \(index)")
                 #expect(Inkling2BytesProjection.hasTilesOnly([output]), "output of layer \(index)")
-                let x = (MLXRandom.normal([2, 2_304], key: MLXRandom.key(UInt64(40 + index))) * 0.5)
+                let x =
+                    (MLXRandom.normal([2, 2_304], key: MLXRandom.key(UInt64(40 + index))) * 0.5)
                     .asType(.bfloat16)
                 let segments = inputs.map { Inkling2Kernels.Segment(input: 0, weight: $0) }
                 let coded = try #require(

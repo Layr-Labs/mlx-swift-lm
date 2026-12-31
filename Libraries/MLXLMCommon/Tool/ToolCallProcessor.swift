@@ -1822,7 +1822,8 @@ public class ToolCallProcessor {
         // that precedes a still-open frame in the same chunk; so do the other
         // Qwen XML formats, `.json` and Gemma (`ToolParserFixes`).
         let keepsLeadingText =
-            qwenStructuredFrames || flintFrames || format == .lfm2 || format == .dsml || streaming != nil
+            qwenStructuredFrames || flintFrames || format == .lfm2 || format == .dsml
+            || streaming != nil
             || (ToolParserFixes.isEnabled && Self.keepsTextBeforeAnOpenFrame.contains(format))
 
         switch state {
@@ -2191,7 +2192,8 @@ public class ToolCallProcessor {
     /// dropped). The Qwen and Flint frames and every streamed format always
     /// keep it.
     private static let keepsTextBeforeAnOpenFrame: Set<ToolCallFormat> = [
-        .nemotron, .xmlFunction, .json, .gemma, .gemma4, .lfm2, .dsml, .glm4, .minimaxM2, .atem, .gptOSS,
+        .nemotron, .xmlFunction, .json, .gemma, .gemma4, .lfm2, .dsml, .glm4, .minimaxM2, .atem,
+        .gptOSS,
         .kimiK2,
     ]
 

@@ -87,7 +87,8 @@ enum Qwen4ExpGDNPrefillSeq {
     /// per-call config rebuild drops. Bounded.
     nonisolated(unsafe) private static var preparedLaunches: [PreparedKey: PreparedLaunch] = [:]
     nonisolated(unsafe) private static var pairLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
-    nonisolated(unsafe) private static var pair2FGLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var pair2FGLaunches: [Int: MLXFast.MLXFastKernel.Launch] =
+        [:]
     private static let preparedLaunchLimit = 64
 
     private static func geometry(q: MLXArray, v: MLXArray) -> Geometry {
@@ -100,7 +101,8 @@ enum Qwen4ExpGDNPrefillSeq {
         dtype == .float32 ? 16 : 32
     }
 
-    private static func kernel(blockT: Int, valueBlock: Int, deferY: Bool) -> MLXFast.MLXFastKernel {
+    private static func kernel(blockT: Int, valueBlock: Int, deferY: Bool) -> MLXFast.MLXFastKernel
+    {
         lock.lock()
         defer { lock.unlock() }
         let key = blockT * 1000 + valueBlock + (deferY ? 100_000 : 0)
@@ -220,9 +222,11 @@ enum Qwen4ExpGDNPrefillSeq {
             let plan = lock.withLock({ selected[geometry(q: q, v: v)] }),
             covers(q: q, v: v, valueBlock: plan.variant?.valueBlock ?? 32)
         else { return nil }
-        let usePair2FG = plan.pair2FGates && pair2FGatesQualified(tokens: q.dim(1))
+        let usePair2FG =
+            plan.pair2FGates && pair2FGatesQualified(tokens: q.dim(1))
             && Device.defaultDevice().deviceType == .gpu
-        let paired = plan.paired && q.dim(1).isMultiple(of: 4)
+        let paired =
+            plan.paired && q.dim(1).isMultiple(of: 4)
             && Device.defaultDevice().deviceType == .gpu
         guard usePair2FG || paired || plan.variant != nil else { return nil }
         let state = state.dtype == .float32 ? state : state.asType(.float32)
@@ -394,79 +398,88 @@ enum Qwen4ExpGDNPrefillSeq {
             first.q.dtype == .bfloat16, first.q.dim(2) == 16, first.v.dim(2) == 32,
             first.v.dim(3) == 128, Device.defaultDevice().deviceType == .gpu
         else { return false }
-        return (try? withError { error -> Bool in
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            let length = first.q.dim(1)
-            let aLog = (MLXRandom.normal([32], key: MLXRandom.key(9301)) * 0.5).asType(.bfloat16)
-            let dtBias = (MLXRandom.normal([32], key: MLXRandom.key(9302)) * 0.5).asType(.bfloat16)
-            eval(aLog, dtBias)
-            var coldProbes = [(w: Window, a: MLXArray, b: MLXArray)]()
-            for (i, t) in [length, length, minT, 74].enumerated() {
-                let base = randomWindow(
-                    seed: UInt64(9310 + i), T: t, keyHeads: 16, valueHeads: 32, keyDim: 128,
-                    valueDim: 128, dtype: .bfloat16)
-                let ab = (MLXRandom.normal([1, t, 64], key: MLXRandom.key(UInt64(9320 + i))) * 0.7)
-                    .asType(.bfloat16)
-                let rawA = ab[0..., 0..., 0 ..< 32]
-                let rawB = ab[0..., 0..., 32 ..< 64]
-                let gates = Qwen4ExpFusions.gdnGates(a: rawA, b: rawB, aLog: aLog, dtBias: dtBias)
-                let st = i == 1 ? MLXArray.zeros(base.state.shape, dtype: .float32) : base.state
-                eval(ab, gates.g, gates.beta, st)
-                let w = Window(
-                    q: base.q, k: base.k, v: base.v, g: gates.g, beta: gates.beta, state: st)
-                let got = pair2FGates(
-                    q: w.q, k: w.k, v: w.v, a: rawA, b: rawB, aLog: aLog, dtBias: dtBias,
-                    state: w.state)
-                try error.check()
-                guard got.count == 2 else { return false }
-                let ref = run(
-                    q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state, valueBlock: 32,
-                    deferY: false)
-                try error.check()
-                guard try Qwen4ExpGDNPrefill.sameBits(got, [ref.0, ref.1]) else { return false }
-                if i < 2 { coldProbes.append((w, rawA, rawB)) }
-            }
-            if Qwen4PrefillSelectorActivation.deterministicSelection(
-                mode: fgatesMode, exact: true, qualified: pair2FGatesQualified(tokens: length)
-            ) { return true }
-            for extra in 0 ..< 4 {
-                let base = randomWindow(
-                    seed: UInt64(9340 + extra), T: length, keyHeads: 16, valueHeads: 32,
-                    keyDim: 128, valueDim: 128, dtype: .bfloat16)
-                let ab =
-                    (MLXRandom.normal([1, length, 64], key: MLXRandom.key(UInt64(9350 + extra)))
+        return
+            (try? withError { error -> Bool in
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                let length = first.q.dim(1)
+                let aLog = (MLXRandom.normal([32], key: MLXRandom.key(9301)) * 0.5).asType(
+                    .bfloat16)
+                let dtBias = (MLXRandom.normal([32], key: MLXRandom.key(9302)) * 0.5).asType(
+                    .bfloat16)
+                eval(aLog, dtBias)
+                var coldProbes = [(w: Window, a: MLXArray, b: MLXArray)]()
+                for (i, t) in [length, length, minT, 74].enumerated() {
+                    let base = randomWindow(
+                        seed: UInt64(9310 + i), T: t, keyHeads: 16, valueHeads: 32, keyDim: 128,
+                        valueDim: 128, dtype: .bfloat16)
+                    let ab =
+                        (MLXRandom.normal([1, t, 64], key: MLXRandom.key(UInt64(9320 + i))) * 0.7)
+                        .asType(.bfloat16)
+                    let rawA = ab[0..., 0..., 0 ..< 32]
+                    let rawB = ab[0..., 0..., 32 ..< 64]
+                    let gates = Qwen4ExpFusions.gdnGates(
+                        a: rawA, b: rawB, aLog: aLog, dtBias: dtBias)
+                    let st = i == 1 ? MLXArray.zeros(base.state.shape, dtype: .float32) : base.state
+                    eval(ab, gates.g, gates.beta, st)
+                    let w = Window(
+                        q: base.q, k: base.k, v: base.v, g: gates.g, beta: gates.beta, state: st)
+                    let got = pair2FGates(
+                        q: w.q, k: w.k, v: w.v, a: rawA, b: rawB, aLog: aLog, dtBias: dtBias,
+                        state: w.state)
+                    try error.check()
+                    guard got.count == 2 else { return false }
+                    let ref = run(
+                        q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state,
+                        valueBlock: 32,
+                        deferY: false)
+                    try error.check()
+                    guard try Qwen4ExpGDNPrefill.sameBits(got, [ref.0, ref.1]) else { return false }
+                    if i < 2 { coldProbes.append((w, rawA, rawB)) }
+                }
+                if Qwen4PrefillSelectorActivation.deterministicSelection(
+                    mode: fgatesMode, exact: true, qualified: pair2FGatesQualified(tokens: length)
+                ) {
+                    return true
+                }
+                for extra in 0 ..< 4 {
+                    let base = randomWindow(
+                        seed: UInt64(9340 + extra), T: length, keyHeads: 16, valueHeads: 32,
+                        keyDim: 128, valueDim: 128, dtype: .bfloat16)
+                    let ab =
+                        (MLXRandom.normal(
+                            [1, length, 64], key: MLXRandom.key(UInt64(9350 + extra)))
                         * 0.7).asType(.bfloat16)
-                eval(ab)
-                coldProbes.append((base, ab[0..., 0..., 0 ..< 32], ab[0..., 0..., 32 ..< 64]))
-            }
-            let race = try Qwen4ExpHCPrefillNax.coldRace(
-                "GDN paired prefill gates T=\(length)", pairs: 10, warmup: 2, cutoff: 0.985
-            ) { alt in
-                var outs = [MLXArray]()
-                outs.reserveCapacity(coldProbes.count * 2)
-                for p in coldProbes {
-                    if alt {
-                        let o = pair2FGates(
-                            q: p.w.q, k: p.w.k, v: p.w.v, a: p.a, b: p.b,
-                            aLog: aLog, dtBias: dtBias, state: p.w.state)
-                        outs.append(contentsOf: o)
-                    } else {
-                        let gates = Qwen4ExpFusions.gdnGates(
-                            a: p.a, b: p.b, aLog: aLog, dtBias: dtBias)
-                        let ww = Window(
-                            q: p.w.q, k: p.w.k, v: p.w.v, g: gates.g, beta: gates.beta,
-                            state: p.w.state)
-                        let r = incumbent(ww)
-                        outs.append(r.0)
-                        outs.append(r.1)
+                    eval(ab)
+                    coldProbes.append((base, ab[0..., 0..., 0 ..< 32], ab[0..., 0..., 32 ..< 64]))
+                }
+                let race = try Qwen4ExpHCPrefillNax.coldRace(
+                    "GDN paired prefill gates T=\(length)", pairs: 10, warmup: 2, cutoff: 0.985
+                ) { alt in
+                    var outs = [MLXArray]()
+                    outs.reserveCapacity(coldProbes.count * 2)
+                    for p in coldProbes {
+                        if alt {
+                            let o = pair2FGates(
+                                q: p.w.q, k: p.w.k, v: p.w.v, a: p.a, b: p.b,
+                                aLog: aLog, dtBias: dtBias, state: p.w.state)
+                            outs.append(contentsOf: o)
+                        } else {
+                            let gates = Qwen4ExpFusions.gdnGates(
+                                a: p.a, b: p.b, aLog: aLog, dtBias: dtBias)
+                            let ww = Window(
+                                q: p.w.q, k: p.w.k, v: p.w.v, g: gates.g, beta: gates.beta,
+                                state: p.w.state)
+                            let r = incumbent(ww)
+                            outs.append(r.0)
+                            outs.append(r.1)
+                        }
                     }
+                    try error.check()
+                    return outs
                 }
                 try error.check()
-                return outs
-            }
-            try error.check()
-            return race.won
-        }) ?? false
+                return race.won
+            }) ?? false
     }
 
     /// Qualify the paired schedule separately. Misaligned tails and a lost
@@ -478,47 +491,54 @@ enum Qwen4ExpGDNPrefillSeq {
             first.q.dim(2) == 16, first.v.dim(2) == 32, first.v.dim(3) == 128,
             Device.defaultDevice().deviceType == .gpu
         else { return false }
-        return (try? withError { error -> Bool in
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            let length = first.q.dim(1)
-            var inputs = [Window]()
-            for (i, t) in [length, length, length, minT, 76].enumerated() {
-                var w = i == 0 ? first : randomWindow(
-                    seed: UInt64(9200 + i), T: t, keyHeads: 16, valueHeads: 32, keyDim: 128,
-                    valueDim: 128, dtype: .bfloat16)
-                if i == 1 {
-                    w = Window(q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta,
-                        state: MLXArray.zeros(w.state.shape, dtype: .float32))
-                }
-                try error.check()
-                let result = pair(w)
-                try error.check()
-                guard result.count == 2 else { return false }
-                let ref = run(
-                    q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state,
-                    valueBlock: 32, deferY: false)
-                try error.check()
-                guard try Qwen4ExpGDNPrefill.sameBits(result, [ref.0, ref.1]) else { return false }
-                let (y, state) = incumbent(w)
-                try error.check()
-                guard try Qwen4ExpGDNPrefill.sameBits(result, [y, state]) else { return false }
-                if i < 3 { inputs.append(w) }
-            }
-            let faster = try Qwen4ExpKernelChoice.preferAlternative(
-                "GDN paired prefill", outputs: 2
-            ) { alternative, i in
-                if alternative {
-                    let result = pair(inputs[i])
+        return
+            (try? withError { error -> Bool in
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                let length = first.q.dim(1)
+                var inputs = [Window]()
+                for (i, t) in [length, length, length, minT, 76].enumerated() {
+                    var w =
+                        i == 0
+                        ? first
+                        : randomWindow(
+                            seed: UInt64(9200 + i), T: t, keyHeads: 16, valueHeads: 32, keyDim: 128,
+                            valueDim: 128, dtype: .bfloat16)
+                    if i == 1 {
+                        w = Window(
+                            q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta,
+                            state: MLXArray.zeros(w.state.shape, dtype: .float32))
+                    }
                     try error.check()
-                    return result
+                    let result = pair(w)
+                    try error.check()
+                    guard result.count == 2 else { return false }
+                    let ref = run(
+                        q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state,
+                        valueBlock: 32, deferY: false)
+                    try error.check()
+                    guard try Qwen4ExpGDNPrefill.sameBits(result, [ref.0, ref.1]) else {
+                        return false
+                    }
+                    let (y, state) = incumbent(w)
+                    try error.check()
+                    guard try Qwen4ExpGDNPrefill.sameBits(result, [y, state]) else { return false }
+                    if i < 3 { inputs.append(w) }
                 }
-                let (y, state) = incumbent(inputs[i])
+                let faster = try Qwen4ExpKernelChoice.preferAlternative(
+                    "GDN paired prefill", outputs: 2
+                ) { alternative, i in
+                    if alternative {
+                        let result = pair(inputs[i])
+                        try error.check()
+                        return result
+                    }
+                    let (y, state) = incumbent(inputs[i])
+                    try error.check()
+                    return [y, state]
+                }
                 try error.check()
-                return [y, state]
-            }
-            try error.check()
-            return faster
-        }) ?? false
+                return faster
+            }) ?? false
     }
 
     private static func randomWindow(
@@ -529,12 +549,15 @@ enum Qwen4ExpGDNPrefillSeq {
         let rawQ = MLXRandom.normal([1, T, keyHeads, keyDim], key: key[0])
         let rawK = MLXRandom.normal([1, T, keyHeads, keyDim], key: key[1])
         // L2-normalised q and k, as the layer's prework writes them.
-        let q = (rawQ * rsqrt((rawQ * rawQ).sum(axis: -1, keepDims: true))
+        let q =
+            (rawQ * rsqrt((rawQ * rawQ).sum(axis: -1, keepDims: true))
             * pow(Float(keyDim), -0.5)).asType(dtype)
         let k = (rawK * rsqrt((rawK * rawK).sum(axis: -1, keepDims: true))).asType(dtype)
         let v = MLXRandom.normal([1, T, valueHeads, valueDim], key: key[2]).asType(dtype)
-        let g = MLXRandom.uniform(low: Float(0.5), high: Float(1.0), [1, T, valueHeads], key: key[3])
-        let beta = MLXRandom.uniform(low: Float(0), high: Float(1), [1, T, valueHeads], key: key[4])
+        let g = MLXRandom.uniform(
+            low: Float(0.5), high: Float(1.0), [1, T, valueHeads], key: key[3])
+        let beta = MLXRandom.uniform(
+            low: Float(0), high: Float(1), [1, T, valueHeads], key: key[4])
         let state = MLXRandom.normal([1, valueHeads, valueDim, keyDim], key: key[5]) * 0.1
         eval(q, k, v, g, beta, state)
         return Window(q: q, k: k, v: v, g: g, beta: beta, state: state)
@@ -591,9 +614,10 @@ enum Qwen4ExpGDNPrefillSeq {
                 ?? gatedDeltaBlockedSeq(
                     q: w.q, k: w.k, v: w.v, g: w.g, beta: w.beta, state: w.state)
         }
-        var candidates: [(name: String, variant: Variant?, body: (Window) -> (MLXArray, MLXArray))] = [
-            ("shared", nil, shared)
-        ]
+        var candidates:
+            [(name: String, variant: Variant?, body: (Window) -> (MLXArray, MLXArray))] = [
+                ("shared", nil, shared)
+            ]
         for variant in passing {
             candidates.append(
                 (

@@ -96,7 +96,8 @@ struct CBv2MTPDraftsAheadTests {
         let target = Gemma4TextModel(
             try JSONDecoder.json5().decode(
                 Gemma4TextConfiguration.self,
-                from: Data(text("gemma4_text", 64, layers, shared: 0, vocab: Self.vocabulary).utf8)))
+                from: Data(text("gemma4_text", 64, layers, shared: 0, vocab: Self.vocabulary).utf8))
+        )
         let drafter = try Gemma4AssistantDraftModel(
             config: try JSONDecoder.json5().decode(
                 Gemma4AssistantConfiguration.self,

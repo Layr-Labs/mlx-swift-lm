@@ -21,7 +21,6 @@ final class Qwen35VisionFastPathTests: XCTestCase {
         XCTAssertFalse(Qwen35VisionFastPath.matchesGrid(pair, merge: 0, rows: 52))
     }
 
-
     private final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var value = 0
@@ -154,10 +153,14 @@ final class Qwen35VisionFastPathTests: XCTestCase {
             for off in ["0", "false", "no", " OFF ", ""] {
                 XCTAssertFalse(enabled("qwen4_moe_vision", ultra, off), off)
             }
-            for gpu in [max, "applegpu_g17p", "applegpu_g16s", "applegpu_g15d", "applegpu_g18d", ""] {
+            for gpu in [
+                max, "applegpu_g17p", "applegpu_g16s", "applegpu_g15d", "applegpu_g18d", "",
+            ] {
                 XCTAssertFalse(enabled("qwen4_moe_vision", gpu, nil), gpu)
             }
-            for type in ["qwen3_5", "qwen3_6_moe", "qwen3_8_moe_vision", "qwen3_vl", "qwen4_exp", ""] {
+            for type in [
+                "qwen3_5", "qwen3_6_moe", "qwen3_8_moe_vision", "qwen3_vl", "qwen4_exp", "",
+            ] {
                 XCTAssertFalse(enabled(type, ultra, nil), type)
             }
             XCTAssertTrue(enabled("qwen3_5", ultra, "1"))

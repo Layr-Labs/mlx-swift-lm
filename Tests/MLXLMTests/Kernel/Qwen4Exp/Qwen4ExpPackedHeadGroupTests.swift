@@ -44,8 +44,9 @@ extension KernelTests {
                 let rows = shape[0] * shape[1]
                 let before = CBv2WayCounts.bySize(.packedHead)[rows] ?? 0
                 for scale in [Float(0.02), 1, 90] {
-                    var x = MLXRandom.normal(
-                        shape + [2048], key: MLXRandom.key(UInt64(800 + index))) * scale
+                    var x =
+                        MLXRandom.normal(
+                            shape + [2048], key: MLXRandom.key(UInt64(800 + index))) * scale
                     if scale == 90 {
                         x[shape[0] - 1, 0, 5] = MLXArray(Float.nan)
                         x[0, shape[1] - 1, 2047] = MLXArray(Float.infinity)

@@ -242,7 +242,8 @@ enum Qwen4ExpHCFused {
                             injection: injection)
                     else { return nil }
                     samples.append([
-                        sample(260, 1), plan.up.weight, plan.up.scales, biases, normed, sample(256, 2),
+                        sample(260, 1), plan.up.weight, plan.up.scales, biases, normed,
+                        sample(256, 2),
                     ])
                 }
                 let reference = upmixLaunch(key, kernel: original, allowPair: false)
@@ -281,7 +282,9 @@ enum Qwen4ExpHCFused {
                 }
                 return faster ? candidate : nil
             }
-            if let selected { launchCacheLock.withLock { upmixLaunchCache[key]?.paired = selected } }
+            if let selected {
+                launchCacheLock.withLock { upmixLaunchCache[key]?.paired = selected }
+            }
         }
     }
 
@@ -303,7 +306,8 @@ enum Qwen4ExpHCFused {
     }()
 
     /// `DARKBLOOM_QWEN4_HC_UPMIX_READS_FIRST=0` keeps the quad's interleaved reads.
-    private static let readsFirstUpmix = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_HC_UPMIX_READS_FIRST")
+    private static let readsFirstUpmix = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_HC_UPMIX_READS_FIRST")
     /// `DARKBLOOM_QWEN4_HC_UPMIX_WIDTHS=234`: the widths offered the quad launch.
     private static let quadUpmixWidths: [Int] = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_HC_UPMIX_WIDTHS"] ?? "34"
@@ -337,7 +341,8 @@ enum Qwen4ExpHCFused {
     }()
 
     /// Widths (tokens) whose up-mix takes the quad launch.
-    nonisolated(unsafe) private static var quadUpmixLaunches: [Int: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var quadUpmixLaunches: [Int: MLXFast.MLXFastKernel.Launch] =
+        [:]
 
     private static func quadUpmixLaunch(tokens: Int) -> MLXFast.MLXFastKernel.Launch? {
         launchCacheLock.withLock { quadUpmixLaunches[tokens] }
@@ -374,7 +379,8 @@ enum Qwen4ExpHCFused {
                             injection: injection)
                     else { return nil }
                     samples.append([
-                        sample(260, 1), plan.up.weight, plan.up.scales, biases, normed, sample(256, 2),
+                        sample(260, 1), plan.up.weight, plan.up.scales, biases, normed,
+                        sample(256, 2),
                     ])
                 }
                 let reference = upmixLaunch(key, kernel: original, allowPair: false)
@@ -407,8 +413,10 @@ enum Qwen4ExpHCFused {
             }
             let chosen = selected ?? nil
             if let chosen { launchCacheLock.withLock { quadUpmixLaunches[width] = chosen } }
-            FileHandle.standardError.write(Data(
-                "[qwen4-hc-upmix-quad] rows=\(width) \(chosen == nil ? "kept the current launch" : "bit-exact, selected")\n".utf8))
+            FileHandle.standardError.write(
+                Data(
+                    "[qwen4-hc-upmix-quad] rows=\(width) \(chosen == nil ? "kept the current launch" : "bit-exact, selected")\n"
+                        .utf8))
         }
     }
 
@@ -584,19 +592,25 @@ enum Qwen4ExpHCFused {
         let stockUpmixKernel = actKernel ?? (grouped ? groupedUpmixKernel : upmixKernel)
         let selectedUpmixKernel =
             Qwen4ExpHCUpmixLanes.verified && plan.up.bits == 8
-            ? (Qwen4ExpHCUpmixLanes.kernel(act: actKernel != nil, grouped: grouped) ?? stockUpmixKernel)
+            ? (Qwen4ExpHCUpmixLanes.kernel(act: actKernel != nil, grouped: grouped)
+                ?? stockUpmixKernel)
             : stockUpmixKernel
-        let upmixLaunch = plan.foldedUpmix?.select(
-            plan, selectedUpmixKernel, tokens: tokens,
-            enabled: actKernel != nil && grouped && tokenGrouped == nil && hyper.dtype == .bfloat16
-        ) ?? Self.upmixLaunch(
-            UpmixLaunchKey(
-                kernel: ObjectIdentifier(selectedUpmixKernel), tokens: tokens, hidden: plan.hidden,
-                hcCount: plan.hcCount, rows: plan.rows, dtype: hyper.dtype, bits: plan.up.bits,
-                groupSize: plan.up.groupSize, packsPerThread: plan.packsPerThread, grouped: grouped),
-            kernel: selectedUpmixKernel,
-            allowPair: plan.windowLimit == maxTokens && actKernel != nil && grouped
-                && tokenGrouped == nil && actOnceOverride == nil)
+        let upmixLaunch =
+            plan.foldedUpmix?.select(
+                plan, selectedUpmixKernel, tokens: tokens,
+                enabled: actKernel != nil && grouped && tokenGrouped == nil
+                    && hyper.dtype == .bfloat16
+            )
+            ?? Self.upmixLaunch(
+                UpmixLaunchKey(
+                    kernel: ObjectIdentifier(selectedUpmixKernel), tokens: tokens,
+                    hidden: plan.hidden,
+                    hcCount: plan.hcCount, rows: plan.rows, dtype: hyper.dtype, bits: plan.up.bits,
+                    groupSize: plan.up.groupSize, packsPerThread: plan.packsPerThread,
+                    grouped: grouped),
+                kernel: selectedUpmixKernel,
+                allowPair: plan.windowLimit == maxTokens && actKernel != nil && grouped
+                    && tokenGrouped == nil && actOnceOverride == nil)
         // `preCheckQuadUpmix`: the quad launch where it won at load.
         let quad =
             actKernel != nil && grouped && plan.windowLimit == maxTokens && tokenGrouped == nil
@@ -606,7 +620,9 @@ enum Qwen4ExpHCFused {
             ? quadUpmixLaunch(tokens: tokens) : nil
         func upmix(_ combined: MLXArray) -> [MLXArray] {
             if let quad, let activated {
-                let inputs = [combined, plan.up.weight, plan.up.scales, upBiases, normed, activated]
+                let inputs = [
+                    combined, plan.up.weight, plan.up.scales, upBiases, normed, activated,
+                ]
                 // Both copied windows' up-mix in one launch (`preCheckPairUpmix8`).
                 if let out = Qwen4ExpHCWindow.pairedUpmix(inputs) { return out }
                 return quad(inputs)
@@ -684,7 +700,9 @@ enum Qwen4ExpHCFused {
             pending.injection.dtype == .bfloat16,
             let launch = sharedBranchLaunch(tokens: tokens, weight: norm.weight.dtype)
         {
-            let outputs = launch([hyper, pending.branch, pending.injection, norm.weight, eps, inverse])
+            let outputs = launch([
+                hyper, pending.branch, pending.injection, norm.weight, eps, inverse,
+            ])
             return (outputs[0], outputs[1])
         }
         let residual = pending != nil
@@ -816,49 +834,52 @@ enum Qwen4ExpHCFused {
         else { return }
         let tokens = 512
         let wt = norm.weight.dtype
-        let ok = (try? withError { error -> Bool in
-            guard let n1 = normOnlyLaunch(tokens: tokens, weight: wt, probe: true),
-                let n2 = doubleInjectLaunch(tokens: tokens, weight: wt, probe: true)
-            else { return false }
-            func sample(_ width: Int, _ seed: UInt64) -> MLXArray {
-                MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed)).asType(.bfloat16)
-            }
-            let h = sample(8192, 8600)
-            let b1 = sample(2048, 8601)
-            let i1 = sample(4, 8602)
-            let b2 = sample(2048, 8603)
-            let i2 = sample(4, 8604)
-            let eps = MLXArray([norm.eps])
-            let inv = MLXArray([Float(1) / 2048])
-            let plan = PrefillPlan(hidden: 2048, hcCount: 4)
-            func baseline() -> [MLXArray] {
-                let (h1, normed1) = normalize(plan, hyper: h, pending: (b1, i1), norm: norm)
-                let (h2, normed2) = normalize(plan, hyper: h1, pending: (b2, i2), norm: norm)
-                return [normed1, h2, normed2]
-            }
-            func candidate() -> [MLXArray] {
-                guard let normed1 = n1([h, b1, i1, norm.weight, eps, inv]).first else { return [] }
-                let step2 = n2([h, b1, i1, b2, i2, norm.weight, eps, inv])
-                guard step2.count == 2 else { return [] }
-                return [normed1, step2[0], step2[1]]
-            }
-            let ref = baseline()
-            let got = candidate()
-            try error.check()
-            guard ref.count == 3, got.count == 3 else { return false }
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            try checkedEval(ref, got)
-            for (a, b) in zip(ref, got) {
-                guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16,
-                    arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).item(Bool.self)
+        let ok =
+            (try? withError { error -> Bool in
+                guard let n1 = normOnlyLaunch(tokens: tokens, weight: wt, probe: true),
+                    let n2 = doubleInjectLaunch(tokens: tokens, weight: wt, probe: true)
                 else { return false }
-            }
-            let useDouble = try Qwen4ExpKernelChoice.preferAlternative(
-                "double-inject residual norm", outputs: 3
-            ) { alt, _ in alt ? candidate() : baseline() }
-            try error.check()
-            return useDouble
-        }) ?? false
+                func sample(_ width: Int, _ seed: UInt64) -> MLXArray {
+                    MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed)).asType(.bfloat16)
+                }
+                let h = sample(8192, 8600)
+                let b1 = sample(2048, 8601)
+                let i1 = sample(4, 8602)
+                let b2 = sample(2048, 8603)
+                let i2 = sample(4, 8604)
+                let eps = MLXArray([norm.eps])
+                let inv = MLXArray([Float(1) / 2048])
+                let plan = PrefillPlan(hidden: 2048, hcCount: 4)
+                func baseline() -> [MLXArray] {
+                    let (h1, normed1) = normalize(plan, hyper: h, pending: (b1, i1), norm: norm)
+                    let (h2, normed2) = normalize(plan, hyper: h1, pending: (b2, i2), norm: norm)
+                    return [normed1, h2, normed2]
+                }
+                func candidate() -> [MLXArray] {
+                    guard let normed1 = n1([h, b1, i1, norm.weight, eps, inv]).first else {
+                        return []
+                    }
+                    let step2 = n2([h, b1, i1, b2, i2, norm.weight, eps, inv])
+                    guard step2.count == 2 else { return [] }
+                    return [normed1, step2[0], step2[1]]
+                }
+                let ref = baseline()
+                let got = candidate()
+                try error.check()
+                guard ref.count == 3, got.count == 3 else { return false }
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                try checkedEval(ref, got)
+                for (a, b) in zip(ref, got) {
+                    guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16,
+                        arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).item(Bool.self)
+                    else { return false }
+                }
+                let useDouble = try Qwen4ExpKernelChoice.preferAlternative(
+                    "double-inject residual norm", outputs: 3
+                ) { alt, _ in alt ? candidate() : baseline() }
+                try error.check()
+                return useDouble
+            }) ?? false
         launchCacheLock.withLock { doubleInjectWeight = ok ? wt : nil }
         let result = ok ? "selected" : "keeping the original norm"
         FileHandle.standardError.write(
@@ -894,41 +915,43 @@ enum Qwen4ExpHCFused {
         else { return }
         let tokens = 512
         let wt = norm.weight.dtype
-        let ok = (try? withError { error -> Bool in
-            guard let launch = sharedBranchLaunch(tokens: tokens, weight: wt, probe: true)
-            else { return false }
-            func sample(_ width: Int, _ seed: UInt64) -> MLXArray {
-                MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed)).asType(.bfloat16)
-            }
-            let inputs = [
-                sample(8192, 8500), sample(2048, 8501), sample(4, 8502), norm.weight,
-                MLXArray([norm.eps]), MLXArray([Float(1) / 2048]),
-            ]
-            let original = normKernel.prepare(
-                template: [("T", DType.bfloat16), ("WT", wt), ("H", 2048), ("RESIDUAL", true)],
-                grid: (512, 4, tokens), threadGroup: (512, 1, 1),
-                outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
-                outputDTypes: [.bfloat16, .bfloat16])
-            let ref = original(inputs)
-            let got = launch(inputs)
-            try error.check()
-            guard ref.count == 2, got.count == 2 else { return false }
-            CBv2DeferredHostFill.resolveBeforeEvaluation()
-            try checkedEval(ref, got)
-            for (a, b) in zip(ref, got) {
-                guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16,
-                    arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).item(Bool.self)
+        let ok =
+            (try? withError { error -> Bool in
+                guard let launch = sharedBranchLaunch(tokens: tokens, weight: wt, probe: true)
                 else { return false }
-            }
-            let useShared = try Qwen4ExpKernelChoice.preferAlternative(
-                "shared residual norm", outputs: 2
-            ) { shared, _ in (shared ? launch : original)(inputs) }
-            try error.check()
-            return useShared
-        }) ?? false
+                func sample(_ width: Int, _ seed: UInt64) -> MLXArray {
+                    MLXRandom.normal([1, tokens, width], key: MLXRandom.key(seed)).asType(.bfloat16)
+                }
+                let inputs = [
+                    sample(8192, 8500), sample(2048, 8501), sample(4, 8502), norm.weight,
+                    MLXArray([norm.eps]), MLXArray([Float(1) / 2048]),
+                ]
+                let original = normKernel.prepare(
+                    template: [("T", DType.bfloat16), ("WT", wt), ("H", 2048), ("RESIDUAL", true)],
+                    grid: (512, 4, tokens), threadGroup: (512, 1, 1),
+                    outputShapes: [[1, tokens, 8192], [1, tokens, 8192]],
+                    outputDTypes: [.bfloat16, .bfloat16])
+                let ref = original(inputs)
+                let got = launch(inputs)
+                try error.check()
+                guard ref.count == 2, got.count == 2 else { return false }
+                CBv2DeferredHostFill.resolveBeforeEvaluation()
+                try checkedEval(ref, got)
+                for (a, b) in zip(ref, got) {
+                    guard a.shape == b.shape, a.dtype == .bfloat16, b.dtype == .bfloat16,
+                        arrayEqual(a.view(dtype: .uint16), b.view(dtype: .uint16)).item(Bool.self)
+                    else { return false }
+                }
+                let useShared = try Qwen4ExpKernelChoice.preferAlternative(
+                    "shared residual norm", outputs: 2
+                ) { shared, _ in (shared ? launch : original)(inputs) }
+                try error.check()
+                return useShared
+            }) ?? false
         launchCacheLock.withLock { sharedBranchWeight = ok ? wt : nil }
         let result = ok ? "selected" : "keeping the original norm"
-        FileHandle.standardError.write(Data("[qwen4-hc-shared-branch] load-time self-check: \(result)\n".utf8))
+        FileHandle.standardError.write(
+            Data("[qwen4-hc-shared-branch] load-time self-check: \(result)\n".utf8))
     }
 
     /// `(mixed, injection)` from the up projection's raw rows: σ(up) times
@@ -1035,7 +1058,8 @@ enum Qwen4ExpHCFused {
 
     /// The stock up-mix kernel of a kind (`Qwen4ExpHCUpmixLanes.preCheck`).
     static func stockUpmixKernel(act: Bool, grouped: Bool) -> MLXFast.MLXFastKernel? {
-        act ? (grouped ? groupedUpmixActKernel : upmixActKernel)
+        act
+            ? (grouped ? groupedUpmixActKernel : upmixActKernel)
             : (grouped ? groupedUpmixKernel : upmixKernel)
     }
 
@@ -1661,7 +1685,8 @@ extension Qwen4ExpHCFused {
             ]
             // Match the exact folded variant selected for this bank and window.
             // A measured winner can skip the original launch cache lookup.
-            let eligible = residual && writesAct && hasFold && plan.windowLimit == maxTokens
+            let eligible =
+                residual && writesAct && hasFold && plan.windowLimit == maxTokens
                 && plan.hidden == 2048 && bank.rows == 256 && plan.foldRPT8
                 && foldRows == (tokens == 2 ? 4 : 8) && split == 16 && tokenGrouped == nil
             let window = eligible ? Qwen4ExpHCWindow.current : nil
@@ -1936,8 +1961,8 @@ extension Qwen4ExpHCFused {
         }
     }
 
-    nonisolated(unsafe) private static var normHybridFoldTC2Kernels:
-        [Int: MLXFast.MLXFastKernel] = [:]
+    nonisolated(unsafe) private static var normHybridFoldTC2Kernels: [Int: MLXFast.MLXFastKernel] =
+        [:]
 
     /// The folded token-pair launch (`Qwen4ExpHCFoldTC2`): token-major pairs on
     /// grid z, 4 down rows a threadgroup, 4 inject rows a threadgroup.
@@ -3265,7 +3290,9 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             header: qwen4HCActHeader
                 + windowProjectionHeader.replacingOccurrences(
                     of: limit,
-                    with: "static_assert(W >= 1 && W <= 4 && W * R * pitch <= 248, \"HC window staging\");"),
+                    with:
+                        "static_assert(W >= 1 && W <= 4 && W * R * pitch <= 248, \"HC window staging\");"
+                ),
             ensureRowContiguous: true
         ).prepare(
             template: [("T", DType.bfloat16)],
@@ -3315,7 +3342,9 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
                         observe: { samples.append(($0, $1)) })
                 }
                 try error.check()
-                guard samples.count == i + 1, let original, let act = original.act else { return nil }
+                guard samples.count == i + 1, let original, let act = original.act else {
+                    return nil
+                }
                 let ref = [original.hidden, original.normed, original.combined, act]
                 let got = trial(samples[i].1)
                 try error.check()
@@ -3360,11 +3389,14 @@ final class Qwen4ExpHCWindow: @unchecked Sendable {
             }
             if width == 4 {
                 // Its own error scope: a pair failure leaves the window on.
-                chosen.pair = (try? withError { pairError in
-                    try choosePair(trial, samples.map { $0.1 }, pairError)
-                }) ?? nil
+                chosen.pair =
+                    (try? withError { pairError in
+                        try choosePair(trial, samples.map { $0.1 }, pairError)
+                    }) ?? nil
                 FileHandle.standardError.write(
-                    Data("[qwen4-hc-pair] attn_hc pair8 \(chosen.pair != nil ? "on" : "off")\n".utf8))
+                    Data(
+                        "[qwen4-hc-pair] attn_hc pair8 \(chosen.pair != nil ? "on" : "off")\n".utf8)
+                )
                 FileHandle.standardError.write(
                     Data(
                         ("[qwen4-hc-pair] mlp_hc pair8 "
@@ -3598,7 +3630,9 @@ extension Qwen4ExpHCWindow {
         var mixedSums: MLXArray?
 
         init(hyper: MLXArray, branch: MLXArray, inject: MLXArray, emitSums: Bool = false) {
-            (self.hyper, self.branch, self.inject, self.emitSums) = (hyper, branch, inject, emitSums)
+            (self.hyper, self.branch, self.inject, self.emitSums) = (
+                hyper, branch, inject, emitSums
+            )
         }
     }
 
@@ -3635,7 +3669,9 @@ extension Qwen4ExpHCWindow {
         func callAsFunction(_ a: [MLXArray], _ b: [MLXArray]) -> ([MLXArray], [MLXArray])? {
             if Qwen4ExpHCPairFuse.normProjectPair8Enabled,
                 let fused = Qwen4ExpHCPairFuse.applyNormProjectPair8(a, b)
-            { return fused }
+            {
+                return fused
+            }
             let n = norm([a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2]])
             guard n.count == 4 else { return nil }
             let p = project([n[1], n[3], a[6], a[7], a[8], a[9], a[10], a[11]])
@@ -3707,8 +3743,10 @@ extension Qwen4ExpHCWindow {
     private static let pairNormKernel: MLXFast.MLXFastKernel? = windowPairNormSource.map {
         MLXFast.metalKernel(
             name: "qwen4_hc_norm_pair8",
-            inputNames: ["hyper", "branch", "inject", "weight", "eps", "inv", "hyper2", "branch2",
-                "inject2"],
+            inputNames: [
+                "hyper", "branch", "inject", "weight", "eps", "inv", "hyper2", "branch2",
+                "inject2",
+            ],
             outputNames: ["hidden", "normed", "hidden2", "normed2"], source: $0, header: "",
             ensureRowContiguous: true)
     }
@@ -3734,10 +3772,13 @@ extension Qwen4ExpHCWindow {
         let x = [1, 4, 8192]
         let pair = Pair(
             norm: normKernel.prepare(
-                template: [("T", DType.bfloat16), ("WT", trial.weightType), ("H", 2048),
-                    ("RESIDUAL", true)],
+                template: [
+                    ("T", DType.bfloat16), ("WT", trial.weightType), ("H", 2048),
+                    ("RESIDUAL", true),
+                ],
                 grid: (512, 4, 8), threadGroup: (512, 1, 1),
-                outputShapes: [x, x, x, x], outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]),
+                outputShapes: [x, x, x, x],
+                outputDTypes: [.bfloat16, .bfloat16, .bfloat16, .bfloat16]),
             project: pairProjectKernel.prepare(
                 template: [("T", DType.bfloat16), ("HOIST", Qwen4ExpHCWindowHoist.enabled)],
                 grid: (256, 132, 1), threadGroup: (256, 1, 1),
@@ -3751,7 +3792,8 @@ extension Qwen4ExpHCWindow {
             func sample(_ n: Int, _ offset: UInt64) -> MLXArray {
                 MLXRandom.normal([1, 4, n], key: MLXRandom.key(seed + offset)).asType(.bfloat16)
             }
-            let b = [sample(8192, 0), sample(2048, 1), (sigmoid(sample(4, 2)) * 2).asType(.bfloat16)]
+            let b =
+                [sample(8192, 0), sample(2048, 1), (sigmoid(sample(4, 2)) * 2).asType(.bfloat16)]
                 + Array(a[3...])
             try error.check()
             let ref = trial(a) + trial(b)
@@ -3813,16 +3855,17 @@ extension Qwen4ExpHCFused {
         launchCacheLock.withLock { pairUpmix8 }
     }
 
-    private static let pairUpmixReduce: String = Qwen4ExpLaneSums.on("quad")
+    private static let pairUpmixReduce: String =
+        Qwen4ExpLaneSums.on("quad")
         ? "const T up = T(qwen4_lane_sum<16>(v, lane));"
         : """
-          T up = T(0);
-          _Pragma("clang loop unroll(full)")
-          for (int i = 0; i < 16; ++i) {
-              const T r = T(simd_sum(v[i]));
-              up = lane == uint(i) ? r : up;
-          }
-          """
+        T up = T(0);
+        _Pragma("clang loop unroll(full)")
+        for (int i = 0; i < 16; ++i) {
+            const T r = T(simd_sum(v[i]));
+            up = lane == uint(i) ? r : up;
+        }
+        """
 
     private static let pairUpmixReuseSource = """
         const uint tg = threadgroup_position_in_grid.y;
@@ -3906,8 +3949,10 @@ extension Qwen4ExpHCFused {
 
     private static let pairUpmixKernel = MLXFast.metalKernel(
         name: "qwen4_hc_upmix_act_quad_pair8_reuse",
-        inputNames: ["combined", "w", "scales", "biases", "normed", "act", "combined2",
-            "normed2", "act2"],
+        inputNames: [
+            "combined", "w", "scales", "biases", "normed", "act", "combined2",
+            "normed2", "act2",
+        ],
         outputNames: ["mixed", "injection", "mixed2", "injection2"],
         source: pairUpmixReuseSource,
         header: Qwen4ExpLaneSums.on("quad")
@@ -3950,7 +3995,9 @@ extension Qwen4ExpHCFused {
                     plan.hcCount == 4, plan.rows == 256, plan.packsPerThread == 2,
                     plan.up.bits == 8, plan.up.groupSize == 64, let biases = plan.up.biases
                 else { return nil }
-                let a = [sample(260, 1), plan.up.weight, plan.up.scales, biases, normed, sample(256, 2)]
+                let a = [
+                    sample(260, 1), plan.up.weight, plan.up.scales, biases, normed, sample(256, 2),
+                ]
                 let b = [
                     sample(260, 3), plan.up.weight, plan.up.scales, biases, sample(8192, 4),
                     sample(256, 5),
@@ -3996,7 +4043,6 @@ extension Qwen4ExpHCFused {
         if let chosen { launchCacheLock.withLock { pairUpmix8 = chosen } }
     }
 }
-
 
 // MARK: - Exact HC token-pair (TC=2) folded launch
 
@@ -4219,7 +4265,8 @@ enum Qwen4ExpHCFoldTC2 {
                     log(
                         ok
                             ? "self-check ok (load) \(kind) T=\(tokens)"
-                            : "self-check MISMATCH (load) \(kind) T=\(tokens): keeps the earlier route")
+                            : "self-check MISMATCH (load) \(kind) T=\(tokens): keeps the earlier route"
+                    )
                 }
             }
         }
@@ -4261,50 +4308,178 @@ func qwen4HCNormHybridFoldTC2Source(rows: Int, act: Bool) -> String {
         }
         """
     return """
-    const uint tg = threadgroup_position_in_grid.y;
-    const uint pair = threadgroup_position_in_grid.z;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    constexpr int TC = 2;
-    constexpr int NSIMD = H / 128;
-    constexpr int GROUPS = K / 64;
-    constexpr int QUADS = \(rows) / RPT;
-    constexpr int D_PF = hc_pack_factor<DOWN_BITS>();
-    constexpr int D_BP = hc_bytes_per_pack<DOWN_BITS>();
-    constexpr int D_VPT = D_PF * 2;
-    constexpr int D_BLOCK = D_VPT * 32;
-    constexpr int D_NB = K / D_BLOCK;
-    constexpr int D_NQ = D_NB / SPLIT;
-    constexpr int D_STAGED = RPT * (D_NB - D_NQ);
-    constexpr int I_PF = hc_pack_factor<INJECT_BITS>();
-    constexpr int I_BP = hc_bytes_per_pack<INJECT_BITS>();
-    constexpr int I_VPT = I_PF;
-    constexpr int I_BLOCK = I_VPT * 32;
-    constexpr int I_NB = K / I_BLOCK;
-    constexpr int I_NE = I_NB / SPLIT;
-    constexpr int I_STAGED = IRPT * (I_NB - I_NE);
-    constexpr int BLOCKS = D_STAGED > I_STAGED ? D_STAGED : I_STAGED;
-    static_assert(TC == 2 && (SPLIT == 16 || SPLIT == 32), "HC tc2: token pairs");
-    static_assert(TC * BLOCKS <= 240, "HC tc2: staged blocks");
-    alignas(16) threadgroup float hc_part[TC * 4 * NSIMD];
-    alignas(16) threadgroup float staged_q[TC * BLOCKS * 32];
-    alignas(16) threadgroup float lead_q[TC * (RPT > IRPT ? RPT : IRPT) * 32];
-    static_assert((TC * BLOCKS * 32 + TC * (RPT > IRPT ? RPT : IRPT) * 32
-        + TC * 4 * NSIMD) * 4 <= 32768, "HC tc2: threadgroup storage");
-    const int tok0 = int(pair) * TC;
-    const int count = min(TC, int(tokens) - tok0);
+        const uint tg = threadgroup_position_in_grid.y;
+        const uint pair = threadgroup_position_in_grid.z;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        constexpr int TC = 2;
+        constexpr int NSIMD = H / 128;
+        constexpr int GROUPS = K / 64;
+        constexpr int QUADS = \(rows) / RPT;
+        constexpr int D_PF = hc_pack_factor<DOWN_BITS>();
+        constexpr int D_BP = hc_bytes_per_pack<DOWN_BITS>();
+        constexpr int D_VPT = D_PF * 2;
+        constexpr int D_BLOCK = D_VPT * 32;
+        constexpr int D_NB = K / D_BLOCK;
+        constexpr int D_NQ = D_NB / SPLIT;
+        constexpr int D_STAGED = RPT * (D_NB - D_NQ);
+        constexpr int I_PF = hc_pack_factor<INJECT_BITS>();
+        constexpr int I_BP = hc_bytes_per_pack<INJECT_BITS>();
+        constexpr int I_VPT = I_PF;
+        constexpr int I_BLOCK = I_VPT * 32;
+        constexpr int I_NB = K / I_BLOCK;
+        constexpr int I_NE = I_NB / SPLIT;
+        constexpr int I_STAGED = IRPT * (I_NB - I_NE);
+        constexpr int BLOCKS = D_STAGED > I_STAGED ? D_STAGED : I_STAGED;
+        static_assert(TC == 2 && (SPLIT == 16 || SPLIT == 32), "HC tc2: token pairs");
+        static_assert(TC * BLOCKS <= 240, "HC tc2: staged blocks");
+        alignas(16) threadgroup float hc_part[TC * 4 * NSIMD];
+        alignas(16) threadgroup float staged_q[TC * BLOCKS * 32];
+        alignas(16) threadgroup float lead_q[TC * (RPT > IRPT ? RPT : IRPT) * 32];
+        static_assert((TC * BLOCKS * 32 + TC * (RPT > IRPT ? RPT : IRPT) * 32
+            + TC * 4 * NSIMD) * 4 <= 32768, "HC tc2: threadgroup storage");
+        const int tok0 = int(pair) * TC;
+        const int count = min(TC, int(tokens) - tok0);
 
-    if (tg < uint(QUADS)) {
-        constexpr int ROW_BYTES = K * D_BP / D_PF;
-        constexpr int SCALE_STEP = 64 / D_VPT;
-        static_assert(D_VPT == 8 && DOWN_BITS == 8 && H % D_BLOCK == 0
-            && (H / D_BLOCK) % D_NQ == 0, "HC tc2: 8-bit down layout");
-        const int out_row = int(tg) * RPT;
-        const int s = (int(sg) * D_NQ * D_BLOCK) / H;
-        T hb[TC][D_NQ][D_VPT];
-        for (int q = 0; q < D_NQ; ++q) {
-            const int b = int(sg) * D_NQ + q;
-            const int k = b * D_BLOCK;
+        if (tg < uint(QUADS)) {
+            constexpr int ROW_BYTES = K * D_BP / D_PF;
+            constexpr int SCALE_STEP = 64 / D_VPT;
+            static_assert(D_VPT == 8 && DOWN_BITS == 8 && H % D_BLOCK == 0
+                && (H / D_BLOCK) % D_NQ == 0, "HC tc2: 8-bit down layout");
+            const int out_row = int(tg) * RPT;
+            const int s = (int(sg) * D_NQ * D_BLOCK) / H;
+            T hb[TC][D_NQ][D_VPT];
+            for (int q = 0; q < D_NQ; ++q) {
+                const int b = int(sg) * D_NQ + q;
+                const int k = b * D_BLOCK;
+                for (int t = 0; t < TC; ++t) {
+                    const int tok = min(tok0 + t, int(tokens) - 1);
+                    T inj[4];
+                    for (int ss = 0; ss < 4; ++ss) inj[ss] = T(0);
+                    if (RESIDUAL) inj[s] = T(inject[size_t(tok) * 4 + s]);
+                    const device T* hr = hyper + size_t(tok) * K;
+                    const device T* br = branch + size_t(tok) * H;
+                    for (int i = 0; i < D_VPT; ++i) {
+                        const int p = k + int(lane) * D_VPT + i;
+                        hb[t][q][i] = hc_stream_value<T, RESIDUAL>(
+                            hr, br, inj, H, s, p - s * H);
+                    }
+                    float ta = 0.0f;
+                    float tb = 0.0f;
+                    for (int i = 0; i < 4; ++i) {
+                        float y = static_cast<float>(hb[t][q][i]);
+                        float sq = y * y;
+                        ta = sq + ta;
+                    }
+                    for (int i = 4; i < 8; ++i) {
+                        float y = static_cast<float>(hb[t][q][i]);
+                        float sq = y * y;
+                        tb = sq + tb;
+                    }
+                    const int vb = 2 * (b % (H / D_BLOCK));
+                    for (int v = 0; v < 2; ++v) {
+                        const ushort src = ushort(16 * v + int(lane) / 2);
+                        const float a = simd_shuffle(ta, src);
+                        const float c = simd_shuffle(tb, src);
+                        const float partial = simd_sum((lane & 1u) == 0u ? a : c);
+                        if (lane == 0) {
+                            hc_part[(t * 4 + s) * NSIMD + vb + v] = partial;
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float r[TC];
+            for (int t = 0; t < TC; ++t) {
+                float value = (lane < uint(NSIMD))
+                    ? hc_part[(t * 4 + s) * NSIMD + int(lane)] : 0.0f;
+                float sum = simd_sum(value);
+                float mean = sum * inv[0];
+                float shifted = mean + eps[0];
+                r[t] = metal::precise::rsqrt(shifted);
+            }
+            float result[TC][RPT];
+            for (int t = 0; t < TC; ++t) {
+                for (int row = 0; row < RPT; ++row) result[t][row] = 0.0f;
+            }
+            for (int q = 0; q < D_NQ; ++q) {
+                const int b = int(sg) * D_NQ + q;
+                const int k = b * D_BLOCK;
+                float sumv[TC];
+                float xv[TC][D_VPT];
+                T xb[TC][D_VPT];
+                for (int t = 0; t < TC; ++t) {
+                    for (int i = 0; i < D_VPT; ++i) {
+                        const int p = k + int(lane) * D_VPT + i;
+                        xb[t][i] = hc_normed_value<T, WT>(hb[t][q][i], r[t], weight, p);
+                    }
+                    if (int(tg) == b % QUADS) {
+                        for (int i = 0; i < D_VPT; ++i) {
+                            const int p = k + int(lane) * D_VPT + i;
+                            if (t < count) {
+                                if (RESIDUAL) hidden[size_t(tok0 + t) * K + p] = hb[t][q][i];
+                                normed[size_t(tok0 + t) * K + p] = xb[t][i];
+                            }
+                        }
+                    }
+                    sumv[t] = hc_load_vector_regs<T, D_VPT, DOWN_BITS>(xb[t], xv[t]);
+                }
+                const device uint8_t* wp = (const device uint8_t*)down_w
+                    + out_row * ROW_BYTES + int(lane) * 2 * D_BP + k * D_BP / D_PF;
+                const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+                const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
+                for (int row = 0; row < RPT; ++row) {
+                    const device uint8_t* wpr = wp + row * ROW_BYTES;
+                    uint8_t wrow[D_VPT];
+                    for (int i = 0; i < D_VPT; ++i) wrow[i] = wpr[i];
+                    const float sc = float(sp[row * GROUPS]);
+                    const float bi = float(bp[row * GROUPS]);
+                    for (int t = 0; t < TC; ++t) {
+                        const float qv = hc_qdot_regs<D_VPT, DOWN_BITS>(wrow, xv[t], sc, bi, sumv[t]);
+                        if (sg == 0) {
+                            result[t][row] += qv;
+                        } else {
+                            staged_q[(t * D_STAGED + row * (D_NB - D_NQ) + (b - D_NQ)) * 32
+                                + int(lane)] = qv;
+                        }
+                    }
+                }
+            }
+            if (sg == 0) {
+                for (int t = 0; t < TC; ++t) {
+                    for (int row = 0; row < RPT; ++row) {
+                        lead_q[(t * RPT + row) * 32 + int(lane)] = result[t][row];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg < uint(TC * RPT) && int(sg) / RPT < count)
+            {
+                const int idx = int(sg);
+                const int t = idx / RPT;
+                const int row = idx % RPT;
+                float acc = lead_q[(t * RPT + row) * 32 + int(lane)];
+                for (int b = D_NQ; b < D_NB; ++b) {
+                    acc += staged_q[(t * D_STAGED + row * (D_NB - D_NQ) + (b - D_NQ)) * 32
+                        + int(lane)];
+                }
+                acc = simd_sum(acc);
+                \(combineWriter)
+            }
+            \(KernelScratch.clear("hc_part staged_q lead_q"))
+            return;
+        }
+
+        constexpr int IROW_BYTES = K * I_BP / I_PF;
+        constexpr int ISCALE_STEP = 64 / I_VPT;
+        static_assert(I_VPT == 4 && INJECT_BITS == 8 && H % I_BLOCK == 0
+            && (H / I_BLOCK) % I_NE == 0, "HC tc2: 8-bit inject layout");
+        const int irow0 = (int(tg) - QUADS) * IRPT;
+        const int s = (int(sg) * I_NE * I_BLOCK) / H;
+        T hb[TC][I_NE][I_VPT];
+        for (int e = 0; e < I_NE; ++e) {
+            const int b = int(sg) * I_NE + e;
+            const int k = b * I_BLOCK;
             for (int t = 0; t < TC; ++t) {
                 const int tok = min(tok0 + t, int(tokens) - 1);
                 T inj[4];
@@ -4312,32 +4487,18 @@ func qwen4HCNormHybridFoldTC2Source(rows: Int, act: Bool) -> String {
                 if (RESIDUAL) inj[s] = T(inject[size_t(tok) * 4 + s]);
                 const device T* hr = hyper + size_t(tok) * K;
                 const device T* br = branch + size_t(tok) * H;
-                for (int i = 0; i < D_VPT; ++i) {
-                    const int p = k + int(lane) * D_VPT + i;
-                    hb[t][q][i] = hc_stream_value<T, RESIDUAL>(
+                float total = 0.0f;
+                for (int i = 0; i < I_VPT; ++i) {
+                    const int p = k + int(lane) * I_VPT + i;
+                    hb[t][e][i] = hc_stream_value<T, RESIDUAL>(
                         hr, br, inj, H, s, p - s * H);
-                }
-                float ta = 0.0f;
-                float tb = 0.0f;
-                for (int i = 0; i < 4; ++i) {
-                    float y = static_cast<float>(hb[t][q][i]);
+                    float y = static_cast<float>(hb[t][e][i]);
                     float sq = y * y;
-                    ta = sq + ta;
+                    total = sq + total;
                 }
-                for (int i = 4; i < 8; ++i) {
-                    float y = static_cast<float>(hb[t][q][i]);
-                    float sq = y * y;
-                    tb = sq + tb;
-                }
-                const int vb = 2 * (b % (H / D_BLOCK));
-                for (int v = 0; v < 2; ++v) {
-                    const ushort src = ushort(16 * v + int(lane) / 2);
-                    const float a = simd_shuffle(ta, src);
-                    const float c = simd_shuffle(tb, src);
-                    const float partial = simd_sum((lane & 1u) == 0u ? a : c);
-                    if (lane == 0) {
-                        hc_part[(t * 4 + s) * NSIMD + vb + v] = partial;
-                    }
+                const float partial = simd_sum(total);
+                if (lane == 0) {
+                    hc_part[(t * 4 + s) * NSIMD + (b % (H / I_BLOCK))] = partial;
                 }
             }
         }
@@ -4351,48 +4512,39 @@ func qwen4HCNormHybridFoldTC2Source(rows: Int, act: Bool) -> String {
             float shifted = mean + eps[0];
             r[t] = metal::precise::rsqrt(shifted);
         }
-        float result[TC][RPT];
+        float result[TC][IRPT];
         for (int t = 0; t < TC; ++t) {
-            for (int row = 0; row < RPT; ++row) result[t][row] = 0.0f;
+            for (int row = 0; row < IRPT; ++row) result[t][row] = 0.0f;
         }
-        for (int q = 0; q < D_NQ; ++q) {
-            const int b = int(sg) * D_NQ + q;
-            const int k = b * D_BLOCK;
+        for (int e = 0; e < I_NE; ++e) {
+            const int b = int(sg) * I_NE + e;
+            const int k = b * I_BLOCK;
             float sumv[TC];
-            float xv[TC][D_VPT];
-            T xb[TC][D_VPT];
+            float xv[TC][I_VPT];
+            T xb[TC][I_VPT];
             for (int t = 0; t < TC; ++t) {
-                for (int i = 0; i < D_VPT; ++i) {
-                    const int p = k + int(lane) * D_VPT + i;
-                    xb[t][i] = hc_normed_value<T, WT>(hb[t][q][i], r[t], weight, p);
+                for (int i = 0; i < I_VPT; ++i) {
+                    const int p = k + int(lane) * I_VPT + i;
+                    xb[t][i] = hc_normed_value<T, WT>(hb[t][e][i], r[t], weight, p);
                 }
-                if (int(tg) == b % QUADS) {
-                    for (int i = 0; i < D_VPT; ++i) {
-                        const int p = k + int(lane) * D_VPT + i;
-                        if (t < count) {
-                            if (RESIDUAL) hidden[size_t(tok0 + t) * K + p] = hb[t][q][i];
-                            normed[size_t(tok0 + t) * K + p] = xb[t][i];
-                        }
-                    }
-                }
-                sumv[t] = hc_load_vector_regs<T, D_VPT, DOWN_BITS>(xb[t], xv[t]);
+                sumv[t] = hc_load_vector_regs<T, I_VPT, INJECT_BITS>(xb[t], xv[t]);
             }
-            const device uint8_t* wp = (const device uint8_t*)down_w
-                + out_row * ROW_BYTES + int(lane) * 2 * D_BP + k * D_BP / D_PF;
-            const device T* sp = down_s + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
-            const device T* bp = down_b + out_row * GROUPS + int(lane) / SCALE_STEP + k / 64;
-            for (int row = 0; row < RPT; ++row) {
-                const device uint8_t* wpr = wp + row * ROW_BYTES;
-                uint8_t wrow[D_VPT];
-                for (int i = 0; i < D_VPT; ++i) wrow[i] = wpr[i];
-                const float sc = float(sp[row * GROUPS]);
-                const float bi = float(bp[row * GROUPS]);
+            const device uint8_t* wp = (const device uint8_t*)inject_w
+                + int(lane) * I_BP + k * I_BP / I_PF;
+            const device T* sp = inject_s + int(lane) / ISCALE_STEP + k / 64;
+            const device T* bp = inject_b + int(lane) / ISCALE_STEP + k / 64;
+            for (int row = 0; row < IRPT; ++row) {
+                const device uint8_t* wpr = wp + (irow0 + row) * IROW_BYTES;
+                uint8_t wrow[I_VPT];
+                for (int i = 0; i < I_VPT; ++i) wrow[i] = wpr[i];
+                const float sc = float(sp[(irow0 + row) * GROUPS]);
+                const float bi = float(bp[(irow0 + row) * GROUPS]);
                 for (int t = 0; t < TC; ++t) {
-                    const float qv = hc_qdot_regs<D_VPT, DOWN_BITS>(wrow, xv[t], sc, bi, sumv[t]);
+                    const float qv = hc_qdot_regs<I_VPT, INJECT_BITS>(wrow, xv[t], sc, bi, sumv[t]);
                     if (sg == 0) {
                         result[t][row] += qv;
                     } else {
-                        staged_q[(t * D_STAGED + row * (D_NB - D_NQ) + (b - D_NQ)) * 32
+                        staged_q[(t * I_STAGED + row * (I_NB - I_NE) + (b - I_NE)) * 32
                             + int(lane)] = qv;
                     }
                 }
@@ -4400,136 +4552,30 @@ func qwen4HCNormHybridFoldTC2Source(rows: Int, act: Bool) -> String {
         }
         if (sg == 0) {
             for (int t = 0; t < TC; ++t) {
-                for (int row = 0; row < RPT; ++row) {
+                for (int row = 0; row < IRPT; ++row) {
                     lead_q[(t * RPT + row) * 32 + int(lane)] = result[t][row];
                 }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg < uint(TC * RPT) && int(sg) / RPT < count)
+        if (sg < uint(TC * IRPT) && int(sg) / IRPT < count)
         {
             const int idx = int(sg);
-            const int t = idx / RPT;
-            const int row = idx % RPT;
+            const int t = idx / IRPT;
+            const int row = idx % IRPT;
             float acc = lead_q[(t * RPT + row) * 32 + int(lane)];
-            for (int b = D_NQ; b < D_NB; ++b) {
-                acc += staged_q[(t * D_STAGED + row * (D_NB - D_NQ) + (b - D_NQ)) * 32
+            for (int b = I_NE; b < I_NB; ++b) {
+                acc += staged_q[(t * I_STAGED + row * (I_NB - I_NE) + (b - I_NE)) * 32
                     + int(lane)];
             }
             acc = simd_sum(acc);
-            \(combineWriter)
+            if (lane == 0) {
+                combined[size_t(tok0 + t) * \(rows + 4) + \(rows) + irow0 + row] = T(acc);
+            }
         }
         \(KernelScratch.clear("hc_part staged_q lead_q"))
-        return;
-    }
-
-    constexpr int IROW_BYTES = K * I_BP / I_PF;
-    constexpr int ISCALE_STEP = 64 / I_VPT;
-    static_assert(I_VPT == 4 && INJECT_BITS == 8 && H % I_BLOCK == 0
-        && (H / I_BLOCK) % I_NE == 0, "HC tc2: 8-bit inject layout");
-    const int irow0 = (int(tg) - QUADS) * IRPT;
-    const int s = (int(sg) * I_NE * I_BLOCK) / H;
-    T hb[TC][I_NE][I_VPT];
-    for (int e = 0; e < I_NE; ++e) {
-        const int b = int(sg) * I_NE + e;
-        const int k = b * I_BLOCK;
-        for (int t = 0; t < TC; ++t) {
-            const int tok = min(tok0 + t, int(tokens) - 1);
-            T inj[4];
-            for (int ss = 0; ss < 4; ++ss) inj[ss] = T(0);
-            if (RESIDUAL) inj[s] = T(inject[size_t(tok) * 4 + s]);
-            const device T* hr = hyper + size_t(tok) * K;
-            const device T* br = branch + size_t(tok) * H;
-            float total = 0.0f;
-            for (int i = 0; i < I_VPT; ++i) {
-                const int p = k + int(lane) * I_VPT + i;
-                hb[t][e][i] = hc_stream_value<T, RESIDUAL>(
-                    hr, br, inj, H, s, p - s * H);
-                float y = static_cast<float>(hb[t][e][i]);
-                float sq = y * y;
-                total = sq + total;
-            }
-            const float partial = simd_sum(total);
-            if (lane == 0) {
-                hc_part[(t * 4 + s) * NSIMD + (b % (H / I_BLOCK))] = partial;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float r[TC];
-    for (int t = 0; t < TC; ++t) {
-        float value = (lane < uint(NSIMD))
-            ? hc_part[(t * 4 + s) * NSIMD + int(lane)] : 0.0f;
-        float sum = simd_sum(value);
-        float mean = sum * inv[0];
-        float shifted = mean + eps[0];
-        r[t] = metal::precise::rsqrt(shifted);
-    }
-    float result[TC][IRPT];
-    for (int t = 0; t < TC; ++t) {
-        for (int row = 0; row < IRPT; ++row) result[t][row] = 0.0f;
-    }
-    for (int e = 0; e < I_NE; ++e) {
-        const int b = int(sg) * I_NE + e;
-        const int k = b * I_BLOCK;
-        float sumv[TC];
-        float xv[TC][I_VPT];
-        T xb[TC][I_VPT];
-        for (int t = 0; t < TC; ++t) {
-            for (int i = 0; i < I_VPT; ++i) {
-                const int p = k + int(lane) * I_VPT + i;
-                xb[t][i] = hc_normed_value<T, WT>(hb[t][e][i], r[t], weight, p);
-            }
-            sumv[t] = hc_load_vector_regs<T, I_VPT, INJECT_BITS>(xb[t], xv[t]);
-        }
-        const device uint8_t* wp = (const device uint8_t*)inject_w
-            + int(lane) * I_BP + k * I_BP / I_PF;
-        const device T* sp = inject_s + int(lane) / ISCALE_STEP + k / 64;
-        const device T* bp = inject_b + int(lane) / ISCALE_STEP + k / 64;
-        for (int row = 0; row < IRPT; ++row) {
-            const device uint8_t* wpr = wp + (irow0 + row) * IROW_BYTES;
-            uint8_t wrow[I_VPT];
-            for (int i = 0; i < I_VPT; ++i) wrow[i] = wpr[i];
-            const float sc = float(sp[(irow0 + row) * GROUPS]);
-            const float bi = float(bp[(irow0 + row) * GROUPS]);
-            for (int t = 0; t < TC; ++t) {
-                const float qv = hc_qdot_regs<I_VPT, INJECT_BITS>(wrow, xv[t], sc, bi, sumv[t]);
-                if (sg == 0) {
-                    result[t][row] += qv;
-                } else {
-                    staged_q[(t * I_STAGED + row * (I_NB - I_NE) + (b - I_NE)) * 32
-                        + int(lane)] = qv;
-                }
-            }
-        }
-    }
-    if (sg == 0) {
-        for (int t = 0; t < TC; ++t) {
-            for (int row = 0; row < IRPT; ++row) {
-                lead_q[(t * RPT + row) * 32 + int(lane)] = result[t][row];
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg < uint(TC * IRPT) && int(sg) / IRPT < count)
-    {
-        const int idx = int(sg);
-        const int t = idx / IRPT;
-        const int row = idx % IRPT;
-        float acc = lead_q[(t * RPT + row) * 32 + int(lane)];
-        for (int b = I_NE; b < I_NB; ++b) {
-            acc += staged_q[(t * I_STAGED + row * (I_NB - I_NE) + (b - I_NE)) * 32
-                + int(lane)];
-        }
-        acc = simd_sum(acc);
-        if (lane == 0) {
-            combined[size_t(tok0 + t) * \(rows + 4) + \(rows) + irow0 + row] = T(acc);
-        }
-    }
-    \(KernelScratch.clear("hc_part staged_q lead_q"))
-    """
+        """
 }
-
 
 extension Qwen4ExpHCFused {
     static let foldedWidthKey = "DARKBLOOM_QWEN4_HC_FOLD3_WIDTH"
@@ -4547,8 +4593,10 @@ extension Qwen4ExpHCFused {
         else { return nil }
         switch env[foldedWidthKey] {
         case "3": return 3
-        case "6" where env["DARKBLOOM_QWEN4_MTP_COHORT_MAX_DEPTH"] == "1"
-            && env["DARKBLOOM_QWEN4_MTP_FIXED_DEPTH"] == "3": return 6
+        case "6"
+        where env["DARKBLOOM_QWEN4_MTP_COHORT_MAX_DEPTH"] == "1"
+            && env["DARKBLOOM_QWEN4_MTP_FIXED_DEPTH"] == "3":
+            return 6
         default: return nil
         }
     }
@@ -4599,7 +4647,8 @@ extension Qwen4ExpHCFused {
             }
             self.sources = bank
             self.signatures = (
-                Self.signature(bank[0]), Self.signature(bank[1]), Self.signature(bank[2]))
+                Self.signature(bank[0]), Self.signature(bank[1]), Self.signature(bank[2])
+            )
             self.candidate = candidate
             self.observed = observed
         }
@@ -4615,7 +4664,8 @@ extension Qwen4ExpHCFused {
                 device == Device.defaultDevice(), device.deviceType == .gpu,
                 !Qwen4ExpHCFused.foldedOverrides,
                 let w = signatures.0, let s = signatures.1, let b = signatures.2,
-                Self.signature(weight) == w, Self.signature(scales) == s, Self.signature(biases) == b
+                Self.signature(weight) == w, Self.signature(scales) == s,
+                Self.signature(biases) == b
             else { return nil }
             observed?()
             return candidate
@@ -4676,7 +4726,8 @@ extension Qwen4ExpHCFused {
             Qwen4ExpHCHybrid.groups(tokens: width, override: nil),
             let stock = groupedUpmixActKernel
         else { return nil }
-        let original = Qwen4ExpHCUpmixLanes.verified
+        let original =
+            Qwen4ExpHCUpmixLanes.verified
             ? (Qwen4ExpHCUpmixLanes.kernel(act: true, grouped: true) ?? stock) : stock
         return try? withError { error -> [FoldedUpmix]? in
             let groups = 2 * ((width + 1) / 2)
@@ -4695,7 +4746,8 @@ extension Qwen4ExpHCFused {
                     MLXRandom.normal([1, width, size], key: MLXRandom.key(seed + offset))
                         .asType(.bfloat16)
                 }
-                let hyper = input(8192, 0), branch = input(2048, 1)
+                let hyper = input(8192, 0)
+                let branch = input(2048, 1)
                 let gates = (sigmoid(input(4, 2)) * 2).asType(.bfloat16)
                 guard mixer.exactMultirow, let injection = mixer.blockInjectWeight,
                     let plan = mixer.fusedPlan(hyper, foldedRows: true),
@@ -4722,9 +4774,11 @@ extension Qwen4ExpHCFused {
                 var measured = plan
                 measured.foldedUpmix = choice(nil)
                 func run(_ p: Plan, pending: Bool) -> [MLXArray] {
-                    guard let value = apply(
-                        p, hyper: hyper, pending: pending ? (branch, gates) : nil,
-                        norm: mixer.hcNorm, down: mixer.inputMixWeightDown, injection: injection)
+                    guard
+                        let value = apply(
+                            p, hyper: hyper, pending: pending ? (branch, gates) : nil,
+                            norm: mixer.hcNorm, down: mixer.inputMixWeightDown, injection: injection
+                        )
                     else { return [] }
                     return [value.0, value.1, value.2]
                 }
@@ -4733,7 +4787,9 @@ extension Qwen4ExpHCFused {
                     let b = run(checked, pending: pending)
                     try error.check()
                     guard a.count == 3, b.count == 3, calls == (pending ? 2 : 1),
-                        a.map({ $0.shape }) == [[1, width, 8192], [1, width, 2048], [1, width, 4]]
+                        a.map({ $0.shape }) == [
+                            [1, width, 8192], [1, width, 2048], [1, width, 4],
+                        ]
                     else { return nil }
                     try checkedEval(a, b)
                     for (x, y) in zip(a, b) {

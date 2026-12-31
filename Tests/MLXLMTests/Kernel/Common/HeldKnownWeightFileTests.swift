@@ -16,7 +16,10 @@ extension KernelTests {
 
         /// No chunk is like another.
         private static func bytes(_ count: Int, seed: Int) -> Data {
-            Data((0 ..< count).map { UInt8(truncatingIfNeeded: (($0 &+ seed << 20) &* 2_654_435_761) >> 24) })
+            Data(
+                (0 ..< count).map {
+                    UInt8(truncatingIfNeeded: (($0 &+ seed << 20) &* 2_654_435_761) >> 24)
+                })
         }
 
         /// Several reads long; the tower, which the load leaves out, begins and ends inside one.
@@ -114,7 +117,8 @@ extension KernelTests {
             #expect(held.pointer(of: "visual.tower") == nil, "held for nothing")
             for entry in Self.entries where Self.taken(entry.name) {
                 let pages = try #require(held.pointer(of: entry.name))
-                #expect(Data(bytes: pages, count: entry.bytes.count) == entry.bytes, "\(entry.name)")
+                #expect(
+                    Data(bytes: pages, count: entry.bytes.count) == entry.bytes, "\(entry.name)")
             }
 
             // Shut until the file is accepted by the digest the table names.
@@ -175,10 +179,16 @@ extension KernelTests {
                 sha256: known.sha256, byteCount: known.byteCount, chunkSize: known.chunkSize,
                 partSum: known.sha256)
             let different = try Self.check(file.url, [wrong])
-            guard case .different = different.check else { Issue.record("accepted"); return }
+            guard case .different = different.check else {
+                Issue.record("accepted")
+                return
+            }
             #expect(different.held == nil)
             let unknown = try Self.check(file.url, [Self.known(data + [0])])
-            guard case .unknown = unknown.check else { Issue.record("read"); return }
+            guard case .unknown = unknown.check else {
+                Issue.record("read")
+                return
+            }
             #expect(unknown.held == nil)
         }
 
@@ -208,7 +218,10 @@ extension KernelTests {
                     if offset == 0 { try Self.write(after, at: 0, to: url) }
                     try descriptor.readFully(into: pieces, at: offset)
                 }
-                guard case .matched = result.check else { Issue.record("no match"); continue }
+                guard case .matched = result.check else {
+                    Issue.record("no match")
+                    continue
+                }
                 #expect((result.held != nil) == isHeld)
             }
         }

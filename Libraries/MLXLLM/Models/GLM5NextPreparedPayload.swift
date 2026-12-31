@@ -1,12 +1,13 @@
 // Copyright © 2026 Eigen Labs.
 
+import Foundation
+import MLX
+
 #if canImport(Darwin)
 import Darwin
 #else
 import Glibc
 #endif
-import Foundation
-import MLX
 
 /// Payloads `GLM5NextArtifactLoader.prepare(plan:includeMTP:)` or
 /// `prepareModel(includeMTP:)` read and

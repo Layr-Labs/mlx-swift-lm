@@ -271,7 +271,8 @@ final class CBv2MTPDepthController {
     init(
         maxDepth: Int, fixedDepth: Int?, fixedDepthByDecodeRows: [Int]? = nil,
         maxDepthByDecodeRows: [Int]? = nil, useCommittedDecodeBaseline: Bool = false,
-        exactWidthKeys: Bool = false, recordsExecutedDraftDepth: Bool = false, requestProbeDepth: Int? = nil,
+        exactWidthKeys: Bool = false, recordsExecutedDraftDepth: Bool = false,
+        requestProbeDepth: Int? = nil,
         probesLoneRowOnly: Bool = false, loneRoundCosts: [Double]? = nil,
         loneRoundCostFactors: [CBv2MTPRoundCostFactor]? = nil
     ) {
@@ -737,7 +738,8 @@ final class CBv2MTPDepthController {
         // Request-probe mode runs depths past the acceptance frontier; clamping
         // its open window to the frontier would change the depth and discard it.
         let limit =
-            requestProbeDepth != nil ? ceiling : min(maxDepth, state.acceptance.frontier + 1, widthCap ?? maxDepth)
+            requestProbeDepth != nil
+            ? ceiling : min(maxDepth, state.acceptance.frontier + 1, widthCap ?? maxDepth)
         let decision: CBv2MTPDepthDecision
 
         if state.costs[0] == nil, constantCosts(bucket: bucket) == nil {

@@ -102,13 +102,14 @@ enum Qwen4ExpSelectTiles {
         }
         """
 
-    static let scoresSource = constants + """
-        const int M = int(queries_shape[2]);
-        const int N = int(pooled_shape[2]);
-        const size_t out_stride = size_t(N);
-        const int mask_off = int(mask_q_offset[0]);
+    static let scoresSource =
+        constants + """
+            const int M = int(queries_shape[2]);
+            const int N = int(pooled_shape[2]);
+            const size_t out_stride = size_t(N);
+            const int mask_off = int(mask_q_offset[0]);
 
-        """ + tiles
+            """ + tiles
 
     static func rowsScoresSource(bindings: Int) -> String {
         let select = (1 ..< max(bindings, 1)).map {
@@ -340,17 +341,18 @@ enum Qwen4ExpSelectTiles {
         if let known = lock.withLock({ verdict }) { return known }
         guard Device.defaultDevice().deviceType == .gpu else { return false }
         CBv2DeferredHostFill.resolveBeforeEvaluation()
-        let same = (try? withError { fault -> Bool in
-            for (index, (blocks, queryTokens)) in [
-                ([513], 1), ([700, 2_049], 2), ([4_100, 600, 1_024], 3),
-                ([8_192, 513, 2_047, 1_500], 4), ([2_300, 560, 575], 2),
-            ].enumerated() {
-                guard try probe(blocks: blocks, queryTokens: queryTokens, seed: 7_300 + index)
-                else { return false }
-                try fault.check()
-            }
-            return true
-        }) ?? false
+        let same =
+            (try? withError { fault -> Bool in
+                for (index, (blocks, queryTokens)) in [
+                    ([513], 1), ([700, 2_049], 2), ([4_100, 600, 1_024], 3),
+                    ([8_192, 513, 2_047, 1_500], 4), ([2_300, 560, 575], 2),
+                ].enumerated() {
+                    guard try probe(blocks: blocks, queryTokens: queryTokens, seed: 7_300 + index)
+                    else { return false }
+                    try fault.check()
+                }
+                return true
+            }) ?? false
         lock.withLock { verdict = same }
         FileHandle.standardError.write(
             Data("[qwen4-select-tiles] \(same ? "on" : "off, bits differ")\n".utf8))
@@ -390,7 +392,8 @@ enum Qwen4ExpSelectTiles {
                 queries: row.queries.transposed(0, 2, 1, 3).contiguous(),
                 pooled: row.pooled.reshaped([1, 1, blocks[index], 128]),
                 maskOffset: MLXArray([Int32(row.offset)]), dtype: .bfloat16)
-            let from = index * queryTokens, want = bits(today.0)
+            let from = index * queryTokens
+            let want = bits(today.0)
             guard bits(alone) == want,
                 bits(joined[0, from ..< from + queryTokens, 0 ..< blocks[index]]) == want,
                 choice(alone).asArray(Int32.self) == today.1.asArray(Int32.self),

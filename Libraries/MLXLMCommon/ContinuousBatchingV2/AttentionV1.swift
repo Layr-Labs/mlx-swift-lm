@@ -831,8 +831,9 @@ enum CBv2AttentionV1 {
             }
             // Submit completed query blocks early, keeping the parent's exact block
             // boundaries, causal masks, K/V from zero, kernel and reduction order.
-            if streamFullHistory, CBv2LongContextAttentionPlan.shouldSubmit(
-                completed: outputs.count, remainingQueries: newTokenCount - offset - count)
+            if streamFullHistory,
+                CBv2LongContextAttentionPlan.shouldSubmit(
+                    completed: outputs.count, remainingQueries: newTokenCount - offset - count)
             {
                 asyncEval(Array(outputs.suffix(2)))
             }

@@ -52,7 +52,8 @@ extension KernelTests {
             #expect(Qwen4ExpAttentionPlaces.checkAlone())
             let slots = Qwen4ExpCompactQSA.slotsPerQuery
             for (count, width) in [(2_053, 1), (2_300, 2), (6_143, 3), (30_002, 4)] {
-                let offset = count - width, seed = UInt64(8_800 + count)
+                let offset = count - width
+                let seed = UInt64(8_800 + count)
                 let queries = MLXRandom.normal([1, 16, width, 256], key: MLXRandom.key(seed))
                     .asType(.bfloat16)
                 let keys = MLXRandom.normal(

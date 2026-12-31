@@ -7,7 +7,8 @@ import Testing
 /// Counts are for the whole process, so only their growth is compared.
 struct CBv2WayCountsTests {
     @Test func waysAreCountedBySize() throws {
-        let before = CBv2WayCounts.bySize(.jointWrite), others = CBv2WayCounts.bySize(.jointIndex)[14]
+        let before = CBv2WayCounts.bySize(.jointWrite)
+        let others = CBv2WayCounts.bySize(.jointIndex)[14]
         CBv2WayCounts.took(.jointWrite, 13)
         CBv2WayCounts.took(.jointWrite, 13)
         CBv2WayCounts.took(.jointWrite, 99)

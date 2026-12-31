@@ -68,7 +68,9 @@ struct PagedCausalVectorVerifyTests {
         }
         for width in 2 ... 4 {
             #expect(applies(width, 1_023))
-            for keys in 1_024 ..< 1_023 + width { #expect(!applies(width, keys), "\(width) \(keys)") }
+            for keys in 1_024 ..< 1_023 + width {
+                #expect(!applies(width, keys), "\(width) \(keys)")
+            }
             #expect(applies(width, 1_023 + width))
             #expect(applies(width, 2_048))
             #expect(!applies(width, 2_049))

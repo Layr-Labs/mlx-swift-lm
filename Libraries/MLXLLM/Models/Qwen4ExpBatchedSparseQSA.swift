@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+
 #if canImport(os)
 import os
 #endif
@@ -154,7 +155,8 @@ enum Qwen4ExpBatchedSparseQSA {
             guard trace, lock.withLock({ traced.insert(width * 10 + requests).inserted })
             else { return }
             let mode = width == 1 ? "blocks" : plan.mode.rawValue
-            let receipt = "CBV2_QSA_BLOCK_GATHER_V1 planned_requests=\(requests)"
+            let receipt =
+                "CBV2_QSA_BLOCK_GATHER_V1 planned_requests=\(requests)"
                 + " bank=\(bank) width=\(width) mode=\(mode)\n"
             try? FileHandle.standardError.write(contentsOf: Data(receipt.utf8))
         }
@@ -257,18 +259,23 @@ enum Qwen4ExpBatchedSparseQSA {
             self.wide = selects && wide
             self.bitmap = bitmap && rows == 3
             self.optimizations = optimizations
-            let compatible = selects && wide && !bitmap && keyMajorBank == nil && longBank == nil
+            let compatible =
+                selects && wide && !bitmap && keyMajorBank == nil && longBank == nil
                 && gather == nil
             self.headpack = compatible ? headpack : nil
             self.overlayBatch = compatible && headpack != nil && overlayBatch
             self.qsaGQA8Depad = qsaGQA8Depad
-            self.keyMajorBank = selects && !bitmap && rows == 3 && (width == 1 || (wide && width == 2))
+            self.keyMajorBank =
+                selects && !bitmap && rows == 3 && (width == 1 || (wide && width == 2))
                 ? keyMajorBank.flatMap { (0 ..< 10).contains($0) ? $0 : nil } : nil
             self.longBank = selects && !bitmap ? longBank : nil
-            self.gather = selects && !bitmap && wide && rows == 3 && (width == 1 || width == 2)
-                && optimizations == .all && longBank == nil && keyMajorBank == nil ? gather : nil
-            self.score3Bank = selects && !bitmap && !wide && rows == 3 && width <= 2
-                && keyMajorBank == nil && longBank == nil ? score3Bank : nil
+            self.gather =
+                selects && !bitmap && wide && rows == 3 && (width == 1 || width == 2)
+                    && optimizations == .all && longBank == nil && keyMajorBank == nil
+                ? gather : nil
+            self.score3Bank =
+                selects && !bitmap && !wide && rows == 3 && width <= 2
+                    && keyMajorBank == nil && longBank == nil ? score3Bank : nil
         }
 
         fileprivate func append(_ entry: Entry, slot: Int?, kind: Kind) {
@@ -325,10 +332,14 @@ enum Qwen4ExpBatchedSparseQSA {
                 joined: wholeWindow?.indexQueries
             ).selected
             if let gather, entries.count == 3,
-                entries.enumerated().allSatisfy({ $0.offset == $0.element.row
-                    && (2048 ... (393_216 - width)).contains($0.element.offset) }),
-                writes.allSatisfy({ $0.cache.qwen4SelectedGatherVectorized
-                    && $0.keys.dtype == .bfloat16 && $0.values.dtype == .bfloat16 })
+                entries.enumerated().allSatisfy({
+                    $0.offset == $0.element.row
+                        && (2048 ... (393_216 - width)).contains($0.element.offset)
+                }),
+                writes.allSatisfy({
+                    $0.cache.qwen4SelectedGatherVectorized
+                        && $0.keys.dtype == .bfloat16 && $0.values.dtype == .bfloat16
+                })
             {
                 batch.blockPlan = gather.plan
             }
@@ -343,7 +354,7 @@ enum Qwen4ExpBatchedSparseQSA {
                 Qwen4ExpCacheAttention.notice(
                     pages.map { "\(entries.count) requests read \($0.storage.count) segments" }
                         ?? "\(entries.count) requests keep the copy"
-                            + (readsPages ? ", in too many segments" : ", kernels not in use"))
+                        + (readsPages ? ", in too many segments" : ", kernels not in use"))
                 guard pages != nil || batch.count == entries.count * width else { return nil }
                 // As below, once every row's KV frontier is in place.
                 for write in writes
@@ -363,7 +374,8 @@ enum Qwen4ExpBatchedSparseQSA {
                 else { return nil }
                 let base = index * width
                 let slots =
-                    optimizations.contains(.gatherSlots) && write.cache.qwen4SelectedGatherVectorized
+                    optimizations.contains(.gatherSlots)
+                        && write.cache.qwen4SelectedGatherVectorized
                     ? Qwen4ExpBatchedSparseQSA.gatherSlotsPerThreadgroup : 1
                 if slots > 1 { gatherSlotRows += width }
                 let slot = write.cache.qwen4UpdateAndGatherSelectedBlocks(
@@ -446,7 +458,8 @@ enum Qwen4ExpBatchedSparseQSA {
                     partitions: partitions, depad: qsaGQA8Depad)
             } else {
                 attended = Qwen4ExpBatchedSparseQSA.attendRows(
-                    queries: queries, keys: gathered!.keys, values: gathered!.values, blocks: blocks,
+                    queries: queries, keys: gathered!.keys, values: gathered!.values,
+                    blocks: blocks,
                     offsets: offsets, gqa: kind.gqa, partitions: partitions, pipelined: pipelined,
                     qsaGQA8Depad: qsaGQA8Depad)
             }
@@ -878,7 +891,8 @@ enum Qwen4ExpBatchedSparseQSA {
                 pipelinedPartitions.contains(partitions)
                     && Qwen4ExpDecodePV.covers(
                         valueTile: min(64, headDim / partitions), partitions: partitions,
-                        compactKV: true))
+                        compactKV: true)
+            )
             let kernels =
                 depadActive
                 ? pipelinedKernelsGQA8Depad
@@ -994,7 +1008,8 @@ enum Qwen4ExpBatchedSparseQSA {
                 pipelinedPartitions.contains(partitions)
                     && Qwen4ExpDecodePV.covers(
                         valueTile: min(64, headDim / partitions), partitions: partitions,
-                        compactKV: true))
+                        compactKV: true)
+            )
         }
         let heads = gqa * kvHeads
         let slots = Qwen4ExpCompactQSA.slotsPerQuery
@@ -1094,7 +1109,8 @@ enum Qwen4ExpBatchedSparseQSA {
             for rows in 2 ... Qwen4ExpMultirow.maximumRows {
                 for width in 1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens {
                     candidates.insert(
-                        adaptivePartitions(rows: rows, width: width, kvHeads: kvHeads, base: basePartitions))
+                        adaptivePartitions(
+                            rows: rows, width: width, kvHeads: kvHeads, base: basePartitions))
                 }
             }
         }

@@ -1242,13 +1242,16 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
         let queryInput = lastQueryCache == nil ? x : x[0..., outputStart..., 0...]
         let queryLength = queryInput.dim(1)
 
-        let projected = lastQueryCache == nil && hasFusedQKV && tensorParallel == nil && !training
+        let projected =
+            lastQueryCache == nil && hasFusedQKV && tensorParallel == nil && !training
             ? projectQKV(x, useBatchDecodeProjection: true) : nil
-        let projectedQueries = projected?.qRaw ?? Gemma4BatchDecodeProjection.linear(qProj, queryInput)
+        let projectedQueries =
+            projected?.qRaw ?? Gemma4BatchDecodeProjection.linear(qProj, queryInput)
         if lastQueryCache == nil, !usesSharedKV,
             let rotation = fusedPrologueRotation(projectedQueries),
             let result = forwardV2FusedPrologue(
-                x, projectedQueries: projectedQueries, projectedKV: projected, layerCache: layerCache,
+                x, projectedQueries: projectedQueries, projectedKV: projected,
+                layerCache: layerCache,
                 rotation: rotation, outputStart: outputStart)
         {
             return result
@@ -1296,7 +1299,8 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
         // array, never by mutating this one, so the reference is the
         // pre-update snapshot without a copy kernel. KV-shared consumers of
         // this layer reuse this exact snapshot via the returned PositionOffset.
-        let capturedOffsets = PagedLayerCache.skipNoOps && layerCache is PagedLayerCache
+        let capturedOffsets =
+            PagedLayerCache.skipNoOps && layerCache is PagedLayerCache
             ? layerCache.positionOffsets : layerCache.positionOffsets + 0
         let captured = Gemma4.PositionOffset.batch(capturedOffsets)
 
@@ -1409,7 +1413,8 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
         let captured = Gemma4.PositionOffset.batch(capturedOffsets)
         let projectedKeys = projectedKV?.kRaw ?? Gemma4BatchDecodeProjection.linear(kProj, x)
         let projectedValues =
-            projectedKV?.vRaw ?? vProj.map { Gemma4BatchDecodeProjection.linear($0, x) } ?? projectedKeys
+            projectedKV?.vRaw ?? vProj.map { Gemma4BatchDecodeProjection.linear($0, x) }
+            ?? projectedKeys
         guard projectedKeys.dtype == projectedQueries.dtype,
             projectedValues.dtype == projectedQueries.dtype
         else { return nil }
@@ -3120,7 +3125,8 @@ extension Gemma4TextModel: DFlashTargetModel {
     public func forwardForDFlash(
         _ inputs: MLXArray, cache: [KVCache]?, targetLayerIds: [Int]
     ) throws -> DFlashTargetForward {
-        try DFlashTargetValidation.validateTargetLayerIds(targetLayerIds, layerCount: dFlashLayerCount)
+        try DFlashTargetValidation.validateTargetLayerIds(
+            targetLayerIds, layerCount: dFlashLayerCount)
         guard inputs.ndim == 2, inputs.dim(1) > 0,
             cache == nil || cache?.count == config.numHiddenLayers - config.numKvSharedLayers,
             config.useBidirectionalAttention != "all", !Gemma4CertifiedHeadGate.enabled
@@ -3133,7 +3139,8 @@ extension Gemma4TextModel: DFlashTargetModel {
                 if selected.contains(index) { captured[index] = hidden }
             })
         return DFlashTargetForward(
-            logits: applyLMHead(result.postNorm), hiddenStates: targetLayerIds.map { captured[$0]! })
+            logits: applyLMHead(result.postNorm), hiddenStates: targetLayerIds.map { captured[$0]! }
+        )
     }
 }
 
@@ -3340,7 +3347,8 @@ extension Gemma4TextModel: CBv2HistoricalAttentionCheckpointProviding {
 extension Gemma4TextModel: CBv2ModelCapabilityProviding {
     public var cbv2Capabilities: CBv2ModelCapabilities {
         var capabilities = CBv2ModelCapabilities.attentionOnly
-        capabilities.parallelArgMaxSampling = Gemma4ParallelArgMax.overrideForTesting ?? wave4.parallelArgMax
+        capabilities.parallelArgMaxSampling =
+            Gemma4ParallelArgMax.overrideForTesting ?? wave4.parallelArgMax
         capabilities.topPDrawVocabulary = vocabularySize
         return capabilities
     }
@@ -3351,11 +3359,14 @@ extension Gemma4TextModel: CBv2IdleWakeModel {
     public var cbv2IdleWakeLongBackoff: Bool {
         guard cbv2WakesIdleEngine else { return false }
         let raw = ProcessInfo.processInfo.environment[Gemma4IdleWake.longBackoffKey]
-        return Gemma4IdleWake.longBackoffOverrideForTesting ?? (raw == nil || Gemma4IdleWake.isOn(raw))
+        return Gemma4IdleWake.longBackoffOverrideForTesting
+            ?? (raw == nil || Gemma4IdleWake.isOn(raw))
     }
     public var cbv2IdleWakeCoalesce: Bool {
-        cbv2WakesIdleEngine && (Gemma4IdleWake.coalesceOverrideForTesting
-            ?? Gemma4IdleWake.isOn(ProcessInfo.processInfo.environment[Gemma4IdleWake.coalesceKey]))
+        cbv2WakesIdleEngine
+            && (Gemma4IdleWake.coalesceOverrideForTesting
+                ?? Gemma4IdleWake.isOn(
+                    ProcessInfo.processInfo.environment[Gemma4IdleWake.coalesceKey]))
     }
 }
 

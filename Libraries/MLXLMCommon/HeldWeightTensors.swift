@@ -1,12 +1,13 @@
 // Copyright © 2026 Eigen Labs.
 
+import Foundation
+import MLX
+
 #if canImport(CryptoKit)
 import CryptoKit
 #else
 import Crypto
 #endif
-import Foundation
-import MLX
 
 #if canImport(Darwin)
 import Darwin
@@ -322,8 +323,11 @@ struct HeldWeightLayout {
     /// The names of a JSON object's own members, repeated ones counted each time; -1 for anything
     /// else. `json` was parsed before, so it is well formed.
     static func nameCount(_ json: Data) -> Int {
-        var depth = 0, names = 0
-        var inString = false, escaped = false, expectsName = false
+        var depth = 0
+        var names = 0
+        var inString = false
+        var escaped = false
+        var expectsName = false
         for byte in json {
             if inString {
                 if escaped {
@@ -368,7 +372,8 @@ struct HeldWeightLayout {
             pieces.append(UnsafeMutableRawBufferPointer(rebasing: header[from ..< to]))
             from = to
         }
-        var low = 0, high = tensors.count
+        var low = 0
+        var high = tensors.count
         while low < high {
             let middle = (low + high) / 2
             if dataStart + tensors[middle].dataOffset + tensors[middle].byteCount <= from {

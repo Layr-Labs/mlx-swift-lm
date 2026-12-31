@@ -66,7 +66,8 @@ struct CBv2ComposedBlockGroupTests {
     @Test(arguments: [(1024, 16, 8), (513, 16, 8), (1024, 8, 8)])
     func groupsMatchSingleBlocks(window: Int, queryHeads: Int, kvHeads: Int) throws {
         try #require(CBv2AttentionV1.queryBlockSize == blockSize)
-        let groupsBlocks = CBv2AttentionV1.composedBlockGroup > 1 && MiMoV26NAXGatherQMM.naxAvailable
+        let groupsBlocks =
+            CBv2AttentionV1.composedBlockGroup > 1 && MiMoV26NAXGatherQMM.naxAvailable
         for (history, chunks) in [
             (0, [2048, 2048]), (0, [2048, 1152]), (1543, [641, 2048]), (2048, [2031]),
             (0, [1031, 777]), (1024, [512, 513]),

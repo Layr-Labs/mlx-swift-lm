@@ -124,7 +124,8 @@ enum Qwen4ExpSparseMoePrefill {
                 input: probabilities, dependencies: [early.output, early.gate])
         }
         if Qwen4ExpSparseMoeRowRouter.isEnabled,
-            Qwen4ExpPrefillRowOwnedRoute.enabled || Qwen4ExpSparseMoeRowRouter.enabledOverride == true,
+            Qwen4ExpPrefillRowOwnedRoute.enabled
+                || Qwen4ExpSparseMoeRowRouter.enabledOverride == true,
             Qwen4ExpSparseMoeRowRouter.applies(probabilities: probabilities, rows: x.dim(1))
         {
             return Qwen4ExpSparseMoeRowRouter.route(probabilities: probabilities, rows: x.dim(1))
@@ -211,7 +212,8 @@ enum Qwen4ExpSparseMoePrefill {
         let routerEarly = besideExperts ? nil : Qwen4ExpPrefillShared.early(block, x)
         let route = P.substage(
             "moe.router",
-            { Self.route(block, x, early: routerEarly) }, arrays: { [$0.expertIDs, $0.routeScores] })
+            { Self.route(block, x, early: routerEarly) },
+            arrays: { [$0.expertIDs, $0.routeScores] })
         let routedX: MLXArray
         let routedIDs: MLXArray
         let routedScores: MLXArray
@@ -595,8 +597,8 @@ enum Qwen4ExpMoESortTail {
 
     private static let launchCacheLimit = 64
     private static let launchCacheLock = NSLock()
-    nonisolated(unsafe) private static var launchCache:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] =
+        [:]
 
     private static func cachedLaunch(
         for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
@@ -683,8 +685,8 @@ enum Qwen4ExpMoECountSort {
 
     private static let launchCacheLimit = 64
     private static let launchCacheLock = NSLock()
-    nonisolated(unsafe) private static var launchCache:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] =
+        [:]
 
     private static func cachedLaunch(
         for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch

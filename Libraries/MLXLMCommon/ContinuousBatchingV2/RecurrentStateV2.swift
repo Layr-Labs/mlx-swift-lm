@@ -624,7 +624,8 @@ public final class CBv2RecurrentRequestState {
         let indices = spec.modelLayerIndices
         self.requiredLayers = Set(indices)
         self.sortedLayerIndices = indices.sorted()
-        self.convolutionOnlyLayers = Set(spec.layers.filter { !$0.hasSSMState }.map(\.modelLayerIndex))
+        self.convolutionOnlyLayers = Set(
+            spec.layers.filter { !$0.hasSSMState }.map(\.modelLayerIndex))
     }
 
     public init(
@@ -636,7 +637,8 @@ public final class CBv2RecurrentRequestState {
         let indices = spec.modelLayerIndices
         self.requiredLayers = Set(indices)
         self.sortedLayerIndices = indices.sorted()
-        self.convolutionOnlyLayers = Set(spec.layers.filter { !$0.hasSSMState }.map(\.modelLayerIndex))
+        self.convolutionOnlyLayers = Set(
+            spec.layers.filter { !$0.hasSSMState }.map(\.modelLayerIndex))
         var adopted: [Int: CBv2RecurrentLayerState] = [:]
         for layer in spec.layers {
             guard let state = layers[layer.modelLayerIndex] else {
@@ -1042,7 +1044,6 @@ public final class CBv2RecurrentStateEvaluation {
         if !isDetached && !evaluated { owner?.abandonBinding() }
     }
 
-
     /// The first of two neighbouring prompt windows that one forward reads
     /// layer by layer (`CBv2PromptPiecesForwardable`): a detached evaluation
     /// over this one's input. This one then carries the second window, each
@@ -1079,7 +1080,9 @@ public final class CBv2RecurrentStateEvaluation {
             req = requiredLayers
         } else {
             let built = Set(indices)
-            guard built.count == indices.count, built.isSubset(of: requiredLayers) else { return nil }
+            guard built.count == indices.count, built.isSubset(of: requiredLayers) else {
+                return nil
+            }
             req = built
         }
         var detachedInput: [Int: CBv2RecurrentLayerState] = [:]
@@ -1315,7 +1318,8 @@ public final class CBv2RecurrentStateEvaluation {
         replay: @escaping (Int) -> CBv2RecurrentLayerState
     ) throws {
         guard !layerSliceMode, layerSlice == nil, !evaluated,
-            stagedCapturedPositions == nil, staged.isEmpty else {
+            stagedCapturedPositions == nil, staged.isEmpty
+        else {
             throw CBv2RecurrentStateError.lifecycleViolation(
                 "cannot mix compact replay with captured or plain recurrent stages")
         }
@@ -1352,7 +1356,8 @@ public final class CBv2RecurrentStateEvaluation {
     /// the committed state so untouched layers keep their previous state and
     /// never-initialized layers stay nil (the model's own initial-state path).
     public func stageUnchangedLayersForLayerSlice() throws {
-        guard !isDetached, layerSlice == nil, !evaluated, !finalized, stagedCapturedPositions == nil,
+        guard !isDetached, layerSlice == nil, !evaluated, !finalized,
+            stagedCapturedPositions == nil,
             stagedPrefixReplay.isEmpty
         else {
             throw CBv2RecurrentStateError.lifecycleViolation(
@@ -1450,7 +1455,8 @@ public final class CBv2RecurrentStateEvaluation {
         evaluated = true
         var roots = stagedLayers.keys.sorted().flatMap { index in
             let deferSSM = replayMode && stagedPrefixReplay[index]?.deferFinalSSM == true
-            return [stagedLayers[index]!.conv, deferSSM ? nil : stagedLayers[index]!.ssm].compactMap { $0 }
+            return [stagedLayers[index]!.conv, deferSSM ? nil : stagedLayers[index]!.ssm].compactMap
+            { $0 }
         }
         for index in stagedPrefixReplay.keys.sorted() {
             roots.append(contentsOf: stagedPrefixReplay[index]!.evaluationRoots)

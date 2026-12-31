@@ -26,7 +26,10 @@ extension KernelTests {
         /// Bytes that don't repeat, so that a piece in the wrong place shows. The shift stands
         /// outside the brackets: in Swift it would otherwise come before the product.
         private static func bytes(_ count: Int, seed: Int) -> Data {
-            Data((0 ..< count).map { UInt8(truncatingIfNeeded: (($0 &+ seed) &* 2_654_435_761) >> 24) })
+            Data(
+                (0 ..< count).map {
+                    UInt8(truncatingIfNeeded: (($0 &+ seed) &* 2_654_435_761) >> 24)
+                })
         }
 
         /// Tensors of every size that matters: one element, less and more than a page, exactly a
@@ -35,7 +38,10 @@ extension KernelTests {
             ("scalar", "F32", [], bytes(4, seed: 1)),
             ("scales", "BF16", [3, 11], bytes(66, seed: 2)),
             ("odd", "U8", [7], bytes(7, seed: 3)),
-            ("page", "U32", [HeldWeightLayout.pageSize / 8, 2], bytes(HeldWeightLayout.pageSize, seed: 4)),
+            (
+                "page", "U32", [HeldWeightLayout.pageSize / 8, 2],
+                bytes(HeldWeightLayout.pageSize, seed: 4)
+            ),
             ("big", "U32", [5, 1_048_576], bytes(20 << 20, seed: 5)),
             ("last", "F16", [9, 4001], bytes(72_018, seed: 6)),
         ]
@@ -47,7 +53,8 @@ extension KernelTests {
         ) -> Data {
             var members = [
                 "\"__metadata__\":{"
-                    + metadata.sorted { $0.key < $1.key }.map { "\"\($0)\":\"\($1)\"" }.joined(separator: ",")
+                    + metadata.sorted { $0.key < $1.key }.map { "\"\($0)\":\"\($1)\"" }.joined(
+                        separator: ",")
                     + "}"
             ]
             var offset = 0
@@ -73,7 +80,8 @@ extension KernelTests {
             let sha256: SHA256.Digest
             let heldTensors: HeldWeightTensors?
             init(_ url: URL, holds: (String) -> Bool = { _ in true }) throws {
-                let measured = try ChunkVerifiedWeightFile.measuringAndHolding(url: url, holds: holds)
+                let measured = try ChunkVerifiedWeightFile.measuringAndHolding(
+                    url: url, holds: holds)
                 (reader, sha256, heldTensors) = (measured.file, measured.sha256, measured.held)
             }
             var byteCount: Int { reader.byteCount }
@@ -100,13 +108,17 @@ extension KernelTests {
             return (url, source, try #require(source.heldTensors))
         }
 
-        @Test(arguments: [4096, 1 << 20, 3 << 20], [[], ["big"], ["odd", "last"], entries.map(\.name)])
+        @Test(
+            arguments: [4096, 1 << 20, 3 << 20],
+            [[], ["big"], ["odd", "last"], entries.map(\.name)])
         func theDigestsAreThoseOfAnOrdinaryRead(chunkSize: Int, leftOut: [String]) throws {
             let holds = { (name: String) in !leftOut.contains(name) }
             let folder = try Folder()
             let data = Self.file(Self.entries)
             let url = try Self.write(data, "a.safetensors", in: folder)
-            let ranges = [100 ..< 9_000, 9 << 20 ..< (9 << 20) + 70_000, data.count - 5 ..< data.count]
+            let ranges = [
+                100 ..< 9_000, 9 << 20 ..< (9 << 20) + 70_000, data.count - 5 ..< data.count,
+            ]
             let held = try ChunkVerifiedWeightFile.measuringAndHolding(
                 url: url, chunkSize: chunkSize, blockRanges: ranges, holds: holds)
             let plain = try ChunkVerifiedWeightFile.measuring(
@@ -121,7 +133,10 @@ extension KernelTests {
         @Test func aLoadTakesTheMeasuredMemory() throws {
             let folder = try Folder()
             let second = Self.file(
-                [("scales", "BF16", [2], Self.bytes(4, seed: 9)), ("own", "I32", [1, 1], Self.bytes(4, seed: 8))],
+                [
+                    ("scales", "BF16", [2], Self.bytes(4, seed: 9)),
+                    ("own", "I32", [1, 1], Self.bytes(4, seed: 8)),
+                ],
                 metadata: ["part": "2"])
             let urls = [
                 try Self.write(Self.file(Self.entries), "a.safetensors", in: folder),
@@ -170,12 +185,15 @@ extension KernelTests {
             let holds = { @Sendable (name: String) in !["big", "table", "scalar"].contains(name) }
             let sources = try urls.map { try Source($0, holds: holds) }
             for source in sources { source.heldTensors?.open(for: source.sha256) }
-            #expect(sources[0].heldTensors?.byteCount == 66 + 7 + HeldWeightLayout.pageSize + 72_018)
+            #expect(
+                sources[0].heldTensors?.byteCount == 66 + 7 + HeldWeightLayout.pageSize + 72_018)
             #expect(sources[1].heldTensors?.byteCount == 0)
             #expect(sources[0].heldTensors?.pointer(of: "big") == nil)
             let before = HeldWeightTensors.handOvers.loads
             let files = zip(urls, sources).map { CheckpointFile(url: $0, source: $1) }
-            let loaded = try loadModelCheckpoint(files: files) { holds($0) || isAskedFor && $0 == "big" }
+            let loaded = try loadModelCheckpoint(files: files) {
+                holds($0) || isAskedFor && $0 == "big"
+            }
             #expect(HeldWeightTensors.handOvers.loads == before + (isAskedFor ? 0 : 1))
             #expect(
                 HeldWeightTensors.refusal
@@ -219,7 +237,8 @@ extension KernelTests {
             for name in Self.entries.map(\.name) {
                 let pages = try #require(held.pointer(of: name))
                 // The kernel writes there for us, so a refusal is an error and not a crash.
-                #expect(pread(handle.fileDescriptor, pages, 1, 0) == -1 && errno == EFAULT, "\(name)")
+                #expect(
+                    pread(handle.fileDescriptor, pages, 1, 0) == -1 && errno == EFAULT, "\(name)")
             }
             held.open(for: source.sha256)
             let files = [CheckpointFile(url: url, source: source)]
@@ -259,9 +278,11 @@ extension KernelTests {
             case "cut": try handle.truncate(atOffset: end - 1000)
             case "longer": try handle.write(contentsOf: Data([1, 2, 3]))
             case "link":
-                try FileManager.default.linkItem(at: url, to: folder.url.appendingPathComponent("b"))
+                try FileManager.default.linkItem(
+                    at: url, to: folder.url.appendingPathComponent("b"))
             default:
-                let date = try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]
+                let date = try FileManager.default.attributesOfItem(atPath: url.path)[
+                    .modificationDate]
                 try handle.seek(toOffset: 5 << 20)
                 try handle.write(contentsOf: [0xa5, 0x5a, 0xa5])
                 try handle.synchronize()
@@ -273,9 +294,13 @@ extension KernelTests {
             let before = HeldWeightTensors.handOvers.loads
             let files = [CheckpointFile(url: url, source: source)]
             if ["longer", "link"].contains(change) {
-                #expect(try loadModelCheckpoint(files: files) { _ in true }.weights.count == Self.entries.count)
+                #expect(
+                    try loadModelCheckpoint(files: files) { _ in true }.weights.count
+                        == Self.entries.count)
             } else {
-                #expect(throws: (any Error).self) { try loadModelCheckpoint(files: files) { _ in true } }
+                #expect(throws: (any Error).self) {
+                    try loadModelCheckpoint(files: files) { _ in true }
+                }
             }
             #expect(HeldWeightTensors.handOvers.loads == before, "taken from a changed file")
             #expect(HeldWeightTensors.refusal == "a.safetensors changed since it was measured")
@@ -288,7 +313,8 @@ extension KernelTests {
             let folder = try Folder()
             let first = try Self.hold(Self.file(Self.entries), in: folder)
             let more = try Self.hold(
-                Self.file([("own", "I32", [2], Self.bytes(8, seed: 8))]), in: folder, "b.safetensors")
+                Self.file([("own", "I32", [2], Self.bytes(8, seed: 8))]), in: folder,
+                "b.safetensors")
             first.held.open(for: first.source.sha256)
             var second: any WeightFileSource = more.source
             switch reason {
@@ -326,17 +352,23 @@ extension KernelTests {
             let measured = try ChunkVerifiedWeightFile.measuringAndHolding(url: url) { _ in true }
             #expect(measured.held == nil)
             #expect(measured.sha256 == SHA256.hash(data: data))
-            #expect(HeldWeightLayout(header: Data(data.prefix(Self.headerCount(data))), byteCount: data.count) == nil)
+            #expect(
+                HeldWeightLayout(
+                    header: Data(data.prefix(Self.headerCount(data))), byteCount: data.count) == nil
+            )
         }
 
         private static func headerCount(_ data: Data) -> Int {
-            let length = data.prefix(8).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }.littleEndian
+            let length = data.prefix(8).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+                .littleEndian
             return 8 + Int(clamping: min(length, UInt64(data.count - 8)))
         }
 
         private static let hostileNames = hostile.keys.sorted()
         private static let hostile: [String: Data] = {
-            let two: [Entry] = [("a", "U8", [64], bytes(64, seed: 1)), ("b", "U8", [64], bytes(64, seed: 2))]
+            let two: [Entry] = [
+                ("a", "U8", [64], bytes(64, seed: 1)), ("b", "U8", [64], bytes(64, seed: 2)),
+            ]
             func changed(_ from: String, _ to: String) -> Data {
                 file(two) {
                     precondition($0.contains(from))
@@ -344,15 +376,18 @@ extension KernelTests {
                 }
             }
             let good = file(two)
-            let header = Data(good.dropFirst(8).prefix(headerCount(good) - 8)), data = Data(good.suffix(128))
+            let header = Data(good.dropFirst(8).prefix(headerCount(good) - 8))
+            let data = Data(good.suffix(128))
             return [
                 "length 2^63": whole(header, data, length: 1 << 63),
                 "length 2^64 - 1": whole(header, data, length: .max),
                 "length 0": whole(header, data, length: 0),
                 "length of 1 GB": whole(header, data, length: 1 << 30),
-                "length past the end": whole(header, data, length: UInt64(header.count + data.count + 1)),
+                "length past the end": whole(
+                    header, data, length: UInt64(header.count + data.count + 1)),
                 "an offset past the end": changed("[64,128]", "[64,129]"),
-                "an offset that overflows": changed("[64,128]", "[9223372036854775807,9223372036854775871]"),
+                "an offset that overflows": changed(
+                    "[64,128]", "[9223372036854775807,9223372036854775871]"),
                 "an offset below zero": changed("[64,128]", "[-64,0]"),
                 "two on the same bytes": changed("[64,128]", "[0,64]"),
                 "overlapping by one": changed("[64,128]", "[63,127]"),
@@ -361,16 +396,20 @@ extension KernelTests {
                     "\"shape\":[64],\"data_offsets\":[64,128]",
                     "\"shape\":[4294967296,4294967296,16],\"data_offsets\":[64,128]"),
                 "a shape that isn't the bytes": changed(
-                    "\"shape\":[64],\"data_offsets\":[64,128]", "\"shape\":[63],\"data_offsets\":[64,128]"),
+                    "\"shape\":[64],\"data_offsets\":[64,128]",
+                    "\"shape\":[63],\"data_offsets\":[64,128]"),
                 "a name twice": changed("\"b\":", "\"a\":"),
                 "a name twice, escaped": changed("\"b\":", "\"\\u0061\":"),
                 "a name twice on the same bytes": changed(
-                    "\"b\":", "\"a\":{\"dtype\":\"I8\",\"shape\":[8,8],\"data_offsets\":[0,64]},\"b\":"),
+                    "\"b\":",
+                    "\"a\":{\"dtype\":\"I8\",\"shape\":[8,8],\"data_offsets\":[0,64]},\"b\":"),
                 "a name twice on the same bytes, escaped": changed(
-                    "\"b\":", "\"\\u0061\":{\"dtype\":\"I8\",\"shape\":[8,8],\"data_offsets\":[0,64]},\"b\":"),
+                    "\"b\":",
+                    "\"\\u0061\":{\"dtype\":\"I8\",\"shape\":[8,8],\"data_offsets\":[0,64]},\"b\":"),
                 "an unknown type": changed("\"b\":{\"dtype\":\"U8\"", "\"b\":{\"dtype\":\"U4\""),
                 "an empty tensor": changed(
-                    "\"b\":", "\"c\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[64,64]},\"b\":"),
+                    "\"b\":",
+                    "\"c\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[64,64]},\"b\":"),
                 "not JSON": changed("\"b\":", "\"b\""),
                 "a list": whole(Data("[1,2]".utf8), data),
                 "a cut file": Data(good.dropLast(1)),
@@ -390,10 +429,12 @@ extension KernelTests {
             let file = try WeightFileDescriptor(url: url, cached: true)
             for (data, isLayout) in [(before, false), (after, true)] {
                 let layout = try #require(
-                    HeldWeightLayout(header: Data(data.prefix(Self.headerCount(data))), byteCount: data.count))
+                    HeldWeightLayout(
+                        header: Data(data.prefix(Self.headerCount(data))), byteCount: data.count))
                 let pages = try #require(HeldWeightReader.reserve(layout))
-                let measured = try HeldWeightReader(file: file, layout: layout, pages: pages).measure(
-                    chunkSize: 4096, blockRanges: [], isCancelled: { false })
+                let measured = try HeldWeightReader(file: file, layout: layout, pages: pages)
+                    .measure(
+                        chunkSize: 4096, blockRanges: [], isCancelled: { false })
                 #expect(measured.isLayout == isLayout)
                 #expect(measured.sha256 == SHA256.hash(data: after))
             }
@@ -408,32 +449,40 @@ extension KernelTests {
             ]
             let data = Self.file(small)
             let layout = try #require(
-                HeldWeightLayout(header: Data(data.prefix(Self.headerCount(data))), byteCount: data.count) {
+                HeldWeightLayout(
+                    header: Data(data.prefix(Self.headerCount(data))), byteCount: data.count
+                ) {
                     $0 != "y"
                 })
             let pages = try #require(HeldWeightReader.reserve(layout))
             #expect(pages.map { $0 != nil } == [true, false, true])
-            let header = UnsafeMutableRawBufferPointer.allocate(byteCount: layout.dataStart, alignment: 16)
-            let passing = UnsafeMutableRawBufferPointer.allocate(byteCount: data.count, alignment: 16)
+            let header = UnsafeMutableRawBufferPointer.allocate(
+                byteCount: layout.dataStart, alignment: 16)
+            let passing = UnsafeMutableRawBufferPointer.allocate(
+                byteCount: data.count, alignment: 16)
             defer {
                 header.deallocate()
                 passing.deallocate()
             }
             func pieces(_ range: Range<Int>) -> [UnsafeMutableRawBufferPointer] {
                 layout.pieces(
-                    of: range, header: header, pages: pages, window: 0 ..< data.count, passing: passing)
+                    of: range, header: header, pages: pages, window: 0 ..< data.count,
+                    passing: passing)
             }
             data.withUnsafeBytes { bytes in
                 var start = 0
                 for piece in pieces(0 ..< data.count) {
                     piece.copyMemory(
-                        from: UnsafeRawBufferPointer(rebasing: bytes[start ..< start + piece.count]))
+                        from: UnsafeRawBufferPointer(rebasing: bytes[start ..< start + piece.count])
+                    )
                     start += piece.count
                 }
             }
             for from in 0 ..< data.count {
                 for to in from + 1 ... min(from + 24, data.count) {
-                    let read = pieces(from ..< to).reduce(Data()) { $0 + Data(UnsafeRawBufferPointer($1)) }
+                    let read = pieces(from ..< to).reduce(Data()) {
+                        $0 + Data(UnsafeRawBufferPointer($1))
+                    }
                     #expect(read == data[from ..< to], "\(from) ..< \(to)")
                 }
             }

@@ -15,7 +15,9 @@ extension UnitTests {
         /// Books tokens per request, so that a leak shows at the end.
         final class Capacity: CBv2StepCapacity {
             var held: [CBv2RequestID: Int] = [:]
-            func reserve(id: CBv2RequestID, additionalTokens: Int) { held[id, default: 0] += additionalTokens }
+            func reserve(id: CBv2RequestID, additionalTokens: Int) {
+                held[id, default: 0] += additionalTokens
+            }
             func unreserve(id: CBv2RequestID, tokens: Int) { held[id, default: 0] -= tokens }
             func releaseAll(id: CBv2RequestID) { held[id] = nil }
             func hasHeadroom(additionalTokens: Int) -> Bool { true }
@@ -37,14 +39,18 @@ extension UnitTests {
         /// `prompt` alone until the read with its last two pieces, then a short
         /// prompt: while that step runs, or just before it is planned.
         static func run(prompt: Int, join: Bool, duringTheStep: Bool) throws -> Outcome {
-            var config = CBv2ArrivalOrderTests.scheduler(.init(grid: 2_048, budget: 6_208, partials: 3)).config
+            var config = CBv2ArrivalOrderTests.scheduler(
+                .init(grid: 2_048, budget: 6_208, partials: 3)
+            ).config
             config.arrivalOrderFirstTurns = 8
             let capacity = Capacity()
             let scheduler = SchedulerV2(config: config, capacity: capacity)
             scheduler.fixedPrefillChunkGrid = 2_048
             scheduler.disarmsSoloStripe = true
             func request(_ id: UInt64, _ tokens: Int, output: Int) -> CBv2Request {
-                CBv2Request(id: .init(id), promptTokens: Array(repeating: 3, count: tokens), maxTokens: output)
+                CBv2Request(
+                    id: .init(id), promptTokens: Array(repeating: 3, count: tokens),
+                    maxTokens: output)
             }
             try scheduler.enqueue(request(1, prompt, output: 24))
             var outcome = Outcome()
@@ -70,10 +76,12 @@ extension UnitTests {
                 if isPair, duringTheStep, !arrived { try arrive() }
                 for (id, count) in plan.assignments {
                     if id.raw == 1, reading {
-                        outcome.cells.append(plan.firstPromptPieceTokens.map { [$0, count - $0] } ?? [count])
+                        outcome.cells.append(
+                            plan.firstPromptPieceTokens.map { [$0, count - $0] } ?? [count])
                     }
                     if id.raw == 2, shortReads { outcome.short.append(count) }
-                    guard let row = scheduler.record(for: id), row.numComputedTokens == row.effectiveTokenCount
+                    guard let row = scheduler.record(for: id),
+                        row.numComputedTokens == row.effectiveTokenCount
                     else { continue }
                     scheduler.markPendingSamples(ids: [id])
                     scheduler.recordSampled(id: id, token: 5)
@@ -96,7 +104,9 @@ extension UnitTests {
             let apart = try Self.run(prompt: prompt, join: false, duringTheStep: true)
             let joined = try Self.run(prompt: prompt, join: true, duringTheStep: true)
             #expect(apart.joined.isEmpty)
-            #expect(joined.joined == [joined.arrival], "one joined step, and the short prompt came during it")
+            #expect(
+                joined.joined == [joined.arrival],
+                "one joined step, and the short prompt came during it")
             // It passes nothing: the long prompt has its first token from that very step.
             #expect(joined.first[1] == joined.arrival)
             // It isn't lost or held: read whole, right after the steps an answer that

@@ -14,7 +14,10 @@ extension KernelTests {
         typealias Support = Qwen4ExpKernelSupport
 
         @Test func offUnlessAskedFor() {
-            #expect(Qwen4ExpHCCohort.enabledInProcess == (Qwen4ExpEnvironment.processSnapshot[Qwen4ExpHCCohort.environmentKey] == "1"))
+            #expect(
+                Qwen4ExpHCCohort.enabledInProcess
+                    == (Qwen4ExpEnvironment.processSnapshot[Qwen4ExpHCCohort.environmentKey] == "1")
+            )
             #expect(Qwen4ExpHCCohort.widths.allSatisfy { $0 % Qwen4ExpHCCohort.chunk($0) == 0 })
         }
 
@@ -30,7 +33,9 @@ extension KernelTests {
         @Test(.enabled(if: Qwen4ExpHCPrefillNax.available))
         func everyRequestKeepsItsBits() throws {
             let model = try Qwen4ExpTwoRequestTests.madeUpModel()
-            let mixers = model.model.layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] }
+            let mixers = model.model.layers.flatMap {
+                [$0.attnHyperConnection, $0.mlpHyperConnection]
+            }
             #expect(mixers.allSatisfy { ($0.cohort != nil) == Qwen4ExpHCCohort.enabledInProcess })
             try Qwen4ExpHCCohort.$override.withValue(true) {
                 Qwen4ExpHCCohort.prepare(mixers)
@@ -52,9 +57,12 @@ extension KernelTests {
                                 mixer, hyper: hyper, branch: branch, inject: injection))
                         let shared = mixer.injectThenProject(
                             branch: branch, hyper: hyper, injection: injection)
-                        #expect((Qwen4ExpHCCohort.servedByRows[requests * width] ?? 0) >= served + 2)
+                        #expect(
+                            (Qwen4ExpHCCohort.servedByRows[requests * width] ?? 0) >= served + 2)
                         eval(direct.0, direct.1, direct.2, shared.0, shared.1, shared.2)
-                        for (a, b) in [(direct.0, shared.0), (direct.1, shared.1), (direct.2, shared.2)] {
+                        for (a, b) in [
+                            (direct.0, shared.0), (direct.1, shared.1), (direct.2, shared.2),
+                        ] {
                             #expect(Support.bitPatterns(a) == Support.bitPatterns(b))
                         }
                         for row in 0 ..< requests {
@@ -71,13 +79,16 @@ extension KernelTests {
                             ] {
                                 #expect(
                                     Support.bitPatterns(a[r]) == Support.bitPatterns(b),
-                                    "\(name), mixer \(index), request \(row) of \(requests) x \(width)")
+                                    "\(name), mixer \(index), request \(row) of \(requests) x \(width)"
+                                )
                             }
                         }
                     }
                 }
                 // Other shapes keep the launches they have.
-                let (four, wide) = (Support.input([2, 2, 8192], seed: 5), Support.input([2, 2, 2048], seed: 6))
+                let (four, wide) = (
+                    Support.input([2, 2, 8192], seed: 5), Support.input([2, 2, 2048], seed: 6)
+                )
                 #expect(
                     mixers[0].cohort?.apply(
                         mixers[0], hyper: four, branch: wide,
@@ -112,7 +123,9 @@ extension KernelTests {
                     outputDTypes: [.bfloat16, .bfloat16]),
                 project: right.project, up: right.up)
             #expect(try withError { try Qwen4ExpHCCohort.agrees(right, mixer, seed: 11, $0) })
-            #expect((try? withError { try Qwen4ExpHCCohort.agrees(wrong, mixer, seed: 11, $0) }) != true)
+            #expect(
+                (try? withError { try Qwen4ExpHCCohort.agrees(wrong, mixer, seed: 11, $0) }) != true
+            )
             Memory.clearCache()
         }
     }

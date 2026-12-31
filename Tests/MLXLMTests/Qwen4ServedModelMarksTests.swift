@@ -17,7 +17,8 @@ import Testing
             "pre-running copied windows (the pair lead): never measured or compared through the app",
         "CBv2MTPPolicyTopTwoNonFiniteProviding":
             "top two and the non-finite check in one launch: never measured or compared through the app",
-        "CBv2RecurrentLayerSlicedPrefillForwardable": "prompt chunks sliced by layers: off by default",
+        "CBv2RecurrentLayerSlicedPrefillForwardable":
+            "prompt chunks sliced by layers: off by default",
         "CBv2CheckpointStorageModel":
             "names the loaded type for the saved prompt states' defaults, which an operator can set",
     ]
@@ -71,7 +72,9 @@ import Testing
 
         /// What the engine asks for and a text model has, and the served model or its adapter lacks.
         func missing(text: String, served: String, adapter: String) -> Set<String> {
-            let text = marks(text), served = marks(served), adapter = marks(adapter)
+            let text = marks(text)
+            let served = marks(served)
+            let adapter = marks(adapter)
             let protocols = Set(parents.keys)
             let engine = askedOfAdapter.intersection(protocols).intersection(text)
             let inner = askedOfModel.intersection(protocols).intersection(text)
@@ -81,7 +84,8 @@ import Testing
 
     static func scan() throws -> Sources {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Libraries")
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(
+                "Libraries")
         var sources = Sources()
         let folders = [
             ("MLXLMCommon/ContinuousBatchingV2", "", true), ("MLXLLM/Models", "Qwen4Exp", false),
@@ -150,7 +154,9 @@ import Testing
         sources.add(
             "extension Adapter: Seam { var on: Bool { (model as? any Part) != nil } }",
             file: Sources.adapterFile, isEngine: true)
-        sources.add("final class Text: Part {}\nextension Text: Seam {}", file: "Text.swift", isEngine: false)
+        sources.add(
+            "final class Text: Part {}\nextension Text: Seam {}", file: "Text.swift",
+            isEngine: false)
         sources.add("final class Served: Seam {}", file: "Served.swift", isEngine: false)
         #expect(sources.marks("Text") == ["Part", "Base", "Seam"])
         #expect(sources.missing(text: "Text", served: "Served", adapter: "Adapter") == ["Part"])

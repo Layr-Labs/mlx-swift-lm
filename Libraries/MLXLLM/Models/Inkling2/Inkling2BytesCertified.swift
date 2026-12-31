@@ -6435,8 +6435,9 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
     func certifiedLogits(_ hidden: MLXArray) -> MLXArray? {
         guard let request = CBv2CertifiedTokenRequest.current, !request.isFulfilled,
             Inkling2RowExact.active, Inkling2Kernels.active,
-            hidden.ndim == 3, hidden.dim(1) == 1 || (
-                (Self.certifiedVerifyOverride ?? Self.certifiedVerifyEnabled)
+            hidden.ndim == 3,
+            hidden.dim(1) == 1
+                || ((Self.certifiedVerifyOverride ?? Self.certifiedVerifyEnabled)
                     && !request.greedy.contains(false)),
             request.rows > 0, hidden.dim(0) * hidden.dim(1) == request.rows,
             request.rows <= Self.certifiedRowLimit, hidden.dtype == .bfloat16,

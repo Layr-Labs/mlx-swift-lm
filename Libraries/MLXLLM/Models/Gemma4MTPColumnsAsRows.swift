@@ -34,7 +34,8 @@ enum Gemma4MTPColumnsAsRows {
     static let enabledInProcess = enabled(environment: ProcessInfo.processInfo.environment)
     static let enabledForLoneRowInProcess = enabledForLoneRow(
         environment: ProcessInfo.processInfo.environment)
-    static let wave4Selected = ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"] != nil
+    static let wave4Selected =
+        ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_MTP_RECT_VERIFY"] != nil
 
     /// Tests only: a task-scoped replacement for the environment's choice.
     @TaskLocal static var overrideForTesting: Bool?

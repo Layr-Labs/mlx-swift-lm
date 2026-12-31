@@ -325,7 +325,8 @@ enum Qwen4ExpMoEDecodeFolds {
             return method == .folded ? nil : problem.run(.folded, input)
         }
         let frontInput = Qwen4ExpStageRepeat.chained("moe.front", x) { runFront($0)?.routed ?? $0 }
-        let window = multirow && Qwen4ExpBatchExpertFront.enabled && route == nil
+        let window =
+            multirow && Qwen4ExpBatchExpertFront.enabled && route == nil
             ? Qwen4ExpBatchExpertFront.current : nil
         let products = window?.products(problem, frontInput)
         guard let front = products?.output ?? runFront(frontInput) else { return nil }
@@ -485,7 +486,8 @@ enum Qwen4ExpMoEDecodeFolds {
             grid: (rows * 2_048, 1, 1),
             threadGroup: (rows == 1 ? 128 : 64, 1, 1),
             outputShapes: [[rows, 2_048]],
-            outputDTypes: [.bfloat16]).first
+            outputDTypes: [.bfloat16]
+        ).first
         return output?.reshaped(outputShape)
     }
 

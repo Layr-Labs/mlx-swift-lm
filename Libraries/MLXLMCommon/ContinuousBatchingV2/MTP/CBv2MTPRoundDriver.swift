@@ -463,8 +463,9 @@ final class CBv2MTPRoundDriver {
     /// never measured a round again (7 drafts in 512 tokens). Read once;
     /// tokens are unaffected.
     static let envColdRefresh: Bool = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_COLD_REFRESH"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_COLD_REFRESH"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         else { return false }
         return ["1", "true", "yes", "on"].contains(raw)
     }()
@@ -505,7 +506,6 @@ final class CBv2MTPRoundDriver {
         verifyWidthController = controller
         return controller
     }
-
 
     /// True only for `1`, `true`, `yes` or `on` after trimming and
     /// lowercasing; unset or any other value is off. Shared by the two
@@ -559,8 +559,9 @@ final class CBv2MTPRoundDriver {
     /// `emittedTokens + plainEmittedTokens == completion_tokens`. Unset or
     /// `0/false/no/off`: no extra counting (previous behavior). Read once.
     static let envEmittedAccounting: Bool = {
-        guard let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_ACCOUNTING"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard
+            let raw = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_ACCOUNTING"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         else { return false }
         return ["1", "true", "yes", "on"].contains(raw)
     }()
@@ -751,8 +752,9 @@ final class CBv2MTPRoundDriver {
             useCommittedDecodeBaseline: supportsOrdinaryDecodeChaining
                 && drafter.supportsTargetPrefixAcceptance
                 && !(drafter is any CBv2MTPRequestStatefulDrafter),
-            exactWidthKeys: exactWidthDepthLearning && !(Self.envVerifyWidthPlanner && stateful != nil
-                && config.maxDraftTokens > 0 && config.fixedDraftTokens == nil),
+            exactWidthKeys: exactWidthDepthLearning
+                && !(Self.envVerifyWidthPlanner && stateful != nil
+                    && config.maxDraftTokens > 0 && config.fixedDraftTokens == nil),
             recordsExecutedDraftDepth: self.recordsExecutedDraftDepth,
             requestProbeDepth: self.config.requestProbeDepth,
             probesLoneRowOnly: self.config.probedDraftTokensByDecodeRows != nil,
@@ -852,7 +854,8 @@ final class CBv2MTPRoundDriver {
         plannedLookup = nil
         forceSeedPlan = false
         controllerMeasurementEligible = canSpeculate
-        controllerDecision = widthOffer(rows: plannedDecodeRows, eligible: canSpeculate)
+        controllerDecision =
+            widthOffer(rows: plannedDecodeRows, eligible: canSpeculate)
             ?? depthController.select(
                 plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate,
                 depthCeiling: maximumAutomaticDepth(plannedDecodeRows: plannedDecodeRows))
@@ -953,8 +956,9 @@ final class CBv2MTPRoundDriver {
         plannedDecodeRows: Int, canSpeculate: Bool
     ) -> CBv2MTPDepthDecision {
         offeredPlanDecision(
-            widthOffer(rows: plannedDecodeRows, eligible: canSpeculate) ?? depthController.preview(
-                plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate),
+            widthOffer(rows: plannedDecodeRows, eligible: canSpeculate)
+                ?? depthController.preview(
+                    plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate),
             plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate)
     }
 
@@ -971,9 +975,10 @@ final class CBv2MTPRoundDriver {
     ) -> CBv2MTPDepthDecision {
         adaptiveSerialLimitedDecision(
             verificationLimitedDecision(
-                widthOffer(rows: plannedDecodeRows, eligible: canSpeculate) ?? depthController.preview(
-                    plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate,
-                    depthCeiling: maximumAutomaticDepth(plannedDecodeRows: plannedDecodeRows)),
+                widthOffer(rows: plannedDecodeRows, eligible: canSpeculate)
+                    ?? depthController.preview(
+                        plannedDecodeRows: plannedDecodeRows, canSpeculate: canSpeculate,
+                        depthCeiling: maximumAutomaticDepth(plannedDecodeRows: plannedDecodeRows)),
                 plannedDecodeRows: plannedDecodeRows))
     }
 
@@ -2315,7 +2320,9 @@ final class CBv2MTPRoundDriver {
     ) {
         guard wallTimeNanos > 0 else { return }
         let decision = measurement.decision
-        if !verifyWidthPlannerEnabled, usesMarginalPolicy, coldRefreshEnabled, decision.decodeRowBucket > 0 {
+        if !verifyWidthPlannerEnabled, usesMarginalPolicy, coldRefreshEnabled,
+            decision.decodeRowBucket > 0
+        {
             var estimator = rawCostEstimators[decision.decodeRowBucket] ?? newRawCostEstimator()
             estimator.notePlan()
             rawCostEstimators[decision.decodeRowBucket] = estimator

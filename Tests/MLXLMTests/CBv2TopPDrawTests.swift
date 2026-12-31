@@ -72,7 +72,8 @@ struct CBv2TopPDrawTests {
             }
             eval(want, got.tokens, got.route)
             #expect(
-                got.tokens.asArray(Int32.self) == want.asArray(Int32.self), "round \(round), p \(p)")
+                got.tokens.asArray(Int32.self) == want.asArray(Int32.self), "round \(round), p \(p)"
+            )
             let route = got.route.asArray(Int32.self)
             for r in 0 ..< rows where !greedyRows[r] {
                 drawn += 1
@@ -116,13 +117,14 @@ struct CBv2TopPDrawTests {
                     let logits =
                         (MLXRandom.normal(
                             [b, Self.vocab], key: MLXRandom.key(UInt64(900 + 50 * n + step)))
-                            * Float([2, 4, 6][step % 3])).asType(.bfloat16)
+                        * Float([2, 4, 6][step % 3])).asType(.bfloat16)
                     return sampler.sample(
                         logits: logits, params: params, requestIDs: ids, stepIndex: step,
                         pendingSampledTokens: nil,
                         rowContext: {
                             zip(ids, params).map {
-                                CBv2SamplerRow(id: $0, params: $1, promptTokens: [1], outputTokens: [])
+                                CBv2SamplerRow(
+                                    id: $0, params: $1, promptTokens: [1], outputTokens: [])
                             }
                         }
                     ).asArray(Int32.self)
@@ -186,7 +188,10 @@ struct CBv2TopPDrawTests {
                     logits: MLXRandom.normal([1, vocab], key: MLXRandom.key(4)), params: [params],
                     requestIDs: [id], stepIndex: 0, pendingSampledTokens: nil,
                     rowContext: {
-                        [CBv2SamplerRow(id: id, params: params, promptTokens: [1], outputTokens: [])]
+                        [
+                            CBv2SamplerRow(
+                                id: id, params: params, promptTokens: [1], outputTokens: [])
+                        ]
                     }))
             #expect(CBv2WayCounts.bySize(.topPDraw) == before)
         }
@@ -199,12 +204,14 @@ struct CBv2TopPDrawTests {
     func verifyWindowsKeepTheirTokens(replay: Bool) throws {
         try #require(CBv2TopPDraw.verified())
         func total() -> UInt64 { CBv2WayCounts.bySize(.topPVerify).values.reduce(0, +) }
-        let sort = CBv2DefaultSampler(fallbackSeed: 9), draw = CBv2DefaultSampler(fallbackSeed: 9)
+        let sort = CBv2DefaultSampler(fallbackSeed: 9)
+        let draw = CBv2DefaultSampler(fallbackSeed: 9)
         draw.enableTopPDraw(steps: false, windows: true)
         #expect(!draw.topPDraw && draw.topPVerify && !sort.topPVerify)
         var penalized = false
         for round in 0 ..< (replay ? 6 : 24) {
-            let b = 1 + round % 4, w = 1 + (round / 4) % 4
+            let b = 1 + round % 4
+            let w = 1 + (round / 4) % 4
             let kinds = CBv2TopPDraw.probes(seed: UInt64(31_000 + 100 * round))
             let logits = concatenated(
                 (0 ..< b * w).map { kinds[($0 * 5 + round) % 12 ..< ($0 * 5 + round) % 12 + 1] },
@@ -266,12 +273,15 @@ struct CBv2TopPDrawTests {
     func maskedVerifyWindowsKeepTheirTokens(replay: Bool) throws {
         try #require(CBv2TopPDraw.verified())
         func total() -> UInt64 { CBv2WayCounts.bySize(.topPVerify).values.reduce(0, +) }
-        let sort = CBv2DefaultSampler(fallbackSeed: 9), draw = CBv2DefaultSampler(fallbackSeed: 9)
+        let sort = CBv2DefaultSampler(fallbackSeed: 9)
+        let draw = CBv2DefaultSampler(fallbackSeed: 9)
         draw.enableTopPDraw(steps: false, windows: true)
         let finite = [0, 1, 2, 3, 4, 5, 11]
-        var checked = 0, forbidden = 0
+        var checked = 0
+        var forbidden = 0
         for round in 0 ..< (replay ? 6 : 24) {
-            let b = 1 + round % 4, w = 1 + (round / 4 + round) % 4
+            let b = 1 + round % 4
+            let w = 1 + (round / 4 + round) % 4
             let kinds = CBv2TopPDraw.probes(seed: UInt64(47_000 + 100 * round))
             let logits = concatenated(
                 (0 ..< b * w).map { i in
@@ -288,12 +298,15 @@ struct CBv2TopPDrawTests {
             guard params.contains(where: { $0.temperature > 0 }) else { continue }
             let ids = (0 ..< b).map { CBv2RequestID(UInt64(2_000 + 10 * round + $0)) }
             // Every third row has no grammar; the last row of a full group keeps one mask.
-            let rules = (0 ..< b).map { ($0 + round) % 3 == 2 ? nil : SetsConstraint(from: $0 + round) }
+            let rules = (0 ..< b).map {
+                ($0 + round) % 3 == 2 ? nil : SetsConstraint(from: $0 + round)
+            }
             let spans = Set(b == 4 && rules[3] != nil ? [ids[3]] : [])
             func allowed(_ r: Int, _ j: Int) -> [Int]? {
                 rules[r].map {
                     $0.allowedTokenIDs(
-                        state: $0.initialState + (spans.contains(ids[r]) ? 0 : j), remainingTokens: 1)
+                        state: $0.initialState + (spans.contains(ids[r]) ? 0 : j),
+                        remainingTokens: 1)
                 }
             }
             let drafts = (0 ..< b).map { r in
@@ -313,7 +326,8 @@ struct CBv2TopPDrawTests {
                         logits: x, params: params, requestIDs: ids, stepBases: bases)
                 ).asArray(Int32.self)
             }
-            let free = try tokens(sort, logits), want = try tokens(sort, masked.logits)
+            let free = try tokens(sort, logits)
+            let want = try tokens(sort, masked.logits)
             let before = total()
             let got = try CBv2TopPDraw.$replayForTesting.withValue(replay) {
                 try tokens(draw, masked.logits)
@@ -324,14 +338,17 @@ struct CBv2TopPDrawTests {
                 for j in 0 ..< w {
                     guard let set = allowed(r, j).map(Set.init) else { continue }
                     checked += 1
-                    #expect(set.contains(Int(got[r * w + j])), "round \(round), row \(r), word \(j)")
+                    #expect(
+                        set.contains(Int(got[r * w + j])), "round \(round), row \(r), word \(j)")
                     if !set.contains(Int(free[r * w + j])) { forbidden += 1 }
                 }
             }
         }
         // The masks took away words that would have been drawn.
         #expect(forbidden > checked / 4)
-        print("cbv2 top-p draw: \(checked) masked words, \(forbidden) forbidden without the mask, forced \(replay)")
+        print(
+            "cbv2 top-p draw: \(checked) masked words, \(forbidden) forbidden without the mask, forced \(replay)"
+        )
         Memory.clearCache()
     }
 
@@ -341,7 +358,9 @@ struct CBv2TopPDrawTests {
         let sampler = CBv2DefaultSampler(fallbackSeed: 3)
         sampler.enableTopPDraw(steps: false, windows: true)
         let before = CBv2WayCounts.bySize(.topPVerify)
-        for (vocab, topK, minP) in [(Self.vocab, 40, Float(0)), (Self.vocab, 0, 0.05), (50_000, 0, 0)] {
+        for (vocab, topK, minP) in [
+            (Self.vocab, 40, Float(0)), (Self.vocab, 0, 0.05), (50_000, 0, 0),
+        ] {
             var p = CBv2SamplingParams(temperature: 0.75, seed: 4)
             p.topP = 0.95
             p.topK = topK

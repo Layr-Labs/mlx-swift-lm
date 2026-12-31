@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+
 #if canImport(os)
 import os
 #endif
@@ -124,16 +125,19 @@ enum Qwen4ExpParallelQSA {
         let warps = hPad / 8
         let scores = depadActive ? scoresGQA8Depad : (gqa == 8 ? scoresGQA8 : scoresGQA12)
         let values = depadActive ? valuesGQA8Depad : (gqa == 8 ? valuesGQA8 : valuesGQA12)
-        let tuned = compactKV && dtype == .bfloat16 && !depadActive
+        let tuned =
+            compactKV && dtype == .bfloat16 && !depadActive
             ? Qwen4ExpDecodePV.tunedConfig(
                 gqa: gqa, queryTokens: queryTokens, depad: depadActive)
             : nil
         let allowTunedPartitions =
             requestedPartitions == nil && Qwen4ExpEnvironment.snapshot[valuePartitionsFlag] == nil
             && pipelinedValues
-        let partitions = (allowTunedPartitions ? tuned?.valuePartitions : nil) ?? valuePartitions(
-            requested: requestedPartitions, fallback: outputPartitions,
-            compactKV: compactKV)
+        let partitions =
+            (allowTunedPartitions ? tuned?.valuePartitions : nil)
+            ?? valuePartitions(
+                requested: requestedPartitions, fallback: outputPartitions,
+                compactKV: compactKV)
         let valueTile = min(64, 256 / partitions)
         let scoresDimChunk = scoreTile ?? tuned?.scoresDimChunk ?? 64
         let keyTiles = (Qwen4ExpCompactQSA.slotsPerQuery + 63) / 64
@@ -213,7 +217,9 @@ enum Qwen4ExpParallelQSA {
                         inputs[0].contiguous(), inputs[2].contiguous(), inputs[3].contiguous(),
                         inputs[4].contiguous(), bank.contiguous(), gate,
                     ],
-                    template: [("T", dtype), ("BK", 64), ("DC", valueTile), ("OPARTS", partitions)],
+                    template: [
+                        ("T", dtype), ("BK", 64), ("DC", valueTile), ("OPARTS", partitions),
+                    ],
                     grid: (queryTokens * simdWidth, kvHeads * warps, partitions),
                     threadGroup: (simdWidth, warps, 1),
                     outputShapes: [outputShape], outputDTypes: [dtype])[0]
@@ -238,15 +244,19 @@ enum Qwen4ExpParallelQSA {
                         outputShapes: valueOutputShapes,
                         outputDTypes: valueOutputDTypes)[0]
             } else {
-                let pvKernel = useTilePos
+                let pvKernel =
+                    useTilePos
                     ? Qwen4ExpDecodePV.valuesTilePosKernel(gqa: gqa, depad: depadActive)
                     : Qwen4ExpDecodePV.valuesKernel(gqa: gqa, depad: depadActive)
-                output = pvKernel(
-                    [inputs[0], inputs[2], inputs[3], inputs[4], bank],
-                    template: [("T", dtype), ("BK", 64), ("DC", valueTile), ("OPARTS", partitions)],
-                    grid: (queryTokens * simdWidth, kvHeads * warps, partitions),
-                    threadGroup: (simdWidth, warps, 1),
-                    outputShapes: [outputShape], outputDTypes: [dtype])[0]
+                output =
+                    pvKernel(
+                        [inputs[0], inputs[2], inputs[3], inputs[4], bank],
+                        template: [
+                            ("T", dtype), ("BK", 64), ("DC", valueTile), ("OPARTS", partitions),
+                        ],
+                        grid: (queryTokens * simdWidth, kvHeads * warps, partitions),
+                        threadGroup: (simdWidth, warps, 1),
+                        outputShapes: [outputShape], outputDTypes: [dtype])[0]
             }
             Qwen4ExpParallelQSAInvocation.record(width: queryTokens, partitions: partitions)
             return (output, false)

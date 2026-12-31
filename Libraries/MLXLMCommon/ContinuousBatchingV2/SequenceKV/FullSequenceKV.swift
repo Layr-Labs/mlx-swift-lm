@@ -241,7 +241,8 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
         keys: MLXArray, values: MLXArray, frontier: Int, capacity: Int, prev: MLXArray?
     )? {
         guard n > 0, n <= maxLength - absoluteOffset, headDim == valueHeadDim,
-            dtype == .bfloat16 || dtype == .float16 else { return nil }
+            dtype == .bfloat16 || dtype == .float16
+        else { return nil }
         let needed = absoluteOffset + n
         if let keys, let values {
             guard keys.dtype == dtype, values.dtype == dtype else { return nil }
@@ -254,7 +255,8 @@ public final class CBv2FullSequenceKV: CBv2SequenceKV, CBv2InnerStateProviding, 
             let size = min(maxLength, max(capacity, needed))
             let shape = [1, kvHeads, size, headDim]
             guard let k = try? MLXArray.cbv2HostZeros(shape, dtype: dtype),
-                let v = try? MLXArray.cbv2HostZeros(shape, dtype: dtype) else { return nil }
+                let v = try? MLXArray.cbv2HostZeros(shape, dtype: dtype)
+            else { return nil }
             keys = k
             values = v
             capacity = size

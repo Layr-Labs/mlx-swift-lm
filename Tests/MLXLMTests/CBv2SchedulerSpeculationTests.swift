@@ -79,7 +79,9 @@ final class CBv2SchedulerSpeculationTests: XCTestCase {
     /// planned next time exactly as if the step had not been.
     func testAStepOfOneRowsOwnLeavesItsNeighboursUntouched() throws {
         let scheduler = makeScheduler()
-        let rows = try (0 ..< 3).map { try decodeReadyRow(scheduler, prompt: Array(0 ..< (5 + $0))) }
+        let rows = try (0 ..< 3).map {
+            try decodeReadyRow(scheduler, prompt: Array(0 ..< (5 + $0)))
+        }
         scheduler.speculationPlanner = { $0.id == rows[1].id ? 6 : 1 }
         let before = rows.map { scheduler.record(for: $0.id)!.numComputedTokens }
         scheduler.decodeStepOwner = rows[1].id
@@ -240,7 +242,10 @@ final class CBv2SchedulerSpeculationTests: XCTestCase {
 
     func testCapacityHardFailMatchesPlainDecodePreemption() throws {
         func runScenario(planner: ((CBv2ScheduledRequest) -> Int)?) throws
-            -> (plan: CBv2StepPlan, scheduler: SchedulerV2, capacity: SpecScriptedCapacity, id: CBv2RequestID)
+            -> (
+                plan: CBv2StepPlan, scheduler: SchedulerV2, capacity: SpecScriptedCapacity,
+                id: CBv2RequestID
+            )
         {
             let capacity = SpecScriptedCapacity()
             let scheduler = makeScheduler(capacity: capacity)

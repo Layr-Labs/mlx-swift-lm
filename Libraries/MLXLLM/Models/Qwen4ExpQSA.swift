@@ -23,6 +23,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+
 #if canImport(os)
 import os
 #endif
@@ -562,8 +563,9 @@ enum Qwen4ExpGatheredQSA {
                     if blockBudget == Qwen4ExpDecodeSelector.topK,
                         let maxPartitions = prefillTopKMaxPartitions()
                     {
-                        nativeTopK = Qwen4ExpDecodeSelector.ascendingTopK(
-                            blockScores, v2: true, maxPartitions: maxPartitions)
+                        nativeTopK =
+                            Qwen4ExpDecodeSelector.ascendingTopK(
+                                blockScores, v2: true, maxPartitions: maxPartitions)
                             ?? Qwen4ExpNativeIndexer.topKIndices(
                                 blockScores, k: blockBudget, v2: true,
                                 histogram: blockScoreHistogram)
@@ -725,8 +727,10 @@ enum Qwen4ExpGatheredQSA {
     static func prefillTopKMaxPartitions(
         environment: [String: String] = Qwen4ExpEnvironment.snapshot
     ) -> Int? {
-        guard let raw = environment[prefillTopKEnvFlag]?.trimmingCharacters(
-            in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty
+        guard
+            let raw = environment[prefillTopKEnvFlag]?.trimmingCharacters(
+                in: .whitespacesAndNewlines
+            ).lowercased(), !raw.isEmpty
         else { return nil }
         if ["0", "false", "no", "off"].contains(raw) { return nil }
         if let cap = Int(raw) {
@@ -757,35 +761,42 @@ enum Qwen4ExpGatheredQSA {
             Device.defaultDevice().deviceType == .gpu
         else { return }
         if prefillTopKLock.withLock({ prefillAscTopKSelected }) { return }
-        let won: Bool = (try? withError { fault -> Bool in
-            var probes: [MLXArray] = []
-            for (idx, rows) in [512, 512, 512, 67].enumerated() {
-                let s = MLXRandom.normal([1, rows, 4096], key: MLXRandom.key(UInt64(0x5154_4B00 + idx)))
-                guard let asc = Qwen4ExpDecodeSelector.ascendingTopK(s),
-                    let nat = Qwen4ExpNativeIndexer.topKIndices(s, k: 512)
-                else { return false }
-                let ref = sorted(nat.asType(.int32), axis: -1).asType(.int32)
-                let same = all(asc .== ref)
-                try fault.check()
-                try checkedEval(same)
-                guard same.item(Bool.self) else { return false }
-                if rows == 512 { probes.append(s) }
-            }
-            guard probes.count == 3 else { return false }
-            return try Qwen4ExpKernelChoice.preferAlternative(
-                "qsa prefill ascending topk vs topk+sort rows=512", outputs: 1
-            ) { alt, i in
-                let s = probes[i]
-                if alt {
-                    return [Qwen4ExpDecodeSelector.ascendingTopK(s)!]
+        let won: Bool =
+            (try? withError { fault -> Bool in
+                var probes: [MLXArray] = []
+                for (idx, rows) in [512, 512, 512, 67].enumerated() {
+                    let s = MLXRandom.normal(
+                        [1, rows, 4096], key: MLXRandom.key(UInt64(0x5154_4B00 + idx)))
+                    guard let asc = Qwen4ExpDecodeSelector.ascendingTopK(s),
+                        let nat = Qwen4ExpNativeIndexer.topKIndices(s, k: 512)
+                    else { return false }
+                    let ref = sorted(nat.asType(.int32), axis: -1).asType(.int32)
+                    let same = all(asc .== ref)
+                    try fault.check()
+                    try checkedEval(same)
+                    guard same.item(Bool.self) else { return false }
+                    if rows == 512 { probes.append(s) }
                 }
-                return [sorted(Qwen4ExpNativeIndexer.topKIndices(s, k: 512)!.asType(.int32), axis: -1)
-                    .asType(.int32)]
-            }
-        }) ?? false
+                guard probes.count == 3 else { return false }
+                return try Qwen4ExpKernelChoice.preferAlternative(
+                    "qsa prefill ascending topk vs topk+sort rows=512", outputs: 1
+                ) { alt, i in
+                    let s = probes[i]
+                    if alt {
+                        return [Qwen4ExpDecodeSelector.ascendingTopK(s)!]
+                    }
+                    return [
+                        sorted(
+                            Qwen4ExpNativeIndexer.topKIndices(s, k: 512)!.asType(.int32), axis: -1
+                        )
+                        .asType(.int32)
+                    ]
+                }
+            }) ?? false
         prefillTopKLock.withLock { prefillAscTopKSelected = won }
         FileHandle.standardError.write(
-            Data("[qwen4-qsa-prefill-topk] ascending \(won ? "selected" : "kept topk+sort")\n".utf8))
+            Data("[qwen4-qsa-prefill-topk] ascending \(won ? "selected" : "kept topk+sort")\n".utf8)
+        )
     }
 
     static func decodeCrossesBudget(offset: Int, compressRatio: Int, tokenBudget: Int) -> Bool {
@@ -1600,7 +1611,6 @@ enum Qwen4ExpPooledIndex: Sendable {
         return !["0", "false", "no", "off"].contains(raw ?? "")
     }
 
-
     /// Default-OFF pooled-bank in-place append (`DARKBLOOM_QWEN4_QSA_POOLED_INPLACE`):
     /// incremental decode and verification windows write completed pooled
     /// blocks into the retained capacity bank through a `mutableInputs` Metal
@@ -1649,17 +1659,17 @@ enum Qwen4ExpPooledIndex: Sendable {
         inputNames: ["pooled_bank", "suffix", "meta"],
         outputNames: ["fence"],
         source: """
-const int start = meta[0], stop = meta[1], D = meta[2];
-const int d = int(thread_position_in_grid.x), b = int(thread_position_in_grid.y);
-if (b >= stop - start) return;
-if (d < D) {
-  pooled_bank[int64_t(start + b) * pooled_bank_strides[1] + int64_t(d) * pooled_bank_strides[2]] =
-      suffix[int64_t(b) * suffix_strides[1] + int64_t(d) * suffix_strides[2]];
-}
-if (d == 0 && b == 0) {
-  fence[0] = stop;
-}
-""",
+            const int start = meta[0], stop = meta[1], D = meta[2];
+            const int d = int(thread_position_in_grid.x), b = int(thread_position_in_grid.y);
+            if (b >= stop - start) return;
+            if (d < D) {
+              pooled_bank[int64_t(start + b) * pooled_bank_strides[1] + int64_t(d) * pooled_bank_strides[2]] =
+                  suffix[int64_t(b) * suffix_strides[1] + int64_t(d) * suffix_strides[2]];
+            }
+            if (d == 0 && b == 0) {
+              fence[0] = stop;
+            }
+            """,
         ensureRowContiguous: false,
         mutableInputs: ["pooled_bank"])
 
@@ -1798,7 +1808,8 @@ if (d == 0 && b == 0) {
         else { return nil }
         return runPooledInPlaceUnchecked(
             pooledBank: bank, suffix: suffix,
-            startBlock: startBlock, stopBlock: stopBlock).bank
+            startBlock: startBlock, stopBlock: stopBlock
+        ).bank
     }
 
     /// Grow geometrically up to `4 * step` (8,192 blocks = 32K tokens), then in
@@ -2462,31 +2473,33 @@ enum Qwen4ExpIndexCapacity: Sendable {
         Qwen4ExpWave6Gates.optIn("DARKBLOOM_QWEN4_QSA_INDEX_INPLACE")
 
     private struct InPlaceKey: Hashable {
-        let d: Int; let length: Int
+        let d: Int
+        let length: Int
     }
     private static let inPlaceLock = NSLock()
     nonisolated(unsafe) private static var inPlaceChecked = false
     nonisolated(unsafe) private static var inPlaceActive = false
-    nonisolated(unsafe) private static var inPlaceLaunches: [InPlaceKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var inPlaceLaunches:
+        [InPlaceKey: MLXFast.MLXFastKernel.Launch] = [:]
 
     private static let inPlaceKernel = MLXFast.metalKernel(
         name: "qwen4_index_append_inplace",
         inputNames: ["keys_bank", "pos_bank", "rows", "pos_rows", "meta"],
         outputNames: ["fence"],
         source: """
-const int offset = meta[0], length = meta[1], D = meta[2];
-const int d = int(thread_position_in_grid.x), t = int(thread_position_in_grid.y);
-if (t >= length) return;
-if (d < D) {
-  keys_bank[int64_t(offset + t) * keys_bank_strides[1] + int64_t(d) * keys_bank_strides[2]] =
-      rows[int64_t(t) * rows_strides[1] + int64_t(d) * rows_strides[2]];
-}
-if (d == 0) {
-  pos_bank[int64_t(offset + t) * pos_bank_strides[1]] =
-      pos_rows[int64_t(t) * pos_rows_strides[1]];
-  if (t == 0) fence[0] = offset + length;
-}
-""",
+            const int offset = meta[0], length = meta[1], D = meta[2];
+            const int d = int(thread_position_in_grid.x), t = int(thread_position_in_grid.y);
+            if (t >= length) return;
+            if (d < D) {
+              keys_bank[int64_t(offset + t) * keys_bank_strides[1] + int64_t(d) * keys_bank_strides[2]] =
+                  rows[int64_t(t) * rows_strides[1] + int64_t(d) * rows_strides[2]];
+            }
+            if (d == 0) {
+              pos_bank[int64_t(offset + t) * pos_bank_strides[1]] =
+                  pos_rows[int64_t(t) * pos_rows_strides[1]];
+              if (t == 0) fence[0] = offset + length;
+            }
+            """,
         ensureRowContiguous: false,
         mutableInputs: ["keys_bank", "pos_bank"])
 
@@ -2494,7 +2507,8 @@ if (d == 0) {
         keysBuffer: MLXArray, posBuffer: MLXArray, offset: Int,
         keysRows: MLXArray, posRows: MLXArray
     ) -> (keys: MLXArray, positions: MLXArray) {
-        let length = keysRows.dim(1), d = keysRows.dim(2)
+        let length = keysRows.dim(1)
+        let d = keysRows.dim(2)
         let key = InPlaceKey(d: d, length: length)
         let launch: MLXFast.MLXFastKernel.Launch = inPlaceLock.withLock {
             if let hit = inPlaceLaunches[key] { return hit }
@@ -2514,14 +2528,19 @@ if (d == 0) {
     @discardableResult
     static func preCheckInPlace() -> Bool {
         guard inPlaceEnabled, Device.defaultDevice().deviceType == .gpu else { return false }
-        let status: (checked: Bool, active: Bool) = inPlaceLock.withLock { (inPlaceChecked, inPlaceActive) }
+        let status: (checked: Bool, active: Bool) = inPlaceLock.withLock {
+            (inPlaceChecked, inPlaceActive)
+        }
         if status.checked { return status.active }
         let d = 128
-        let initK = (MLXRandom.normal([1, 5, d], key: MLXRandom.key(0x4944_5801)) * 0.5).asType(.bfloat16)
+        let initK = (MLXRandom.normal([1, 5, d], key: MLXRandom.key(0x4944_5801)) * 0.5).asType(
+            .bfloat16)
         let initP = MLXArray([Int32(0), 1, 2, 3, 4], [1, 5])
-        let r1K = (MLXRandom.normal([1, 4, d], key: MLXRandom.key(0x4944_5802)) * 0.7).asType(.bfloat16)
+        let r1K = (MLXRandom.normal([1, 4, d], key: MLXRandom.key(0x4944_5802)) * 0.7).asType(
+            .bfloat16)
         let r1P = MLXArray([Int32(5), 6, 7, 8], [1, 4])
-        let full2 = (MLXRandom.normal([1, 3, 4, d], key: MLXRandom.key(0x4944_5803)) * 0.9).asType(.bfloat16)
+        let full2 = (MLXRandom.normal([1, 3, 4, d], key: MLXRandom.key(0x4944_5803)) * 0.9).asType(
+            .bfloat16)
         // Non-contiguous strided slice matching `indexProjection[0..., 0..., nHeads..., 0...].squeezed(axis: 2)`.
         let r2K = full2[0..., 0..., 3..., 0...].squeezed(axis: 2)
         let r2P = MLXArray([Int32(9), 10, 11], [1, 3])
@@ -2535,9 +2554,12 @@ if (d == 0) {
         refK = appendTokens(buffer: refK, offset: 9, rows: r2K)
         refP = appendPositions(buffer: refP, offset: 9, rows: r2P)
         // Chain two lazy in-place appends back-to-back via `depends` before any eval.
-        let s1 = runInPlaceUnchecked(keysBuffer: altK, posBuffer: altP, offset: 5, keysRows: r1K, posRows: r1P)
-        let s2 = runInPlaceUnchecked(keysBuffer: s1.keys, posBuffer: s1.positions, offset: 9, keysRows: r2K, posRows: r2P)
-        altK = s2.keys; altP = s2.positions
+        let s1 = runInPlaceUnchecked(
+            keysBuffer: altK, posBuffer: altP, offset: 5, keysRows: r1K, posRows: r1P)
+        let s2 = runInPlaceUnchecked(
+            keysBuffer: s1.keys, posBuffer: s1.positions, offset: 9, keysRows: r2K, posRows: r2P)
+        altK = s2.keys
+        altP = s2.positions
         let kSame = all(refK.view(dtype: .uint16) .== altK.view(dtype: .uint16))
         let pSame = all(refP .== altP)
         eval(kSame, pSame)
@@ -2556,7 +2578,10 @@ if (d == 0) {
             inPlaceChecked = true
             inPlaceActive = ok
         }
-        FileHandle.standardError.write(Data("[qwen4-qsa-index-inplace] load-time self-check: \(ok ? "ok (active=true)" : "mismatched (off)")\n".utf8))
+        FileHandle.standardError.write(
+            Data(
+                "[qwen4-qsa-index-inplace] load-time self-check: \(ok ? "ok (active=true)" : "mismatched (off)")\n"
+                    .utf8))
         return ok
     }
 
@@ -2564,10 +2589,12 @@ if (d == 0) {
         keysBuffer: MLXArray, posBuffer: MLXArray, offset: Int,
         keysRows: MLXArray, posRows: MLXArray
     ) -> (keys: MLXArray, positions: MLXArray) {
-        let length = keysRows.dim(1), end = offset + length
+        let length = keysRows.dim(1)
+        let end = offset + length
         if inPlaceEnabled, offset > 0, length > 0,
             keysBuffer.ndim == 3, keysRows.ndim == 3, posBuffer.ndim == 2, posRows.ndim == 2,
-            keysBuffer.dim(0) == 1, keysRows.dim(0) == 1, posBuffer.dim(0) == 1, posRows.dim(0) == 1,
+            keysBuffer.dim(0) == 1, keysRows.dim(0) == 1, posBuffer.dim(0) == 1,
+            posRows.dim(0) == 1,
             posRows.dim(1) == length, keysBuffer.dim(2) == keysRows.dim(2),
             keysBuffer.dim(1) >= end, posBuffer.dim(1) >= end,
             keysBuffer.dtype == keysRows.dtype, posBuffer.dtype == posRows.dtype,

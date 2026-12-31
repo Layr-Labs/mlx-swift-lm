@@ -641,7 +641,9 @@ struct Gemma4MTPColumnsAsRowsGrammarTests {
                 return try #require(controller as? CBv2MTPDepthController).learnsPlainStepRounds
             }
             #expect(try !learnsApart())
-            for (id, grammar) in [(71, true), (72, false), (73, true), (74, false)] as [(UInt64, Bool)] {
+            for (id, grammar) in [(71, true), (72, false), (73, true), (74, false)]
+                as [(UInt64, Bool)]
+            {
                 var item = greedyRequest(
                     id: id, prompt: makePromptTokens(length: 80, seed: id, vocabSize: vocabSize),
                     maxTokens: 16, stopTokens: grammar ? [0] : [255])

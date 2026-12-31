@@ -124,7 +124,8 @@ struct Qwen4MultirowEngineTests {
         let checks = attention.preCheckSparseRows()
         try #require(checks.checked > 0 && checks.failed == 0)
         for width in 2 ... 6 {
-            #expect(Sparse.batches(width: width, verify: attention.batchedSparseVerify) == (raw == "1"))
+            #expect(
+                Sparse.batches(width: width, verify: attention.batchedSparseVerify) == (raw == "1"))
             if raw == "1" {
                 #expect(Sparse.check(gqa: 8, dtype: .bfloat16, partitions: 32, width: width))
             }
@@ -414,7 +415,7 @@ struct Qwen4MultirowEngineTests {
             let together = try engine(
                 target: target, rows: 3, mtp: true, grammar: true,
                 batchedGrammarVerification: batched)
-            together.loopForTesting.mtp?.stepGrammarForTesting = false   // it previews as well
+            together.loopForTesting.mtp?.stepGrammarForTesting = false  // it previews as well
             together.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
             together.loopForTesting.mtp?.constrainedRowsDraftOnlyAloneForTesting = false
             let streams = try rowsToServe.map {
@@ -583,7 +584,9 @@ struct Qwen4MultirowEngineTests {
     {
         enum Neighbor: CaseIterable { case idle, busy, comesAndGoes, notAsked }
         let target = model(budget: 16)
-        let prompts = [[1, 3, 6, 10, 16, 22, 29], [5, 9, 14, 20, 27], [2, 4, 8], [7, 7, 12, 30]]
+        let prompts = [
+            [1, 3, 6, 10, 16, 22, 29], [5, 9, 14, 20, 27], [2, 4, 8], [7, 7, 12, 30],
+        ]
         func requests(moves: (@Sendable () -> Void)? = nil) -> [CBv2Request] {
             prompts.prefix(rows).enumerated().map { index, prompt in
                 let grammar = SieveGrammar(answers: true)
@@ -1243,10 +1246,13 @@ struct Qwen4MultirowEngineTests {
 
     /// Dense windows of 1,024 stored tokens and more in one call: the same tokens for a request
     /// alone and in groups, across 1,024 and across the 2,048-token budget, and the way taken.
-    @Test(.enabled(if: GPU.deviceInfo().architecture == "applegpu_g17d"), arguments: [
-        [1_005], [1_400], [2_020], [1_400, 1_100], [1_005, 1_400, 2_020], [2_100, 2_200, 1_400],
-        [2_100, 1_005, 1_990],
-    ])
+    @Test(
+        .enabled(if: GPU.deviceInfo().architecture == "applegpu_g17d"),
+        arguments: [
+            [1_005], [1_400], [2_020], [1_400, 1_100], [1_005, 1_400, 2_020],
+            [2_100, 2_200, 1_400],
+            [2_100, 1_005, 1_990],
+        ])
     func testDenseWindows1KKeepTheTokens(_ prompts: [Int]) async throws {
         let target = productionAttentionModel()
         defer { PagedCausalVectorVerify.twoPassOverride = nil }
@@ -1587,7 +1593,9 @@ struct Qwen4MultirowEngineTests {
         }
         let first = try engine.submit(job)
         let task = Task { await cbv2SchedCollect(first, timeoutSeconds: 60).tokens }
-        while loop.onEngineQueueSync({ (loop.scheduler.record(for: job.id)?.generatedTokenCount ?? 0) < 66 }) {
+        while loop.onEngineQueueSync({
+            (loop.scheduler.record(for: job.id)?.generatedTokenCount ?? 0) < 66
+        }) {
             try await Task.sleep(for: .milliseconds(1))
         }
         var written: [Int] = []
@@ -1601,7 +1609,8 @@ struct Qwen4MultirowEngineTests {
                     // No byte more than is in use now.
                     isShort = true
                     admission.updateBytesCapacity(
-                        admission.snapshot(activeRequests: 0, waitingRequests: 0, activeTokens: 0).kvBytesReserved)
+                        admission.snapshot(activeRequests: 0, waitingRequests: 0, activeTokens: 0)
+                            .kvBytesReserved)
                 } else if isShort, !sentBack, engine.preemptionCount > 0 {
                     sentBack = true
                     #expect(loop.scheduler.record(for: job.id)?.isPaused == false)
@@ -1622,7 +1631,8 @@ struct Qwen4MultirowEngineTests {
     @Test(arguments: [true, false])
     func testAnImageRequestThatLosesItsMemoryKeepsItsTokens(drafts: Bool) async throws {
         let target = model(budget: 256)
-        let job = imageRequest(805, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 200, target: target)
+        let job = imageRequest(
+            805, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 200, target: target)
         // The scheduler takes memory from the lowest priority first.
         var text = textRequest(815, length: 23, maxTokens: 220)
         text.priority = 1
@@ -1640,17 +1650,21 @@ struct Qwen4MultirowEngineTests {
     /// Every request keeps the tokens it has alone, greedy and seeded, with
     /// drafts and without.
     @Test(arguments: [16, 256], [true, false])
-    func testShortAnswersWriteFirstAndEveryRowKeepsItsTokens(budget: Int, drafts: Bool) async throws {
+    func testShortAnswersWriteFirstAndEveryRowKeepsItsTokens(budget: Int, drafts: Bool) async throws
+    {
         let target = model(budget: budget)
         let seeded = CBv2SamplingParams(temperature: 0.8, topP: 0.95, topK: 20, seed: 4242)
         let jobs = [
-            imageRequest(801, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 240, target: target),
             imageRequest(
-                802, length: 70, spans: [2 ..< 14, 18 ..< 34], delta: -23, maxTokens: 260, sampling: seeded,
+                801, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 240, target: target),
+            imageRequest(
+                802, length: 70, spans: [2 ..< 14, 18 ..< 34], delta: -23, maxTokens: 260,
+                sampling: seeded,
                 target: target),
         ]
         let texts = [
-            textRequest(811, length: 23, maxTokens: 90), textRequest(812, length: 50, maxTokens: 50, sampling: seeded),
+            textRequest(811, length: 23, maxTokens: 90),
+            textRequest(812, length: 50, maxTokens: 50, sampling: seeded),
         ]
         var expected: [CBv2RequestID: [Int]] = [:]
         for request in jobs + texts {
@@ -1679,7 +1693,11 @@ struct Qwen4MultirowEngineTests {
                 if joined.count < texts.count, written.count >= 80 + 70 * joined.count {
                     let text = texts[joined.count]
                     let stream = try engine.submit(text)
-                    joined.append((text.id, Task { await cbv2SchedCollect(stream, timeoutSeconds: 120).tokens }))
+                    joined.append(
+                        (
+                            text.id,
+                            Task { await cbv2SchedCollect(stream, timeoutSeconds: 120).tokens }
+                        ))
                 }
                 if case .finished = event { break }
             }
@@ -1690,7 +1708,10 @@ struct Qwen4MultirowEngineTests {
             await engine.shutdown()
             for (id, tokens) in expected {
                 let part = zip(actual[id] ?? [], tokens).enumerated().first { $1.0 != $1.1 }?.offset
-                #expect(actual[id] == tokens, "\(id) first=\(first) breath=\(breath.map { "\($0)" } ?? "none") drafts=\(drafts): parts at \(part ?? -1)")
+                #expect(
+                    actual[id] == tokens,
+                    "\(id) first=\(first) breath=\(breath.map { "\($0)" } ?? "none") drafts=\(drafts): parts at \(part ?? -1)"
+                )
             }
         }
     }
@@ -1701,7 +1722,8 @@ struct Qwen4MultirowEngineTests {
     @Test(arguments: [true, false])
     func testAWaitingJobThatLosesItsMemoryGoesOn(drafts: Bool) async throws {
         let target = model(budget: 256)
-        let job = imageRequest(805, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 200, target: target)
+        let job = imageRequest(
+            805, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 200, target: target)
         var text = textRequest(815, length: 23, maxTokens: 220)
         text.priority = 1
         var expected: [CBv2RequestID: [Int]] = [:]
@@ -1888,7 +1910,8 @@ struct Qwen4MultirowEngineTests {
                 #expect(run.outputs[first.id] == expected[first.id], "\(label)")
                 #expect(run.outputs[second.id] == expected[second.id], "\(label)")
                 #expect((run.reused > 0) == !archives.isEmpty, "\(label) \(run.reused)")
-                #expect(run.together.dropFirst().allSatisfy { $0[0] == 1 }, "\(label) \(run.together)")
+                #expect(
+                    run.together.dropFirst().allSatisfy { $0[0] == 1 }, "\(label) \(run.together)")
                 #expect(run.after.allSatisfy { $0 >= 1 }, "\(label) \(run.after)")
             }
             #expect(on.together.map { $0[1] } == off.together.map { $0[1] }, "\(label)")
@@ -1928,14 +1951,17 @@ struct Qwen4MultirowEngineTests {
                 store: donorStore)
             let first = await cbv2SchedCollect(try donor.submit(try request(851)))
             #expect(first.tokens == expected, "\(label)")
-            #expect(((donor.mtpMetricsSnapshot()?.draftedTokens ?? 0) > 0) == imageDrafts, "\(label)")
+            #expect(
+                ((donor.mtpMetricsSnapshot()?.draftedTokens ?? 0) > 0) == imageDrafts, "\(label)")
             await donor.shutdown()
             let archives = donorStore.saved
             #expect(!archives.isEmpty, "\(label) \(donorStore.donationErrors)")
             #expect(archives.allSatisfy { $0.manifest.mediaTargetOnly }, "\(label)")
             #expect(archives.allSatisfy { $0.manifest.assistantCodecID == nil }, "\(label)")
             saved.append(
-                archives.flatMap { [$0.manifest.position, $0.chunks.reduce(0) { $0 + $1.bytes.count }] })
+                archives.flatMap {
+                    [$0.manifest.position, $0.chunks.reduce(0) { $0 + $1.bytes.count }]
+                })
 
             let store = CompleteCheckpointFixtureStore(archives: archives, segmentBytes: 1 << 20)
             let engine = try imageEngine(
@@ -1946,9 +1972,11 @@ struct Qwen4MultirowEngineTests {
             let second = await cbv2SchedCollect(try engine.submit(next))
             #expect(second.tokens == expected, "\(label)")
             #expect(
-                second.usage?.prefixCachePrefillTokensSaved == archives.map(\.manifest.position).max(),
+                second.usage?.prefixCachePrefillTokensSaved
+                    == archives.map(\.manifest.position).max(),
                 "\(label)")
-            #expect(((engine.mtpMetricsSnapshot()?.draftedTokens ?? 0) > 0) == imageDrafts, "\(label)")
+            #expect(
+                ((engine.mtpMetricsSnapshot()?.draftedTokens ?? 0) > 0) == imageDrafts, "\(label)")
             #expect(engine.loopForTesting.mtp?.requestStateCountForTesting ?? 0 == 0, "\(label)")
             await engine.shutdown()
         }
@@ -2125,7 +2153,8 @@ struct Qwen4MultirowEngineTests {
                 target: target),
         ]
         let texts = [
-            textRequest(861, length: 23, maxTokens: 80), textRequest(862, length: 50, maxTokens: 30),
+            textRequest(861, length: 23, maxTokens: 80),
+            textRequest(862, length: 50, maxTokens: 30),
         ]
         var expected: [CBv2RequestID: [Int]] = [:]
         for request in images + texts {
@@ -2280,7 +2309,9 @@ struct Qwen4MultirowEngineTests {
         func run(_ first: Bool) async throws -> (
             tokens: [[Int]], drafted: [Int], accepted: [Int], ahead: UInt64
         ) {
-            var tokens: [[Int]] = [], drafted: [Int] = [], accepted: [Int] = []
+            var tokens: [[Int]] = []
+            var drafted: [Int] = []
+            var accepted: [Int] = []
             let before = CBv2WayCounts.bySize(.secondDraftFirst)[1] ?? 0
             for request in requests {
                 // The engine makes its drafter with new weights: the same ones for every run.
@@ -2303,7 +2334,8 @@ struct Qwen4MultirowEngineTests {
         }
         defer { Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = nil }
         Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = false
-        let off = try await run(false), on = try await run(true)
+        let off = try await run(false)
+        let on = try await run(true)
         // The head's history in two copies takes the rows ahead, and their rollback, too.
         Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = true
         let before = CBv2WayCounts.bySize(.historyInTurn).values.reduce(0, +)
@@ -2317,7 +2349,9 @@ struct Qwen4MultirowEngineTests {
         #expect(on.drafted == off.drafted)
         #expect(on.accepted == off.accepted)
         #expect(off.ahead == 0 && on.ahead > 0)
-        print("qwen4 second draft first: \(on.ahead) ahead, drafted \(on.drafted), accepted \(on.accepted)")
+        print(
+            "qwen4 second draft first: \(on.ahead) ahead, drafted \(on.drafted), accepted \(on.accepted)"
+        )
     }
 
     /// The index side in one launch (`Qwen4ExpJointIndex`): text and image rows
@@ -2395,7 +2429,9 @@ struct Qwen4MultirowEngineTests {
         let leftOutBefore = CBv2WayCounts.bySize(.weightReadsLeftOut)
         let alone = try await run(texts + images, together: false)
         #expect(alone == expected)
-        #expect((CBv2WayCounts.bySize(.weightReadsLeftOut) != leftOutBefore) == Qwen4ExpWeightWarm.fourRowsOnly)
+        #expect(
+            (CBv2WayCounts.bySize(.weightReadsLeftOut) != leftOutBefore)
+                == Qwen4ExpWeightWarm.fourRowsOnly)
         let aloneTiles = Qwen4ExpSelectTiles.calls.choices - tilesBefore.choices
         let between = Qwen4ExpJointIndexInvocation.snapshot()
         #expect(between[1] > before[1])
@@ -2411,7 +2447,8 @@ struct Qwen4MultirowEngineTests {
         try await Self.$segmentBytes.withValue(16 << 20) {
             for group in groups {
                 for (id, tokens) in try await run(group, together: true) {
-                    #expect(tokens == expected[id], "large segments, group of \(group.count), \(id)")
+                    #expect(
+                        tokens == expected[id], "large segments, group of \(group.count), \(id)")
                 }
             }
         }
@@ -2494,7 +2531,8 @@ struct Qwen4MultirowEngineTests {
         }
         let groups = [
             [long[0], short[0]], [short[1], long[3]], [long[2], crossing[0]],
-            [long[2], long[3], short[0]], [long[0], short[2], long[3]], [short[1], long[0], long[1]],
+            [long[2], long[3], short[0]], [long[0], short[2], long[3]],
+            [short[1], long[0], long[1]],
             [long[2], long[3], crossing[0]], [long[0], long[2], crossing[1]],
             [long[2], short[0], short[1]], [short[0], long[1], short[2]],
             [crossing[0], long[3], crossing[1]], [long[2], short[1], long[3], short[2]],
@@ -2514,7 +2552,8 @@ struct Qwen4MultirowEngineTests {
             let before = CBv2WayCounts.bySize(.mixedLongRows)
             for (number, group) in groups.enumerated() {
                 for (id, tokens) in try await run(group) {
-                    #expect(tokens == expected[id], "\(label), depth \(depth), group \(number), \(id)")
+                    #expect(
+                        tokens == expected[id], "\(label), depth \(depth), group \(number), \(id)")
                 }
             }
             return CBv2WayCounts.bySize(.mixedLongRows).merging(before) { $0 - $1 }
@@ -2656,7 +2695,11 @@ struct Qwen4MultirowEngineTests {
             #expect(
                 A.resolvedFixedDraftDepth(modelType: modelType, environment: [key: "1"]) == nil)
         }
-        for value in 1 ... min(CBv2MTPConfig.testedMaxDraftTokens, Qwen4ExpInlineMTPAssistant.parityMaximumDraftTokens) {
+        for value in 1
+            ... min(
+                CBv2MTPConfig.testedMaxDraftTokens,
+                Qwen4ExpInlineMTPAssistant.parityMaximumDraftTokens)
+        {
             #expect(
                 A.resolvedFixedDraftDepth(modelType: "qwen4_moe", environment: [key: "\(value)"])
                     == value)
@@ -2721,7 +2764,11 @@ struct Qwen4MultirowEngineTests {
                 rowBudgetEnvironment: [A.cohortRowBudgetKey: "8"])
                 ?? CBv2MTPConfig.testedMaxDraftTokens
         }
-        #expect(caps == [CBv2MTPConfig.testedMaxDraftTokens, CBv2MTPConfig.testedMaxDraftTokens, 1, 1, 0, 0, 0, 0])
+        #expect(
+            caps == [
+                CBv2MTPConfig.testedMaxDraftTokens, CBv2MTPConfig.testedMaxDraftTokens, 1, 1, 0, 0,
+                0, 0,
+            ])
         let target = model()
         let plain = try engine(target: target, rows: 1, mtp: false)
         var expected: [CBv2RequestID: [Int]] = [:]
@@ -2912,7 +2959,8 @@ struct Qwen4MultirowEngineTests {
         await alone.shutdown()
 
         let trio = try engine(
-            target: target, rows: 3, mtp: true, maximumSequence: limit, defersRecurrentCommits: true)
+            target: target, rows: 3, mtp: true, maximumSequence: limit, defersRecurrentCommits: true
+        )
         let pending = NSLock()
         var largestQueue = 0
         trio.loopForTesting.pendingBeforeHiddenBindForTesting = { count in
@@ -3132,7 +3180,8 @@ struct Qwen4MultirowEngineTests {
         let off = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(false) {
             productionAttentionModel()
         }
-        let eligible = Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra"
+        let eligible =
+            Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra"
             && Qwen4ExpDecodeSelector.usesV2(modelType: "qwen4_moe_text")
         #expect(wide.model.layers.contains { $0.selfAttn?.wideSparseSelect == true } == eligible)
         #expect(!off.model.layers.contains { $0.selfAttn?.wideSparseSelect == true })

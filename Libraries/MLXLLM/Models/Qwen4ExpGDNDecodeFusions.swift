@@ -338,10 +338,11 @@ enum Qwen4ExpGDNGatedNorm {
                     let gate: MLXArray
                     if promptZStridedEnabled, trial % 2 == 1 {
                         // Strided view matching Qwen35 fused in-projection (`stride = 12352`).
-                        let fused = concatenated([
-                            MLXArray.zeros([1, width, 8192], dtype: .bfloat16), z,
-                            MLXArray.zeros([1, width, 64], dtype: .bfloat16),
-                        ], axis: 2)
+                        let fused = concatenated(
+                            [
+                                MLXArray.zeros([1, width, 8192], dtype: .bfloat16), z,
+                                MLXArray.zeros([1, width, 64], dtype: .bfloat16),
+                            ], axis: 2)
                         gate = fused[0..., 0..., 8192 ..< (8192 + zDim)]
                             .reshaped(1, width, valueHeads, 128)
                     } else {
@@ -372,7 +373,8 @@ enum Qwen4ExpGDNGatedNorm {
                     + (passed
                         ? "\(widths.count * 3) probes matched\n"
                         : (ok == nil ? "launch error" : "\(failed) probes mismatched")
-                            + ", two launches kept\n")).utf8))
+                            + ", two launches kept\n"))
+                    .utf8))
         return passed
     }
 
@@ -645,8 +647,8 @@ enum Qwen4ExpGDNFusedStep {
 
     private static let launchCacheLimit = 64
     private static let launchCacheLock = NSLock()
-    nonisolated(unsafe) private static var launchCache:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] =
+        [:]
 
     private static func cachedLaunch(
         for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch

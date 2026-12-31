@@ -175,7 +175,8 @@ enum Qwen4ExpMoEPrefillCombine {
                 wonVec8 = true
                 v8Note = ", vec8=forced"
             } else {
-                let tokens = 512, n = tokens * topK
+                let tokens = 512
+                let n = tokens * topK
                 var ps = [(so: MLXArray, inv: MLXArray, w: MLXArray, g: MLXArray, sh: MLXArray)]()
                 ps.reserveCapacity(8)
                 for li in 0 ..< 8 {

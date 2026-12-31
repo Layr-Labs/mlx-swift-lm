@@ -98,7 +98,8 @@ enum Qwen4ExpHistoryTail {
                         .asType(.bfloat16)
                     guard
                         same(layer.routedMLP(x), layer.routedMLP(x, tailRows: keep), rows: keep),
-                        let pair = attention.historyTailProbe(width: width, keep: keep, seed: seed + 1),
+                        let pair = attention.historyTailProbe(
+                            width: width, keep: keep, seed: seed + 1),
                         same(pair.full, pair.tail, rows: keep)
                     else { return false }
                     try fault.check()
@@ -161,7 +162,8 @@ extension Qwen4ExpAttention {
                 scoreTile: scoreTile, inexactPrefill: inexactPrefill, selectorV2: selectorV2,
                 qsaGQA8Depad: qsaGQA8Depad, rowListsEligible: qsaRowLists)
             return gateAndProject(
-                attended.reshaped(1, rows, -1).asType(.bfloat16), gate: gate[0..., start..., 0..., 0...])
+                attended.reshaped(1, rows, -1).asType(.bfloat16),
+                gate: gate[0..., start..., 0..., 0...])
         }
         return (run(width), run(keep))
     }

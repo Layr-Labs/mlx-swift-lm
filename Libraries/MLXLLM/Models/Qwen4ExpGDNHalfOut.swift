@@ -79,39 +79,52 @@ enum Qwen4ExpGDNHalfOut {
         guard let linear, let q = supports(linear) else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         let k = q.weight.dim(1) * 4
-        let ok = (try? withError { error -> Bool in
-            for seed in 0 ..< 2 {
-                let x = (MLXRandom.normal([1, 512, k], key: MLXRandom.key(UInt64(6300 + seed)))
-                    * Float(seed + 1)).asType(.bfloat16)
-                let want = Qwen4ExpAffineQMM.apply(linear, x).reshaped([512, -1])
-                let flat = x.reshaped([512, k])
-                let got = concatenated(
-                    [runKernel(flat[..<256], q, v2: false), runKernel(flat[256...], q, v2: false)],
-                    axis: 0)
-                try error.check()
-                try checkedEval(want, got)
-                guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
-            }
-            return true
-        }) ?? false
-        verified = ok
-        var v2Note = ""
-        if ok, v2Mode != "off" {
-            let v2Exact = (try? withError { error -> Bool in
+        let ok =
+            (try? withError { error -> Bool in
                 for seed in 0 ..< 2 {
-                    let flat = (MLXRandom.normal([512, k], key: MLXRandom.key(UInt64(6320 + seed)))
-                        * Float(seed == 0 ? 1 : 24)).asType(.bfloat16)
-                    let want = concatenated(
-                        [runKernel(flat[..<256], q, v2: false), runKernel(flat[256...], q, v2: false)],
-                        axis: 0)
+                    let x =
+                        (MLXRandom.normal([1, 512, k], key: MLXRandom.key(UInt64(6300 + seed)))
+                        * Float(seed + 1)).asType(.bfloat16)
+                    let want = Qwen4ExpAffineQMM.apply(linear, x).reshaped([512, -1])
+                    let flat = x.reshaped([512, k])
                     let got = concatenated(
-                        [runKernel(flat[..<256], q, v2: true), runKernel(flat[256...], q, v2: true)],
+                        [
+                            runKernel(flat[..<256], q, v2: false),
+                            runKernel(flat[256...], q, v2: false),
+                        ],
                         axis: 0)
                     try error.check()
-                    guard try Qwen4ExpGDNPrefill.sameBits([got], [want]) else { return false }
+                    try checkedEval(want, got)
+                    guard Qwen4ExpPrefillMoE.sameBits(want, got) else { return false }
                 }
                 return true
             }) ?? false
+        verified = ok
+        var v2Note = ""
+        if ok, v2Mode != "off" {
+            let v2Exact =
+                (try? withError { error -> Bool in
+                    for seed in 0 ..< 2 {
+                        let flat =
+                            (MLXRandom.normal([512, k], key: MLXRandom.key(UInt64(6320 + seed)))
+                            * Float(seed == 0 ? 1 : 24)).asType(.bfloat16)
+                        let want = concatenated(
+                            [
+                                runKernel(flat[..<256], q, v2: false),
+                                runKernel(flat[256...], q, v2: false),
+                            ],
+                            axis: 0)
+                        let got = concatenated(
+                            [
+                                runKernel(flat[..<256], q, v2: true),
+                                runKernel(flat[256...], q, v2: true),
+                            ],
+                            axis: 0)
+                        try error.check()
+                        guard try Qwen4ExpGDNPrefill.sameBits([got], [want]) else { return false }
+                    }
+                    return true
+                }) ?? false
             if Qwen4PrefillSelectorActivation.deterministicSelection(
                 mode: v2Mode, exact: v2Exact, qualified: true
             ) {
@@ -154,10 +167,12 @@ enum Qwen4ExpGDNHalfOut {
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(
-            Data(String(
-                format:
-                    "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@%@, %.0f ms\n",
-                    ok ? "same" : "DIFFERENT, off", v2Note, ms).utf8))
+            Data(
+                String(
+                    format:
+                        "[qwen4-gdn-half-out] load-time check against MLX's 512-row out-projection: %@%@, %.0f ms\n",
+                    ok ? "same" : "DIFFERENT, off", v2Note, ms
+                ).utf8))
     }
 
     private static let kernel = MLXFast.metalKernel(
@@ -172,7 +187,8 @@ enum Qwen4ExpGDNHalfOut {
                 thread_index_in_simdgroup);
             \(KernelScratch.clear("Ws"))
             """,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+        header: MiMoV26NAXMetalSources.mlxHeader
+            + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
             + staged + "\n",
         ensureRowContiguous: true)
     private static let kernelV2 = MLXFast.metalKernel(
@@ -187,7 +203,8 @@ enum Qwen4ExpGDNHalfOut {
                 thread_index_in_simdgroup);
             \(KernelScratch.clear("Ws"))
             """,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+        header: MiMoV26NAXMetalSources.mlxHeader
+            + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
             + staged + "\n",
         ensureRowContiguous: true)
 
@@ -692,28 +709,32 @@ extension Qwen4ExpGDNHalfOut {
         guard joinEnabled, verified, let linear, let q = supports(linear) else { return }
         let start = DispatchTime.now().uptimeNanoseconds
         let k = q.weight.dim(1) * 4
-        let ok = (try? withError { error -> Bool in
-            for seed in 0 ..< 3 {
-                let half = seed == 2 ? 128 : 256
-                let x = (MLXRandom.normal([2 * half, k], key: MLXRandom.key(UInt64(6330 + seed)))
-                    * Float(seed == 1 ? 24 : 1)).asType(.bfloat16)
-                let a = x[..<half]
-                let b = x[half...]
-                let outA = launch(a, q)
-                let want = concatenated([outA, launch(b, q)], axis: 0)
-                guard let got = runJoined(first: outA, b, q) else { return false }
-                try error.check()
-                guard try Qwen4ExpGDNPrefill.sameBits([got], [want]) else { return false }
-            }
-            return true
-        }) ?? false
+        let ok =
+            (try? withError { error -> Bool in
+                for seed in 0 ..< 3 {
+                    let half = seed == 2 ? 128 : 256
+                    let x =
+                        (MLXRandom.normal([2 * half, k], key: MLXRandom.key(UInt64(6330 + seed)))
+                        * Float(seed == 1 ? 24 : 1)).asType(.bfloat16)
+                    let a = x[..<half]
+                    let b = x[half...]
+                    let outA = launch(a, q)
+                    let want = concatenated([outA, launch(b, q)], axis: 0)
+                    guard let got = runJoined(first: outA, b, q) else { return false }
+                    try error.check()
+                    guard try Qwen4ExpGDNPrefill.sameBits([got], [want]) else { return false }
+                }
+                return true
+            }) ?? false
         joinVerified = ok
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
         FileHandle.standardError.write(
-            Data(String(
-                format:
-                    "[qwen4-gdn-half-out-join] load-time check against the concatenated halves: %@, %.0f ms\\n",
-                    ok ? "same, on" : "DIFFERENT, off", ms).utf8))
+            Data(
+                String(
+                    format:
+                        "[qwen4-gdn-half-out-join] load-time check against the concatenated halves: %@, %.0f ms\\n",
+                    ok ? "same, on" : "DIFFERENT, off", ms
+                ).utf8))
     }
 
     private static let joinKernel = MLXFast.metalKernel(
@@ -741,7 +762,8 @@ extension Qwen4ExpGDNHalfOut {
                 simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
             \(KernelScratch.clear("Ws"))
             """,
-        header: MiMoV26NAXMetalSources.mlxHeader + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
+        header: MiMoV26NAXMetalSources.mlxHeader
+            + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
             + staged + "\n",
         ensureRowContiguous: true)
 }

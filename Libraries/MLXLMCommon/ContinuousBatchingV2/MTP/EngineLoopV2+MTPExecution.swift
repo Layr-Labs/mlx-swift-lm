@@ -171,7 +171,8 @@ package enum CBv2CopiedVerify {
             let packed = MLXArray(ids, [1, ids.count])
             try fault.check()
             guard packed.ndim == 2, packed.dim(0) == 1, packed.dim(1) == ids.count,
-                packed.dtype == .int32 else { return nil }
+                packed.dtype == .int32
+            else { return nil }
             return packed
         }
     }
@@ -1345,7 +1346,8 @@ extension EngineLoopV2 {
             let state = kvStates[row.rec.id]!
             let carry = row.carry!
             let storageRows = state.compactMap { $0 }
-            if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter, ahead == nil {
+            if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter, ahead == nil
+            {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
                 let fullRow = state[captureLayers.full]!
@@ -1590,14 +1592,14 @@ extension EngineLoopV2 {
                             let request = verifyRows[index].rec.request
                             copyState.singleRequestCopyDepth =
                                 batch == 1 && mtp.config.acceptance == .exact
-                                && mtp.config.verificationMode != .serialTarget
-                                && request.tokenConstraint == nil && request.multimodal == nil
-                                && request.positionState == nil
-                                && request.sampling.temperature == 0
-                                && request.sampling.topLogprobs == 0
-                                && request.sampling.logitBias.isEmpty
-                                && !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
-                                && logitDiagnostic == nil && !CBv2StepProfiler.enabled
+                                    && mtp.config.verificationMode != .serialTarget
+                                    && request.tokenConstraint == nil && request.multimodal == nil
+                                    && request.positionState == nil
+                                    && request.sampling.temperature == 0
+                                    && request.sampling.topLogprobs == 0
+                                    && request.sampling.logitBias.isEmpty
+                                    && !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
+                                    && logitDiagnostic == nil && !CBv2StepProfiler.enabled
                                 ? plannedDepth : nil
                         }
                         result = stateful.draftStep(
@@ -1744,7 +1746,9 @@ extension EngineLoopV2 {
             }
         }
         if batch > 1 { CBv2WayCounts.took(.drafts, k) }
-        let targetColumns = blockDraftIDs == nil ? [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) } : [seedColumn]
+        let targetColumns =
+            blockDraftIDs == nil
+            ? [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) } : [seedColumn]
         let canPackTokens =
             batch == 1 && !draftSteps.isEmpty && seedColumn.ndim == 2
             && seedColumn.dim(0) == 1 && seedColumn.dim(1) == 1
@@ -1840,7 +1844,8 @@ extension EngineLoopV2 {
                     try mtpBuildTargetVerification(
                         columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows,
                         driver: mtp, packedTokens: packedTokens, accept3: accept3,
-                        hostVerifyTokens: hostVerifyTokens, copyPrefixAssistantState: copyPrefixAssistantState)
+                        hostVerifyTokens: hostVerifyTokens,
+                        copyPrefixAssistantState: copyPrefixAssistantState)
                 }
             }
         }
