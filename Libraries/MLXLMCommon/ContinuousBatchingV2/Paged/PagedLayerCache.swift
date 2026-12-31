@@ -101,8 +101,10 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
 
     private func advancePositionOffsets(by length: Int, fused: MLXArray? = nil) {
         hostPositionOffsets = hostPositionOffsets.map { $0 + Int32(length) }
-        cachedPositionOffsets = fused ?? (Self.skipNoOps
-            ? MLXArray(hostPositionOffsets) : cachedPositionOffsets + Int32(length))
+        cachedPositionOffsets =
+            fused
+            ?? (Self.skipNoOps
+                ? MLXArray(hostPositionOffsets) : cachedPositionOffsets + Int32(length))
     }
     /// Times `positionOffsets` was rebuilt from host integers (test hook);
     /// must only move on batch membership changes, never inside the step loop.
@@ -1054,7 +1056,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 values: cast(kv.values, to: queries.dtype), gate: gate, scale: scale,
                 blockSize: CBv2AttentionV1.queryBlockSize)
             ?? (prefillAttend(queries: queries, kv: kv, scale: scale, sinks: nil)
-                .transposed(0, 2, 1, 3) * sigmoid(gate)).reshaped(1, queries.dim(2), -1)
+            .transposed(0, 2, 1, 3) * sigmoid(gate)).reshaped(1, queries.dim(2), -1)
         retainedPrefillKV = []
         advancePositionOffsets(by: queries.dim(2))
         return finishAttentionCall(fused)
@@ -1162,6 +1164,36 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             selectedBlocks, queryOffset: queryOffset, keyTokens: queryOffset + keys.dim(2))
     }
 
+    /// `qwen4UpdateAndGatherSelectedBlocks` for a reader that takes the selected rows
+    /// from the pages itself: the same write and advance, then nil once `reading` has
+    /// the pages (it must call their `finished`). Where they can't be handed out
+    /// (`PagedJointSelectedGather.pages`), the copy as above.
+    package func qwen4UpdateAndReadSelectedBlocks(
+        keys: MLXArray, values: MLXArray, selectedBlocks: MLXArray, queryOffset: Int,
+        reading: (PagedJointPages) -> Void
+    ) -> (keys: MLXArray, values: MLXArray)? {
+        precondition(qwen4CanGatherSelectedBlocks(keys: keys, values: values))
+        CBv2LayerSubmission.layerBoundary(layer: layerIndex, [keys, values])
+        dropPrefillMirrorsForDecodeCall()
+        let row = pagedRows[0]
+        let width = keys.dim(2)
+        row.write(keys: keys.squeezed(axis: 0), values: values.squeezed(axis: 0))
+        advancePositionOffsets(by: width)
+        if PagedJointSelectedGather.active, row.gatherV2, !pool.usesStepOwnedAttention,
+            !pool.writeValidation.isFaulted, row.absoluteOffset == queryOffset + width,
+            let pages = PagedJointSelectedGather.pages(
+                group: pool.group(row.groupKey),
+                requests: [
+                    row.jointGatherRequest(offset: queryOffset, keyTokens: queryOffset + width)
+                ], width: width)
+        {
+            reading(pages)
+            return nil
+        }
+        return row.gatherSelectedBlocks(
+            selectedBlocks, queryOffset: queryOffset, keyTokens: queryOffset + width)
+    }
+
     /// `qwen4CanGatherSelectedBlocks` for 1...6 query columns (decode or MTP
     /// verify) whose gather goes into `batch` (`PagedSelectedBlockBatch`).
     /// Checked before any write.
@@ -1192,6 +1224,105 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         return row.gatherSelectedBlocks(
             selectedBlocks, queryOffset: queryOffset, keyTokens: queryOffset + keys.dim(2),
             into: batch, slotsPerThreadgroup: slotsPerThreadgroup)
+    }
+
+    /// `qwen4UpdateAndGatherSelectedBlocks(_:into:)` for every request of a
+    /// layer's window at once (`PagedJointSelectedGather`): the same checks,
+    /// reservations and advances in the same order, then one write and one
+    /// gather. `selected` is `[1, requests * W, 512]`, `batch` empty and exactly
+    /// as large; `joined` are the arrays `keys` and `values` were cut from. False, with nothing changed, where the requests must take
+    /// their own launches. After the first reservation there is no way back:
+    /// either every request's slots are filled or a fault is recorded here, and
+    /// the engine rejects the step, as after a refused `write`.
+    package static func qwen4UpdateAndGatherSelectedBlocks(
+        together caches: [PagedLayerCache], keys: [MLXArray], values: [MLXArray],
+        joined: (keys: MLXArray, values: MLXArray)? = nil,
+        selected: MLXArray, offsets: [Int], into batch: PagedSelectedBlockBatch,
+        reading: ((PagedJointPages) -> Void)? = nil
+    ) -> Bool {
+        guard PagedJointSelectedGather.active, let first = caches.first,
+            (2 ... PagedJointSelectedGather.maximumRequests).contains(caches.count),
+            keys.count == caches.count, values.count == caches.count,
+            offsets.count == caches.count, batch.count == 0
+        else { return false }
+        let pool = first.pool
+        let groupKey = pool.groupKey(forLayer: first.layerIndex)
+        let group = pool.group(groupKey)
+        let width = keys[0].dim(2)
+        guard batch.capacity == caches.count * width,
+            PagedJointSelectedGather.accepts(group: group), !pool.usesStepOwnedAttention,
+            !pool.writeValidation.isFaulted,
+            joined.map({ [$0.keys, $0.values] })?.allSatisfy({
+                $0.shape == [caches.count, 2, width, 256] && $0.dtype == groupKey.dtype
+            }) ?? true,
+            Set(caches.map { ObjectIdentifier($0.pagedRows[0]) }).count == caches.count,
+            caches.indices.allSatisfy({ index in
+                let cache = caches[index]
+                let row = cache.pagedRows[0]
+                return cache.pool === pool && cache.layerIndex == first.layerIndex
+                    && cache.pagedRows.count == 1 && keys[index].shape == [1, 2, width, 256]
+                    && cache.qwen4CanGatherSelectedBlocks(
+                        keys: keys[index], values: values[index], into: batch)
+                    && cache.qwen4SelectedGatherVectorized
+                    && offsets[index] >= PagedJointSelectedGather.minimumOffset
+                    && row.groupKey == groupKey && !row.isReleased && row.windowSize == nil
+                    && row.ringPages == nil && row.absoluteOffset == offsets[index]
+                    && row.absoluteOffset >= row.frozenHighWater
+                    && row.absoluteOffset + width <= row.maxLength
+                    && pool.writeValidation.validate(
+                        keys: keys[index], values: values[index], expected: groupKey.dtype)
+            })
+        else { return false }
+        var slots: [Int32] = []
+        for (index, cache) in caches.enumerated() {
+            CBv2LayerSubmission.layerBoundary(
+                layer: cache.layerIndex, [keys[index], values[index]])
+            cache.dropPrefillMirrorsForDecodeCall()
+            guard PagedJointSelectedGather.refusedRequest != index,
+                let reserved = cache.pagedRows[0].reserveNativeWriteSlots(count: width)
+            else {
+                pool.writeValidation.refuse(
+                    "a request of a joint write could not reserve its slots",
+                    expected: groupKey.dtype, layerIndex: cache.layerIndex)
+                return true
+            }
+            slots += reserved
+            cache.advancePositionOffsets(by: width)
+        }
+        CBv2WayCounts.took(.jointWrite, caches.count)
+        PagedBoundRowsTransfer.write(
+            group: group, slots: slots, keys: joined?.keys ?? concatenated(keys, axis: 0),
+            values: joined?.values ?? concatenated(values, axis: 0))
+        let requests = caches.enumerated().map { index, cache in
+            cache.pagedRows[0].jointGatherRequest(
+                offset: offsets[index], keyTokens: offsets[index] + width)
+        }
+        if let reading,
+            let pages = PagedJointSelectedGather.pages(
+                group: group, requests: requests, width: width)
+        {
+            reading(pages)
+            return true
+        }
+        if let rows = PagedJointSelectedGather.gather(
+            group: group, requests: requests, selected: selected, width: width)
+        {
+            batch.fill(rows, group: group)
+        } else {  // more segments than one launch binds
+            CBv2WayCounts.took(.splitCopy, caches.count)
+            for (index, cache) in caches.enumerated() {
+                let base = index * width
+                _ = cache.pagedRows[0].gatherSelectedBlocks(
+                    selected[0..., base ..< base + width], queryOffset: offsets[index],
+                    keyTokens: offsets[index] + width, into: batch)
+            }
+        }
+        if batch.count != batch.capacity {
+            pool.writeValidation.refuse(
+                "a joint gather left rows without their keys and values",
+                expected: groupKey.dtype, layerIndex: first.layerIndex)
+        }
+        return true
     }
 
     public func attendBorrowing(
@@ -1575,7 +1706,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                 keysStart: finalRange.start, keys: finalRange.length,
                 columnLengths: (0 ..< width).map {
                     attendRange(row: row, qPosFromEnd: width - 1 - $0)
-                })
+                }, twoPass: true)
             {
                 // One causal vector-kernel call: column t visits exactly the
                 // keys of its own prefix, in the same per-simdgroup order.
@@ -1583,7 +1714,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
                     MLXFast.scaledDotProductAttention(
                         queries: queries[index ..< index + 1], keys: attnKeys, values: attnValues,
                         scale: scale, mask: .causal, sinks: querySinks))
-                PagedCausalVectorVerify.record()
+                PagedCausalVectorVerify.record(width: width, keys: finalRange.length)
                 continue
             }
             var columns: [MLXArray] = []
@@ -1783,13 +1914,15 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             groupKey.quantization == nil, !groupKey.isAsymmetric
         else { return nil }
         let l = queries.dim(2)
-        guard rows.allSatisfy({
-            $0.pool === pool && !$0.isReleased && $0.groupKey == groupKey
-                && $0.windowSize == nil && $0.ringPages == nil
-                && $0.baseOffset == 0
-                && $0.absoluteOffset >= $0.frozenHighWater
-                && $0.absoluteOffset + l <= $0.maxLength
-        }) else { return nil }
+        guard
+            rows.allSatisfy({
+                $0.pool === pool && !$0.isReleased && $0.groupKey == groupKey
+                    && $0.windowSize == nil && $0.ringPages == nil
+                    && $0.baseOffset == 0
+                    && $0.absoluteOffset >= $0.frozenHighWater
+                    && $0.absoluteOffset + l <= $0.maxLength
+            })
+        else { return nil }
         let group = pool.group(groupKey)
         guard PagedMultiQueryAttention.enabled,
             PagedMultiQueryAttention.eligible(
@@ -2030,6 +2163,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             zeroFilledScratch: true,
             seqinfoCache: segmentDecodeReference ? nil : pool.segmentSeqinfo)
         mtpColumnsAsRowsCalls += 1
+        CBv2WayCounts.took(.draftColumns, b)
         let output = result.reshaped(b, l, qh, d).transposed(0, 2, 1, 3)
         return output.dtype == queries.dtype ? output : output.asType(queries.dtype)
     }
@@ -2549,7 +2683,7 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             k.dim(0) == 1, v.dim(0) == 1,
             k.dim(3) == CBv2Qwen4CausalSoftmax.headDim, v.dim(3) == CBv2Qwen4CausalSoftmax.headDim,
             k.dim(1) > 0, k.dim(1) == v.dim(1), queries.dim(1) % k.dim(1) == 0,
-            blockSize > 8, blockSize < 1024, (tailCount == 0 || tailCount > 8),
+            blockSize > 8, blockSize < 1024, tailCount == 0 || tailCount > 8,
             keyCount <= CBv2Qwen4CausalSoftmax.maxKeys
         {
             activeQueries = multiply(MLXArray(scale, dtype: queries.dtype), queries)
@@ -2582,10 +2716,11 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
             // count and one-block key stride is the same per-block work; it
             // goes to MLX as ONE batched call (`attendUniformQueryBlocks`).
             if let mask = preparedMask, count == blockSize,
-                usesBatchedQueryBlocks(queries: queries, keys: k, values: v)
+                let mostBlocks = batchedQueryBlockLimit(
+                    queries: queries, keys: k, values: v, sinks: sinks)
             {
                 var blocks = 1
-                while offset + (blocks + 1) * blockSize <= l {
+                while blocks < mostBlocks, offset + (blocks + 1) * blockSize <= l {
                     let next = CBv2AttentionV1.queryBlockBounds(
                         historyCount: historyCount, offset: offset + blocks * blockSize,
                         count: blockSize, window: window)
@@ -2617,23 +2752,38 @@ public final class PagedLayerCache: CBv2AttendingLayerCache {
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
     }
 
-    /// Whether uniform query blocks may share one SDPA call: one source row,
-    /// the GPU stream, and a head geometry MLX serves with its fused
-    /// full-attention kernel for an array mask (both the NAX and the legacy
-    /// steel kernel). Those kernels compute every (block, head, query tile)
-    /// in its own threadgroup from per-batch strides, so a block's bytes do
-    /// not depend on how many blocks share the launch. The composed fallback
-    /// (head_dim 192/256/512) would route through batched GEMMs whose tiling
-    /// MLX picks from the batch size, so it keeps one call per block.
-    private func usesBatchedQueryBlocks(queries: MLXArray, keys: MLXArray, values: MLXArray)
-        -> Bool
-    {
+    /// How many uniform query blocks may share one SDPA call, nil for one call
+    /// per block: one source row, the GPU stream, and one of
+    /// - a head geometry MLX serves with its fused full-attention kernel for an
+    ///   array mask (both the NAX and the legacy steel kernel). Those kernels
+    ///   compute every (block, head, query tile) in its own threadgroup from
+    ///   per-batch strides, so a block's bytes do not depend on how many blocks
+    ///   share the launch;
+    /// - head_dim 256 on NAX (Gemma 4's sliding layers), which MLX composes from
+    ///   two GEMMs and a softmax. `steel_matmul_regular_axpby_nax` picks its
+    ///   tiles from M, N and K alone and gives every (batch, tile) its own
+    ///   threadgroup, so the bytes are the same again. More than one head keeps
+    ///   a single block on that batched kernel too. The legacy GEMM picks its
+    ///   tiles from the batch size, so without NAX it keeps one call per block.
+    private func batchedQueryBlockLimit(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, sinks: MLXArray?
+    ) -> Int? {
         guard batchesUniformQueryBlocks, queries.ndim == 4, keys.ndim == 4, values.ndim == 4,
             queries.dim(0) == 1, keys.dim(0) == 1, values.dim(0) == 1,
-            queries.dim(3) == values.dim(3), keys.dim(3) == queries.dim(3),
-            [64, 72, 80, 96, 128].contains(queries.dim(3))
-        else { return false }
-        return MiMoV26NAXGatherQMM.gpuStream(.default)
+            queries.dim(3) == values.dim(3), keys.dim(3) == queries.dim(3)
+        else { return nil }
+        switch queries.dim(3) {
+        case 64, 72, 80, 96, 128:
+            return MiMoV26NAXGatherQMM.gpuStream(.default) ? Int.max : nil
+        case 256:
+            guard CBv2AttentionV1.composedBlockGroup > 1, sinks == nil, keys.dim(1) > 1,
+                queries.dtype == .bfloat16 || queries.dtype == .float16,
+                MiMoV26NAXGatherQMM.naxAvailable, MiMoV26NAXGatherQMM.gpuStream(.default)
+            else { return nil }
+            return CBv2AttentionV1.composedBlockGroup
+        default:
+            return nil
+        }
     }
 
     /// `blocks` consecutive full query blocks starting at `queryOffset`, whose
@@ -3114,7 +3264,8 @@ extension PagedLayerCache {
             slots == window.slots && row.absoluteOffset == window.frontier + window.width,
             "early attention window wrote other slots than the row grants")
         lastDirectWrite = (
-            row.serial, row.absoluteOffset, row.mutationGeneration, window.fence)
+            row.serial, row.absoluteOffset, row.mutationGeneration, window.fence
+        )
         advancePositionOffsets(by: window.width, fused: view.cachedPositionOffsets)
     }
 
@@ -3944,7 +4095,7 @@ extension PagedLayerCache {
                     kvHeads: keys.dim(1), keysStart: row.baseOffset, keys: keysAfter,
                     columnLengths: (0 ..< l).map {
                         (start: row.baseOffset, length: keysAfter - (l - 1 - $0))
-                    })
+                    }, twoPass: true)
             else { return nil }
         }
         // `updateAndAttend`, in order.
@@ -4002,7 +4153,7 @@ extension PagedLayerCache {
                     keysStart: finalRange.start, keys: finalRange.length,
                     columnLengths: (0 ..< l).map {
                         attendRange(row: row, qPosFromEnd: l - 1 - $0)
-                    }),
+                    }, twoPass: true),
                 "Qwen4 dense read: the prevalidated verify window left the causal vector call")
             guard
                 let gathered = row.gatherRangeCovering(
@@ -4014,7 +4165,7 @@ extension PagedLayerCache {
                 values: cast(gathered.values, to: queries.dtype),
                 scale: scale, mask: .causal,
                 sinks: CBv2AttentionV1.sdpaSinks(nil, queryDType: queries.dtype))
-            PagedCausalVectorVerify.record()
+            PagedCausalVectorVerify.record(width: l, keys: finalRange.length)
         }
         advancePositionOffsets(by: l)
         Qwen4DenseDecodeReadInvocation.record(width: l)
@@ -4073,7 +4224,9 @@ extension PagedLayerCache {
     /// Returns `nil` before any state mutation when ineligible.
     public func qwen4AttendDenseGatedPair8(
         queries: MLXArray, keys: MLXArray, values: MLXArray, gate: MLXArray, scale: Float
-    ) -> (first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache)? {
+    ) -> (
+        first: MLXArray, second: MLXArray, joined: MLXArray, sums: MLXArray, viewB: PagedLayerCache
+    )? {
         guard PagedDirectVectorSDPA.pair8Active(queries.dtype) else { return nil }
         let groupKey = pool.groupKey(forLayer: layerIndex)
         guard pagedRows.count == 1, queries.shape == [1, 16, 8, PagedDirectVectorSDPA.headDim],
@@ -4314,7 +4467,8 @@ extension PagedLayerCache {
         {
             if l > 1 { PagedCausalVectorVerify.record() }
             lastDirectWrite = (
-                row.serial, frontier + l, row.mutationGeneration, group.writeFence)
+                row.serial, frontier + l, row.mutationGeneration, group.writeFence
+            )
             aheadWindow?.slots = writeSlots
             advancePositionOffsets(by: l, fused: direct.nextOffsets)
             Qwen4DenseDecodeReadInvocation.record(width: l)
@@ -4524,7 +4678,8 @@ extension PagedLayerCache {
                 columns: 1, queryHeads: queries.dim(1), headDim: queries.dim(3), group: group,
                 allowSingleColumn: true)
         else { return nil }
-        let heads = queries.dim(1), width = queries.dim(3)
+        let heads = queries.dim(1)
+        let width = queries.dim(3)
         let batch = queries.transposed(0, 2, 1, 3).reshaped(1, heads, width)
         let result = PagedMultiQueryAttention.attend(
             queries: batch, row: row, group: group, sinks: nil,

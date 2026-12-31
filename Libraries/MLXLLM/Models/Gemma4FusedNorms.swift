@@ -13,6 +13,7 @@ import MLX
 import MLXFast
 import MLXLMCommon
 import MLXNN
+
 #if canImport(os)
 import os
 #endif
@@ -369,6 +370,37 @@ enum Gemma4FusedNorms {
         }
     }
 
+    /// Opt in with `DARKBLOOM_GEMMA4_JOINED_READS=1`: the attention prologue and
+    /// the dense MLP's GeGLU read the rows of their joined projection in place.
+    /// Its slices aren't contiguous with several rows, so MLX copies them first.
+    static let joinedReadsEnabledByEnvironment: Bool =
+        ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_JOINED_READS"] == "1"
+    /// A test or bench's own choice (nil: the environment's).
+    @TaskLocal static var joinedReadsOverride: Bool?
+    static var readsJoined: Bool {
+        isEnabled && (joinedReadsOverride ?? joinedReadsEnabledByEnvironment)
+    }
+
+    /// `DARKBLOOM_GEMMA4_FEWER_LAUNCHES_FROM_ROWS`, 1 to 8: the fewest requests in
+    /// a step that takes the joined reads, the experts' front and their short down
+    /// projection where those are on. Unset or anything else is 1, every step. `2`
+    /// leaves a request that writes alone on the launches it had without them: how
+    /// often it drafts follows the measured price of a round against a plain step.
+    /// A window checked as plain steps (`CBv2MTPPlainStepWindow`) takes them at any
+    /// number: where it drafts changes no word.
+    static func fewerLaunchesRows(environment: [String: String]) -> Int {
+        environment["DARKBLOOM_GEMMA4_FEWER_LAUNCHES_FROM_ROWS"].flatMap(Int.init)
+            .flatMap { (1 ... 8).contains($0) ? $0 : nil } ?? 1
+    }
+    private static let fewerLaunchesRowsByEnvironment = fewerLaunchesRows(
+        environment: ProcessInfo.processInfo.environment)
+    /// A test or bench's own choice (nil: the environment's).
+    @TaskLocal static var fewerLaunchesRowsOverride: Int?
+    static func takesFewerLaunches(rows: Int) -> Bool {
+        rows >= (fewerLaunchesRowsOverride ?? fewerLaunchesRowsByEnvironment)
+            || CBv2MTPPlainStepWindow.active
+    }
+
     /// Gemma 4 attention's prologue in one kernel. For each of the `B * L`
     /// rows (row `b * L + t` sits at position `offsets[b] + t`) and head:
     /// `rope(rmsNorm(q, queryWeight))`, `rope(rmsNorm(k, keyWeight))` and
@@ -382,12 +414,43 @@ enum Gemma4FusedNorms {
         queryWeight: MLXArray, keyWeight: MLXArray, offsets: MLXArray,
         rotation: Rotation, eps: Float
     ) -> (queries: MLXArray, keys: MLXArray, values: MLXArray) {
-        let (batch, tokens) = (queries.dim(0), queries.dim(1))
-        let dtype = queries.dtype
+        attentionPrologue(
+            [queries, keys, values], valueHeads: keyValueHeads, queryHeads: queryHeads,
+            keyValueHeads: keyValueHeads, headDim: headDim, queryWeight: queryWeight,
+            keyWeight: keyWeight, offsets: offsets, rotation: rotation, eps: eps)
+    }
+
+    /// `attentionPrologue` of the joined projection `[B, L, (queries | keys |
+    /// values)]`; without `hasValues` the keys are the values too.
+    static func attentionPrologue(
+        joined: MLXArray, hasValues: Bool,
+        queryHeads: Int, keyValueHeads: Int, headDim: Int,
+        queryWeight: MLXArray, keyWeight: MLXArray, offsets: MLXArray,
+        rotation: Rotation, eps: Float
+    ) -> (queries: MLXArray, keys: MLXArray, values: MLXArray) {
+        let valueHeads = hasValues ? keyValueHeads : 0
+        precondition(joined.dim(-1) == (queryHeads + keyValueHeads + valueHeads) * headDim)
+        return attentionPrologue(
+            [joined], valueHeads: valueHeads, queryHeads: queryHeads,
+            keyValueHeads: keyValueHeads, headDim: headDim, queryWeight: queryWeight,
+            keyWeight: keyWeight, offsets: offsets, rotation: rotation, eps: eps)
+    }
+
+    /// `projections` is the joined array, or queries, keys and values.
+    private static func attentionPrologue(
+        _ projections: [MLXArray], valueHeads: Int,
+        queryHeads: Int, keyValueHeads: Int, headDim: Int,
+        queryWeight: MLXArray, keyWeight: MLXArray, offsets: MLXArray,
+        rotation: Rotation, eps: Float
+    ) -> (queries: MLXArray, keys: MLXArray, values: MLXArray) {
+        let (batch, tokens) = (projections[0].dim(0), projections[0].dim(1))
+        let dtype = projections[0].dtype
         let threads = threads(headDim)
-        let outputs = attentionPrologueKernel(
-            [
-                queries, keys, values, queryWeight, keyWeight, offsets.asType(.int32),
+        let isJoined = projections.count == 1
+        let kernel = isJoined ? joinedAttentionPrologueKernel : attentionPrologueKernel
+        let outputs = kernel(
+            projections + [
+                queryWeight, keyWeight, offsets.asType(.int32),
                 rotation.baseArray, rotation.frequencyArray,
                 ResidualRMSNorm.Constants.shared.epsilon(eps),
             ],
@@ -396,7 +459,7 @@ enum Gemma4FusedNorms {
                 ("NQ", queryHeads), ("NK", keyValueHeads), ("TOKENS", tokens),
                 ("MEAN_FORM", meanForm(headDim, dtype)),
                 ("ROPE_FREQS", rotation.usesFrequencies ? 1 : 0),
-            ] + rotation.form.templates,
+            ] + (isJoined ? [("NV", valueHeads)] : []) + rotation.form.templates,
             grid: ((queryHeads + 2 * keyValueHeads) * threads, batch * tokens, 1),
             threadGroup: (threads, 1, 1),
             outputShapes: [
@@ -407,7 +470,23 @@ enum Gemma4FusedNorms {
         return (outputs[0], outputs[1], outputs[2])
     }
 
-    static let attentionPrologueSource = """
+    /// Where a head's row starts: queries, keys and values in arrays of their own.
+    private static let separateRows = """
+            const device T* src = is_q ? q : (is_k ? k : v);
+            const size_t row = (size_t(r) * heads + head) * axis_size;
+        """
+    /// Side by side in one array; `NV` is 0 where the keys are the values.
+    private static let joinedRows = """
+            const device T* src = qkv;
+            const uint first = is_q ? 0 : (is_k || NV == 0 ? NQ : NQ + NK);
+            const size_t row = (size_t(r) * (NQ + NK + NV) + first + head) * axis_size;
+        """
+
+    static let attentionPrologueSource = prologueSource(rows: separateRows)
+    static let joinedAttentionPrologueSource = prologueSource(rows: joinedRows)
+
+    private static func prologueSource(rows: String) -> String {
+        """
         constexpr int N_READS = 4;
         constexpr int SIMD_SIZE = 32;
         const uint slot = threadgroup_position_in_grid.x;
@@ -425,44 +504,45 @@ enum Gemma4FusedNorms {
         const bool is_k = !is_q && slot < NQ + NK;
         const uint head = is_q ? slot : (is_k ? slot - NQ : slot - NQ - NK);
         const uint heads = is_q ? NQ : NK;
-        const device T* src = is_q ? q : (is_k ? k : v);
-        const size_t row = (size_t(r) * heads + head) * axis_size;
-        const size_t out_row = ((size_t(b) * heads + head) * TOKENS + t) * axis_size;
-        const uint base = lid * N_READS;
-        const bool full = base + N_READS <= axis_size;
-        float acc = 0;
-        float xv[N_READS];
-        for (int i = 0; i < N_READS; i++) {
-          xv[i] = (full || base + i < axis_size) ? static_cast<float>(src[row + base + i]) : 0;
-        }
+        """ + rows + """
 
-        """ + squares("xv") + reduce("inv") + """
-              if (is_q || is_k) {
-                const device T* w = is_q ? wq : wk;
-                for (int i = 0; i < N_READS; i++) {
-                  if (full || base + i < axis_size) {
-                    normed[base + i] = w[base + i] * static_cast<T>(xv[i] * inv);
+            const size_t out_row = ((size_t(b) * heads + head) * TOKENS + t) * axis_size;
+            const uint base = lid * N_READS;
+            const bool full = base + N_READS <= axis_size;
+            float acc = 0;
+            float xv[N_READS];
+            for (int i = 0; i < N_READS; i++) {
+              xv[i] = (full || base + i < axis_size) ? static_cast<float>(src[row + base + i]) : 0;
+            }
+
+            """ + squares("xv") + reduce("inv") + """
+                  if (is_q || is_k) {
+                    const device T* w = is_q ? wq : wk;
+                    for (int i = 0; i < N_READS; i++) {
+                      if (full || base + i < axis_size) {
+                        normed[base + i] = w[base + i] * static_cast<T>(xv[i] * inv);
+                      }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    device T* dst = is_q ? qo : ko;
+                    const float position = static_cast<float>(t + uint(offsets[b]));
+                    for (uint i = lid; i < HALF; i += TPG) {
+                      const float x1 = static_cast<float>(normed[i]);
+                      const float x2 = static_cast<float>(normed[i + HALF]);
+                      \(RoPEForm.rotationSource)
+                      dst[out_row + i] = static_cast<T>(rx1);
+                      dst[out_row + i + HALF] = static_cast<T>(rx2);
+                    }
+                  } else {
+                    for (int i = 0; i < N_READS; i++) {
+                      if (full || base + i < axis_size) {
+                        vo[out_row + base + i] = static_cast<T>(xv[i] * inv);
+                      }
+                    }
                   }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                device T* dst = is_q ? qo : ko;
-                const float position = static_cast<float>(t + uint(offsets[b]));
-                for (uint i = lid; i < HALF; i += TPG) {
-                  const float x1 = static_cast<float>(normed[i]);
-                  const float x2 = static_cast<float>(normed[i + HALF]);
-                  \(RoPEForm.rotationSource)
-                  dst[out_row + i] = static_cast<T>(rx1);
-                  dst[out_row + i + HALF] = static_cast<T>(rx2);
-                }
-              } else {
-                for (int i = 0; i < N_READS; i++) {
-                  if (full || base + i < axis_size) {
-                    vo[out_row + base + i] = static_cast<T>(xv[i] * inv);
-                  }
-                }
-              }
-              threadgroup_clear(lid, TPG, local_inv_mean, local_sums, normed);
-            """
+                  threadgroup_clear(lid, TPG, local_inv_mean, local_sums, normed);
+                """
+    }
 
     private static let attentionPrologueKernel = MLXFast.metalKernel(
         name: "gemma4_attention_prologue",
@@ -471,6 +551,11 @@ enum Gemma4FusedNorms {
         ],
         outputNames: ["qo", "ko", "vo"],
         source: attentionPrologueSource, header: ThreadgroupScratch.metalSource)
+    private static let joinedAttentionPrologueKernel = MLXFast.metalKernel(
+        name: "gemma4_attention_prologue_joined",
+        inputNames: ["qkv", "wq", "wk", "offsets", "rope_base", "rope_freqs", "eps"],
+        outputNames: ["qo", "ko", "vo"],
+        source: joinedAttentionPrologueSource, header: ThreadgroupScratch.metalSource)
 
     // MARK: - Expert routing
 

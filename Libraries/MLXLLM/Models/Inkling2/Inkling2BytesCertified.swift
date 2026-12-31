@@ -1,4 +1,5 @@
 // Certified-exact greedy token selection over the unembedding.
+import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
@@ -4782,6 +4783,44 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
             tokens: picked.tokens, nonFinite: picked.flags, candidateCounts: picked.countsOut)
     }
 
+    /// `greedy` with at most one token left out per row: `bans[r]` is that token, -1 for none, and
+    /// every row that bans names the same one. Taking a loser out changes no maximum, so a row
+    /// keeps its winner unless the winner is the banned token; such a row takes the first maximum
+    /// of the exact logits of all other tokens. Without such a row that second stage finds an
+    /// empty list and returns at once. `won`: `[1]` uint32, the rows whose winner was banned.
+    public func greedy(_ hidden: MLXArray, without bans: [Int32], liveRows: MLXArray? = nil)
+        -> (selection: Selection, won: MLXArray)
+    {
+        let first = greedy(hidden, liveRows: liveRows)
+        guard rows > 1, let banned = bans.first(where: { $0 >= 0 }) else {
+            return (first, Self.emptyU32)
+        }
+        precondition(
+            bans.count == hidden.dim(0) && Int(banned) < rows
+                && bans.allSatisfy { $0 < 0 || $0 == banned },
+            "one ban entry per hidden row, all naming the same token")
+        let hit = first.tokens .== MLXArray(bans)
+        let won = hit.asType(.uint32).sum(keepDims: true)
+        let others = rowIndices(without: banned)
+        let count = which(won .> Self.emptyU32, MLXArray([UInt32(rows - 1)]), Self.emptyU32)
+        let exact = exactLogits(hidden, list: others, count: count)
+        let next = firstMaximum(exact, list: others, count: count)
+        return (
+            Selection(
+                tokens: which(hit, next.tokens, first.tokens), nonFinite: first.nonFinite,
+                candidateCounts: first.candidateCounts), won
+        )
+    }
+
+    /// Runs the second stage of `greedy(_:without:)` once with a winner banned, so the first
+    /// request that needs it compiles nothing.
+    func warmBans() {
+        let hidden = MLXRandom.normal([2, columns], key: MLXRandom.key(3)).asType(.bfloat16)
+        let winner = greedy(hidden).tokens.asArray(Int32.self)[0]
+        let picked = greedy(hidden, without: [winner, -1])
+        eval(picked.selection.tokens, picked.won)
+    }
+
     /// Split-K factor for `adaptiveFastSelectNaxKernel` (Stage 3 exact evaluation on M5 NAX).
     /// Must equal `Inkling2Kernels.splitK(columns)` so `ink2_nax_eval8` and union-list exact
     /// evaluation match `Inkling2Kernels.rowProduct`, `prepH256SeedNaxKernel`, and
@@ -5658,6 +5697,20 @@ public final class Inkling2CertifiedHead: @unchecked Sendable {
         }
     }
 
+    private var cachedOthers: (token: Int32, list: MLXArray)?
+    /// Every vocabulary row but `token`, in order; `token` itself fills the last place, which a
+    /// count of `rows - 1` never reads.
+    private func rowIndices(without token: Int32) -> MLXArray {
+        indicesLock.withLock {
+            if let cachedOthers, cachedOthers.token == token { return cachedOthers.list }
+            var others = Array(UInt32(0) ..< UInt32(rows))
+            others.append(others.remove(at: Int(token)))
+            let list = MLXArray(others, [rows])
+            cachedOthers = (token, list)
+            return list
+        }
+    }
+
     /// Tokens for `hidden` (`[R, K]` bf16, 1 <= R <= 64) as the default sampler would draw them
     /// from the full product's logits `F = softcap(rowProduct(h, W))`:
     /// - greedy rows: the first maximum of F (always certified);
@@ -6352,7 +6405,26 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
     /// Builds the head and compiles every kernel variant it can use for 1 ... 64 rows, so no
     /// request pays the build or a compile.
     public func cbv2WarmCertifiedTokens() {
-        certifiedHeadIfSupported()?.warm()
+        guard let head = certifiedHeadIfSupported() else { return }
+        head.warm()
+        if Self.certifiedBanEnabled { head.warmBans() }
+    }
+
+    static let certifiedBanKey = "DARKBLOOM_INKLING2_CERTIFIED_BAN"
+    private static let certifiedBanFromEnvironment = Inkling2Env.bool(
+        certifiedBanKey, default: false)
+    @TaskLocal static var certifiedBanOverride: Bool? = nil
+    static var certifiedBanEnabled: Bool { certifiedBanOverride ?? certifiedBanFromEnvironment }
+
+    /// `DARKBLOOM_INKLING2_CERTIFIED_BAN=1`: verify rounds whose `logit_bias` only bans one token
+    /// keep the certified head. The softcap holds every logit within its cap, so two are never
+    /// further apart than twice that; one more covers the rounding of the map itself.
+    public var cbv2CertifiedBanCeiling: Float? {
+        let cap = configuration.text.finalLogitSoftcap
+        guard Self.certifiedBanEnabled, Self.certifiedEnabled, cap > 0, cap.isFinite else {
+            return nil
+        }
+        return -(2 * cap + 1)
     }
 
     static let certifiedVerifyEnabled = Inkling2Env.bool(
@@ -6363,8 +6435,9 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
     func certifiedLogits(_ hidden: MLXArray) -> MLXArray? {
         guard let request = CBv2CertifiedTokenRequest.current, !request.isFulfilled,
             Inkling2RowExact.active, Inkling2Kernels.active,
-            hidden.ndim == 3, hidden.dim(1) == 1 || (
-                (Self.certifiedVerifyOverride ?? Self.certifiedVerifyEnabled)
+            hidden.ndim == 3,
+            hidden.dim(1) == 1
+                || ((Self.certifiedVerifyOverride ?? Self.certifiedVerifyEnabled)
                     && !request.greedy.contains(false)),
             request.rows > 0, hidden.dim(0) * hidden.dim(1) == request.rows,
             request.rows <= Self.certifiedRowLimit, hidden.dtype == .bfloat16,
@@ -6373,6 +6446,21 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
             request.vocabularySize == lmHead.weight.dim(0),
             let head = certifiedHeadIfSupported()
         else { return nil }
+        if let bans = request.bans {
+            guard !request.greedy.contains(false) else { return nil }
+            // No draft tokens here: they let the head stop at the first row that rejects its
+            // draft, and a ban can turn that row into one that accepts it.
+            let picked = head.greedy(
+                hidden.reshaped(request.rows, hidden.dim(2)), without: bans,
+                liveRows: Inkling2CertifiedHead.currentLiveRows?.array
+                    ?? CBv2MTPVerificationRowLimit.current?.array)
+            request.fulfill(
+                tokens: picked.selection.tokens, nonFinite: picked.selection.nonFinite,
+                candidateCounts: picked.selection.candidateCounts)
+            CBv2WayCounts.took(.bannedToken, request.rows)
+            Inkling2BanTally.shared.add(picked.won)
+            return MLXArray.zeros([hidden.dim(0), hidden.dim(1), 1], dtype: .float32)
+        }
         let draftSeedMode = Inkling2CertifiedHead.draftSeedNaxMode
         let verifyDrafts: MLXArray? =
             draftSeedMode > 0 ? CBv2MTPVerificationDraftTokens.current?.array : nil
@@ -6387,5 +6475,34 @@ extension Inkling2Model: CBv2CertifiedTokenModel {
             tokens: selection.tokens, nonFinite: selection.nonFinite,
             candidateCounts: selection.candidateCounts)
         return MLXArray.zeros([hidden.dim(0), hidden.dim(1), 1], dtype: .float32)
+    }
+}
+
+/// Counts the rows whose banned token had won (`CBv2WayCounts.Way.bannedTokenWon`). A round's
+/// number is read once the round is through, with a later round: nothing here waits for the GPU.
+final class Inkling2BanTally: @unchecked Sendable {
+    static let shared = Inkling2BanTally()
+    private static let kept = 16
+    private let lock = NSLock()
+    private var open: [MLXArray] = []
+
+    func add(_ won: MLXArray) {
+        lock.withLock {
+            settle()
+            open.append(won)
+            if open.count > Self.kept { open.removeFirst() }
+        }
+    }
+
+    func settleForTesting() { lock.withLock { settle() } }
+
+    private func settle() {
+        open.removeAll { won in
+            var ready = false
+            guard _mlx_array_is_available(&ready, won.ctx) == 0, ready else { return false }
+            let rows = won.asArray(UInt32.self)[0]
+            if rows > 0 { CBv2WayCounts.took(.bannedTokenWon, Int(rows)) }
+            return true
+        }
     }
 }

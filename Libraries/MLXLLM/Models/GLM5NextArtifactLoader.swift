@@ -1,5 +1,9 @@
 // Copyright © 2026 Eigen Labs.
 
+import Foundation
+import MLX
+import MLXLMCommon
+
 #if canImport(CryptoKit)
 import CryptoKit
 #else
@@ -10,9 +14,6 @@ import Darwin
 #else
 import Glibc
 #endif
-import Foundation
-import MLX
-import MLXLMCommon
 
 public enum GLM5NextArtifactError: Error, Equatable {
     case invalid(String)
@@ -61,8 +62,9 @@ public struct GLM5NextArtifactLimits: Sendable {
 public enum GLM5NextArtifactVerification: Sendable, Equatable {
     /// In the initializer, before any metadata is parsed or payload read.
     case beforeLoad
-    /// In `prepare(plan:includeMTP:)`: the one read of every file that hashes
-    /// it also copies the plan's payload into its final buffers. The metadata
+    /// In `prepare(plan:includeMTP:)` or `prepareModel(includeMTP:)`: the one
+    /// read of every file that hashes it also copies the payload to load into
+    /// its final buffers. The metadata
     /// is parsed first and must equal the bytes the pass then verifies; no
     /// payload is read through `tensor(_:)` and nothing is constructed until
     /// every file has matched.
@@ -143,6 +145,33 @@ public final class GLM5NextArtifactLoadRoots {
     }
 }
 
+/// How `GLM5NextArtifactLoader` splits its digest checks. Every mode checks
+/// every byte it loads, in the buffer it is served from.
+struct GLM5NextLoadChecks: Equatable, Sendable {
+    /// Bytes per digest. A payload read hashes the whole chunks it touches.
+    let chunkBytes: Int
+    /// Cores that check one payload window; above one, verification also hashes
+    /// a file and its chunks side by side.
+    let lanes: Int
+
+    /// One digest per MiB on one core. A GLM-5.3-Flash load hashes 301 GB of
+    /// chunks for its 182 GB of tensors, whose neighbours load far apart.
+    static let serial = Self(chunkBytes: WeightFileChunkDigests.defaultChunkSize, lanes: 1)
+    /// The same load hashes 197 GB. The digests take 1/4096 of the artifact
+    /// (42 MiB), less than the verification buffers freed before any payload.
+    static let parallel = Self(
+        chunkBytes: 128 * 1024, lanes: GLM5NextArtifactLoader.verificationWorkers)
+
+    /// `DARKBLOOM_GLM5NEXT_PARALLEL_LOAD_CHECKS=0` selects `serial`. The
+    /// provider removes a `GLM53_` name from a serving process at launch.
+    static let flag = "DARKBLOOM_GLM5NEXT_PARALLEL_LOAD_CHECKS"
+    static let current = selected(in: ProcessInfo.processInfo.environment)
+
+    static func selected(in environment: [String: String]) -> Self {
+        environment[flag] == "0" ? serial : parallel
+    }
+}
+
 /// Single-load, caller-serialized local artifact owner. Headers cover ALL three
 /// partitions before a payload can be read. Resolution reads one tensor range,
 /// never a whole-shard dictionary; returned arrays own their bytes independently.
@@ -158,6 +187,7 @@ public final class GLM5NextArtifactLoader {
     /// load-transient bytes, so `resources` does not depend on this choice.
     public let executionPolicy: GLM5NextExecutionPolicy
     private let descriptorControl: (Int32, Int32, Int32) -> Int32
+    private let checks: GLM5NextLoadChecks
     private let directoryFD: Int32
     private let directoryStamp: Stamp
     private let stamps: [String: Stamp]
@@ -173,8 +203,10 @@ public final class GLM5NextArtifactLoader {
     /// The parsed bytes the prepared pass must find in each file it hashes:
     /// config.json and the index whole, each shard's length prefix and header.
     private let parsedPrefixes: [String: Data]
-    private var preparedText: (plan: PreparedPlan, parts: GLM5NextPreparedParts)?
+    /// A nil plan is the whole model's (`prepareModel`).
+    private var preparedText: (plan: PreparedPlan?, parts: GLM5NextPreparedParts)?
     private var preparedMTP: GLM5NextPreparedParts?
+    private var preparedVision: GLM5NextPreparedParts?
 
     private struct PreparedPlan: Equatable {
         let layers: Range<Int>
@@ -238,6 +270,7 @@ public final class GLM5NextArtifactLoader {
         constructionRoots: GLM5NextArtifactLoadRoots? = nil,
         executionPolicy: GLM5NextExecutionPolicy = .reference,
         verification: GLM5NextArtifactVerification = .beforeLoad,
+        checks: GLM5NextLoadChecks = .current,
         descriptorControl: @escaping (Int32, Int32, Int32) -> Int32
     ) throws {
         guard directory.isFileURL, !expectedIdentity.repository.isEmpty,
@@ -302,7 +335,7 @@ public final class GLM5NextArtifactLoader {
                 do {
                     let chunks = try Self.verify(
                         directory: fd, name: name, file: expectedIdentity.files[name]!,
-                        before: fileStamps[name], chunk: chunk,
+                        before: fileStamps[name], chunk: chunk, checks: checks,
                         descriptorControl: descriptorControl,
                         stopped: { failures.stopped || (worker == 0 && Task.isCancelled) })
                     measuredChunks.store(chunks, for: name)
@@ -471,6 +504,7 @@ public final class GLM5NextArtifactLoader {
         transient = try Self.sum(transient, Self.verificationHostBytes)
         transient = try Self.sum(transient, Self.payloadReadScratchAllowanceBytes)
         self.descriptorControl = descriptorControl
+        self.checks = checks
         self.unverified = verification == .withPreparedPayload
         self.parsedPrefixes = prefixes
         self.identity = expectedIdentity
@@ -547,7 +581,7 @@ public final class GLM5NextArtifactLoader {
         // Aligned windows keep F_NOCACHE effective; see GLM5NextAlignedPayloadReader.
         let data = try GLM5NextAlignedPayloadReader.read(
             descriptor: fd, fileSize: Int(expected.bytes), offset: region.offset,
-            count: region.bytes, chunks: verifiedChunks[region.shard],
+            count: region.bytes, chunks: verifiedChunks[region.shard], lanes: checks.lanes,
             checkUnchanged: {
                 guard try Self.stamp(fd, name: region.shard) == expected else {
                     throw GLM5NextArtifactError.changed(region.shard)
@@ -637,22 +671,44 @@ public final class GLM5NextArtifactLoader {
     }
 
     public func loadTextModel() throws -> GLM5NextTextModel {
+        let prepared = try takePrepared(nil, beforeTensorRead: false)
         try verifyUnchanged()
         let model = try MLX.withError { error in
             let model = try GLM5NextTextModel(
                 configuration: configuration.textConfig, inventory: inventory,
                 tensor: tensor, materializeExpertStack: materializeExpertStack,
                 releaseSourceTensors: releaseSourceTensors, executionPolicy: executionPolicy,
-                materializeFusedProjections: materializeFusedProjections)
+                materializeFusedProjections: materializeFusedProjections, prepared: prepared)
             constructionRoots?.retainOwner(model)
             try error.check()
             return model
         }
+        try consumePrepared(prepared)
         try requireConsumed(.text)
         try verifyUnchanged()
         loadedTextModel = model
         constructionRoots?.adoptStage(model)
         return model
+    }
+
+    /// The vision partition's arrays by stored name, from the prepared pass
+    /// when `prepareModel` ran and else read one by one. Once per owner.
+    public func visionTensors() throws -> [String: MLXArray] {
+        let prepared = preparedVision
+        preparedVision = nil
+        var tensors: [String: MLXArray] = [:]
+        for entry in inventory.entries(in: .vision) {
+            let name = entry.tensor.name
+            guard let prepared else {
+                tensors[name] = try tensor(name)
+                continue
+            }
+            let array = try prepared.take(name)
+            constructionRoots?.retainTensor(name, array)
+            tensors[name] = array
+        }
+        try consumePrepared(prepared)
+        return tensors
     }
 
     /// The final stage shares only its embedding/readout with NextN. Both must
@@ -701,17 +757,20 @@ public final class GLM5NextArtifactLoader {
         guard loadedTextModel === target, configuration.textConfig.numNextNPredictLayers == 1 else {
             throw GLM5NextArtifactError.invalid("MTP target must be loaded by this artifact owner")
         }
+        let prepared = preparedMTP
+        preparedMTP = nil
         try verifyUnchanged()
         let mtp = try MLX.withError { error in
             let mtp = try GLM5NextMTP(
                 target: target, tensor: tensor,
                 materializeExpertStack: materializeExpertStack,
                 releaseSourceTensors: releaseSourceTensors,
-                materializeFusedProjections: materializeFusedProjections)
+                materializeFusedProjections: materializeFusedProjections, prepared: prepared)
             constructionRoots?.retainOwner(mtp)
             try error.check()
             return mtp
         }
+        try consumePrepared(prepared)
         try requireConsumed(.mtp)
         try verifyUnchanged()
         constructionRoots?.adoptStage(mtp)
@@ -727,7 +786,7 @@ public final class GLM5NextArtifactLoader {
     }
 
     private static let hashChunkBytes = 8 * 1024 * 1024
-    private static let verificationWorkers = max(
+    static let verificationWorkers = max(
         1, min(8, ProcessInfo.processInfo.activeProcessorCount / 2))
     /// Host memory held by full-artifact verification: one aligned chunk per
     /// concurrent worker. Resource quotes must include it.
@@ -735,15 +794,16 @@ public final class GLM5NextArtifactLoader {
 
     private static func verify(
         directory: Int32, name: String, file: GLM5NextArtifactIdentity.File, before: Stamp?,
-        chunk: UnsafeMutableRawPointer, descriptorControl: (Int32, Int32, Int32) -> Int32,
-        stopped: () -> Bool
+        chunk: UnsafeMutableRawPointer, checks: GLM5NextLoadChecks,
+        descriptorControl: (Int32, Int32, Int32) -> Int32, stopped: () -> Bool
     ) throws -> WeightFileChunkDigests {
         let fileFD = try openFile(directory, name, descriptorControl: descriptorControl)
         defer { close(fileFD) }
         guard let before, try stamp(fileFD, name: name) == before else {
             throw GLM5NextArtifactError.changed(name)
         }
-        var hash = WeightFileChunkDigests.Builder()
+        var hash = WeightFileChunkDigests.Builder(
+            chunkSize: checks.chunkBytes, expectedByteCount: file.bytes)
         var remaining = file.bytes
         while remaining > 0 {
             if stopped() { throw CancellationError() }
@@ -755,7 +815,8 @@ public final class GLM5NextArtifactLoader {
                 guard n > 0 else { throw GLM5NextArtifactError.invalid("truncated read") }
                 offset += n
             }
-            hash.update(UnsafeRawBufferPointer(start: chunk, count: count))
+            let window = UnsafeRawBufferPointer(start: chunk, count: count)
+            if checks.lanes > 1 { hash.updateConcurrently(window) } else { hash.update(window) }
             remaining -= count
         }
         let (chunks, sha256) = hash.finalize()
@@ -1117,21 +1178,45 @@ extension GLM5NextArtifactLoader {
     public func prepare(plan: GLM5NextTextStagePlan, includeMTP: Bool, keepFileCache: Bool = false)
         throws
     {
+        try preparePayload(
+            plan: plan, includeMTP: includeMTP, includeVision: false, keepFileCache: keepFileCache)
+    }
+
+    /// `prepare(plan:includeMTP:)` for the whole model on one Mac: the same
+    /// single verified read also fills the vision partition. `loadTextModel()`,
+    /// `visionTensors()` and `loadMTP(target:)` then take the buffers. Without
+    /// `includeMTP`, a later NextN load reads its tensors one by one, checked
+    /// against this pass's digests.
+    public func prepareModel(includeMTP: Bool, keepFileCache: Bool = false) throws {
+        try preparePayload(
+            plan: nil, includeMTP: includeMTP, includeVision: true, keepFileCache: keepFileCache)
+    }
+
+    private func preparePayload(
+        plan: GLM5NextTextStagePlan?, includeMTP: Bool, includeVision: Bool, keepFileCache: Bool
+    ) throws {
         guard unverified, preparedText == nil, consumed.isEmpty else {
             throw GLM5NextArtifactError.invalid("prepare needs a fresh .withPreparedPayload owner")
         }
-        guard !includeMTP || (plan.isFinal && configuration.textConfig.numNextNPredictLayers == 1)
+        guard
+            !includeMTP
+                || ((plan?.isFinal ?? true)
+                    && configuration.textConfig.numNextNPredictLayers == 1)
         else {
             throw GLM5NextArtifactError.invalid("MTP is prepared only with the final stage")
         }
         try Task.checkCancellation()
-        let text = try preparedUnits(plan.tensorNames(in: inventory), shard: plan.shard)
+        func whole(_ part: GLM5NextWeightInventory.Part) throws -> [PreparedUnit] {
+            try preparedUnits(Set(inventory.entries(in: part).map(\.tensor.name)), shard: nil)
+        }
+        let text =
+            try plan.map { try preparedUnits($0.tensorNames(in: inventory), shard: $0.shard) }
+            ?? whole(.text)
         // The NextN layer is held whole on every rank (its loader never shards).
-        let mtp =
-            try includeMTP
-            ? preparedUnits(Set(inventory.entries(in: .mtp).map(\.tensor.name)), shard: nil) : []
+        let mtp = try includeMTP ? whole(.mtp) : []
+        let vision = try includeVision ? whole(.vision) : []
         var segments: [String: [GLM5NextPreparedSegment]] = [:]
-        for unit in text + mtp {
+        for unit in text + mtp + vision {
             for (index, member) in unit.members.enumerated() {
                 guard let region = regions[member.name] else {
                     throw GLM5NextArtifactError.invalid("unknown tensor \(member.name)")
@@ -1161,8 +1246,9 @@ extension GLM5NextArtifactLoader {
                 return GLM5NextPreparedParts(tensors: tensors, banks: banks)
             }
         }
-        preparedText = (PreparedPlan(plan), try parts(text))
+        preparedText = (plan.map(PreparedPlan.init), try parts(text))
         preparedMTP = includeMTP ? try parts(mtp) : nil
+        preparedVision = includeVision ? try parts(vision) : nil
         verifiedChunks = chunks
         unverified = false
     }
@@ -1335,9 +1421,9 @@ extension GLM5NextArtifactLoader {
         return chunks
     }
 
-    /// The prepared parts of exactly this plan, once; nil for an owner that
-    /// verified before loading.
-    private func takePrepared(_ plan: GLM5NextTextStagePlan, beforeTensorRead: Bool) throws
+    /// The prepared parts of exactly this plan (nil: the whole model), once;
+    /// nil for an owner that verified before loading.
+    private func takePrepared(_ plan: GLM5NextTextStagePlan?, beforeTensorRead: Bool) throws
         -> GLM5NextPreparedParts?
     {
         guard let prepared = preparedText else {
@@ -1346,7 +1432,7 @@ extension GLM5NextArtifactLoader {
             }
             return nil
         }
-        guard prepared.plan == PreparedPlan(plan) else {
+        guard prepared.plan == plan.map(PreparedPlan.init) else {
             throw GLM5NextArtifactError.invalid("text stage differs from the prepared plan")
         }
         guard !beforeTensorRead else {
@@ -1383,7 +1469,9 @@ private func systemRead(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: 
     #endif
 }
 
-private func systemPread(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t) -> Int {
+private func systemPread(
+    _ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t
+) -> Int {
     #if canImport(Darwin)
     Darwin.pread(fd, bytes, count, offset)
     #else

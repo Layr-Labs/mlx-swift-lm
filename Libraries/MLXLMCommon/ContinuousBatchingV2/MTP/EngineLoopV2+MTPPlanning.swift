@@ -22,9 +22,35 @@ extension EngineLoopV2 {
     /// its own opt-in (`mtpRepetitionPenaltyEligible`). Logprob capture and
     /// bias keep their gates.
     func mtpBasicEligible(_ rec: CBv2ScheduledRequest) -> Bool {
-        mtpHistoryEligible(rec)
-            && (rec.request.tokenConstraint == nil || grammarMTPEnabled
+        mtpPlanHistoryEligible(rec)
+            && (rec.request.tokenConstraint.map(grammarMTPTakes) ?? true
                 || mtpFreeSpan(rec) != nil)
+    }
+
+    /// `mtpHistoryEligible` for the plan being made: a request with images that
+    /// `mtpHoldsMediaRow` holds is ineligible until it is alone again.
+    func mtpPlanHistoryEligible(_ rec: CBv2ScheduledRequest) -> Bool {
+        !mtpHoldsMediaRow(rec) && mtpHistoryEligible(rec)
+    }
+
+    /// `mediaRowsDraftOnlyAlone`: while another request runs, in its prompt or
+    /// its answer, a request with images plans as it does without
+    /// `mediaHistoryStartsAtAnswer`. It neither drafts nor keeps history, and
+    /// rows decoding beside it stay plain. `beginMTPPlan` releases its history,
+    /// which starts again at the first plan that finds the request alone.
+    func mtpHoldsMediaRow(_ rec: CBv2ScheduledRequest) -> Bool {
+        mtpMediaRowsHeld && multimodalByID[rec.id]?.spans.isEmpty == false
+    }
+
+    /// Fixed per plan: `mtpWantsStep` and `beginMTPPlan` refresh it. Work in
+    /// flight finalizes under `mtpHistoryEligible`, which it does not change.
+    /// A waiting request counts: this plan may admit it after the refresh.
+    private func refreshMTPMediaRowsHeld() {
+        guard let mtp, mtp.mediaRowsDraftOnlyAlone else { return }
+        mtpMediaRowsHeld =
+            !scheduler.waiting.isEmpty
+            || scheduler.running.lazy.filter { !$0.isPaused && !$0.cancelRequested }
+                .prefix(2).count > 1
     }
 
     /// Protected spans still own trusted history for later free-span rounds.
@@ -45,7 +71,7 @@ extension EngineLoopV2 {
             // A reasoning budget keeps the whole request target-only: no drafts
             // and no assistant history.
             reasoningBudget: rec.request.reasoningBudget != nil,
-            constraintEligible: rec.request.tokenConstraint == nil || grammarMTPEnabled
+            constraintEligible: rec.request.tokenConstraint.map(grammarMTPTakes) ?? true
                 || mtpSpanConstraint(rec) != nil,
             samplingEligible: sampling.temperature == 0
                 || (mtp?.targetPrefixAcceptance == true && sampler.supportsMTPTargetPrefix),
@@ -58,10 +84,20 @@ extension EngineLoopV2 {
             // The current multimodal seam does not return trusted pre-norm
             // hidden rows from embedding-spliced forwards. Only persistent-history
             // drafters require those rows; stateless Gemma keeps its established
-            // frozen-KV multimodal path.
+            // frozen-KV multimodal path. A drafter whose history may start at
+            // the answer takes the request once its whole prompt is committed.
             multimodalHistoryEligible: Self.mtpMultimodalHistoryEligible(
                 hasSpans: multimodalByID[rec.id]?.spans.isEmpty == false,
-                tracksPersistentHistory: mtp?.tracksPersistentHistory == true))
+                tracksPersistentHistory: mtp?.tracksPersistentHistory == true)
+                || (mtp?.mediaHistoryStartsAtAnswer == true && Self.mtpAnswerStarted(rec)))
+    }
+
+    /// The request's whole prompt is computed and its first answer token is
+    /// confirmed, so every later row is an ordinary token forward. False again
+    /// while a preempted request recomputes its prompt.
+    static func mtpAnswerStarted(_ rec: CBv2ScheduledRequest) -> Bool {
+        rec.generatedTokenCount > 0
+            && rec.numComputedTokens >= rec.request.promptTokens.count
     }
 
     static func mtpIneligibility(
@@ -228,7 +264,7 @@ extension EngineLoopV2 {
         for rec: CBv2ScheduledRequest, recordSkips: Bool
     ) -> CBv2MTPPlanAction {
         guard let mtp else { return .none }
-        guard mtpHistoryEligible(rec) else { return .none }
+        guard mtpPlanHistoryEligible(rec) else { return .none }
         let depth = mtp.planDepth
         guard let state = kvStates[rec.id] else { return .none }
         guard mtpCachedStorageEligible(for: rec.id, state: state) else {
@@ -314,6 +350,7 @@ extension EngineLoopV2 {
     /// Break the chained fast path when the next step must seed or verify.
     func mtpWantsStep(ids: [CBv2RequestID]) -> Bool {
         guard let mtp else { return false }
+        refreshMTPMediaRowsHeld()
         let rows = ids.compactMap { scheduler.record(for: $0) }
         if mtp.config.fixedDraftTokens == 0, mtp.usesRequestStatefulDrafter {
             return false
@@ -328,7 +365,7 @@ extension EngineLoopV2 {
         let decision = mtp.previewDecision(
             plannedDecodeRows: ids.count, canSpeculate: canSpeculate)
         let eligible = rows.filter { rec in
-            guard mtpHistoryEligible(rec), let state = kvStates[rec.id] else { return false }
+            guard mtpPlanHistoryEligible(rec), let state = kvStates[rec.id] else { return false }
             return Self.mtpStorageEligible(state)
         }
         guard !eligible.isEmpty else { return false }
@@ -393,15 +430,36 @@ extension EngineLoopV2 {
         rec.request.tokenConstraint != nil && mtpFreeSpan(rec) == nil
     }
 
+    /// Whether these rows' rounds are plain-step windows
+    /// (`CBv2MTPDrafter.verifiesLoneGrammarRowAsPlainSteps`): one row whose
+    /// grammar this engine verifies.
+    func mtpVerifiesAsPlainSteps(_ rows: [CBv2ScheduledRequest]) -> Bool {
+        guard rows.count == 1, let mtp, mtp.drafter.verifiesLoneGrammarRowAsPlainSteps,
+            let constraint = rows[0].request.tokenConstraint
+        else { return false }
+        return grammarMTPTakes(constraint) && mtpFreeSpan(rows[0]) == nil
+    }
+
+    /// Whether a request draws its tokens, as the sampler decides it: by the temperature
+    /// alone. At temperature 0 top-p, top-k and min-p leave the best token the best one.
+    static func drawsTokens(_ sampling: CBv2SamplingParams) -> Bool {
+        !(sampling.temperature < LogitsPipelineV2.greedyEpsilon)
+    }
+
     /// `constrainedRowsDraftOnlyAlone`: a plan of more decode rows than
     /// `constrainedRowsMaximumDraftRows` (one, or two with a neighbour
     /// allowed) that holds a grammar-verified row cannot speculate, as when
     /// grammar-aware MTP is off and that row is ineligible. The depth controller then sees
     /// the same ineligible plan (no offered or exploration depth, no cost or
     /// cadence sample, its window cancelled), so the cohort's rows find the
-    /// controller as a target-only cohort would have left it.
+    /// controller as a target-only cohort would have left it. So does a lone
+    /// grammar-verified row under `constrainedRowsDraftOnlyInCompany`.
     private func mtpGrammarCohortHoldsPlain(_ rows: [CBv2ScheduledRequest]) -> Bool {
-        guard let mtp, mtp.constrainedRowsDraftOnlyAlone, grammarMTPEnabled,
+        guard let mtp, grammarMTPEnabled else { return false }
+        if rows.count == 1, mtp.config.constrainedRowsDraftOnlyInCompany {
+            return mtpGrammarVerifiedRow(rows[0])
+        }
+        guard mtp.constrainedRowsDraftOnlyAlone,
             rows.count > mtp.constrainedRowsMaximumDraftRows
         else { return false }
         return rows.contains(where: mtpGrammarVerifiedRow)
@@ -580,6 +638,41 @@ extension EngineLoopV2 {
         return planned.depth == 0 && !planned.isExploration
     }
 
+    /// The request whose copied drafts get the next step to themselves
+    /// (`CBv2MTPRequestStatefulDrafter.planCopyStep`): the one with the most, only while every
+    /// live request is writing, and in company only after a step they all shared.
+    private func mtpCopyStep(
+        _ rows: [CBv2ScheduledRequest]
+    ) -> (rec: CBv2ScheduledRequest, depth: Int)? {
+        guard let mtp, let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
+            stateful.plansCopySteps, mtp.config.acceptance == .exact,
+            mtp.config.verificationMode != .serialTarget, !rows.isEmpty,
+            scheduler.waiting.isEmpty, scheduler.running.count == rows.count,
+            rows.count == 1 || !(mtp.lastPlanWasCopyStep || stateful.copyStepsOnlyAlone)
+        else { return nil }
+        var best: (rec: CBv2ScheduledRequest, depth: Int)?
+        for rec in rows {
+            guard mtpBasicEligible(rec), let state = kvStates[rec.id],
+                Self.mtpStorageEligible(state), mtp.hasValidCarry(for: rec)
+            else { continue }
+            let depth = mtp.copyStepDepth(
+                for: rec.id, limit: rec.request.maxTokens - rec.generatedTokenCount - 1)
+            guard depth > 0 else { continue }
+            let fits =
+                1 + depth <= scheduler.config.maxBatchedTokensPerStep
+                && capacity?.hasHeadroom(
+                    additionalTokens: rec.capacityTokensForChunk(
+                        start: rec.numComputedTokens, count: 1 + depth)) ?? true
+            guard fits, depth > best?.depth ?? 0 else {
+                mtp.dropCopyStep(for: rec.id)
+                continue
+            }
+            if let best { mtp.dropCopyStep(for: best.rec.id) }
+            best = (rec, depth)
+        }
+        return best
+    }
+
     /// Select one controller depth for all decode rows in the scheduler plan.
     /// Chunked-prefill neighbors do not change the controller batch bucket.
     func beginMTPPlan() {
@@ -588,7 +681,12 @@ extension EngineLoopV2 {
             mtpPlanStorageEligibleByID.removeAll(keepingCapacity: true)
         }
         guard let mtp else { return }
-        let rows = mtpPlanDecodeRows()
+        refreshMTPMediaRowsHeld()
+        let writing = mtpPlanDecodeRows()
+        let copyStep = mtpCopyStep(writing)
+        mtp.lastPlanWasCopyStep = copyStep != nil
+        scheduler.decodeStepOwner = copyStep?.rec.id
+        let rows = copyStep.map { [$0.rec] } ?? writing
         if rows.count == 1 {
             let rec = rows[0]
             let eligible = kvStates[rec.id].map(Self.mtpStorageEligible) ?? false
@@ -614,7 +712,8 @@ extension EngineLoopV2 {
         CBv2StepProfiler.time("v2.plan.mtp.begin") {
             mtp.beginPlan(
                 plannedDecodeRows: rows.count, canSpeculate: canSpeculate,
-                rowIDs: rows.map(\.id))
+                rowIDs: rows.map(\.id), plainStepRounds: mtpVerifiesAsPlainSteps(rows),
+                draws: rows.count == 1 && Self.drawsTokens(rows[0].request.sampling))
         }
         let eligibleRows: [CBv2ScheduledRequest] =
             (batchRows.count == rows.count && canSpeculate)
@@ -627,6 +726,10 @@ extension EngineLoopV2 {
             mtp.planDecision, rows: rows, eligibleRows: eligibleRows, driver: mtp
         ) { depth, reason in
             mtp.clampPlanDepth(to: depth, reason: reason)
+        }
+        if let copyStep {
+            CBv2WayCounts.took(.copyStep, copyStep.depth)
+            mtp.takeCopyStep(depth: copyStep.depth)
         }
         if mtp.planDepth > 0 {
             let carryMissingRows = eligibleRows.filter { !mtp.hasValidCarry(for: $0) }.count
@@ -656,7 +759,7 @@ extension EngineLoopV2 {
             if basicEligible, kvStates[rec.id] != nil, !storageEligible {
                 mtp.recordSkip("kv_unsupported")
             }
-            let keepsHistory = mtp.tracksPersistentHistory && mtpHistoryEligible(rec)
+            let keepsHistory = mtp.tracksPersistentHistory && mtpPlanHistoryEligible(rec)
             if (!basicEligible && !keepsHistory) || !storageEligible
                 || (mtp.planDepth == 0 && !mtp.tracksPersistentHistory)
             {
@@ -677,6 +780,21 @@ extension EngineLoopV2 {
     }
 
     /// True when this scheduler plan carries seed or verify work.
+    /// The plan reads the prompt of a request with causal images that leaves
+    /// the drafter no history, as with every persistent-history drafter: their
+    /// history starts at the answer, if at all.
+    func planReadsImagePrompt(_ plan: CBv2StepPlan) -> Bool {
+        plan.assignments.contains { assignment in
+            guard assignment.numTokens > 1, let rec = scheduler.record(for: assignment.id),
+                let images = rec.request.multimodal, images.attention == .causal,
+                images.deepstackEmbeddings == nil, multimodalByID[rec.id]?.spans.isEmpty == false
+            else { return false }
+            let range = Self.mtpPlannedRange(rec, assignment)
+            return range.lowerBound < rec.request.promptTokens.count
+                && !mtpHistoryEligible(rec) && !mtpRecordsPromptHistory(rec, range: range)
+        }
+    }
+
     func mtpRoundNeeded(_ plan: CBv2StepPlan) -> Bool {
         guard let mtp else { return false }
         // Finish a suspended cell on the same path even if its decoder retired.
@@ -694,7 +812,7 @@ extension EngineLoopV2 {
         guard mtp.tracksPersistentHistory else { return false }
         return plan.assignments.contains { assignment in
             guard let rec = scheduler.record(for: assignment.id),
-                mtpHistoryEligible(rec)
+                mtpPlanHistoryEligible(rec)
                     || mtpRecordsPromptHistory(rec, range: Self.mtpPlannedRange(rec, assignment))
             else { return false }
             // Prompt rows acquire their KV state inside execution. Absence
@@ -718,7 +836,7 @@ extension EngineLoopV2 {
         }
         return plan.assignments.allSatisfy { assignment in
             guard let rec = scheduler.record(for: assignment.id) else { return true }
-            guard mtpHistoryEligible(rec) else {
+            guard mtpPlanHistoryEligible(rec) else {
                 return !mtpRecordsPromptHistory(
                     rec, range: Self.mtpPlannedRange(rec, assignment))
             }

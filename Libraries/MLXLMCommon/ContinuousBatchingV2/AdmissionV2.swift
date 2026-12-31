@@ -33,6 +33,10 @@ public protocol CBv2StepCapacity: AnyObject {
     func releaseAll(id: CBv2RequestID)
     /// Non-throwing conservative probe used by the chained-decode fast path.
     func hasHeadroom(additionalTokens: Int) -> Bool
+    /// Whether `reserve(id:additionalTokens:)` would fit now. It prices the
+    /// request as `reserve` does and books nothing; a process-wide owner may
+    /// still refuse. Defaulted to `hasHeadroom`.
+    func canReserve(id: CBv2RequestID, additionalTokens: Int) -> Bool
     /// The ledger's current byte ceiling (runtime-resizable). Feeds the
     /// engine's capacity snapshot so re-slices read back consistently.
     /// Defaulted to 0 (= unknown) so simple test capacities need not
@@ -42,6 +46,9 @@ public protocol CBv2StepCapacity: AnyObject {
 
 extension CBv2StepCapacity {
     public var bytesCapacity: Int { 0 }
+    public func canReserve(id: CBv2RequestID, additionalTokens: Int) -> Bool {
+        hasHeadroom(additionalTokens: additionalTokens)
+    }
     public func reserve(
         id: CBv2RequestID, additionalTokens: Int, additionalBytes: Int
     ) throws {
@@ -1102,50 +1109,62 @@ public final class AdmissionV2: CBv2StepCapacity, @unchecked Sendable {
         }
         lock.lock()
         defer { lock.unlock() }
-        let old = reservedTokens[id] ?? 0
-        let (new, tokenCountOverflow) = old.addingReportingOverflow(additionalTokens)
-        let oldExact = reservedExactBytes[id] ?? 0
-        let (newExact, exactOverflow) = oldExact.addingReportingOverflow(additionalBytes)
-        guard !tokenCountOverflow, !exactOverflow,
-            let oldTokenBytes = allocatedBytesChecked(forTokens: old),
-            let newTokenBytes = allocatedBytesChecked(forTokens: new)
+        guard
+            let next = projectedReservationLocked(
+                id: id, additionalTokens: additionalTokens, additionalBytes: additionalBytes)
         else {
             throw CBv2KVError.capacityExhausted(needed: Int.max, available: 0)
         }
-        let (tokenDelta, tokenOverflow) = newTokenBytes.subtractingReportingOverflow(oldTokenBytes)
+        guard next.charged <= mutationCeiling else {
+            localLimit = chargedLedgerBytes <= mutationCeiling
+            throw CBv2KVError.capacityExhausted(
+                needed: max(0, next.charged - chargedLedgerBytes),
+                available: max(0, reserveCeiling - chargedLedgerBytes))
+        }
+        try acceptProcessChargeLocked(next.charged)
+        physicalFloor.nominalBytes = next.nominal
+        reservedTokens[id] = next.tokens
+        reservedExactBytes[id] = next.exactBytes
+        mtpRetainedTokens[id] = next.retained > 0 ? next.retained : nil
+        ledgerBytes = next.ledger
+    }
+
+    public func canReserve(id: CBv2RequestID, additionalTokens: Int) -> Bool {
+        guard additionalTokens >= 0 else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        guard
+            let next = projectedReservationLocked(
+                id: id, additionalTokens: additionalTokens, additionalBytes: 0)
+        else { return false }
+        return next.charged <= mutationCeiling
+    }
+
+    /// This ledger after a reservation, or nil when its size is not
+    /// representable. Callers hold `lock`.
+    private func projectedReservationLocked(
+        id: CBv2RequestID, additionalTokens: Int, additionalBytes: Int
+    ) -> (tokens: Int, exactBytes: Int, retained: Int, ledger: Int, nominal: Int, charged: Int)? {
+        let old = reservedTokens[id] ?? 0
         let retained = mtpRetainedTokens[id] ?? 0
         let reclaimed = min(retained, additionalTokens)
-        let (retainedRefund, refundOverflow) = mtpRateLocked(id).multipliedReportingOverflow(
-            by: reclaimed)
-        let (charge, deltaOverflow) = tokenDelta.addingReportingOverflow(additionalBytes)
-        let (delta, netOverflow) = charge.subtractingReportingOverflow(retainedRefund)
-        guard !tokenOverflow, !deltaOverflow, !refundOverflow, !netOverflow else {
-            throw CBv2KVError.capacityExhausted(needed: Int.max, available: 0)
-        }
-        let (after, afterOverflow) = ledgerBytes.addingReportingOverflow(delta)
-        guard !afterOverflow else {
-            throw CBv2KVError.capacityExhausted(needed: Int.max, available: 0)
-        }
-        guard
+        guard let new = Self.add(old, additionalTokens),
+            let exact = Self.add(reservedExactBytes[id] ?? 0, additionalBytes),
+            let oldTokenBytes = allocatedBytesChecked(forTokens: old),
+            let newTokenBytes = allocatedBytesChecked(forTokens: new)
+        else { return nil }
+        let (tokenDelta, tokenOverflow) = newTokenBytes.subtractingReportingOverflow(oldTokenBytes)
+        let (refund, refundOverflow) = mtpRateLocked(id).multipliedReportingOverflow(by: reclaimed)
+        let (charge, chargeOverflow) = tokenDelta.addingReportingOverflow(additionalBytes)
+        let (delta, deltaOverflow) = charge.subtractingReportingOverflow(refund)
+        let (ledger, ledgerOverflow) = ledgerBytes.addingReportingOverflow(delta)
+        guard !tokenOverflow, !refundOverflow, !chargeOverflow, !deltaOverflow, !ledgerOverflow,
             let nominal = projectedNominal(
                 from: physicalFloor.nominalBytes, oldTokens: old, newTokens: new,
                 oldAllocated: oldTokenBytes, newAllocated: newTokenBytes),
-            let charged = physicalFloor.chargedBytes(base: after, nominal: nominal)
-        else {
-            throw CBv2KVError.capacityExhausted(needed: Int.max, available: 0)
-        }
-        guard charged <= mutationCeiling else {
-            localLimit = chargedLedgerBytes <= mutationCeiling
-            throw CBv2KVError.capacityExhausted(
-                needed: max(0, charged - chargedLedgerBytes),
-                available: max(0, reserveCeiling - chargedLedgerBytes))
-        }
-        try acceptProcessChargeLocked(charged)
-        physicalFloor.nominalBytes = nominal
-        reservedTokens[id] = new
-        reservedExactBytes[id] = newExact
-        mtpRetainedTokens[id] = retained > reclaimed ? retained - reclaimed : nil
-        ledgerBytes = after
+            let charged = physicalFloor.chargedBytes(base: ledger, nominal: nominal)
+        else { return nil }
+        return (new, exact, retained - reclaimed, ledger, nominal, charged)
     }
 
     public func unreserve(id: CBv2RequestID, tokens: Int) {

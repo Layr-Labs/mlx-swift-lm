@@ -1,10 +1,11 @@
+import Foundation
+import MLX
+
 #if canImport(CryptoKit)
 import CryptoKit
 #else
 import Crypto
 #endif
-import Foundation
-import MLX
 
 #if canImport(Darwin)
 import Darwin
@@ -48,45 +49,82 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
 
     /// Builds the chunk digests and the whole-file digest from the file's bytes in order.
     public struct Builder {
-        public let chunkSize: Int
+        public var chunkSize: Int { chunks.size }
         private var whole = SHA256()
-        private var chunk = SHA256()
-        private var chunkFill = 0
+        private var chunks: ChunkHasher
         private var byteCount = 0
-        private var digests = Data()
 
-        public init(chunkSize: Int = WeightFileChunkDigests.defaultChunkSize) {
-            precondition(chunkSize > 0)
-            self.chunkSize = chunkSize
+        /// `expectedByteCount` sizes the digest storage up front; it does not limit the file.
+        public init(
+            chunkSize: Int = WeightFileChunkDigests.defaultChunkSize, expectedByteCount: Int = 0
+        ) {
+            precondition(chunkSize > 0 && expectedByteCount >= 0)
+            chunks = ChunkHasher(size: chunkSize)
+            chunks.digests.reserveCapacity(
+                (expectedByteCount / chunkSize + 1) * SHA256.byteCount)
         }
 
         public mutating func update(_ bytes: UnsafeRawBufferPointer) {
             whole.update(bufferPointer: bytes)
+            chunks.update(bytes)
             byteCount += bytes.count
-            var rest = bytes
-            while !rest.isEmpty {
-                let take = min(chunkSize - chunkFill, rest.count)
-                chunk.update(bufferPointer: UnsafeRawBufferPointer(rebasing: rest[..<take]))
-                chunkFill += take
-                rest = UnsafeRawBufferPointer(rebasing: rest[take...])
-                if chunkFill == chunkSize { closeChunk() }
+        }
+
+        /// `update` with the file digest and the chunk digests on two cores.
+        public mutating func updateConcurrently(_ bytes: UnsafeRawBufferPointer) {
+            withUnsafeMutablePointer(to: &whole) { whole in
+                withUnsafeMutablePointer(to: &chunks) { chunks in
+                    nonisolated(unsafe) let (whole, chunks, bytes) = (whole, chunks, bytes)
+                    DispatchQueue.concurrentPerform(iterations: 2) { task in
+                        if task == 0 {
+                            whole.pointee.update(bufferPointer: bytes)
+                        } else {
+                            chunks.pointee.update(bytes)
+                        }
+                    }
+                }
             }
+            byteCount += bytes.count
         }
 
         public mutating func finalize() -> (chunks: WeightFileChunkDigests, sha256: SHA256.Digest) {
-            if chunkFill > 0 { closeChunk() }
+            chunks.finish()
             let chunks = WeightFileChunkDigests(
-                byteCount: byteCount, chunkSize: chunkSize, digests: digests,
+                byteCount: byteCount, chunkSize: chunkSize, digests: chunks.digests,
                 blocks: WeightFileBlockDigests(
                     byteCount: byteCount, blockSize: WeightFileBlockDigests.defaultBlockSize,
                     ranges: []))
             return (chunks, whole.finalize())
         }
+    }
 
-        private mutating func closeChunk() {
+    /// The digests of consecutive chunks of a byte stream.
+    private struct ChunkHasher {
+        let size: Int
+        var digests = Data()
+        private var chunk = SHA256()
+        private var fill = 0
+
+        init(size: Int) { self.size = size }
+
+        mutating func update(_ bytes: UnsafeRawBufferPointer) {
+            var rest = bytes
+            while !rest.isEmpty {
+                let take = min(size - fill, rest.count)
+                chunk.update(bufferPointer: UnsafeRawBufferPointer(rebasing: rest[..<take]))
+                fill += take
+                rest = UnsafeRawBufferPointer(rebasing: rest[take...])
+                if fill == size { close() }
+            }
+        }
+
+        /// Closes a short last chunk.
+        mutating func finish() { if fill > 0 { close() } }
+
+        private mutating func close() {
             digests.append(contentsOf: chunk.finalize())
             chunk = SHA256()
-            chunkFill = 0
+            fill = 0
         }
     }
 
@@ -105,18 +143,20 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
     /// Reads all of `source` once and returns its chunk digests and SHA-256.
     public static func measure(
         source: any WeightFileSource, chunkSize: Int = defaultChunkSize,
-        isCancelled: () -> Bool = { false }
+        readsAhead: Bool = false, isCancelled: () -> Bool = { false }
     ) throws -> (chunks: WeightFileChunkDigests, sha256: SHA256.Digest) {
         try measure(
-            byteCount: source.byteCount, chunkSize: chunkSize, isCancelled: isCancelled,
-            read: source.read)
+            byteCount: source.byteCount, chunkSize: chunkSize, readsAhead: readsAhead,
+            isCancelled: isCancelled, read: source.read)
     }
 
     /// Reads windows of whole chunks; the file digest, each window's chunk digests
-    /// and the block digests under `blockRanges` are computed in parallel.
+    /// and the block digests under `blockRanges` are computed in parallel. With `readsAhead`
+    /// the next window is read beside them.
     fileprivate static func measure(
         byteCount: Int, chunkSize: Int, blockRanges: [Range<Int>] = [],
-        isCancelled: () -> Bool, read: (UnsafeMutableRawBufferPointer, Int) throws -> Void
+        readsAhead: Bool = false, isCancelled: () -> Bool,
+        read: (UnsafeMutableRawBufferPointer, Int) throws -> Void
     ) throws -> (chunks: WeightFileChunkDigests, sha256: SHA256.Digest) {
         precondition(chunkSize > 0)
         let blocks = WeightFileBlockDigests(
@@ -128,23 +168,42 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
         defer { blockDigests.deallocate() }
         let blockOutput = UncheckedBuffer(blockDigests)
         let windowSize = max(1, (8 << 20) / chunkSize) * chunkSize
-        let window = UnsafeMutableRawBufferPointer.allocate(byteCount: windowSize, alignment: 16384)
-        defer { window.deallocate() }
+        let windows = (0 ..< (readsAhead ? 2 : 1)).map { _ in
+            UnsafeMutableRawBufferPointer.allocate(byteCount: windowSize, alignment: 16384)
+        }
+        defer { for window in windows { window.deallocate() } }
+        func buffer(ofWindow window: Int, at offset: Int) -> UncheckedBuffer {
+            UncheckedBuffer(
+                UnsafeMutableRawBufferPointer(
+                    rebasing: windows[window % windows.count][
+                        ..<min(windowSize, byteCount - offset)]))
+        }
         let chunkCount = (byteCount + chunkSize - 1) / chunkSize
         let digests = UnsafeMutableRawBufferPointer.allocate(
             byteCount: chunkCount * SHA256.byteCount, alignment: 16)
         defer { digests.deallocate() }
         let output = UncheckedBuffer(digests)
         let whole = WholeFileHasher()
-        var offset = 0
-        while offset < byteCount {
+        let nextRead = FirstFailure()
+        for (window, offset) in stride(from: 0, to: byteCount, by: windowSize).enumerated() {
             if isCancelled() { throw CancellationError() }
-            let count = min(windowSize, byteCount - offset)
-            let region = UncheckedBuffer(UnsafeMutableRawBufferPointer(rebasing: window[..<count]))
-            try read(region.buffer, offset)
+            let region = buffer(ofWindow: window, at: offset)
+            if window == 0 || !readsAhead { try read(region.buffer, offset) }
+            let count = region.buffer.count
+            let nextOffset = offset + count
+            let next =
+                readsAhead && nextOffset < byteCount
+                ? buffer(ofWindow: window + 1, at: nextOffset) : nil
             let firstChunk = offset / chunkSize
             let chunks = (count + chunkSize - 1) / chunkSize
-            DispatchQueue.concurrentPerform(iterations: chunks + 1) { task in
+            // The closure does not outlive the call; one task reads, and only `next`.
+            nonisolated(unsafe) let read = read
+            DispatchQueue.concurrentPerform(iterations: chunks + (next == nil ? 1 : 2)) { task in
+                if task == 0, let next {
+                    do { try read(next.buffer, nextOffset) } catch { nextRead.record(error) }
+                    return
+                }
+                let task = next == nil ? task : task - 1
                 guard task < chunks else {
                     whole.hasher.update(bufferPointer: UnsafeRawBufferPointer(region.buffer))
                     return
@@ -164,7 +223,7 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
                     blocks.measure(chunk: bytes, at: offset + start, into: blockOutput.buffer)
                 }
             }
-            offset += count
+            try nextRead.check()
         }
         var measuredBlocks = blocks
         measuredBlocks.digests = Data(UnsafeRawBufferPointer(blockDigests))
@@ -173,11 +232,39 @@ public struct WeightFileChunkDigests: Sendable, Equatable {
             digests: Data(UnsafeRawBufferPointer(digests)), blocks: measuredBlocks)
         return (chunkDigests, whole.hasher.finalize())
     }
+
+    /// Digests that `HeldWeightReader` measured: 32 bytes per chunk, in file order.
+    static func measured(
+        byteCount: Int, chunkSize: Int, digests: Data, blocks: WeightFileBlockDigests
+    ) -> WeightFileChunkDigests {
+        WeightFileChunkDigests(
+            byteCount: byteCount, chunkSize: chunkSize, digests: digests, blocks: blocks)
+    }
+}
+
+extension WeightFileChunkDigests {
+    /// Chunk digests measured elsewhere, 32 bytes each in file order, without block digests.
+    init(byteCount: Int, chunkSize: Int, digests: Data) {
+        precondition(
+            digests.count == (byteCount + chunkSize - 1) / chunkSize * SHA256.byteCount)
+        self.init(
+            byteCount: byteCount, chunkSize: chunkSize, digests: digests,
+            blocks: WeightFileBlockDigests(
+                byteCount: byteCount, blockSize: WeightFileBlockDigests.defaultBlockSize,
+                ranges: []))
+    }
 }
 
 /// The whole-file hasher; one task of each window updates it.
 private final class WholeFileHasher: @unchecked Sendable {
     var hasher = SHA256()
+}
+
+private final class FirstFailure: @unchecked Sendable {
+    private let lock = NSLock()
+    private var error: (any Error)?
+    func record(_ failure: any Error) { lock.withLock { if error == nil { error = failure } } }
+    func check() throws { if let error = lock.withLock({ error }) { throw error } }
 }
 
 private struct UncheckedBuffer: @unchecked Sendable {
@@ -208,42 +295,42 @@ public enum WeightFileReadError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-/// An open regular file read with `pread`, around the file cache.
+/// An open regular file read with `pread`, around the file cache unless `cached`.
 final class WeightFileDescriptor: @unchecked Sendable {
     let path: String
     let byteCount: Int
     let identity: WeightFileIdentity
-    private let descriptor: Int32
+    let descriptor: Int32
 
-    convenience init(url: URL) throws {
+    convenience init(url: URL, cached: Bool = false) throws {
         let path = url.path(percentEncoded: false)
         let descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
         guard descriptor >= 0 else {
             throw WeightFileReadError.unreadable(path: path, errno: errno)
         }
-        try self.init(owning: descriptor, path: path)
+        try self.init(owning: descriptor, path: path, cached: cached)
     }
 
     /// Reads the open file `descriptor` refers to through a duplicate of it.
     convenience init(duplicating descriptor: Int32, path: String) throws {
         let copy = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
         guard copy >= 0 else { throw WeightFileReadError.unreadable(path: path, errno: errno) }
-        try self.init(owning: copy, path: path)
+        try self.init(owning: copy, path: path, cached: false)
     }
 
-    private init(owning descriptor: Int32, path: String) throws {
+    private init(owning descriptor: Int32, path: String, cached: Bool) throws {
         self.path = path
         self.descriptor = descriptor
         var status = stat()
-        guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
-            let code = errno == 0 ? EINVAL : errno
+        let failure = fstat(descriptor, &status) == 0 ? nil : errno
+        guard failure == nil, status.st_mode & S_IFMT == S_IFREG else {
             close(descriptor)
-            throw WeightFileReadError.unreadable(path: path, errno: code)
+            throw WeightFileReadError.unreadable(path: path, errno: failure ?? EINVAL)
         }
         byteCount = Int(status.st_size)
         identity = WeightFileIdentity(status)
         #if canImport(Darwin)
-        _ = fcntl(descriptor, F_NOCACHE, 1)
+        if !cached { _ = fcntl(descriptor, F_NOCACHE, 1) }
         #endif
     }
 
@@ -297,13 +384,19 @@ public final class ChunkVerifiedWeightFile: WeightFileDigestSource, @unchecked S
 
     /// Measures the file at `url` and reads it through the descriptor it was measured with.
     /// `blockRanges` are byte ranges whose 4 KiB blocks also get digests, for
-    /// small reads that are checked without reading a whole chunk.
+    /// small reads that are checked without reading a whole chunk. With `cached` the file
+    /// stays in the file cache, so reads that soon follow come from memory; they are checked
+    /// all the same. The caller makes sure there is memory for it, and drops it afterwards.
+    /// `readsAhead` reads each window of the file while the one before it is hashed, with a
+    /// second buffer of 8 MiB.
     public static func measuring(
         url: URL, chunkSize: Int = WeightFileChunkDigests.defaultChunkSize,
-        blockRanges: [Range<Int>] = [], isCancelled: () -> Bool = { false }
+        blockRanges: [Range<Int>] = [], cached: Bool = false, readsAhead: Bool = false,
+        isCancelled: () -> Bool = { false }
     ) throws -> (file: ChunkVerifiedWeightFile, sha256: SHA256.Digest) {
         try measuring(
-            WeightFileDescriptor(url: url), reopenURL: url, chunkSize, blockRanges, isCancelled)
+            WeightFileDescriptor(url: url, cached: cached), reopenURL: url, chunkSize, blockRanges,
+            readsAhead, isCancelled)
     }
 
     /// Measures the open file `descriptor` refers to and reads it through a duplicate,
@@ -314,22 +407,22 @@ public final class ChunkVerifiedWeightFile: WeightFileDigestSource, @unchecked S
         isCancelled: () -> Bool = { false }
     ) throws -> (file: ChunkVerifiedWeightFile, sha256: SHA256.Digest) {
         let file = try WeightFileDescriptor(duplicating: descriptor, path: path)
-        return try measuring(file, reopenURL: nil, chunkSize, [], isCancelled)
+        return try measuring(file, reopenURL: nil, chunkSize, [], false, isCancelled)
     }
 
     private static func measuring(
         _ file: WeightFileDescriptor, reopenURL: URL?, _ chunkSize: Int,
-        _ blockRanges: [Range<Int>], _ isCancelled: () -> Bool
+        _ blockRanges: [Range<Int>], _ readsAhead: Bool, _ isCancelled: () -> Bool
     ) throws -> (file: ChunkVerifiedWeightFile, sha256: SHA256.Digest) {
         let measured = try WeightFileChunkDigests.measure(
             byteCount: file.byteCount, chunkSize: chunkSize, blockRanges: blockRanges,
-            isCancelled: isCancelled, read: file.readFully)
+            readsAhead: readsAhead, isCancelled: isCancelled, read: file.readFully)
         let verified = try ChunkVerifiedWeightFile(
             file: file, chunks: measured.chunks, reopenURL: reopenURL)
         return (verified, measured.sha256)
     }
 
-    private init(file: WeightFileDescriptor, chunks: WeightFileChunkDigests, reopenURL: URL?)
+    init(file: WeightFileDescriptor, chunks: WeightFileChunkDigests, reopenURL: URL?)
         throws
     {
         guard file.byteCount == chunks.byteCount else {
@@ -461,22 +554,47 @@ public final class ChunkVerifiedWeightFile: WeightFileDigestSource, @unchecked S
         }
         return bytes
     }
-
-    private final class FirstFailure: @unchecked Sendable {
-        private let lock = NSLock()
-        private var error: (any Error)?
-        func record(_ failure: any Error) { lock.withLock { if error == nil { error = failure } } }
-        func check() throws { if let error = lock.withLock({ error }) { throw error } }
-    }
 }
 
 /// The bytes of a small weight-adjacent file (an index, a configuration), read through
 /// the installed `WeightFileSources` opener when it gives a source for `url`.
 public func weightFileContents(of url: URL) throws -> Data {
     guard let source = try WeightFileSources.source(for: url) else {
-        return try Data(contentsOf: url)
+        return url.isFileURL ? try regularFileContents(of: url) : try Data(contentsOf: url)
     }
     var bytes = Data(count: source.byteCount)
     try bytes.withUnsafeMutableBytes { try source.read(into: $0, at: 0) }
     return bytes
+}
+
+/// The bytes of the regular file at `url`, refused above `maximumBytes`. Never waits on a
+/// FIFO or device in the file's place. A missing or protected file throws the error
+/// `Data(contentsOf:)` throws.
+package func regularFileContents(of url: URL, maximumBytes: Int = .max) throws -> Data {
+    let file: WeightFileDescriptor
+    do {
+        file = try WeightFileDescriptor(url: url)
+    } catch WeightFileReadError.unreadable(let path, let code) {
+        throw foundationReadError(for: url, errno: code)
+            ?? WeightFileReadError.unreadable(path: path, errno: code)
+    }
+    guard file.byteCount <= maximumBytes else {
+        throw CocoaError(.fileReadTooLarge, userInfo: [NSFilePathErrorKey: file.path])
+    }
+    var bytes = Data(count: file.byteCount)
+    try bytes.withUnsafeMutableBytes { try file.readFully(into: $0, at: 0) }
+    return bytes
+}
+
+/// The error `Data(contentsOf:)` throws when a missing or protected file fails to open with
+/// `code`; nil for any other failure. macOS privacy denials are `EPERM`.
+func foundationReadError(for url: URL, errno code: Int32) -> CocoaError? {
+    let reason: CocoaError.Code
+    switch code {
+    case ENOENT: reason = .fileReadNoSuchFile
+    case EACCES, EPERM: reason = .fileReadNoPermission
+    default: return nil
+    }
+    return CocoaError(
+        reason, userInfo: [NSFilePathErrorKey: url.path(percentEncoded: false), NSURLErrorKey: url])
 }

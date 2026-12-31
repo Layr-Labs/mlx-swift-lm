@@ -1,9 +1,9 @@
 // Copyright © 2026 Eigen Labs.
 //
 // Runtime side of `DARKBLOOM_QWEN35_VISION_FAST_PATH` (see the pure
-// `Qwen35VisionFastPath`). The switch is read once per process; with it off
-// or on an unsupported model type/GPU family the vision tower runs its parent
-// path unchanged.
+// `Qwen35VisionFastPath`). The switch is read once per process, or for a
+// Qwen4 tower once per model; with it off or on an unsupported model type/GPU
+// family the vision tower runs its parent path unchanged.
 
 import Foundation
 import MLX
@@ -28,6 +28,11 @@ enum Qwen35VisionFastPathRuntime {
         if let enabledOverride {
             return enabledOverride
                 && Qwen35VisionFastPath.supportedVisionModelTypes.contains(modelType)
+        }
+        if modelType == Qwen35VisionFastPath.qwen4VisionModelType {
+            return Qwen35VisionFastPath.enabled(
+                environment: ProcessInfo.processInfo.environment, visionModelType: modelType,
+                gpu: GPU.deviceInfo().architecture)
         }
         guard enabledByEnvironment else { return false }
         return Qwen35VisionFastPath.supportedVisionModelTypes.contains(modelType)

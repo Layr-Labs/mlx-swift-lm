@@ -124,18 +124,25 @@ struct Qwen4MultirowEngineTests {
         let checks = attention.preCheckSparseRows()
         try #require(checks.checked > 0 && checks.failed == 0)
         for width in 2 ... 6 {
-            #expect(Sparse.batches(width: width, verify: attention.batchedSparseVerify) == (raw == "1"))
+            #expect(
+                Sparse.batches(width: width, verify: attention.batchedSparseVerify) == (raw == "1"))
             if raw == "1" {
                 #expect(Sparse.check(gqa: 8, dtype: .bfloat16, partitions: 32, width: width))
             }
         }
     }
 
+    /// The pool's segments: small ones by default, so a request's pages lie in many. The
+    /// app's hold 64 MB; the joint reads bind at most eight or 17 of them.
+    @TaskLocal private static var segmentBytes = 64 << 10
+
     private func engine(
         target: Qwen4ExpTextModel, rows: Int, mtp: Bool, adaptive: Bool = false,
         maximumSequence: Int = 512, prefold: Bool? = nil, grammar: Bool = false,
         grammarMTP: Bool? = nil, freeSpans: Bool = false, stepCompact: Bool? = nil,
-        batchedGrammarVerification: Bool = false, ordinaryHistory: Bool = true
+        batchedGrammarVerification: Bool = false, ordinaryHistory: Bool = true,
+        defersRecurrentCommits: Bool? = nil, store: CompleteCheckpointFixtureStore? = nil,
+        loop: CBv2EngineLoopConfig = .init()
     ) throws -> EngineV2 {
         let adapter = CBv2SteppableLanguageModelAdapter(target)
         let kinds = target.cbv2LayerKinds
@@ -152,7 +159,7 @@ struct Qwen4MultirowEngineTests {
             config: .init(
                 capacityBytes: 512 << 20, maxPrefillChunk: chunk,
                 nominalMaxSequenceLength: maximumSequence,
-                segmentSizeBytes: 64 << 10, layerDTypes: observed.layerDTypes))
+                segmentSizeBytes: Self.segmentBytes, layerDTypes: observed.layerDTypes))
         let assistant =
             try mtp
             ? Qwen4ExpInlineMTPAssistant(
@@ -166,18 +173,21 @@ struct Qwen4MultirowEngineTests {
         return EngineV2(
             model: adapter, layerKinds: kinds, backend: backend,
             cacheProvider: CBv2LayerCacheBank(caches: backend.makeLayerCaches()),
-            sampler: grammar ? CBv2DefaultSampler() : CBv2GreedySampler(),
+            // One base for every engine: requests without a seed draw alike.
+            sampler: grammar ? CBv2DefaultSampler(fallbackSeed: 4_711) : CBv2GreedySampler(),
             schedulerConfig: .init(
                 maxConcurrentRequests: rows, maxBatchedTokensPerStep: chunk,
-                prefillChunkSize: chunk, maxWaiting: 8, enablePrefixCache: false),
-            admissionConfig: .init(watermarkFraction: 0),
+                prefillChunkSize: chunk, maxWaiting: 8, enablePrefixCache: store != nil),
+            loopConfig: loop,
+            admissionConfig: .init(watermarkFraction: 0), completePrefixCache: store,
             mtpDrafter: assistant,
             mtpConfig: .init(
                 enabled: mtp, maxDraftTokens: 2, fixedDraftTokens: mtp && !adaptive ? 2 : nil,
                 verificationMode: .rectangular, ordinaryDecodeHistory: ordinaryHistory,
                 constrainedSpeculation: grammarMTP ?? grammar,
                 batchedGrammarVerification: batchedGrammarVerification,
-                freeSpanSpeculation: freeSpans))
+                freeSpanSpeculation: freeSpans,
+                defersRecurrentCommits: defersRecurrentCommits))
     }
 
     /// A free-span constraint whose whole output is one protected span: with
@@ -320,6 +330,20 @@ struct Qwen4MultirowEngineTests {
         return (rows, constrainedID)
     }
 
+    /// Rounds of several requests that drafted.
+    private func draftedCohortRounds() -> UInt64 {
+        CBv2WayCounts.bySize(.drafts).values.reduce(0, +)
+    }
+
+    /// Whether a cohort holding a constrained row takes head steps of several
+    /// rows. Drawn at finalize, that row's window isn't folded ahead: its first
+    /// draft is a step of its own and has no probability in time, so a floor for
+    /// the second draft (`DARKBLOOM_QWEN4_MTP_COHORT_SECOND_DRAFT`) ends the round
+    /// there. Drawn in the step it is folded like any other row.
+    private func draftsConstrainedRowsTogether(masksInStep: Bool) -> Bool {
+        masksInStep || Qwen4ExpInlineMTPAssistant.processDraftSettings.secondDraftFloors == nil
+    }
+
     /// Every row of `rows` served alone in plain decode.
     private func tokensAlone(
         _ rows: [CBv2Request], target: Qwen4ExpTextModel
@@ -340,15 +364,19 @@ struct Qwen4MultirowEngineTests {
     /// speculates inside the cohort (its verified columns re-sampled under its
     /// grammar, committed per row), so the cohort keeps drafting with all
     /// three rows, and every row emits exactly the tokens it emits alone in
-    /// plain decode.
-    @Test func testGrammarRowInsideAnMTPCohortMatchesRowsAlone() async throws {
+    /// plain decode. `masksInStep`: drawn inside the step
+    /// (`DARKBLOOM_QWEN4_MTP_GRAMMAR_STEP_MASKS`) or at finalize.
+    @Test(arguments: [false, true])
+    func testGrammarRowInsideAnMTPCohortMatchesRowsAlone(_ masksInStep: Bool) async throws {
         let target = model(budget: 16)
         let (rowsToServe, constrainedID) = grammarCohortRows()
         let expected = try await tokensAlone(rowsToServe, target: target)
         #expect(expected[constrainedID] == PathGrammar().path)
 
         let draftsBefore = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+        let roundsBefore = draftedCohortRounds()
         let together = try engine(target: target, rows: 3, mtp: true, grammar: true)
+        together.loopForTesting.mtp?.stepGrammarForTesting = masksInStep
         together.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
         together.loopForTesting.mtp?.constrainedRowsDraftOnlyAloneForTesting = false
         let streams = try rowsToServe.map { (id: $0.id, stream: try together.submit($0)) }
@@ -367,9 +395,12 @@ struct Qwen4MultirowEngineTests {
         let drafts = Qwen4ExpMTPCohortDraftInvocation.snapshot()
         let calls = drafts.calls - draftsBefore.calls
         let rows = drafts.rows - draftsBefore.rows
-        // Three-row cohort drafts: the constrained row drafted beside its
-        // neighbours instead of holding the cohort plain.
-        #expect(calls > 0 && rows > 2 * calls, "cohort drafts \(calls) rows \(rows)")
+        // The constrained row drafted beside its neighbours instead of holding
+        // the cohort plain, in three-row head steps.
+        #expect(draftedCohortRounds() > roundsBefore)
+        if draftsConstrainedRowsTogether(masksInStep: masksInStep) {
+            #expect(calls > 0 && rows > 2 * calls, "cohort drafts \(calls) rows \(rows)")
+        }
         await together.shutdown()
     }
 
@@ -384,6 +415,7 @@ struct Qwen4MultirowEngineTests {
             let together = try engine(
                 target: target, rows: 3, mtp: true, grammar: true,
                 batchedGrammarVerification: batched)
+            together.loopForTesting.mtp?.stepGrammarForTesting = false  // it previews as well
             together.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
             together.loopForTesting.mtp?.constrainedRowsDraftOnlyAloneForTesting = false
             let streams = try rowsToServe.map {
@@ -409,6 +441,376 @@ struct Qwen4MultirowEngineTests {
                 #expect(grammar.previewCount == before)
             }
             await together.shutdown()
+        }
+    }
+
+    /// Refuses about a quarter of the vocabulary at every position, so the
+    /// target's own choice is sometimes allowed and sometimes not. No token is
+    /// allowed at `deadState`. `answers`: tells one token without the set and
+    /// previews its states, except those behind `blindState`.
+    private final class SieveGrammar: CBv2TokenConstraint, @unchecked Sendable {
+        let mode: CBv2TokenConstraintMode = .required
+        let initialState = 0
+        let fallbackTokenID = 0
+        let maxTokens = 24
+        let deadState: Int?
+        let blindState: Int?
+        let answers: Bool
+        /// Called on the engine's queue whenever a token moves the state.
+        var moves: (@Sendable () -> Void)?
+
+        init(answers: Bool, deadState: Int? = nil, blindState: Int? = nil) {
+            self.answers = answers
+            self.deadState = deadState
+            self.blindState = blindState
+        }
+
+        private func admits(_ token: Int, _ state: Int) -> Bool {
+            state != deadState && (1 ..< 64).contains(token) && (token * 5 + state) % 4 != 1
+        }
+
+        func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+            remainingTokens > 0 ? (0 ..< 64).filter { admits($0, state) } : []
+        }
+
+        func allows(state: Int, remainingTokens: Int, tokenID: Int) -> Bool? {
+            answers ? remainingTokens > 0 && admits(tokenID, state) : nil
+        }
+
+        func nextState(state: Int, tokenID: Int) -> Int? {
+            moves?()
+            return admits(tokenID, state) ? state + 1 : nil
+        }
+
+        var allowsSpeculativeGrammarPreview: Bool { answers }
+
+        func previewNextState(state: Int, tokenID: Int) -> Int? {
+            state == blindState ? nil : nextState(state: state, tokenID: tokenID)
+        }
+
+        func maskCacheKey(state: Int, remainingTokens: Int) -> Int? {
+            answers && remainingTokens > 0 && state != deadState ? state % 4 : nil
+        }
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_STEP_MASKS`: constrained rows drawn inside
+    /// the step, greedy and sampled (seeded and not), beside plain rows and
+    /// each other, emit the tokens and the finish reason of plain decode, and
+    /// the rounds behind them start from folded drafts. A round whose drafts
+    /// cannot be previewed (`blind`) samples at finalize instead, although its
+    /// layers are submitted already.
+    @Test(arguments: [Float(0), 1], [1, 2, 3])
+    func testStepMaskedGrammarRowsMatchRowsAlone(_ temperature: Float, _ rows: Int) async throws {
+        let target = model(budget: 16)
+        func request(
+            _ id: UInt64, _ prompt: [Int], dead: Int? = nil, blind: Int? = nil,
+            stop: Set<Int> = [0], seed: UInt64? = nil, constrained: Bool = true
+        ) -> CBv2Request {
+            .init(
+                id: .init(id), promptTokens: prompt,
+                sampling: .init(
+                    temperature: temperature, topP: 0.95, topK: temperature > 0 ? 20 : 0,
+                    seed: seed),
+                maxTokens: 24, stopTokens: stop,
+                tokenConstraint: constrained
+                    ? SieveGrammar(answers: true, deadState: dead, blindState: blind) : nil)
+        }
+        let prompt = [1, 3, 6, 10, 16, 22, 29]
+        let other = [5, 9, 14, 20, 27]
+        let first = try await tokensAlone([request(991, prompt, seed: 7)], target: target)[
+            .init(991)]
+        let stop = try #require(first?.dropFirst(6).first)
+        let cohorts: [[CBv2Request]] = [
+            [
+                request(991, prompt, seed: 7), request(992, other),
+                request(993, [2, 4, 8], seed: 3, constrained: false),
+            ],
+            [request(991, prompt, stop: [0, stop], seed: 7)] + requests().prefix(2),
+            [
+                request(991, prompt, dead: 9, blind: 4, seed: 7),
+                request(993, other, constrained: false), request(992, [2, 4, 8], blind: 11),
+            ],
+        ].map { Array($0.prefix(rows)) }
+        for cohort in cohorts {
+            var outputs: [[CBv2RequestID: CBv2SchedCollected]] = []
+            for mtp in [false, true] {
+                let engine = try engine(
+                    target: target, rows: mtp ? rows : 1, mtp: mtp, prefold: true, grammar: true)
+                let driver = engine.loopForTesting.mtp
+                driver?.cohortMaximumDraftRowsForTesting = .some(nil)
+                driver?.constrainedRowsDraftOnlyAloneForTesting = false
+                driver?.stepGrammarForTesting = true
+                let folds = Qwen4ExpPrefoldInvocation.snapshot()
+                let streams = try cohort.map { (id: $0.id, stream: try engine.submit($0)) }
+                var collected: [CBv2RequestID: CBv2SchedCollected] = [:]
+                for item in streams {
+                    collected[item.id] = await cbv2SchedCollect(item.stream, timeoutSeconds: 60)
+                }
+                outputs.append(collected)
+                if let metrics = engine.mtpMetricsSnapshot() {
+                    #expect(metrics.draftedTokens > 0)
+                    #expect((metrics.controllerFallbacks["grammar_drawn_in_step"] ?? 0) > 0)
+                    let after = Qwen4ExpPrefoldInvocation.snapshot()
+                    #expect(after.consumed > folds.consumed, "folded rounds")
+                }
+                await engine.shutdown()
+            }
+            for request in cohort {
+                let (alone, together) = (outputs[0][request.id], outputs[1][request.id])
+                #expect(alone?.tokens.isEmpty == false)
+                #expect(together?.tokens == alone?.tokens, "\(request.id)")
+                #expect(together?.finishReason == alone?.finishReason, "\(request.id)")
+            }
+        }
+    }
+
+    private final class Switches: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func next() -> Int {
+            lock.withLock {
+                count += 1
+                return count
+            }
+        }
+    }
+
+    /// `CBv2EngineLoopConfig.stepMasksMakeWay`: constrained answers are those of
+    /// the request alone under masks in the step, without them while another
+    /// engine has requests, and when that changes in the middle of them.
+    @Test(arguments: [Float(0), 1], [1, 2, 3, 4])
+    func testStepMasksMakeWayForAnotherEnginesRequests(_ temperature: Float, _ rows: Int)
+        async throws
+    {
+        enum Neighbor: CaseIterable { case idle, busy, comesAndGoes, notAsked }
+        let target = model(budget: 16)
+        let prompts = [
+            [1, 3, 6, 10, 16, 22, 29], [5, 9, 14, 20, 27], [2, 4, 8], [7, 7, 12, 30],
+        ]
+        func requests(moves: (@Sendable () -> Void)? = nil) -> [CBv2Request] {
+            prompts.prefix(rows).enumerated().map { index, prompt in
+                let grammar = SieveGrammar(answers: true)
+                grammar.moves = moves
+                return .init(
+                    id: .init(UInt64(991 + index)), promptTokens: prompt,
+                    sampling: .init(
+                        temperature: temperature, topP: 0.95, topK: temperature > 0 ? 20 : 0,
+                        seed: UInt64(7 + index)),
+                    maxTokens: 24, stopTokens: [0], tokenConstraint: grammar)
+            }
+        }
+        let room = CBv2PromptRoom.shared
+        let neighbor = NSObject()
+        let id = ObjectIdentifier(neighbor)
+        room.setLingerForTesting(nanos: 0)
+        defer {
+            room.remove(id)
+            room.setLingerForTesting(nanos: CBv2PromptRoom.defaultLingerNanos)
+        }
+        func counts() -> (inStep: UInt64, aside: UInt64) {
+            func sum(_ way: CBv2WayCounts.Way) -> UInt64 {
+                CBv2WayCounts.bySize(way).values.reduce(0, +)
+            }
+            return (sum(.stepMasks), sum(.stepMasksAside))
+        }
+        let alone = try await tokensAlone(requests(), target: target)
+        #expect(alone.count == rows && alone.values.allSatisfy { !$0.isEmpty })
+        for state in Neighbor.allCases {
+            var loop = CBv2EngineLoopConfig()
+            loop.stepMasksMakeWay = state != .notAsked
+            room.publish(hasRequests: state != .idle, of: id)
+            let engine = try engine(
+                target: target, rows: rows, mtp: true, prefold: true, grammar: true, loop: loop)
+            let driver = engine.loopForTesting.mtp
+            driver?.cohortMaximumDraftRowsForTesting = .some(nil)
+            driver?.constrainedRowsDraftOnlyAloneForTesting = false
+            driver?.stepGrammarForTesting = true
+            // The rules of the answers being written switch it on the engine's
+            // queue, so it changes between the rounds of one answer.
+            var changes: (@Sendable () -> Void)?
+            if state == .comesAndGoes {
+                let switches = Switches()
+                changes = {
+                    CBv2PromptRoom.shared.publish(hasRequests: switches.next() % 14 < 7, of: id)
+                }
+            }
+            let before = counts()
+            let streams = try requests(moves: changes).map {
+                (id: $0.id, stream: try engine.submit($0))
+            }
+            var found: [CBv2RequestID: [Int]] = [:]
+            await withTaskGroup(of: (CBv2RequestID, [Int]).self) { group in
+                for item in streams {
+                    group.addTask {
+                        (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 60).tokens)
+                    }
+                }
+                for await (id, tokens) in group { found[id] = tokens }
+            }
+            await engine.shutdown()
+            #expect(found == alone, "\(state)")
+            let after = counts()
+            let (inStep, aside) = (after.inStep - before.inStep, after.aside - before.aside)
+            switch state {
+            case .idle, .notAsked: #expect(inStep > 0 && aside == 0, "\(state)")
+            case .busy: #expect(inStep == 0 && aside > 0, "\(state)")
+            case .comesAndGoes:
+                #expect(inStep > 0 && aside > 0, "in the step \(inStep), aside \(aside)")
+            }
+        }
+    }
+
+    /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_NATURAL`: constrained rows verified by the
+    /// target's own tokens, with their next drafts folded in, emit the tokens
+    /// and the finish reason of plain decode, whether the grammar allows the
+    /// target's choice, refuses it, stops on a stop token or runs dry.
+    @Test(arguments: [false, true], [1, 2, 3])
+    func testNaturalGrammarRowsMatchRowsAlone(_ answers: Bool, _ rows: Int) async throws {
+        let target = model(budget: 16)
+        func request(_ id: UInt64, _ prompt: [Int], dead: Int? = nil, stop: Set<Int> = [0])
+            -> CBv2Request
+        {
+            .init(
+                id: .init(id), promptTokens: prompt, sampling: .init(temperature: 0),
+                maxTokens: 24, stopTokens: stop,
+                tokenConstraint: SieveGrammar(answers: answers, deadState: dead))
+        }
+        let prompt = [1, 3, 6, 10, 16, 22, 29]
+        let first = try await tokensAlone([request(991, prompt)], target: target)[.init(991)]
+        let stop = try #require(first?.dropFirst(6).first)
+        let cohorts: [[CBv2Request]] = [
+            [request(991, prompt)] + [request(992, [5, 9, 14, 20, 27])] + requests().prefix(1),
+            [request(991, prompt, stop: [0, stop])] + requests().prefix(2),
+            [request(991, prompt, dead: 9)] + requests().prefix(2),
+        ].map { Array($0.prefix(rows)) }
+        for cohort in cohorts {
+            var outputs: [[CBv2RequestID: CBv2SchedCollected]] = []
+            for mtp in [false, true] {
+                let engine = try engine(
+                    target: target, rows: mtp ? rows : 1, mtp: mtp, prefold: true, grammar: true)
+                let driver = engine.loopForTesting.mtp
+                driver?.cohortMaximumDraftRowsForTesting = .some(nil)
+                driver?.constrainedRowsDraftOnlyAloneForTesting = false
+                driver?.naturalGrammarForTesting = true
+                let folds = Qwen4ExpPrefoldInvocation.snapshot()
+                let streams = try cohort.map { (id: $0.id, stream: try engine.submit($0)) }
+                var collected: [CBv2RequestID: CBv2SchedCollected] = [:]
+                for item in streams {
+                    collected[item.id] = await cbv2SchedCollect(item.stream, timeoutSeconds: 60)
+                }
+                outputs.append(collected)
+                if let metrics = engine.mtpMetricsSnapshot() {
+                    let refused = metrics.controllerFallbacks["grammar_refused_target"] ?? 0
+                    let drawn = collected.values.reduce(0) { $0 + $1.tokens.count }
+                    #expect(metrics.draftedTokens > 0)
+                    #expect(refused > 0 && refused < drawn, "\(refused) of \(drawn)")
+                    let after = Qwen4ExpPrefoldInvocation.snapshot()
+                    #expect(after.consumed > folds.consumed, "folded rounds")
+                }
+                await engine.shutdown()
+            }
+            for request in cohort {
+                let (alone, together) = (outputs[0][request.id], outputs[1][request.id])
+                #expect(alone?.tokens.isEmpty == false)
+                #expect(together?.tokens == alone?.tokens, "\(request.id)")
+                #expect(together?.finishReason == alone?.finishReason, "\(request.id)")
+            }
+        }
+    }
+
+    /// The switch is off by default, and sampled, biased or penalized
+    /// constrained rows keep the constrained sampler with it on.
+    @Test func testNaturalGrammarNeedsTheSwitchAndGreedyRows() async throws {
+        let target = model(budget: 16)
+        for (natural, sampling, expected) in [
+            (nil, CBv2SamplingParams(temperature: 0), false),
+            (true, CBv2SamplingParams(temperature: 0), true),
+            (true, CBv2SamplingParams(temperature: 0.7, seed: 11), false),
+            (true, CBv2SamplingParams(temperature: 0, logitBias: [5: 1]), false),
+            (true, CBv2SamplingParams(temperature: 0, presencePenalty: 0.5), false),
+        ] as [(Bool?, CBv2SamplingParams, Bool)] {
+            let engine = try engine(target: target, rows: 1, mtp: true, grammar: true)
+            engine.loopForTesting.mtp?.naturalGrammarForTesting = natural
+            let request = CBv2Request(
+                id: .init(993), promptTokens: [1, 3, 6, 10, 16, 22, 29], sampling: sampling,
+                maxTokens: 24, stopTokens: [0], tokenConstraint: SieveGrammar(answers: true))
+            let out = await cbv2SchedCollect(try engine.submit(request), timeoutSeconds: 60)
+            #expect(out.tokens.count == 24)
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            let refused = metrics.controllerFallbacks["grammar_refused_target"] ?? 0
+            #expect((refused > 0) == expected, "\(sampling) \(refused)")
+            await engine.shutdown()
+        }
+    }
+
+    /// `maskWindow` gives every position of a window the mask that `mask`
+    /// builds there once the drafts before it are confirmed, and the open one
+    /// behind a refused draft or a failed mask; a span row keeps its first.
+    @Test func testAWindowsMasksAreThoseOfItsConfirmedDrafts() throws {
+        let (first, second) = (CBv2RequestID(995), CBv2RequestID(996))
+        let logits = MLXRandom.normal([3, 4, 64], key: MLXRandom.key(5)).asType(.bfloat16)
+        for (outputs, drafts) in [
+            ([], [2, 3, 4]), ([2, 3], [4, 6, 7]), ([2], [1, 3, 4]), ([2, 3], [4, 4, 6]),
+        ] as [([Int], [Int])] {
+            let grammar = SieveGrammar(answers: true, deadState: 5)
+            func row(_ id: CBv2RequestID, _ outputs: [Int]) -> CBv2SamplerRow {
+                .init(
+                    id: id, params: .init(temperature: 0), promptTokens: [1],
+                    outputTokens: outputs, tokenConstraint: grammar, maxTokens: 24)
+            }
+            let sampler = CBv2TokenConstraintSampler()
+            sampler.configure([row(first, outputs), row(second, outputs)])
+            let window = try #require(
+                sampler.maskWindow(
+                    logits, requestIDs: [first, .init(997), second], spans: [second],
+                    drafts: [drafts, [0, 0, 0], drafts]))
+            let raised = try #require(window.failures[first])
+            #expect(window.failures.count == 1)
+            let twin = CBv2TokenConstraintSampler()
+            var open = false
+            for column in 0 ..< 4 {
+                func bits(_ x: MLXArray) -> [Float] { x.asType(.float32).asArray(Float.self) }
+                let got = window.logits[0..., column, 0...]
+                #expect(bits(got[1]) == bits(logits[1, column]))
+                twin.configure([row(second, outputs)])
+                let span = twin.mask(logits[2 ..< 3, column, 0...], requestIDs: [second])
+                #expect(bits(got[2]) == bits(span[0]))
+                let raw = logits[0 ..< 1, column, 0...]
+                if open {
+                    #expect(bits(got[0]) == bits(raw[0]) && raised[column] == nil)
+                    continue
+                }
+                twin.requestDidFinish(first)
+                twin.configure([row(first, outputs + drafts.prefix(column))])
+                #expect(bits(got[0]) == bits(twin.mask(raw, requestIDs: [first])[0]), "\(column)")
+                #expect(raised[column] == twin.failure(for: first))
+                if column < 3 {
+                    let state = outputs.count + column
+                    open = grammar.nextState(state: state, tokenID: drafts[column]) == nil
+                }
+            }
+        }
+    }
+
+    /// `admits` is membership in the set that the mask is built from.
+    @Test func testAdmitsIsTheMasksSet() {
+        for answers in [false, true] {
+            let id = CBv2RequestID(994)
+            let grammar = SieveGrammar(answers: answers, deadState: 3)
+            let sampler = CBv2TokenConstraintSampler()
+            for outputs in [[], [2], [2, 3], [2, 3, 4], [2, 1]] {
+                sampler.configure([
+                    .init(
+                        id: id, params: .init(temperature: 0), promptTokens: [1],
+                        outputTokens: outputs, tokenConstraint: grammar, maxTokens: 24)
+                ])
+                let admitted = (-1 ... 64).filter { sampler.admits($0, id: id, vocab: 64) }
+                let masked = sampler.mask(MLXArray.zeros([1, 64]), requestIDs: [id])
+                    .asArray(Float.self)
+                let open = (0 ..< 64).filter { masked[$0] == 0 }
+                #expect(admitted == (sampler.failure(for: id) == nil ? open : []), "\(outputs)")
+                sampler.requestDidFinish(id)
+            }
         }
     }
 
@@ -502,6 +904,16 @@ struct Qwen4MultirowEngineTests {
                     "DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE",
                     environment: ["DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE": off]))
         }
+        // `GROUPS` says the same with `0` as off; the older key wins where it is set.
+        let groups = "DARKBLOOM_QWEN4_MTP_GRAMMAR_GROUPS"
+        let older = "DARKBLOOM_QWEN4_MTP_GRAMMAR_ALONE"
+        for (environment, alone) in [
+            ([:], true), ([groups: "1"], false), ([groups: "0"], true), ([groups: "on"], true),
+            ([older: "0"], false), ([groups: "0", older: "0"], false),
+            ([groups: "1", older: "1"], true), ([groups: "1", older: ""], false),
+        ] as [([String: String], Bool)] {
+            #expect(Qwen4ExpInlineMTPAssistant.grammarAlone(environment) == alone, "\(environment)")
+        }
         let target = model(budget: 16)
         let (rowsToServe, constrainedID) = grammarCohortRows()
         let expected = try await tokensAlone(rowsToServe, target: target)
@@ -553,8 +965,9 @@ struct Qwen4MultirowEngineTests {
     /// `DARKBLOOM_QWEN4_MTP_GRAMMAR_PAIR` (the `qwen4_moe` default): a grammar
     /// row also drafts beside one decoding neighbour. The two-row cohort
     /// drafts with both rows, never falls back to `grammar_cohort`, and both
-    /// rows emit exactly their tokens alone.
-    @Test func testGrammarRowDraftsBesideOneNeighbour() async throws {
+    /// rows emit exactly their tokens alone, drawn inside the step or at finalize.
+    @Test(arguments: [false, true])
+    func testGrammarRowDraftsBesideOneNeighbour(_ masksInStep: Bool) async throws {
         typealias A = Qwen4ExpInlineMTPAssistant
         #expect(A.grammarPairApplies(modelType: "qwen4_moe_text", enabled: true))
         #expect(!A.grammarPairApplies(modelType: "qwen4_moe", enabled: false))
@@ -572,14 +985,16 @@ struct Qwen4MultirowEngineTests {
         #expect(expected[constrainedID] == PathGrammar().path)
 
         let draftsBefore = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+        let roundsBefore = draftedCohortRounds()
         let pair = try engine(target: target, rows: 2, mtp: true, grammar: true)
         let mtp = try #require(pair.loopForTesting.mtp)
         #expect(mtp.constrainedRowsDraftOnlyAlone == A.grammarAlone)
-        #expect(mtp.constrainedRowsMaximumDraftRows == (A.grammarAlone && A.grammarPair ? 2 : 1))
+        #expect(mtp.constrainedRowsMaximumDraftRows == (A.grammarPair ? 2 : 1))
         guard A.grammarAlone, A.grammarPair else {
             await pair.shutdown()
             return
         }
+        mtp.stepGrammarForTesting = masksInStep
         mtp.cohortMaximumDraftRowsForTesting = .some(nil)
         let streams = try rowsToServe.map { (id: $0.id, stream: try pair.submit($0)) }
         var actual: [CBv2RequestID: [Int]] = [:]
@@ -598,8 +1013,11 @@ struct Qwen4MultirowEngineTests {
         let drafts = Qwen4ExpMTPCohortDraftInvocation.snapshot()
         let calls = drafts.calls - draftsBefore.calls
         let rows = drafts.rows - draftsBefore.rows
-        // Two-row cohort drafts: the grammar row drafted beside its neighbour.
-        #expect(calls > 0 && rows > calls, "cohort drafts \(calls) rows \(rows)")
+        // The grammar row drafted beside its neighbour, in two-row head steps.
+        #expect(draftedCohortRounds() > roundsBefore)
+        if draftsConstrainedRowsTogether(masksInStep: masksInStep) {
+            #expect(calls > 0 && rows > calls, "cohort drafts \(calls) rows \(rows)")
+        }
         await pair.shutdown()
     }
 
@@ -777,6 +1195,1477 @@ struct Qwen4MultirowEngineTests {
         await together.shutdown()
     }
 
+    /// A submitted draft step left out of the target's submission, and the head's history kept
+    /// twice: the same tokens for one to three requests, and the way really taken.
+    @Test(arguments: [1, 2, 3], [CBv2WayCounts.Way.draftsSubmittedOnce, .historyInTurn])
+    func testDraftHistoryAppendsKeepTheTokens(rows: Int, way: CBv2WayCounts.Way) async throws {
+        defer {
+            CBv2MTPDraftsSubmittedOnce.override = nil
+            Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = nil
+        }
+        func tokens(
+            _ on: Bool, _ target: Qwen4ExpTextModel
+        ) async throws -> [CBv2RequestID: [Int]] {
+            CBv2MTPDraftsSubmittedOnce.override = on && way == .draftsSubmittedOnce
+            Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = on && way == .historyInTurn
+            let engine = try engine(target: target, rows: rows, mtp: true, prefold: true)
+            engine.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
+            let streams = try requests().prefix(rows).map { request in
+                var longer = request
+                longer.maxTokens = 48
+                return (id: request.id, stream: try engine.submit(longer))
+            }
+            var out: [CBv2RequestID: [Int]] = [:]
+            await withTaskGroup(of: (CBv2RequestID, CBv2SchedCollected).self) { group in
+                for item in streams {
+                    group.addTask {
+                        (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 60))
+                    }
+                }
+                for await (id, collected) in group {
+                    #expect(collected.finishReason == .length, "\(id)")
+                    out[id] = collected.tokens
+                }
+            }
+            await engine.shutdown()
+            return out
+        }
+        func taken() -> UInt64 {
+            CBv2WayCounts.bySize(way).values.reduce(0, +)
+        }
+        for budget in [16, 256] {
+            let target = model(budget: budget)
+            let start = taken()
+            let today = try await tokens(false, target)
+            #expect(today.count == rows)
+            #expect(taken() == start)
+            #expect(try await tokens(true, target) == today, "budget \(budget)")
+            #expect(taken() > start, "budget \(budget)")
+        }
+    }
+
+    /// Dense windows of 1,024 stored tokens and more in one call: the same tokens for a request
+    /// alone and in groups, across 1,024 and across the 2,048-token budget, and the way taken.
+    @Test(
+        .enabled(if: GPU.deviceInfo().architecture == "applegpu_g17d"),
+        arguments: [
+            [1_005], [1_400], [2_020], [1_400, 1_100], [1_005, 1_400, 2_020],
+            [2_100, 2_200, 1_400],
+            [2_100, 1_005, 1_990],
+        ])
+    func testDenseWindows1KKeepTheTokens(_ prompts: [Int]) async throws {
+        let target = productionAttentionModel()
+        defer { PagedCausalVectorVerify.twoPassOverride = nil }
+        func tokens(_ on: Bool) async throws -> [CBv2RequestID: [Int]] {
+            PagedCausalVectorVerify.twoPassOverride = on
+            if on { #expect(try Qwen4DenseWindow1K.preCheck() == true) }
+            let engine = try engine(
+                target: target, rows: prompts.count, mtp: true, maximumSequence: 4_096,
+                prefold: true)
+            engine.loopForTesting.mtp?.cohortMaximumDraftRowsForTesting = .some(nil)
+            let streams = try prompts.enumerated().map { index, length in
+                let request = CBv2Request(
+                    id: .init(UInt64(700 + index)),
+                    promptTokens: (0 ..< length).map { 1 + ($0 * (7 + 2 * index) + index) % 61 },
+                    sampling: .init(temperature: 0), maxTokens: 64)
+                return (id: request.id, stream: try engine.submit(request))
+            }
+            var out: [CBv2RequestID: [Int]] = [:]
+            await withTaskGroup(of: (CBv2RequestID, CBv2SchedCollected).self) { group in
+                for item in streams {
+                    group.addTask {
+                        (item.id, await cbv2SchedCollect(item.stream, timeoutSeconds: 120))
+                    }
+                }
+                for await (id, collected) in group {
+                    #expect(collected.finishReason == .length, "\(id)")
+                    out[id] = collected.tokens
+                }
+            }
+            await engine.shutdown()
+            return out
+        }
+        func taken() -> UInt64 { CBv2WayCounts.bySize(.denseWindow1K).values.reduce(0, +) }
+        let start = taken()
+        let today = try await tokens(false)
+        #expect(today.count == prompts.count)
+        #expect(taken() == start)
+        #expect(try await tokens(true) == today)
+        #expect(taken() > start)
+        Memory.clearCache()
+    }
+
+    // MARK: - Requests with images
+
+    /// A request as a served image request arrives: causal spans over
+    /// embeddings that are not its own tokens', three-plane positions inside
+    /// the spans, and text positions shifted by `delta` after them.
+    private func imageRequest(
+        _ id: UInt64, length: Int, spans: [Range<Int>], delta: Int32, maxTokens: Int,
+        sampling: CBv2SamplingParams = .init(temperature: 0), target: Qwen4ExpTextModel
+    ) -> CBv2Request {
+        let tokens = (0 ..< length).map { 1 + ($0 * (5 + 2 * Int(id % 7)) + Int(id)) % 61 }
+        var planes = (0 ..< 3).map { _ in (0 ..< length).map { Int32($0) } }
+        for span in spans {
+            let height = max(1, span.count / 4)
+            for (offset, position) in span.enumerated() {
+                planes[0][position] = Int32(span.lowerBound)
+                planes[1][position] = Int32(span.lowerBound + offset / 4 % height)
+                planes[2][position] = Int32(span.lowerBound + offset % 4)
+            }
+        }
+        if let end = spans.last?.upperBound {
+            for plane in 0 ..< 3 {
+                for position in end ..< length { planes[plane][position] = Int32(position) + delta }
+            }
+        }
+        let positions = CBv2PositionState(
+            promptPositionIds: MLXArray(planes.flatMap { $0 }, [3, 1, length]),
+            decodeDeltas: [delta])
+        let hidden = target.configuration.hiddenSize
+        let embeddings = spans.enumerated().map { index, span in
+            (MLXRandom.normal([span.count, hidden], key: MLXRandom.key(id &* 31 &+ UInt64(index)))
+                * 0.5).asType(.bfloat16)
+        }
+        eval(embeddings + [positions.promptPositionIds])
+        return CBv2Request(
+            id: .init(id), promptTokens: tokens, sampling: sampling, maxTokens: maxTokens,
+            prefixCacheEnabled: false,
+            multimodal: CBv2MultimodalInput(
+                spans: spans.map { .init(tokenOffset: $0.lowerBound, length: $0.count) },
+                attention: .causal, positionState: positions
+            ) { embeddings },
+            positionState: positions)
+    }
+
+    private func textRequest(
+        _ id: UInt64, length: Int, maxTokens: Int,
+        sampling: CBv2SamplingParams = .init(temperature: 0)
+    ) -> CBv2Request {
+        .init(
+            id: .init(id),
+            promptTokens: (0 ..< length).map { 1 + ($0 * (5 + 2 * Int(id % 7)) + Int(id)) % 61 },
+            sampling: sampling, maxTokens: maxTokens, prefixCacheEnabled: false)
+    }
+
+    private final class CarriedRows: @unchecked Sendable {
+        private let lock = NSLock()
+        private var counts: [CBv2RequestID: Int] = [:]
+        func record(_ id: CBv2RequestID) { lock.withLock { counts[id, default: 0] += 1 } }
+        func count(_ id: CBv2RequestID) -> Int { lock.withLock { counts[id] ?? 0 } }
+    }
+
+    private struct ImageRun {
+        var outputs: [CBv2RequestID: CBv2SchedCollected] = [:]
+        var carried = CarriedRows()
+        var drafted = 0
+        var accepted = 0
+    }
+
+    private func imageEngine(
+        _ target: Qwen4ExpTextModel, rows: Int, drafts: Bool, imageDrafts: Bool? = true,
+        onlyAlone: Bool?, adaptive: Bool = false, maximumSequence: Int = 512,
+        store: CompleteCheckpointFixtureStore? = nil
+    ) throws -> EngineV2 {
+        try Qwen4ExpInlineMTPAssistant.$imageRequestsOverride.withValue(imageDrafts) {
+            try Qwen4ExpInlineMTPAssistant.$imageAloneOverride.withValue(onlyAlone) {
+                try engine(
+                    target: target, rows: rows, mtp: drafts, adaptive: adaptive,
+                    maximumSequence: maximumSequence, grammar: true, grammarMTP: false,
+                    store: store)
+            }
+        }
+    }
+
+    /// `groups` are submitted in turn: each after the previous group's first
+    /// request finished, so rows join and leave a running batch.
+    private func imageRun(
+        _ target: Qwen4ExpTextModel, groups: [[CBv2Request]], rows: Int, drafts: Bool,
+        imageDrafts: Bool? = true, onlyAlone: Bool? = false, textPositions: Bool = true,
+        adaptive: Bool = false, maximumSequence: Int = 512
+    ) async throws -> ImageRun {
+        let engine = try imageEngine(
+            target, rows: rows, drafts: drafts, imageDrafts: imageDrafts, onlyAlone: onlyAlone,
+            adaptive: adaptive, maximumSequence: maximumSequence)
+        let loop = engine.loopForTesting
+        loop.qwen4DecodeTextPositionsActive = textPositions
+        var run = ImageRun()
+        let carried = run.carried
+        loop.onEngineQueueSync {
+            loop.mtp?.carryStoredObserverForTesting = { carried.record($0.id) }
+        }
+        var streams: [(id: CBv2RequestID, task: Task<CBv2SchedCollected, Never>)] = []
+        for group in groups {
+            let started = streams.count
+            for request in group {
+                let stream = try engine.submit(request)
+                streams.append(
+                    (request.id, Task { await cbv2SchedCollect(stream, timeoutSeconds: 300) }))
+            }
+            _ = await streams[started].task.value
+        }
+        for item in streams { run.outputs[item.id] = await item.task.value }
+        if let metrics = engine.mtpMetricsSnapshot() {
+            run.drafted = metrics.draftedTokens
+            run.accepted = metrics.acceptedTokens
+        }
+        #expect(loop.mtp?.requestStateCountForTesting ?? 0 == 0, "assistant states released")
+        await engine.shutdown()
+        return run
+    }
+
+    private func expectTokens(
+        _ run: ImageRun, _ expected: [CBv2RequestID: [Int]], _ label: String
+    ) {
+        for (id, tokens) in expected {
+            #expect(run.outputs[id]?.finishReason == .length, "\(label) \(id)")
+            #expect(run.outputs[id]?.tokens == tokens, "\(label) \(id)")
+        }
+    }
+
+    /// One image, several images and text: every request emits the tokens of a
+    /// run without a drafter, alone, beside each other, and as rows join and
+    /// leave. Greedy and seeded. Sparse (`budget` 16) and dense attention, both
+    /// position forms. Image requests really draft.
+    @Test(arguments: [16, 256], [true, false])
+    func testImageRequestsDraftAndEveryRowKeepsItsTokens(budget: Int, textPositions: Bool)
+        async throws
+    {
+        let target = model(budget: budget)
+        let seeded = CBv2SamplingParams(temperature: 0.8, topP: 0.95, topK: 20, seed: 4242)
+        let images = [
+            imageRequest(
+                801, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 60, target: target),
+            imageRequest(
+                802, length: 70, spans: [2 ..< 14, 18 ..< 34, 40 ..< 60], delta: -23,
+                maxTokens: 90, target: target),
+            imageRequest(
+                803, length: 33, spans: [1 ..< 32], delta: 6, maxTokens: 40, sampling: seeded,
+                target: target),
+        ]
+        let texts = [
+            textRequest(811, length: 23, maxTokens: 80),
+            textRequest(812, length: 50, maxTokens: 30, sampling: seeded),
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in images + texts {
+            let plain = try await imageRun(
+                target, groups: [[request]], rows: 1, drafts: false, textPositions: textPositions)
+            expected[request.id] = plain.outputs[request.id]?.tokens
+            #expect(plain.outputs[request.id]?.tokens.count == request.maxTokens)
+        }
+        for request in images {
+            let alone = try await imageRun(
+                target, groups: [[request]], rows: 1, drafts: true, textPositions: textPositions)
+            expectTokens(alone, [request.id: expected[request.id]!], "alone")
+            #expect(alone.drafted > 0 && alone.carried.count(request.id) > 0, "\(request.id)")
+        }
+        let batches: [(String, [[CBv2Request]])] = [
+            ("beside text", [[images[0], texts[0]]]),
+            ("beside an image request", [[images[0], images[1]]]),
+            ("joining and leaving", [[texts[1], images[1]], [images[2], texts[0]], [images[0]]]),
+            ("all", [[images[0], texts[0], images[1], texts[1]], [images[2]]]),
+        ]
+        for (label, groups) in batches {
+            let run = try await imageRun(
+                target, groups: groups, rows: 4, drafts: true, textPositions: textPositions)
+            let ids = Set(groups.flatMap { $0 }.map(\.id))
+            expectTokens(run, expected.filter { ids.contains($0.key) }, label)
+            #expect(run.drafted > 0, "\(label)")
+            for request in images where ids.contains(request.id) {
+                #expect(run.carried.count(request.id) > 0, "\(label) \(request.id)")
+            }
+            print(
+                "qwen4 images budget=\(budget) text positions=\(textPositions) \(label): "
+                    + "drafted \(run.drafted) accepted \(run.accepted)")
+        }
+    }
+
+    /// Two text rows, no pause: a drafted window of one reaches past the
+    /// indexer budget, so both rows append one by one; the plain step after it
+    /// is still within the budget and goes back to the bank. The longer row
+    /// reads that index a few tokens later, the other when it crosses itself.
+    @Test func testTextRowsKeepTheirIndexWhenADraftedWindowReachesTheBudget() async throws {
+        let target = productionAttentionModel()
+        for (longer, shorter) in [(2_020, 1_700), (2_031, 1_902), (1_987, 1_655)] {
+            let pair = [
+                textRequest(UInt64(longer), length: longer, maxTokens: 260),
+                textRequest(UInt64(shorter), length: shorter, maxTokens: 480),
+            ]
+            var expected: [CBv2RequestID: [Int]] = [:]
+            for request in pair {
+                let engine = try engine(target: target, rows: 1, mtp: false, maximumSequence: 2560)
+                expected[request.id] =
+                    await cbv2SchedCollect(try engine.submit(request), timeoutSeconds: 120).tokens
+                #expect(expected[request.id]?.count == request.maxTokens)
+                await engine.shutdown()
+            }
+            let engine = try engine(target: target, rows: 2, mtp: true, maximumSequence: 2560)
+            // Every other plan drafts: a window across the budget is followed by
+            // a one-token step before the row is past it.
+            final class Turns: @unchecked Sendable { var plans = 0 }
+            let turns = Turns()
+            try #require(engine.loopForTesting.mtp).planDepthLimitForTesting = { _ in
+                turns.plans += 1
+                return turns.plans % 2 == 0 ? 0 : nil
+            }
+            let streams = try pair.map { (id: $0.id, stream: try engine.submit($0)) }
+            for item in streams {
+                let tokens = await cbv2SchedCollect(item.stream, timeoutSeconds: 120).tokens
+                let reference = try #require(expected[item.id])
+                let part = zip(tokens, reference).enumerated().first { $1.0 != $1.1 }?.offset
+                #expect(
+                    tokens == reference,
+                    "\(item.id): parts at \(part ?? -1) of \(reference.count)")
+            }
+            #expect((engine.mtpMetricsSnapshot()?.draftedTokens ?? 0) > 0)
+            await engine.shutdown()
+        }
+    }
+
+    /// Two text rows share an index bank. One is paused (a client that reads
+    /// slowly) while the other goes on alone, whose appends go into the arrays
+    /// the bank handed out; then both go on together and cross the 2,048-token
+    /// indexer budget, where the index is first read. The bank they return to
+    /// must hold the rows appended without it.
+    @Test(arguments: [true, false])
+    func testTextRowsKeepTheirIndexAcrossAPause(drafts: Bool) async throws {
+        let target = productionAttentionModel()
+        let steady = textRequest(895, length: 1_820, maxTokens: 420)
+        let paused = textRequest(896, length: 1_760, maxTokens: 460)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [steady, paused] {
+            let engine = try engine(target: target, rows: 1, mtp: false, maximumSequence: 2560)
+            expected[request.id] =
+                await cbv2SchedCollect(try engine.submit(request), timeoutSeconds: 120).tokens
+            await engine.shutdown()
+        }
+        let engine = try engine(target: target, rows: 2, mtp: drafts, maximumSequence: 2560)
+        let loop = engine.loopForTesting
+        let other = try engine.submit(paused)
+        let rest = Task { await cbv2SchedCollect(other, timeoutSeconds: 120).tokens }
+        var written: [Int] = []
+        var pausedAt: Int?
+        var aloneTokens = 0
+        for await event in try engine.submit(steady) {
+            if case .delta(_, let tokens, _) = event { written.append(contentsOf: tokens) }
+            if pausedAt == nil, written.count >= 30 {
+                loop.setPaused(paused.id, true)
+                pausedAt = written.count
+            } else if let at = pausedAt, aloneTokens == 0, written.count >= at + 60 {
+                aloneTokens = written.count - at
+                loop.setPaused(paused.id, false)
+            }
+            if case .finished = event { break }
+        }
+        let resumed = await rest.value
+        await engine.shutdown()
+        #expect(aloneTokens >= 60 && steady.promptTokens.count + 30 + aloneTokens < 2_048)
+        for (tokens, id, count) in [
+            (written, steady.id, steady.maxTokens), (resumed, paused.id, paused.maxTokens),
+        ] {
+            let reference = try #require(expected[id])
+            #expect(reference.count == count)
+            let part = zip(tokens, reference).enumerated().first { $1.0 != $1.1 }?.offset
+            #expect(
+                tokens == reference,
+                "\(id) drafts=\(drafts): parts at \(part ?? -1) of \(reference.count)")
+        }
+    }
+
+    /// Runs `job` beside `text` and takes the memory away while the job writes, or
+    /// waits: the scheduler sends the job back to the queue, where it is read again
+    /// with what it has written. Then there is room again.
+    private func runOutOfMemory(
+        _ target: Qwen4ExpTextModel, job: CBv2Request, text: CBv2Request, drafts: Bool,
+        prepare: (SchedulerV2) -> Void = { _ in },
+        isDue: @escaping (CBv2ScheduledRequest) -> Bool = { $0.generatedTokenCount >= 70 }
+    ) async throws -> [CBv2RequestID: [Int]] {
+        let engine = try imageEngine(target, rows: 4, drafts: drafts, onlyAlone: false)
+        let loop = engine.loopForTesting
+        let admission = try #require(loop.capacity as? AdmissionV2)
+        let whole = admission.bytesCapacity
+        loop.onEngineQueueSync {
+            // This backend reserves a whole answer at once, which leaves nothing to
+            // run out of later; token by token there is.
+            loop.scheduler.reserveFullSequenceTokens = false
+            prepare(loop.scheduler)
+        }
+        let first = try engine.submit(job)
+        let task = Task { await cbv2SchedCollect(first, timeoutSeconds: 60).tokens }
+        while loop.onEngineQueueSync({
+            (loop.scheduler.record(for: job.id)?.generatedTokenCount ?? 0) < 66
+        }) {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        var written: [Int] = []
+        var isShort = false
+        var sentBack = false
+        for await event in try engine.submit(text) {
+            if case .delta(_, let tokens, _) = event { written.append(contentsOf: tokens) }
+            if case .finished = event { break }
+            loop.onEngineQueueSync {
+                if !isShort, let row = loop.scheduler.record(for: job.id), isDue(row) {
+                    // No byte more than is in use now.
+                    isShort = true
+                    admission.updateBytesCapacity(
+                        admission.snapshot(activeRequests: 0, waitingRequests: 0, activeTokens: 0)
+                            .kvBytesReserved)
+                } else if isShort, !sentBack, engine.preemptionCount > 0 {
+                    sentBack = true
+                    #expect(loop.scheduler.record(for: job.id)?.isPaused == false)
+                    admission.updateBytesCapacity(whole)
+                }
+            }
+        }
+        loop.onEngineQueueSync { admission.updateBytesCapacity(whole) }
+        #expect(isShort && sentBack, "short \(isShort), sent back \(sentBack)")
+        let tokens = [job.id: await task.value, text.id: written]
+        await engine.shutdown()
+        return tokens
+    }
+
+    /// An image request that loses its memory while it writes goes back to the
+    /// queue and is read again with its answer so far, whose positions the prompt
+    /// doesn't have. It keeps the tokens it has alone.
+    @Test(arguments: [true, false])
+    func testAnImageRequestThatLosesItsMemoryKeepsItsTokens(drafts: Bool) async throws {
+        let target = model(budget: 256)
+        let job = imageRequest(
+            805, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 200, target: target)
+        // The scheduler takes memory from the lowest priority first.
+        var text = textRequest(815, length: 23, maxTokens: 220)
+        text.priority = 1
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [job, text] {
+            let plain = try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+            expected[request.id] = plain.outputs[request.id]?.tokens
+        }
+        let actual = try await runOutOfMemory(target, job: job, text: text, drafts: drafts)
+        #expect(actual == expected)
+    }
+
+    /// Short answers write first: two image jobs that write together wait while a
+    /// text that joins them writes its first tokens alone, then all three go on.
+    /// Every request keeps the tokens it has alone, greedy and seeded, with
+    /// drafts and without.
+    @Test(arguments: [16, 256], [true, false])
+    func testShortAnswersWriteFirstAndEveryRowKeepsItsTokens(budget: Int, drafts: Bool) async throws
+    {
+        let target = model(budget: budget)
+        let seeded = CBv2SamplingParams(temperature: 0.8, topP: 0.95, topK: 20, seed: 4242)
+        let jobs = [
+            imageRequest(
+                801, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 240, target: target),
+            imageRequest(
+                802, length: 70, spans: [2 ..< 14, 18 ..< 34], delta: -23, maxTokens: 260,
+                sampling: seeded,
+                target: target),
+        ]
+        let texts = [
+            textRequest(811, length: 23, maxTokens: 90),
+            textRequest(812, length: 50, maxTokens: 50, sampling: seeded),
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in jobs + texts {
+            let plain = try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+            expected[request.id] = plain.outputs[request.id]?.tokens
+            #expect(expected[request.id]?.count == request.maxTokens)
+        }
+        // Off; one long wait; waits broken by a common step every 5 ms.
+        for (first, breath) in [(0, nil), (40, nil), (40, .milliseconds(5))] as [(Int, Duration?)] {
+            let engine = try imageEngine(target, rows: 4, drafts: drafts, onlyAlone: false)
+            let loop = engine.loopForTesting
+            loop.onEngineQueueSync {
+                loop.scheduler.config.shortAnswersFirstTokens = first
+                loop.scheduler.config.shortAnswersFirstBreath = breath
+                loop.scheduler.config.arrivalOrderShortPromptTokens = 16_384
+                loop.scheduler.fixedPrefillChunkGrid = chunk
+                loop.scheduler.disarmsSoloStripe = true
+            }
+            let beside = try engine.submit(jobs[1])
+            let second = Task { await cbv2SchedCollect(beside, timeoutSeconds: 120).tokens }
+            var written: [Int] = []
+            var joined: [(id: CBv2RequestID, task: Task<[Int], Never>)] = []
+            for await event in try engine.submit(jobs[0]) {
+                if case .delta(_, let tokens, _) = event { written.append(contentsOf: tokens) }
+                // One text joins, the other later, after the jobs have gone on.
+                if joined.count < texts.count, written.count >= 80 + 70 * joined.count {
+                    let text = texts[joined.count]
+                    let stream = try engine.submit(text)
+                    joined.append(
+                        (
+                            text.id,
+                            Task { await cbv2SchedCollect(stream, timeoutSeconds: 120).tokens }
+                        ))
+                }
+                if case .finished = event { break }
+            }
+            var actual = [jobs[0].id: written, jobs[1].id: await second.value]
+            for item in joined { actual[item.id] = await item.task.value }
+            let waits = loop.onEngineQueueSync { loop.scheduler.shortAnswersFirstWaits }
+            #expect(first == 0 ? waits == 0 : waits >= 2, "\(waits) waits")
+            await engine.shutdown()
+            for (id, tokens) in expected {
+                let part = zip(actual[id] ?? [], tokens).enumerated().first { $1.0 != $1.1 }?.offset
+                #expect(
+                    actual[id] == tokens,
+                    "\(id) first=\(first) breath=\(breath.map { "\($0)" } ?? "none") drafts=\(drafts): parts at \(part ?? -1)"
+                )
+            }
+        }
+    }
+
+    /// Memory runs out while an image job waits for a text: back in the queue it no
+    /// longer waits. Once there is room again it goes on, and both keep the tokens
+    /// they have alone.
+    @Test(arguments: [true, false])
+    func testAWaitingJobThatLosesItsMemoryGoesOn(drafts: Bool) async throws {
+        let target = model(budget: 256)
+        let job = imageRequest(
+            805, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 200, target: target)
+        var text = textRequest(815, length: 23, maxTokens: 220)
+        text.priority = 1
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [job, text] {
+            let plain = try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+            expected[request.id] = plain.outputs[request.id]?.tokens
+        }
+        let grid = chunk
+        let actual = try await runOutOfMemory(
+            target, job: job, text: text, drafts: drafts,
+            prepare: {
+                $0.config.shortAnswersFirstTokens = 200
+                $0.config.arrivalOrderShortPromptTokens = 16_384
+                $0.fixedPrefillChunkGrid = grid
+                $0.disarmsSoloStripe = true
+            }, isDue: \.isPaused)
+        #expect(actual == expected)
+    }
+
+    /// The switch off: an image request never carries or drafts and holds the
+    /// text request beside it plain while it decodes, as before; same tokens.
+    @Test func testImageRequestsSwitchOffKeepsTheEarlierPlans() async throws {
+        let target = model(budget: 256)
+        let image = imageRequest(
+            821, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 60, target: target)
+        let text = textRequest(822, length: 23, maxTokens: 40)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [image, text] {
+            expected[request.id] =
+                try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+                .outputs[request.id]?.tokens
+        }
+        let off = try await imageRun(
+            target, groups: [[image, text]], rows: 2, drafts: true, imageDrafts: false)
+        expectTokens(off, expected, "off")
+        #expect(off.carried.count(image.id) == 0)
+        let alone = try await imageRun(
+            target, groups: [[image]], rows: 1, drafts: true, imageDrafts: false)
+        #expect(alone.drafted == 0)
+        expectTokens(alone, [image.id: expected[image.id]!], "off, alone")
+    }
+
+    /// The same picture and prompt under every `id`, saved and restored.
+    private func savedImageRequest(
+        _ id: UInt64, maxTokens: Int, target: Qwen4ExpTextModel
+    ) throws -> CBv2Request {
+        var request = imageRequest(
+            851, length: 3 * chunk + 5, spans: [4 ..< 28], delta: -11, maxTokens: maxTokens,
+            target: target)
+        request.id = .init(id)
+        request.prefixCacheEnabled = true
+        request.cacheSalt = "tenant"
+        request.prefixCacheReceiptID = .init(1000 + id)
+        request.hybridPrefixIdentity = try .init(digest: Data(repeating: 0x71, count: 32))
+        return request
+    }
+
+    private struct GroupSteps {
+        /// Per engine step from the one that finds `second` admitted to its
+        /// last: tokens `first` gained in that step, tokens `second` has.
+        var together: [[Int]] = []
+        /// Tokens `first` gained in each step after `second` left.
+        var after: [Int] = []
+        /// Drafted tokens before `second` joined, from the step after that to
+        /// its last, and in the steps after.
+        var drafted: [Int] = []
+        var outputs: [CBv2RequestID: [Int]] = [:]
+        var reused = 0
+        var saved: [[Int]] = []
+    }
+
+    /// `second` joins once `first` has ten tokens and leaves long before it
+    /// ends. The engine runs one step at a time.
+    private func groupSteps(
+        _ target: Qwen4ExpTextModel, first: CBv2Request, second: CBv2Request, imageDrafts: Bool,
+        archives: [CompleteCheckpointFixtureStore.Archive] = []
+    ) async throws -> GroupSteps {
+        let store = CompleteCheckpointFixtureStore(archives: archives, segmentBytes: 1 << 20)
+        let engine = try imageEngine(
+            target, rows: 2, drafts: true, imageDrafts: imageDrafts, onlyAlone: true, store: store)
+        let loop = engine.loopForTesting
+        func has(_ request: CBv2Request) -> Int? {
+            loop.onEngineQueueSync { loop.scheduler.record(for: request.id)?.generatedTokenCount }
+        }
+        func wait(_ what: String, until done: () -> Bool) async throws {
+            for _ in 0 ..< 20_000 {
+                if done() { return }
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+            Issue.record("timed out: \(what)")
+            throw CancellationError()
+        }
+        func step() async throws {
+            let next = loop.onEngineQueueSync {
+                let next = loop.stepCount + 1
+                loop.suspendStepExecutionAtCountForTesting = next
+                return next
+            }
+            try await wait("step \(next)") { loop.onEngineQueueSync { loop.stepCount >= next } }
+        }
+        func drafted() -> Int { engine.mtpMetricsSnapshot()?.draftedTokens ?? 0 }
+        var steps = GroupSteps()
+        loop.onEngineQueueSync { loop.suspendStepExecutionAtCountForTesting = 0 }
+        let firstStream = try engine.submit(first)
+        let firstRun = Task { await cbv2SchedCollect(firstStream, timeoutSeconds: 300) }
+        try await wait("first admitted") { has(first) != nil }
+        while (has(first) ?? 0) < 10 { try await step() }
+        if !archives.isEmpty { #expect(try store.stage(engine: engine, request: second)) }
+        let secondStream = try engine.submit(second)
+        let secondRun = Task { await cbv2SchedCollect(secondStream, timeoutSeconds: 300) }
+        try await wait("second admitted") { has(second) != nil }
+        var tokens = has(first) ?? 0
+        let alone = drafted()
+        var joined = alone
+        var left = alone
+        while true {
+            try await step()
+            let now = has(first) ?? 0
+            guard let guest = has(second) else {
+                tokens = now
+                break
+            }
+            left = drafted()
+            if steps.together.isEmpty { joined = left }
+            steps.together.append([now - tokens, guest])
+            tokens = now
+        }
+        for _ in 0 ..< 16 {
+            try await step()
+            guard let now = has(first) else { break }
+            steps.after.append(now - tokens)
+            tokens = now
+        }
+        steps.drafted = [alone, left - joined, drafted() - left]
+        loop.onEngineQueueSync { loop.suspendStepExecutionAtCountForTesting = nil }
+        steps.outputs[first.id] = await firstRun.value.tokens
+        let guest = await secondRun.value
+        steps.outputs[second.id] = guest.tokens
+        steps.reused = guest.usage?.prefixCachePrefillTokensSaved ?? 0
+        await engine.shutdown()
+        steps.saved = store.saved.map {
+            [$0.manifest.position, $0.chunks.reduce(0) { $0 + $1.bytes.count }]
+        }.sorted { $0.lexicographicallyPrecedes($1) }
+        return steps
+    }
+
+    /// A request that joins or leaves costs the others no step: with drafts
+    /// for requests with images on, a group takes the steps it takes with them
+    /// off, whether the request that joins computes its prompt or restores it.
+    @Test func testJoiningAndLeavingAnImageRequestCostsNoStep() async throws {
+        let target = model(budget: 256)
+        let image = imageRequest(
+            861, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 130, target: target)
+        let text = textRequest(862, length: 30, maxTokens: 130)
+        let guest = try savedImageRequest(863, maxTokens: 24, target: target)
+        let textGuest = textRequest(864, length: chunk + 23, maxTokens: 24)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [image, text, guest, textGuest] {
+            var cold = request
+            cold.prefixCacheEnabled = false
+            expected[request.id] =
+                try await imageRun(target, groups: [[cold]], rows: 1, drafts: false)
+                .outputs[request.id]?.tokens
+        }
+        let donorStore = CompleteCheckpointFixtureStore(segmentBytes: 1 << 20)
+        let donor = try imageEngine(
+            target, rows: 1, drafts: false, onlyAlone: true, store: donorStore)
+        _ = await cbv2SchedCollect(
+            try donor.submit(try savedImageRequest(865, maxTokens: 4, target: target)))
+        await donor.shutdown()
+        #expect(!donorStore.saved.isEmpty, "\(donorStore.donationErrors)")
+
+        let cases: [(CBv2Request, CBv2Request, [CompleteCheckpointFixtureStore.Archive])] = [
+            (image, textGuest, []), (image, guest, []), (image, guest, donorStore.saved),
+            (text, guest, []), (text, guest, donorStore.saved),
+        ]
+        for (first, second, archives) in cases {
+            let label = "\(first.id) \(second.id) saved=\(!archives.isEmpty)"
+            let off = try await groupSteps(
+                target, first: first, second: second, imageDrafts: false, archives: archives)
+            let on = try await groupSteps(
+                target, first: first, second: second, imageDrafts: true, archives: archives)
+            for run in [off, on] {
+                #expect(run.outputs[first.id] == expected[first.id], "\(label)")
+                #expect(run.outputs[second.id] == expected[second.id], "\(label)")
+                #expect((run.reused > 0) == !archives.isEmpty, "\(label) \(run.reused)")
+                #expect(
+                    run.together.dropFirst().allSatisfy { $0[0] == 1 }, "\(label) \(run.together)")
+                #expect(run.after.allSatisfy { $0 >= 1 }, "\(label) \(run.after)")
+            }
+            #expect(on.together.map { $0[1] } == off.together.map { $0[1] }, "\(label)")
+            #expect(on.reused == off.reused, "\(label)")
+            #expect(on.saved == off.saved, "\(label)")
+            #expect(on.drafted[0] > 0 && on.drafted[2] > 10, "\(label) \(on.drafted)")
+            if first.id == image.id {
+                #expect(on.drafted[1] == 0, "\(label) \(on.drafted)")
+                #expect(off.drafted == [0, 0, 0], "\(label) \(off.drafted)")
+            } else {
+                #expect(on.drafted == off.drafted, "\(label) \(on.drafted) \(off.drafted)")
+                #expect(on.together == off.together, "\(label)")
+                #expect(on.after == off.after, "\(label)")
+            }
+        }
+    }
+
+    /// A saved image prompt holds no assistant history. The request that saves
+    /// it and the one that restores it both draft, with the tokens of a cold
+    /// run, and drafting changes neither what is saved nor how much is reused.
+    @Test func testImageRequestsDraftFromASavedPrompt() async throws {
+        let target = model(budget: 256)
+        func request(_ id: UInt64) throws -> CBv2Request {
+            try savedImageRequest(id, maxTokens: 60, target: target)
+        }
+        var cold = try request(851)
+        cold.prefixCacheEnabled = false
+        let expected =
+            try await imageRun(target, groups: [[cold]], rows: 1, drafts: false)
+            .outputs[cold.id]?.tokens
+        var saved: [[Int]] = []
+        for imageDrafts in [false, true] {
+            let label = "drafts \(imageDrafts)"
+            let donorStore = CompleteCheckpointFixtureStore(segmentBytes: 1 << 20)
+            let donor = try imageEngine(
+                target, rows: 1, drafts: true, imageDrafts: imageDrafts, onlyAlone: true,
+                store: donorStore)
+            let first = await cbv2SchedCollect(try donor.submit(try request(851)))
+            #expect(first.tokens == expected, "\(label)")
+            #expect(
+                ((donor.mtpMetricsSnapshot()?.draftedTokens ?? 0) > 0) == imageDrafts, "\(label)")
+            await donor.shutdown()
+            let archives = donorStore.saved
+            #expect(!archives.isEmpty, "\(label) \(donorStore.donationErrors)")
+            #expect(archives.allSatisfy { $0.manifest.mediaTargetOnly }, "\(label)")
+            #expect(archives.allSatisfy { $0.manifest.assistantCodecID == nil }, "\(label)")
+            saved.append(
+                archives.flatMap {
+                    [$0.manifest.position, $0.chunks.reduce(0) { $0 + $1.bytes.count }]
+                })
+
+            let store = CompleteCheckpointFixtureStore(archives: archives, segmentBytes: 1 << 20)
+            let engine = try imageEngine(
+                target, rows: 1, drafts: true, imageDrafts: imageDrafts, onlyAlone: true,
+                store: store)
+            let next = try request(852)
+            #expect(try store.stage(engine: engine, request: next), "\(label)")
+            let second = await cbv2SchedCollect(try engine.submit(next))
+            #expect(second.tokens == expected, "\(label)")
+            #expect(
+                second.usage?.prefixCachePrefillTokensSaved
+                    == archives.map(\.manifest.position).max(),
+                "\(label)")
+            #expect(
+                ((engine.mtpMetricsSnapshot()?.draftedTokens ?? 0) > 0) == imageDrafts, "\(label)")
+            #expect(engine.loopForTesting.mtp?.requestStateCountForTesting ?? 0 == 0, "\(label)")
+            await engine.shutdown()
+        }
+        #expect(saved[0] == saved[1], "drafting changes nothing that is saved")
+    }
+
+    private final class ImageCarries: @unchecked Sendable {
+        private let lock = NSLock()
+        private var rows: [(id: CBv2RequestID, tokens: Int, held: Bool)] = []
+        func record(_ id: CBv2RequestID, tokens: Int, held: Bool) {
+            lock.withLock { rows.append((id, tokens, held)) }
+        }
+        func of(_ id: CBv2RequestID) -> [(id: CBv2RequestID, tokens: Int, held: Bool)] {
+            lock.withLock { rows.filter { $0.id == id } }
+        }
+    }
+
+    /// `first` runs alone, `second` joins after `first` wrote ten tokens and
+    /// leaves long before it ends.
+    private func joinAndLeave(
+        _ target: Qwen4ExpTextModel, first: CBv2Request, second: CBv2Request, onlyAlone: Bool
+    ) async throws -> (outputs: [CBv2RequestID: [Int]], carries: ImageCarries, cohortRows: Int) {
+        let engine = try imageEngine(target, rows: 2, drafts: true, onlyAlone: onlyAlone)
+        let loop = engine.loopForTesting
+        let carries = ImageCarries()
+        loop.onEngineQueueSync {
+            loop.mtp?.carryStoredObserverForTesting = { [unowned loop] carry in
+                carries.record(carry.id, tokens: carry.tokensCount, held: loop.mtpMediaRowsHeld)
+            }
+        }
+        let before = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+        var outputs: [CBv2RequestID: [Int]] = [:]
+        var joined: Task<CBv2SchedCollected, Never>?
+        var written: [Int] = []
+        for await event in try engine.submit(first) {
+            if case .delta(_, let tokens, _) = event { written.append(contentsOf: tokens) }
+            if joined == nil, written.count >= 10 {
+                let stream = try engine.submit(second)
+                joined = Task { await cbv2SchedCollect(stream, timeoutSeconds: 120) }
+            }
+            if case .finished = event { break }
+        }
+        outputs[first.id] = written
+        outputs[second.id] = await joined?.value.tokens
+        #expect(loop.mtp?.requestStateCountForTesting ?? 0 == 0, "assistant states released")
+        let after = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+        await engine.shutdown()
+        return (outputs, carries, (after.rows - before.rows) - (after.calls - before.calls))
+    }
+
+    /// The default (`mediaRowsDraftOnlyAlone`): a request with images drafts
+    /// alone, stops while another request runs beside it, and drafts again
+    /// once that one has left. A request with images that joins and leaves
+    /// never drafts. Every token stays its own. With the rule off the same
+    /// requests draft together.
+    @Test func testImageRequestsDraftOnlyWhileNoOtherRequestRuns() async throws {
+        let target = model(budget: 256)
+        let image = imageRequest(
+            841, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 400, target: target)
+        let joining = [
+            textRequest(842, length: 23, maxTokens: 40),
+            imageRequest(
+                843, length: 33, spans: [1 ..< 32], delta: 6, maxTokens: 40, target: target),
+        ]
+        let text = textRequest(844, length: 30, maxTokens: 400)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [image, text] + joining {
+            expected[request.id] =
+                try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+                .outputs[request.id]?.tokens
+            #expect(expected[request.id]?.count == request.maxTokens)
+        }
+        for second in joining {
+            for onlyAlone in [true, false] {
+                let label = "\(second.id) onlyAlone=\(onlyAlone)"
+                let run = try await joinAndLeave(
+                    target, first: image, second: second, onlyAlone: onlyAlone)
+                #expect(run.outputs[image.id] == expected[image.id], "\(label)")
+                #expect(run.outputs[second.id] == expected[second.id], "\(label)")
+                let counts = run.carries.of(image.id).map(\.tokens)
+                let gaps = zip(counts, counts.dropFirst()).map { $1 - $0 }
+                let widest = try #require(gaps.indices.max { gaps[$0] < gaps[$1] }, "\(label)")
+                if onlyAlone {
+                    // Plain from the plan after `second` joined to its last
+                    // token, with drafts on both sides.
+                    #expect(gaps[widest] >= second.maxTokens - 2, "\(label) \(gaps[widest])")
+                    #expect(widest > 0 && counts.count - widest > 20, "\(label) \(counts.count)")
+                    #expect(run.carries.of(image.id).filter { $0.held }.isEmpty, "\(label)")
+                    #expect(run.cohortRows == 0, "\(label) \(run.cohortRows)")
+                } else {
+                    #expect(gaps[widest] < second.maxTokens / 2, "\(label) \(gaps[widest])")
+                    #expect(run.cohortRows > 0, "\(label)")
+                }
+            }
+        }
+        let guest = joining[1]
+        for onlyAlone in [true, false] {
+            let run = try await joinAndLeave(
+                target, first: text, second: guest, onlyAlone: onlyAlone)
+            #expect(run.outputs[text.id] == expected[text.id], "\(onlyAlone)")
+            #expect(run.outputs[guest.id] == expected[guest.id], "\(onlyAlone)")
+            #expect(run.carries.of(guest.id).isEmpty == onlyAlone, "\(onlyAlone)")
+            #expect((run.carries.of(text.id).last?.tokens ?? 0) > 200, "the text drafts again")
+        }
+    }
+
+    /// The shared rotary launch gives every row the bits of its one-request
+    /// call: `mrope`'s for rows with their own positions, the offset rotary for
+    /// text rows, in any mix.
+    @Test func testRowsWithTheirOwnPositionsRotateAsAlone() throws {
+        let target = productionAttentionModel()
+        let attention = try #require(target.model.layers.compactMap(\.selfAttn).first)
+        let starts: [Int32] = [17, 2_047, 131_003, 260_011]
+        let offsets: [Int32] = [29, 2_300, 90_001, 131_500]
+        func bits(_ x: MLXArray) -> MLXArray { x.view(dtype: .uint16) }
+        for batch in 2 ... 4 {
+            for length in 1 ... 4 {
+                let key = UInt64(batch * 10 + length)
+                let q = MLXRandom.normal([batch, length, 16, 512], key: MLXRandom.key(key))
+                    .asType(.bfloat16).split(parts: 2, axis: -1)[0]
+                let k = MLXRandom.normal([batch, length, 2, 256], key: MLXRandom.key(key + 50))
+                    .asType(.bfloat16)
+                let mixes = [
+                    Array(repeating: true, count: batch), (0 ..< batch).map { $0 % 2 == 0 },
+                    (0 ..< batch).map { $0 == batch - 1 },
+                ]
+                for explicit in mixes {
+                    let from = (0 ..< batch).map { explicit[$0] ? starts[$0] : offsets[$0] }
+                    let positions = MLXArray(
+                        from.flatMap { start in (0 ..< length).map { start + Int32($0) } },
+                        [batch, length])
+                    let shared = try #require(
+                        attention.rotatedRows(
+                            q: q, k: k, positions: positions, explicit: explicit,
+                            offsets: MLXArray(Array(offsets.prefix(batch)))))
+                    for row in 0 ..< batch {
+                        let slice = row ..< row + 1
+                        let queries = attention.qNorm(q[slice]).transposed(0, 2, 1, 3)
+                        let keys = attention.kNorm(k[slice]).transposed(0, 2, 1, 3)
+                        let offset = MLXArray([offsets[row]])
+                        let alone =
+                            explicit[row]
+                            ? attention.mrope.apply(
+                                queries: queries, keys: keys, positionIds: positions[slice])
+                            : (
+                                attention.rope(queries, offset: offset),
+                                attention.rope(keys, offset: offset)
+                            )
+                        let same =
+                            all(bits(shared.queries[slice]) .== bits(alone.0)).item(Bool.self)
+                            && all(bits(shared.keys[slice]) .== bits(alone.1)).item(Bool.self)
+                        #expect(same, "batch \(batch) length \(length) \(explicit) row \(row)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Production attention geometry below the indexer budget: image rows, and
+    /// text rows beside them, share one attention call while they draft, and
+    /// every request keeps its own tokens. With the switch off no call is
+    /// shared and the tokens are the same.
+    @Test func testImageRowsShareTheGroupsAttention() async throws {
+        let target = productionAttentionModel()
+        let images = [
+            imageRequest(
+                851, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 60, target: target),
+            imageRequest(
+                852, length: 70, spans: [2 ..< 14, 18 ..< 34, 40 ..< 60], delta: -23,
+                maxTokens: 70, target: target),
+            imageRequest(
+                853, length: 33, spans: [1 ..< 32], delta: 6, maxTokens: 50,
+                sampling: .init(temperature: 0.8, topP: 0.95, topK: 20, seed: 4242),
+                target: target),
+        ]
+        let texts = [
+            textRequest(861, length: 23, maxTokens: 80),
+            textRequest(862, length: 50, maxTokens: 30),
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in images + texts {
+            expected[request.id] =
+                try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+                .outputs[request.id]?.tokens
+        }
+        let batches: [(String, [[CBv2Request]])] = [
+            ("three images", [images]), ("image and text", [[images[0], texts[0]]]),
+            ("texts and an image", [[texts[0], images[1], texts[1]]]),
+            ("joining and leaving", [[texts[1], images[2]], [images[0], texts[0]], [images[1]]]),
+        ]
+        defer { Qwen4ExpMultirow.rowPositionsForTesting = nil }
+        for drafts in [true, false] {
+            for shared in [true, false] {
+                Qwen4ExpMultirow.rowPositionsForTesting = shared
+                for (name, groups) in batches {
+                    let label = "\(name) drafts=\(drafts) shared=\(shared)"
+                    let before = Qwen4ExpRowPositionsInvocation.snapshot()
+                    let run = try await imageRun(target, groups: groups, rows: 4, drafts: drafts)
+                    let after = Qwen4ExpRowPositionsInvocation.snapshot()
+                    let ids = Set(groups.flatMap { $0 }.map(\.id))
+                    expectTokens(run, expected.filter { ids.contains($0.key) }, label)
+                    #expect((run.drafted > 0) == drafts, "\(label)")
+                    #expect((after.rotated > before.rotated) == shared, "\(label)")
+                    #expect((after.attended > before.attended) == shared, "\(label)")
+                }
+            }
+        }
+    }
+
+    /// Two text rows share an index bank, a request with images joins and
+    /// leaves (its rows append one by one meanwhile), and the text rows then
+    /// cross the indexer budget: the bank they return to must hold the rows
+    /// appended without it.
+    @Test func testTextRowsKeepTheirIndexWhenAnImageRequestLeaves() async throws {
+        let target = productionAttentionModel()
+        let texts = [
+            textRequest(890, length: 1_820, maxTokens: 420),
+            textRequest(891, length: 1_760, maxTokens: 460),
+        ]
+        let starter = textRequest(892, length: 20, maxTokens: 12)
+        let image = imageRequest(
+            893, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 90, target: target)
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in texts + [starter, image] {
+            expected[request.id] =
+                try await imageRun(
+                    target, groups: [[request]], rows: 1, drafts: false, maximumSequence: 2560
+                ).outputs[request.id]?.tokens
+        }
+        for drafts in [true, false] {
+            let run = try await imageRun(
+                target, groups: [[starter] + texts, [image]], rows: 4, drafts: drafts,
+                maximumSequence: 2560)
+            expectTokens(run, expected, "drafts=\(drafts)")
+        }
+    }
+
+    /// Production attention geometry: a text row builds its index history
+    /// beside image rows and then crosses the 2,048-token indexer budget,
+    /// where that history first selects what it reads. Image rows below and
+    /// past the budget run beside it, join and leave. Text rows keep the tokens
+    /// of their solo run; image rows keep those of the same mix with every row
+    /// attending alone (`DARKBLOOM_QWEN4_MULTIROW_POSITIONS=0`).
+    @Test(arguments: [true, false])
+    func testTextRowCrossesTheIndexerBudgetBesideImageRows(drafts: Bool) async throws {
+        let target = productionAttentionModel()
+        defer { Qwen4ExpMultirow.rowPositionsForTesting = nil }
+        func image(_ id: UInt64, _ length: Int, _ maxTokens: Int) -> CBv2Request {
+            imageRequest(
+                id, length: length, spans: [4 ..< length - 6], delta: -Int32(length / 2),
+                maxTokens: maxTokens, target: target)
+        }
+        let long = textRequest(870, length: 45, maxTokens: 2_300)
+        let near = textRequest(871, length: 1_960, maxTokens: 200)
+        let below = [image(872, 40, 260), image(873, 700, 220)]
+        let past = image(874, 2_300, 240)
+        let passing = (0 ..< 7).map { image(880 + UInt64($0), 60 + 90 * Int($0), 330) }
+        let mixes: [(String, [[CBv2Request]])] = [
+            ("one below", [[near, below[0]]]), ("two below", [[near] + below]),
+            ("one past", [[near, past]]), ("below and past", [[near, below[0], past]]),
+            ("passing", [[passing[0], long, past]] + passing.dropFirst().map { [$0] }),
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in [long, near] {
+            expected[request.id] =
+                try await imageRun(
+                    target, groups: [[request]], rows: 1, drafts: false, maximumSequence: 2560
+                ).outputs[request.id]?.tokens
+        }
+        for (name, groups) in mixes {
+            var rowByRow: [CBv2RequestID: [Int]] = [:]
+            for shared in [false, true] {
+                Qwen4ExpMultirow.rowPositionsForTesting = shared
+                let run = try await imageRun(
+                    target, groups: groups, rows: 4, drafts: drafts, maximumSequence: 2560)
+                for request in groups.flatMap({ $0 }) {
+                    let label = "\(name) drafts=\(drafts) shared=\(shared) \(request.id)"
+                    let output = try #require(run.outputs[request.id], "\(label)")
+                    #expect(output.finishReason == .length, "\(label)")
+                    #expect(output.tokens.count == request.maxTokens, "\(label)")
+                    if !shared { rowByRow[request.id] = output.tokens }
+                    let reference = try #require(
+                        expected[request.id] ?? rowByRow[request.id], "\(label)")
+                    let part = zip(output.tokens, reference).enumerated()
+                        .first { $1.0 != $1.1 }?.offset
+                    #expect(output.tokens == reference, "\(label): parts at \(part ?? -1)")
+                }
+            }
+        }
+    }
+
+    /// Production attention geometry: image rows cross the 2,048-token indexer
+    /// budget while they draft, alone and beside a short text row.
+    @Test func testImageRequestsCrossTheIndexerBudgetWhileDrafting() async throws {
+        let target = productionAttentionModel()
+        let requests = [
+            imageRequest(
+                831, length: 2030, spans: [10 ..< 700, 720 ..< 1500], delta: -900, maxTokens: 70,
+                target: target),
+            imageRequest(
+                832, length: 2300, spans: [5 ..< 1200], delta: -700, maxTokens: 50, target: target),
+            textRequest(833, length: 9, maxTokens: 200),
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in requests {
+            expected[request.id] =
+                try await imageRun(
+                    target, groups: [[request]], rows: 1, drafts: false, maximumSequence: 2560
+                ).outputs[request.id]?.tokens
+        }
+        for request in requests.prefix(2) {
+            let alone = try await imageRun(
+                target, groups: [[request]], rows: 1, drafts: true, maximumSequence: 2560)
+            expectTokens(alone, [request.id: expected[request.id]!], "budget, alone")
+            #expect(alone.carried.count(request.id) > 0)
+        }
+        let together = try await imageRun(
+            target, groups: [requests], rows: 3, drafts: true, maximumSequence: 2560)
+        expectTokens(together, expected, "budget, together")
+    }
+
+    /// One request alone with `SECOND_DRAFT_FIRST`: the same tokens from the same drafts, as many
+    /// of them accepted, below and above the indexer budget and across it. Run it with
+    /// `DARKBLOOM_QWEN4_MTP_WIDTH_GATE_LO=0` too: then every round takes its second draft, and
+    /// with `1` none does.
+    @Test func testSecondDraftFirstKeepsTokensAndAcceptance() async throws {
+        let target = productionAttentionModel()
+        target.prepareSparseRowsSelfChecks()
+        let requests = Self.budgetRequests([(300, 60), (2_020, 80), (2_301, 60)])
+        func run(_ first: Bool) async throws -> (
+            tokens: [[Int]], drafted: [Int], accepted: [Int], ahead: UInt64
+        ) {
+            var tokens: [[Int]] = []
+            var drafted: [Int] = []
+            var accepted: [Int] = []
+            let before = CBv2WayCounts.bySize(.secondDraftFirst)[1] ?? 0
+            for request in requests {
+                // The engine makes its drafter with new weights: the same ones for every run.
+                MLXRandom.seed(6_203)
+                let engine = try engine(target: target, rows: 1, mtp: true, maximumSequence: 2560)
+                let driver = try #require(engine.loopForTesting.mtp)
+                driver.planDepthLimitForTesting = { _ in 2 }
+                let drafter = try #require(driver.drafter as? Qwen4ExpInlineMTPAssistant)
+                drafter.prefoldStorage.secondDraftFirstForTesting = first
+                let output = await cbv2SchedCollect(try engine.submit(request), timeoutSeconds: 300)
+                #expect(output.finishReason == .length)
+                let metrics = try #require(engine.mtpMetricsSnapshot())
+                tokens.append(output.tokens)
+                drafted.append(metrics.draftedTokens)
+                accepted.append(metrics.acceptedTokens)
+                await engine.shutdown()
+            }
+            let after = CBv2WayCounts.bySize(.secondDraftFirst)[1] ?? 0
+            return (tokens, drafted, accepted, after - before)
+        }
+        defer { Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = nil }
+        Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = false
+        let off = try await run(false)
+        let on = try await run(true)
+        // The head's history in two copies takes the rows ahead, and their rollback, too.
+        Qwen4ExpInlineMTPAssistant.historyInTurnForTesting = true
+        let before = CBv2WayCounts.bySize(.historyInTurn).values.reduce(0, +)
+        let inTurn = try await run(true)
+        let appends = CBv2WayCounts.bySize(.historyInTurn).values.reduce(0, +) - before
+        #expect(appends > 0 && inTurn.ahead == on.ahead)
+        #expect(inTurn.tokens == off.tokens)
+        #expect(inTurn.drafted == off.drafted && inTurn.accepted == off.accepted)
+        print("qwen4 second draft first: \(appends) rows appended in turn")
+        #expect(on.tokens == off.tokens)
+        #expect(on.drafted == off.drafted)
+        #expect(on.accepted == off.accepted)
+        #expect(off.ahead == 0 && on.ahead > 0)
+        print(
+            "qwen4 second draft first: \(on.ahead) ahead, drafted \(on.drafted), accepted \(on.accepted)"
+        )
+    }
+
+    /// The index side in one launch (`Qwen4ExpJointIndex`): text and image rows
+    /// past the indexer budget, and rows that cross it, alone and together,
+    /// with zero to three drafts and the rollbacks they bring, keep the tokens
+    /// of the separate launches. Run it with `DARKBLOOM_QWEN4_QSA_QK_KERNEL=0`
+    /// too: each row then rotates its own queries and keys after this launch.
+    @Test(arguments: [0, 1, 2, 3])
+    func testJointIndexKeepsRowsAloneTokens(depth: Int) async throws {
+        let target = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(true) {
+            productionAttentionModel()
+        }
+        target.prepareSparseRowsSelfChecks()
+        let attentions = target.model.layers.compactMap(\.selfAttn)
+        let texts = Self.budgetRequests([(2_100, 60), (2_301, 60), (2_030, 80), (2_063, 50)])
+        let images = [
+            imageRequest(
+                841, length: 2_110, spans: [10 ..< 700, 720 ..< 2_095], delta: -900, maxTokens: 60,
+                target: target),
+            imageRequest(
+                842, length: 2_302, spans: [5 ..< 1_200], delta: -700, maxTokens: 50,
+                target: target),
+            imageRequest(
+                843, length: 2_035, spans: [3 ..< 90, 100 ..< 2_020], delta: -1_100, maxTokens: 70,
+                target: target),
+        ]
+        func run(_ batch: [CBv2Request], together: Bool) async throws -> [CBv2RequestID: [Int]] {
+            var tokens: [CBv2RequestID: [Int]] = [:]
+            for group in together ? [batch] : batch.map({ [$0] }) {
+                if group.contains(where: { request in images.contains { $0.id == request.id } }) {
+                    let run = try await imageRun(
+                        target, groups: [group], rows: group.count, drafts: depth > 0,
+                        maximumSequence: 2560)
+                    for request in group {
+                        let output = try #require(run.outputs[request.id])
+                        #expect(output.finishReason == .length, "\(request.id)")
+                        tokens[request.id] = output.tokens
+                    }
+                    continue
+                }
+                let engine = try engine(
+                    target: target, rows: group.count, mtp: depth > 0, maximumSequence: 2560)
+                if depth > 0, let driver = engine.loopForTesting.mtp {
+                    driver.planDepthLimitForTesting = { _ in depth }
+                }
+                let streams = try group.map { (id: $0.id, stream: try engine.submit($0)) }
+                for item in streams {
+                    let output = await cbv2SchedCollect(item.stream, timeoutSeconds: 300)
+                    #expect(output.finishReason == .length, "\(item.id)")
+                    tokens[item.id] = output.tokens
+                }
+                await engine.shutdown()
+            }
+            return tokens
+        }
+        let groups = [
+            Array(texts[0 ..< 3]), texts, Array(images[0 ..< 2]), images, [texts[0], images[1]],
+        ]
+        // The reference without the pages, the value places and the selection tiles.
+        Qwen4ExpCacheAttention.resetForTesting()
+        Qwen4ExpAttentionPlaces.resetForTesting()
+        Qwen4ExpSelectTiles.resetForTesting()
+        let expected = try await run(texts + images, together: false)
+        target.prepareSparseRowsSelfChecks()
+        if Qwen4ExpAttentionPlaces.requested { Qwen4ExpAttentionPlaces.checkAlone() }
+        if Qwen4ExpSelectTiles.requested { #expect(Qwen4ExpSelectTiles.check()) }
+        let aloneBefore = Qwen4ExpCacheAttention.aloneCalls
+        let tilesBefore = Qwen4ExpSelectTiles.calls
+        for attention in attentions {
+            let index = try #require(Qwen4ExpJointIndex(attention))
+            #expect(index.matchesOps(attention))
+            attention.jointIndex = index
+        }
+        let before = Qwen4ExpJointIndexInvocation.snapshot()
+        let leftOutBefore = CBv2WayCounts.bySize(.weightReadsLeftOut)
+        let alone = try await run(texts + images, together: false)
+        #expect(alone == expected)
+        #expect(
+            (CBv2WayCounts.bySize(.weightReadsLeftOut) != leftOutBefore)
+                == Qwen4ExpWeightWarm.fourRowsOnly)
+        let aloneTiles = Qwen4ExpSelectTiles.calls.choices - tilesBefore.choices
+        let between = Qwen4ExpJointIndexInvocation.snapshot()
+        #expect(between[1] > before[1])
+        for group in groups {
+            for (id, tokens) in try await run(group, together: true) {
+                #expect(tokens == expected[id], "group of \(group.count), \(id)")
+            }
+        }
+        // Once more with segments like the app's: with `CACHE_ATTENTION` the groups then
+        // read their selected rows from the pages.
+        let pagesBefore = Qwen4ExpCacheAttention.calls
+        let placesBefore = Qwen4ExpAttentionPlaces.calls.pages
+        try await Self.$segmentBytes.withValue(16 << 20) {
+            for group in groups {
+                for (id, tokens) in try await run(group, together: true) {
+                    #expect(
+                        tokens == expected[id], "large segments, group of \(group.count), \(id)")
+                }
+            }
+        }
+        let pages = Qwen4ExpCacheAttention.calls - pagesBefore
+        if Qwen4ExpCacheAttention.requested, Qwen4ExpBatchedSparseQSA.architectureVerified {
+            #expect(pages > 0)
+        }
+        let places = Qwen4ExpAttentionPlaces.calls.pages - placesBefore
+        if Qwen4ExpAttentionPlaces.requested, pages > 0 { #expect(places > 0) }
+        print(
+            "qwen4 cache attention depth \(depth): \(pages) calls from the pages, "
+                + "\(places) with their places")
+        let tiles = Qwen4ExpSelectTiles.calls.choices - tilesBefore.choices - aloneTiles
+        if Qwen4ExpSelectTiles.requested { #expect(aloneTiles > 0 && tiles > 0) }
+        print(
+            "qwen4 one request depth \(depth): "
+                + "\(Qwen4ExpCacheAttention.aloneCalls - aloneBefore) calls from the pages; "
+                + "choices on tiles: \(aloneTiles) alone, \(tiles) in groups")
+        let after = Qwen4ExpJointIndexInvocation.snapshot()
+        print("qwen4 joint index depth \(depth): \(before) -> \(between) -> \(after)")
+        // Drafted windows of several requests are joined only with
+        // `DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH=1`.
+        if Qwen4ExpBatchedSparseQSA.architectureVerified {
+            let joined = zip(after, between).map { $0 - $1 }
+            if depth == 0 || attentions.contains(where: \.batchedSparseVerify) {
+                for requests in 2 ... 4 { #expect(joined[requests] > 0) }
+            }
+        }
+    }
+
+    /// The rows past the indexer budget keep their joint window beside rows below it
+    /// (`Qwen4ExpMultirow.mixedLongRows`): one and two long rows beside one and two short ones,
+    /// texts and images, in every order, and rows that cross the budget while they answer.
+    /// Every row emits its tokens alone with the switch on and off.
+    @Test(arguments: [0, 1, 2, 3])
+    func testLongRowsKeepTheirJointWindowBesideShortOnes(depth: Int) async throws {
+        let target = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(true) {
+            productionAttentionModel()
+        }
+        target.prepareSparseRowsSelfChecks()
+        let seeded = CBv2SamplingParams(temperature: 0.8, topP: 0.95, topK: 20, seed: 77)
+        let long = [
+            textRequest(861, length: 2_100, maxTokens: 60),
+            textRequest(862, length: 2_301, maxTokens: 60, sampling: seeded),
+            imageRequest(
+                863, length: 2_110, spans: [10 ..< 700, 720 ..< 2_095], delta: -900, maxTokens: 60,
+                target: target),
+            imageRequest(
+                864, length: 2_302, spans: [5 ..< 1_200], delta: -700, maxTokens: 60,
+                sampling: seeded, target: target),
+        ]
+        let short = [
+            textRequest(871, length: 300, maxTokens: 90),
+            textRequest(872, length: 41, maxTokens: 90, sampling: seeded),
+            imageRequest(
+                873, length: 1_200, spans: [3 ..< 90, 100 ..< 1_100], delta: -600, maxTokens: 90,
+                target: target),
+        ]
+        let crossing = [
+            textRequest(881, length: 2_020, maxTokens: 90),
+            imageRequest(
+                882, length: 2_031, spans: [3 ..< 90, 100 ..< 2_020], delta: -1_100, maxTokens: 90,
+                target: target),
+        ]
+        func run(_ batch: [CBv2Request]) async throws -> [CBv2RequestID: [Int]] {
+            let engine = try imageEngine(
+                target, rows: batch.count, drafts: depth > 0, onlyAlone: false,
+                maximumSequence: 2_560)
+            engine.loopForTesting.qwen4DecodeTextPositionsActive = true
+            engine.loopForTesting.mtp?.planDepthLimitForTesting = { _ in depth }
+            let streams = try batch.map { (id: $0.id, stream: try engine.submit($0)) }
+            var tokens: [CBv2RequestID: [Int]] = [:]
+            for item in streams {
+                let output = await cbv2SchedCollect(item.stream, timeoutSeconds: 300)
+                #expect(output.finishReason == .length, "\(item.id)")
+                tokens[item.id] = output.tokens
+            }
+            await engine.shutdown()
+            return tokens
+        }
+        let groups = [
+            [long[0], short[0]], [short[1], long[3]], [long[2], crossing[0]],
+            [long[2], long[3], short[0]], [long[0], short[2], long[3]],
+            [short[1], long[0], long[1]],
+            [long[2], long[3], crossing[0]], [long[0], long[2], crossing[1]],
+            [long[2], short[0], short[1]], [short[0], long[1], short[2]],
+            [crossing[0], long[3], crossing[1]], [long[2], short[1], long[3], short[2]],
+        ]
+        defer { Qwen4ExpMultirow.mixedLongRowsForTesting = nil }
+        Qwen4ExpMultirow.mixedLongRowsForTesting = false
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in long + short + crossing {
+            expected[request.id] = try await run([request])[request.id]
+        }
+        for attention in target.model.layers.compactMap(\.selfAttn) {
+            let index = try #require(Qwen4ExpJointIndex(attention))
+            #expect(index.matchesOps(attention))
+            attention.jointIndex = index
+        }
+        func check(_ label: String) async throws -> [Int: UInt64] {
+            let before = CBv2WayCounts.bySize(.mixedLongRows)
+            for (number, group) in groups.enumerated() {
+                for (id, tokens) in try await run(group) {
+                    #expect(
+                        tokens == expected[id], "\(label), depth \(depth), group \(number), \(id)")
+                }
+            }
+            return CBv2WayCounts.bySize(.mixedLongRows).merging(before) { $0 - $1 }
+        }
+        #expect(try await check("off").values.allSatisfy { $0 == 0 })
+        Qwen4ExpMultirow.mixedLongRowsForTesting = true
+        let joint = Qwen4ExpJointIndexInvocation.snapshot()
+        let taken = try await check("on")
+        // Once more with segments like the app's: with `CACHE_ATTENTION` the long rows then
+        // read their selected rows from the pages.
+        let large = try await Self.$segmentBytes.withValue(16 << 20) {
+            try await check("on, large segments")
+        }
+        print("qwen4 mixed long rows depth \(depth): \(taken), large segments \(large)")
+        // Drafted windows of several requests are joined only with
+        // `DARKBLOOM_QWEN4_SPARSE_VERIFY_BATCH=1`.
+        let attentions = target.model.layers.compactMap(\.selfAttn)
+        if Qwen4ExpBatchedSparseQSA.architectureVerified,
+            depth == 0 || attentions.contains(where: \.batchedSparseVerify)
+        {
+            for requests in 1 ... 2 {
+                #expect(taken[requests, default: 0] > 0 && large[requests, default: 0] > 0)
+                #expect(Qwen4ExpJointIndexInvocation.snapshot()[requests] > joint[requests])
+            }
+        }
+    }
+
+    /// Only an exact multirow target takes it, and only with the switch on.
+    /// Drafting alone only is asked for, or follows from the shared path being off.
+    @Test func testImageRequestsNeedAnExactMultirowTarget() throws {
+        typealias Assistant = Qwen4ExpInlineMTPAssistant
+        typealias Default = Qwen4ExpImageRowDefault
+        let ultra = "applegpu_g17d"
+        #expect(Default.measuredGPU == ultra)
+        for value in [nil, "", "other"] {
+            #expect(Default.isOn(value, gpu: ultra))
+            for gpu in ["applegpu_g17s", "applegpu_g15d", ""] {
+                #expect(!Default.isOn(value, gpu: gpu))
+            }
+        }
+        for gpu in [ultra, "applegpu_g17s"] {
+            for value in ["1", " On ", "true", "yes"] { #expect(Default.isOn(value, gpu: gpu)) }
+            for value in ["0", " Off ", "false", "no"] { #expect(!Default.isOn(value, gpu: gpu)) }
+        }
+        for value in ["1", " On ", "true", "yes"] { #expect(Default.isAsked(value)) }
+        for value in [nil, "", "0", "off", "other"] { #expect(!Default.isAsked(value)) }
+        for (setting, sharedPath, alone) in [
+            (nil, true, false), ("0", true, false), ("1", true, true),
+            (nil, false, true), ("0", false, true), ("1", false, true),
+        ] as [(String?, Bool, Bool)] {
+            #expect(Assistant.draftsImagesOnlyAlone(setting, sharedPath: sharedPath) == alone)
+        }
+        for (modelType, exact) in [("qwen4_moe_text", true), ("qwen4_exp", false)] {
+            var configuration = model().configuration
+            configuration.modelType = modelType
+            let target = Qwen4ExpTextModel(configuration)
+            let assistant = try Assistant(
+                configuration: configuration, blockSize: 3, target: target,
+                verificationMode: .rectangular)
+            for on in [true, false] {
+                Assistant.$imageRequestsOverride.withValue(on) {
+                    #expect(assistant.mediaHistoryStartsAtAnswer == (exact && on), "\(modelType)")
+                }
+            }
+        }
+    }
+
+    /// Nothing set: on an M5 Ultra a group with images drafts together, on any
+    /// other chip it doesn't. `DARKBLOOM_QWEN4_MULTIROW_POSITIONS=0` alone goes
+    /// back to groups without drafts, and a lone request keeps its own.
+    @Test func testImageGroupsDraftByDefaultOnAnM5UltraOnly() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard
+            [
+                Qwen4ExpInlineMTPAssistant.imageRequestsKey,
+                Qwen4ExpInlineMTPAssistant.imageAloneKey, Qwen4ExpMultirow.rowPositionsKey,
+            ].allSatisfy({ environment[$0] == nil })
+        else { return }
+        let ultra = Qwen4ExpImageRowDefault.gpu == Qwen4ExpImageRowDefault.measuredGPU
+        let target = model(budget: 256)
+        let requests = [
+            imageRequest(
+                881, length: 40, spans: [4 ..< 28], delta: -11, maxTokens: 60, target: target),
+            imageRequest(
+                882, length: 33, spans: [1 ..< 32], delta: 6, maxTokens: 60, target: target),
+            textRequest(883, length: 30, maxTokens: 60),
+        ]
+        var expected: [CBv2RequestID: [Int]] = [:]
+        for request in requests {
+            expected[request.id] =
+                try await imageRun(target, groups: [[request]], rows: 1, drafts: false)
+                .outputs[request.id]?.tokens
+        }
+        defer { Qwen4ExpMultirow.rowPositionsForTesting = nil }
+        for sharedPath in [nil, false] as [Bool?] {
+            Qwen4ExpMultirow.rowPositionsForTesting = sharedPath
+            let label = sharedPath == nil ? "nothing set" : "shared path off"
+            let before = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+            let group = try await imageRun(
+                target, groups: [requests], rows: 3, drafts: true, imageDrafts: nil, onlyAlone: nil)
+            let after = Qwen4ExpMTPCohortDraftInvocation.snapshot()
+            expectTokens(group, expected, label)
+            let together = (after.rows - before.rows) - (after.calls - before.calls)
+            #expect((together > 0) == (ultra && sharedPath == nil), "\(label) \(together)")
+            let alone = try await imageRun(
+                target, groups: [[requests[0]]], rows: 1, drafts: true, imageDrafts: nil,
+                onlyAlone: nil)
+            #expect((alone.drafted > 0) == ultra, "\(label) \(alone.drafted)")
+            #expect(alone.outputs[requests[0].id]?.tokens == expected[requests[0].id], "\(label)")
+        }
+    }
+
     /// The static cohort cap (`DARKBLOOM_QWEN4_MTP_COHORT_MAX_ROWS`): unset 5
     /// on both `qwen4_moe` and Flash-Next, `0` or negative no cap, a positive
     /// count that count, anything else the default.
@@ -806,7 +2695,11 @@ struct Qwen4MultirowEngineTests {
             #expect(
                 A.resolvedFixedDraftDepth(modelType: modelType, environment: [key: "1"]) == nil)
         }
-        for value in 1 ... min(CBv2MTPConfig.testedMaxDraftTokens, Qwen4ExpInlineMTPAssistant.parityMaximumDraftTokens) {
+        for value in 1
+            ... min(
+                CBv2MTPConfig.testedMaxDraftTokens,
+                Qwen4ExpInlineMTPAssistant.parityMaximumDraftTokens)
+        {
             #expect(
                 A.resolvedFixedDraftDepth(modelType: "qwen4_moe", environment: [key: "\(value)"])
                     == value)
@@ -871,7 +2764,11 @@ struct Qwen4MultirowEngineTests {
                 rowBudgetEnvironment: [A.cohortRowBudgetKey: "8"])
                 ?? CBv2MTPConfig.testedMaxDraftTokens
         }
-        #expect(caps == [CBv2MTPConfig.testedMaxDraftTokens, CBv2MTPConfig.testedMaxDraftTokens, 1, 1, 0, 0, 0, 0])
+        #expect(
+            caps == [
+                CBv2MTPConfig.testedMaxDraftTokens, CBv2MTPConfig.testedMaxDraftTokens, 1, 1, 0, 0,
+                0, 0,
+            ])
         let target = model()
         let plain = try engine(target: target, rows: 1, mtp: false)
         var expected: [CBv2RequestID: [Int]] = [:]
@@ -1027,6 +2924,20 @@ struct Qwen4MultirowEngineTests {
         #expect(chained.chained > seeded.chained)
     }
 
+    /// Two engines in one process each follow their own setting, and an engine
+    /// without one follows the process switch.
+    @Test func testEnginesInOneProcessKeepTheirOwnMTPSettings() async throws {
+        let target = model(budget: 256)
+        let on = try engine(target: target, rows: 1, mtp: true, defersRecurrentCommits: true)
+        let off = try engine(target: target, rows: 1, mtp: true, defersRecurrentCommits: false)
+        let unset = try engine(target: target, rows: 1, mtp: true)
+        #expect(on.loopForTesting.defersRecurrentCommits)
+        #expect(!off.loopForTesting.defersRecurrentCommits)
+        #expect(
+            unset.loopForTesting.defersRecurrentCommits == EngineLoopV2.envDefersRecurrentCommits)
+        for engine in [on, off, unset] { await engine.shutdown() }
+    }
+
     /// Force a verified row back through ordinary history before step exit.
     @Test func testDeferredVerifyToOrdinaryHistoryTrio() async throws {
         let limit = chunk * 7 + 32
@@ -1047,10 +2958,11 @@ struct Qwen4MultirowEngineTests {
         }
         await alone.shutdown()
 
-        let trio = try engine(target: target, rows: 3, mtp: true, maximumSequence: limit)
+        let trio = try engine(
+            target: target, rows: 3, mtp: true, maximumSequence: limit, defersRecurrentCommits: true
+        )
         let pending = NSLock()
         var largestQueue = 0
-        trio.loopForTesting.deferRecurrentCommitsForTesting = true
         trio.loopForTesting.pendingBeforeHiddenBindForTesting = { count in
             pending.withLock { largestQueue = max(largestQueue, count) }
         }
@@ -1268,7 +3180,8 @@ struct Qwen4MultirowEngineTests {
         let off = Qwen4ExpBatchedSparseQSA.$enabledOverride.withValue(false) {
             productionAttentionModel()
         }
-        let eligible = Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra"
+        let eligible =
+            Qwen4ExpInexactOptIn.gpuName == "Apple M5 Ultra"
             && Qwen4ExpDecodeSelector.usesV2(modelType: "qwen4_moe_text")
         #expect(wide.model.layers.contains { $0.selfAttn?.wideSparseSelect == true } == eligible)
         #expect(!off.model.layers.contains { $0.selfAttn?.wideSparseSelect == true })
@@ -1338,12 +3251,15 @@ struct Qwen4MultirowEngineTests {
                 expected[request.id] = alone[request.id]?.tokens
             }
             Qwen4ExpSparseBatchOptInvocation.resetForTesting()
+            // With JOINT_KV the requests' writes and copies go together instead.
+            func joint() -> UInt64 { CBv2WayCounts.bySize(.jointWrite).values.reduce(0, +) }
+            let before = joint()
             let together = try await budgetRun(on, depth: depth, rows: requests.count, requests)
             let counters = Qwen4ExpSparseBatchOptInvocation.snapshot()
             print("qwen4 sparse batch opt counters depth \(depth): \(counters)")
             if Qwen4ExpBatchedSparseQSA.architectureVerified {
                 #expect(counters.pipelinedRows > 0)
-                #expect(counters.gatherSlotRows > 0)
+                #expect(counters.gatherSlotRows > 0 || joint() > before)
             }
             for request in requests {
                 #expect(together[request.id]?.finishReason == .length, "\(request.id)")

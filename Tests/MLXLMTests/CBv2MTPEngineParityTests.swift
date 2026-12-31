@@ -581,6 +581,123 @@ private final class CBv2MTPMixedScriptedDrafter: CBv2MTPDrafter {
     }
 }
 
+/// How `CBv2StepMaskDrafter` guesses the tokens each request writes alone.
+enum CBv2ScriptedGuess: CaseIterable, Sendable { case right, wrong, random, mixed }
+
+/// A drafter without request state, as Gemma's, whose target masks constrained rows in the
+/// step. Requests are told apart by their prompt lengths, which must lie farther apart than
+/// their answers are long.
+private final class CBv2StepMaskDrafter: CBv2MTPStepGrammarSource {
+    private final class Cursor: CBv2MTPPreparedCapture {
+        let rows: [(plan: Int, start: Int)]
+        var step = 0
+        init(_ rows: [(plan: Int, start: Int)]) { self.rows = rows }
+    }
+    let mtpTargetIdentity: ObjectIdentifier?
+    let masksGrammarInStep: Bool
+    let commitsAcceptedPrefixPerRow: Bool
+    var supportsTargetPrefixAcceptance: Bool { true }
+    private let answers: [[Int]]
+    private let promptLengths: [Int]
+    private let guess: CBv2ScriptedGuess
+
+    init(
+        target: Gemma4TextModel, answers: [[Int]], promptLengths: [Int], guess: CBv2ScriptedGuess,
+        inStep: Bool, perRow: Bool
+    ) {
+        mtpTargetIdentity = ObjectIdentifier(target)
+        self.answers = answers
+        self.promptLengths = promptLengths
+        self.guess = guess
+        masksGrammarInStep = inStep
+        commitsAcceptedPrefixPerRow = perRow
+    }
+
+    func prepare(rows: [CBv2MTPRowCapture]) -> CBv2MTPPreparedCapture {
+        Cursor(
+            rows.map { row in
+                let plan = promptLengths.indices.last { promptLengths[$0] <= row.anchor + 1 }!
+                return (plan, row.anchor - promptLengths[plan] + 1)
+            })
+    }
+
+    func draftStep(
+        tokens: MLXArray, hidden: MLXArray, prepared: CBv2MTPPreparedCapture
+    ) -> (tokens: MLXArray, hidden: MLXArray) {
+        let cursor = prepared as! Cursor
+        defer { cursor.step += 1 }
+        let drafts = cursor.rows.map { row -> Int32 in
+            let index = row.start + cursor.step
+            let answer = answers[row.plan]
+            let right = answer.indices.contains(index) ? answer[index] : 1
+            let any = (index * 97 + row.plan * 31 + 13) % 255 + 1
+            return switch guess {
+            case .right: Int32(right)
+            case .wrong: Int32(right % 255 + 1)
+            case .random: Int32(any)
+            case .mixed: Int32(index % 3 == 2 ? any : right)
+            }
+        }
+        return (MLXArray(drafts), hidden)
+    }
+}
+
+/// Submits `requests` in one frame of the engine's queue, so that no step runs before all of
+/// them have arrived: which rows share a step does not depend on how busy the machine is.
+func cbv2SubmitTogether(_ engine: EngineV2, _ requests: [CBv2Request]) throws
+    -> [AsyncStream<CBv2Event>]
+{
+    var streams: [AsyncStream<CBv2Event>] = []
+    try engine.loopForTesting.onEngineQueueSync {
+        for request in requests { streams.append(try engine.submit(request)) }
+    }
+    return streams
+}
+
+/// Refuses about a quarter of the vocabulary at every position; nothing is allowed at
+/// `deadState`. `previews` false: no pure preview, as most tool grammars. `confirmed` hears of
+/// every confirmed token's new state, on the engine's queue.
+final class CBv2QuarterConstraint: CBv2TokenConstraint, Sendable {
+    let mode: CBv2TokenConstraintMode = .required
+    let initialState = 0
+    let fallbackTokenID = 0
+    let maxTokens: Int
+    let deadState: Int?
+    let previews: Bool
+    let confirmed: (@Sendable (Int) -> Void)?
+
+    init(
+        deadState: Int? = nil, previews: Bool = true, maxTokens: Int = 12,
+        confirmed: (@Sendable (Int) -> Void)? = nil
+    ) {
+        self.confirmed = confirmed
+        self.maxTokens = maxTokens
+        self.deadState = deadState
+        self.previews = previews
+    }
+
+    private func admits(_ token: Int, _ state: Int) -> Bool {
+        state != deadState && (1 ..< 256).contains(token) && (token * 5 + state) % 4 != 1
+    }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        remainingTokens > 0 ? (0 ..< 256).filter { admits($0, state) } : []
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        guard admits(tokenID, state) else { return nil }
+        confirmed?(state + 1)
+        return state + 1
+    }
+    var allowsSpeculativeGrammarPreview: Bool { previews }
+    func previewNextState(state: Int, tokenID: Int) -> Int? {
+        previews && admits(tokenID, state) ? state + 1 : nil
+    }
+    func maskCacheKey(state: Int, remainingTokens: Int) -> Int? {
+        remainingTokens > 0 && state != deadState ? state % 4 : nil
+    }
+}
+
 @Suite("CBv2MTPEngineParity", .serialized)
 struct CBv2MTPEngineParityTests {
     private let vocabSize = 256
@@ -677,16 +794,18 @@ struct CBv2MTPEngineParityTests {
         sampler: CBv2StepSampler = CBv2DefaultSampler(),
         verificationMode: CBv2MTPVerificationMode = .serialTarget,
         maxAutomaticRectangularTokens: Int = 8,
-        constrainedSpeculation: Bool = false,
+        constrainedSpeculation: Bool = false, needsPreview: Bool = false,
+        needsCompany: Bool = false,
         batchedGrammarVerification: Bool = false,
         coupledProposals: Bool = false,
         requestProbeDepth: Int? = nil,
-        adaptiveMaxDepth: Int? = nil
+        adaptiveMaxDepth: Int? = nil,
+        probedDepths: [Int]? = nil
     ) -> EngineV2 {
         let kinds = target.cbv2LayerKinds
         let depth = fixedDepth ?? adaptiveMaxDepth ?? k
         // A request-probe engine is adaptive (no fixed depth) up to `adaptiveMaxDepth ?? k`.
-        let mtpConfig = CBv2MTPConfig(
+        var mtpConfig = CBv2MTPConfig(
             enabled: drafter != nil, maxDraftTokens: depth,
             maxSpeculativeBatch: maxSpeculativeBatch,
             fixedDraftTokens: requestProbeDepth == nil ? depth : nil,
@@ -695,7 +814,10 @@ struct CBv2MTPEngineParityTests {
             constrainedSpeculation: constrainedSpeculation,
             batchedGrammarVerification: batchedGrammarVerification,
             coupledProposals: coupledProposals,
-            requestProbeDepth: requestProbeDepth)
+            requestProbeDepth: requestProbeDepth,
+            probedDraftTokensByDecodeRows: probedDepths)
+        mtpConfig.constrainedSpeculationNeedsPreview = needsPreview
+        mtpConfig.constrainedRowsDraftOnlyInCompany = needsCompany
         return EngineV2(
             model: CBv2SteppableLanguageModelAdapter(target),
             layerKinds: kinds,
@@ -750,6 +872,195 @@ struct CBv2MTPEngineParityTests {
             #expect(
                 metrics.perPositionAccepted[position]
                     <= metrics.perPositionAccepted[position - 1])
+        }
+    }
+
+    /// One to four requests on a drafter without request state: two under a grammar, one of
+    /// which runs dry, one without and one under a grammar again. With the masks in the step or
+    /// at finalize, one width for all rows or each its own, whatever the drafts are: the tokens
+    /// and finish reasons of each request alone in plain decode.
+    @Test(arguments: CBv2ScriptedGuess.allCases, [Float(0), 1])
+    func stepMasksNeedNoRequestState(_ guess: CBv2ScriptedGuess, _ temperature: Float)
+        async throws
+    {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let lengths = [5, 25, 45, 65]
+        func item(_ index: Int) -> CBv2Request {
+            var item = request(
+                id: UInt64(8100 + index),
+                prompt: (0 ..< lengths[index]).map { 1 + ($0 * 7 + index) % 200 }, maxTokens: 12)
+            item.sampling = .init(
+                temperature: temperature, topP: 0.95, topK: temperature > 0 ? 40 : 0,
+                seed: UInt64(70 + index))
+            item.stopTokens = [0]
+            item.tokenConstraint =
+                index == 2 ? nil : CBv2QuarterConstraint(deadState: index == 1 ? 7 : nil)
+            return item
+        }
+        var expected: [CBv2SchedCollected] = []
+        for index in lengths.indices {
+            let alone = makeEngine(target: fixture.target, drafter: nil, maxConcurrent: 1)
+            expected.append(try await run(alone, item(index)))
+            await alone.shutdown()
+        }
+        for rows in 1 ... 4 {
+            for (inStep, perRow) in [(true, true), (true, false), (false, true)] {
+                let engine = makeEngine(
+                    target: fixture.target,
+                    drafter: CBv2StepMaskDrafter(
+                        target: fixture.target, answers: expected.map(\.tokens),
+                        promptLengths: lengths, guess: guess, inStep: inStep, perRow: perRow),
+                    verificationMode: .rectangular, constrainedSpeculation: true,
+                    needsPreview: true)
+                let streams = try cbv2SubmitTogether(engine, (0 ..< rows).map(item))
+                for (index, stream) in streams.enumerated() {
+                    let actual = await cbv2SchedCollect(stream)
+                    let label = "\(rows) rows, request \(index), in step \(inStep)"
+                    #expect(actual.tokens == expected[index].tokens, "\(label)")
+                    #expect(actual.finishReason == expected[index].finishReason, "\(label)")
+                }
+                let metrics = try #require(engine.mtpMetricsSnapshot())
+                await engine.shutdown()
+                #expect(metrics.rounds > 0)
+                if guess == .right { #expect(metrics.acceptedTokens > 0) }
+                let drawn = metrics.controllerFallbacks["grammar_drawn_in_step"] ?? 0
+                #expect(inStep ? drawn > 0 : drawn == 0)
+            }
+        }
+    }
+
+    /// `constrainedRowsDraftOnlyInCompany`: a lone row under a grammar never drafts; beside
+    /// another row it does, and stops when that row has left. A lone free row drafts as ever.
+    @Test func aLoneGrammarRowWaitsForCompany() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        func item(_ index: Int, constrained: Bool = true, maxTokens: Int = 12) -> CBv2Request {
+            var item = request(
+                id: UInt64(8300 + index),
+                prompt: (0 ..< 5 + 20 * index).map { 1 + ($0 * 7 + index) % 200 },
+                maxTokens: maxTokens)
+            item.stopTokens = [0]
+            item.tokenConstraint = constrained ? CBv2QuarterConstraint(maxTokens: maxTokens) : nil
+            return item
+        }
+        func drafted(_ items: [CBv2Request]) async throws -> Int {
+            var expected: [CBv2SchedCollected] = []
+            for item in items {
+                let alone = makeEngine(target: fixture.target, drafter: nil, maxConcurrent: 1)
+                expected.append(try await run(alone, item))
+                await alone.shutdown()
+            }
+            let engine = makeEngine(
+                target: fixture.target,
+                drafter: CBv2StepMaskDrafter(
+                    target: fixture.target, answers: expected.map(\.tokens),
+                    promptLengths: items.map(\.promptTokens.count), guess: .right, inStep: true,
+                    perRow: true),
+                verificationMode: .rectangular, constrainedSpeculation: true, needsPreview: true,
+                needsCompany: true)
+            let streams = try cbv2SubmitTogether(engine, items)
+            for (index, stream) in streams.enumerated() {
+                let actual = await cbv2SchedCollect(stream)
+                #expect(actual.tokens == expected[index].tokens)
+                #expect(actual.finishReason == expected[index].finishReason)
+            }
+            let metrics = try #require(engine.mtpMetricsSnapshot())
+            await engine.shutdown()
+            return metrics.draftedTokens
+        }
+        #expect(try await drafted([item(0)]) == 0)
+        #expect(try await drafted([item(0, constrained: false)]) > 0)
+        let pair = try await drafted([item(0), item(1)])
+        let uneven = try await drafted([item(0, maxTokens: 5), item(1)])
+        #expect(pair > 0 && uneven > 0 && uneven < pair, "\(pair) and \(uneven)")
+    }
+
+    /// A constrained request that joins while another one writes, whatever the drafts are:
+    /// both have the tokens of the request alone. Neither drafts before the other is there. The
+    /// second one is submitted when the first one's grammar confirms its fourth token.
+    @Test(arguments: CBv2ScriptedGuess.allCases, [Float(0), 1])
+    func aGrammarRowJoinsInTheMiddle(_ guess: CBv2ScriptedGuess, _ temperature: Float) async throws
+    {
+        /// Engine queue only until the first request has finished.
+        final class Join: @unchecked Sendable {
+            var submit: (() throws -> AsyncStream<CBv2Event>)?
+            var stream: AsyncStream<CBv2Event>?
+            var draftedBefore: Int?
+        }
+        let join = Join()
+        let fixture = try makeFixture(deterministicTarget: true)
+        let lengths = [5, 65]
+        let joins: @Sendable (Int) -> Void = { state in
+            guard state == 4, let submit = join.submit else { return }
+            join.submit = nil
+            join.stream = try? submit()
+        }
+        let items = [56, 12].enumerated().map { (index: Int, maxTokens: Int) -> CBv2Request in
+            var item = request(
+                id: UInt64(8400 + index),
+                prompt: (0 ..< lengths[index]).map { 1 + ($0 * 7 + index) % 200 },
+                maxTokens: maxTokens)
+            item.sampling = .init(
+                temperature: temperature, topP: 0.95, topK: temperature > 0 ? 40 : 0,
+                seed: UInt64(90 + index))
+            item.stopTokens = [0]
+            item.tokenConstraint = CBv2QuarterConstraint(
+                maxTokens: maxTokens, confirmed: index == 1 ? nil : joins)
+            return item
+        }
+        var expected: [CBv2SchedCollected] = []
+        for item in items {
+            let alone = makeEngine(target: fixture.target, drafter: nil, maxConcurrent: 1)
+            expected.append(try await run(alone, item))
+            await alone.shutdown()
+        }
+        let engine = makeEngine(
+            target: fixture.target,
+            drafter: CBv2StepMaskDrafter(
+                target: fixture.target, answers: expected.map(\.tokens), promptLengths: lengths,
+                guess: guess, inStep: true, perRow: true),
+            verificationMode: .rectangular, constrainedSpeculation: true, needsPreview: true,
+            needsCompany: true)
+        join.submit = {
+            join.draftedBefore = engine.mtpMetricsSnapshot()?.draftedTokens
+            return try engine.submit(items[1])
+        }
+        let first = await cbv2SchedCollect(try engine.submit(items[0]))
+        let joiner = await cbv2SchedCollect(try #require(join.stream))
+        #expect(join.draftedBefore == 0)
+        #expect(joiner.tokens == expected[1].tokens)
+        #expect(joiner.finishReason == expected[1].finishReason)
+        #expect(first.tokens == expected[0].tokens)
+        #expect(first.finishReason == expected[0].finishReason)
+        let metrics = try #require(engine.mtpMetricsSnapshot())
+        await engine.shutdown()
+        #expect(metrics.draftedTokens > 0)
+        #expect(metrics.controllerFallbacks["grammar_drawn_in_step"] ?? 0 > 0)
+    }
+
+    /// `constrainedSpeculationNeedsPreview`: a grammar without a pure preview keeps its row,
+    /// and so the rows beside it, target-only; one with it drafts.
+    @Test func onlyGrammarsWithAPreviewDraft() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        for previews in [true, false] {
+            for needed in [true, false] {
+                var item = request(id: 8200, prompt: [3, 7, 11, 19, 23], maxTokens: 12)
+                item.stopTokens = [0]
+                item.tokenConstraint = CBv2QuarterConstraint(previews: previews)
+                let oracle = makeEngine(target: fixture.target, drafter: nil)
+                let expected = try await run(oracle, item)
+                await oracle.shutdown()
+                let engine = makeEngine(
+                    target: fixture.target, drafter: try realDrafter(fixture),
+                    verificationMode: .rectangular, constrainedSpeculation: true,
+                    needsPreview: needed)
+                let actual = try await run(engine, item)
+                let metrics = try #require(engine.mtpMetricsSnapshot())
+                await engine.shutdown()
+                #expect(actual.tokens == expected.tokens)
+                #expect((metrics.draftedTokens > 0) == (previews || !needed))
+                let drawn = metrics.controllerFallbacks["grammar_drawn_in_step"] ?? 0
+                #expect((drawn > 0) == previews)
+            }
         }
     }
 
@@ -1051,14 +1362,16 @@ struct CBv2MTPEngineParityTests {
         let id = CBv2RequestID(7099)
         var row = CBv2SamplerRow(
             id: id, params: .init(temperature: 0, presencePenalty: 1, topLogprobs: 2),
-            promptTokens: [1], tokenConstraint: CBv2MTPPreviewDraftBranchConstraint(), maxTokens: 12)
+            promptTokens: [1], tokenConstraint: CBv2MTPPreviewDraftBranchConstraint(), maxTokens: 12
+        )
         var scores = [Float](repeating: 0, count: 3 * 64)
         scores[11] = 10
         scores[64 + 20] = 10
         scores[128 + 30] = 10
-        let batch = try #require(sampler.mtpBatchedConstrainedColumns(
-            logits: MLXArray(scores).reshaped([1, 3, 64]), rows: [row], sourceRows: [0],
-            drafts: [10, 20], depth: 2, limit: 3, stepIndex: 0))
+        let batch = try #require(
+            sampler.mtpBatchedConstrainedColumns(
+                logits: MLXArray(scores).reshaped([1, 3, 64]), rows: [row], sourceRows: [0],
+                drafts: [10, 20], depth: 2, limit: 3, stepIndex: 0))
         #expect(batch.tokens.asArray(Int32.self) == [11, 20, 30])
         #expect(sampler.takeStepLogprobs() == nil)
         #expect(sampler.confirmedConstraintState(for: id, outputTokenCount: 0) == 0)
@@ -1552,6 +1865,133 @@ struct CBv2MTPEngineParityTests {
         #expect(speculative.tokens == plain.tokens)
     }
 
+    /// Constant round costs on the real engine: a request drafts at the same places first after loading and again after
+    /// others. Measured costs open a fresh engine with one more window, for the depth nothing has timed yet.
+    @Test(arguments: [true, false])
+    func constantRoundCostsKeepARequestsPlacesAfterOthers(constant: Bool) async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let drafter = try Gemma4CBv2MTPDrafter(
+            drafter: fixture.drafter, target: fixture.target, batchesVerifyColumnsAsDecodeRows: nil,
+            loneRoundCosts: constant ? [1.6, 1.9] : nil)
+        let engine = makeEngine(
+            target: fixture.target, drafter: drafter, maxSpeculativeBatch: 1, maxConcurrent: 1,
+            verificationMode: .automatic, requestProbeDepth: 2, adaptiveMaxDepth: 2)
+        let prompt = makePromptTokens(length: 23, seed: 0xC0, vocabSize: vocabSize)
+        func drafted(_ id: UInt64, _ prompt: [Int]) async throws -> (
+            tokens: [Int], rounds: [Int: Int]
+        ) {
+            let before = engine.mtpMetricsSnapshot()?.depthSelections ?? [:]
+            let answer = try await run(engine, request(id: id, prompt: prompt, maxTokens: 200))
+            let after = try #require(engine.mtpMetricsSnapshot()).depthSelections
+            return (
+                answer.tokens,
+                after.filter { $0.key > 0 }.mapValues { $0 }.merging(before.filter { $0.key > 0 }) {
+                    $0 - $1
+                }
+                .filter { $0.value != 0 }
+            )
+        }
+        let first = try await drafted(1, prompt)
+        for (index, length) in [9, 40].enumerated() {
+            _ = try await drafted(
+                UInt64(2 + index),
+                makePromptTokens(length: length, seed: UInt64(70 + index), vocabSize: vocabSize))
+        }
+        let again = try await drafted(9, prompt)
+        await engine.shutdown()
+        #expect(first.tokens == again.tokens)
+        #expect(first.rounds[2, default: 0] >= 8)
+        #expect((first.rounds == again.rounds) == constant, "\(first.rounds) \(again.rounds)")
+    }
+
+    /// The drafter's factors reach the engine's controller; what the target writes stays the same.
+    @Test func roundCostFactorsReachTheEngine() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let prompt = makePromptTokens(length: 23, seed: 0xC0, vocabSize: vocabSize)
+        func counted() -> UInt64 { CBv2WayCounts.bySize(.scaledRoundCosts).values.reduce(0, +) }
+        var answers: [[Int]] = []
+        for factors in [nil, [.init(1.05), .init(1.04)]] as [[CBv2MTPRoundCostFactor]?] {
+            let drafter = try Gemma4CBv2MTPDrafter(
+                drafter: fixture.drafter, target: fixture.target,
+                batchesVerifyColumnsAsDecodeRows: nil,
+                loneRoundCostFactors: factors)
+            let engine = makeEngine(
+                target: fixture.target, drafter: drafter, maxSpeculativeBatch: 1, maxConcurrent: 1,
+                verificationMode: .automatic, requestProbeDepth: 2, adaptiveMaxDepth: 2)
+            let before = counted()
+            for id in 0 ..< 2 {
+                answers.append(
+                    try await run(
+                        engine, request(id: UInt64(id + 1), prompt: prompt, maxTokens: 120)
+                    ).tokens)
+            }
+            await engine.shutdown()
+            if factors != nil { #expect(counted() > before) }
+        }
+        #expect(Set(answers).count == 1)
+    }
+
+    /// Each request's windows take the factor of its own kind, counted by kind, one after the other on one engine.
+    @Test func roundCostFactorsFollowTheRequestsKind() async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let drafter = try Gemma4CBv2MTPDrafter(
+            drafter: fixture.drafter, target: fixture.target, batchesVerifyColumnsAsDecodeRows: nil,
+            loneRoundCostFactors: [.init(greedy: 1.03, drawn: 1.09), .init(1.04)])
+        let engine = makeEngine(
+            target: fixture.target, drafter: drafter, maxSpeculativeBatch: 1, maxConcurrent: 1,
+            verificationMode: .automatic, requestProbeDepth: 2, adaptiveMaxDepth: 2)
+        let prompt = makePromptTokens(length: 23, seed: 0xC0, vocabSize: vocabSize)
+        func counted(_ way: CBv2WayCounts.Way) -> UInt64 {
+            CBv2WayCounts.bySize(way).values.reduce(0, +)
+        }
+        let requests: [(CBv2SamplingParams, draws: Bool)] = [
+            (.init(temperature: 0), false),
+            (.init(temperature: 0.8, topP: 0.95, topK: 16, seed: 42), true),
+            (.init(temperature: 0, topP: 0.95, topK: 16), false),
+            (.init(temperature: 1, seed: 7), true),
+        ]
+        for (index, (sampling, draws)) in requests.enumerated() {
+            let before = (counted(.scaledGreedyWindows), counted(.scaledDrawnWindows))
+            var asked = request(id: UInt64(index + 1), prompt: prompt, maxTokens: 120)
+            asked.sampling = sampling
+            _ = try await run(engine, asked)
+            let taken = (
+                counted(.scaledGreedyWindows) - before.0, counted(.scaledDrawnWindows) - before.1
+            )
+            #expect((taken.0 > 0) == !draws && (taken.1 > 0) == draws, "request \(index): \(taken)")
+        }
+        await engine.shutdown()
+    }
+
+    @Test func roundCostFactorsTakeOnlyNumbersInRange() {
+        func both(_ factors: Double...) -> [CBv2MTPRoundCostFactor] { factors.map { .init($0) } }
+        #expect(Gemma4CBv2MTPDrafter.roundCostFactors("1.05,1.04") == both(1.05, 1.04))
+        #expect(Gemma4CBv2MTPDrafter.roundCostFactors(" 0.97 , 2 ") == both(0.97, 2))
+        #expect(
+            Gemma4CBv2MTPDrafter.roundCostFactors("1.029/1.034,1.025")
+                == [.init(greedy: 1.029, drawn: 1.034), .init(1.025)])
+        #expect(
+            Gemma4CBv2MTPDrafter.roundCostFactors("1.04, 1.02 / 1.03")
+                == [.init(1.04), .init(greedy: 1.02, drawn: 1.03)])
+        for raw in [
+            nil, "", "0", "off", "1.05,", "1.05;1.04", "0.4,1", "1,2.1", "1.05,nan",
+            "1,1,1,1,1,1,1,1", "/", "1.03/",
+            "/1.03,1", "1.03/1.04/1.05", "1.03/2.1,1", "1.03//1.04",
+        ] {
+            #expect(Gemma4CBv2MTPDrafter.roundCostFactors(raw) == nil, "\(raw ?? "unset")")
+        }
+    }
+
+    @Test func roundCostsTakeOnlyNumbersInRange() {
+        #expect(Gemma4CBv2MTPDrafter.roundCosts("1.60,1.83") == [1.6, 1.83])
+        #expect(Gemma4CBv2MTPDrafter.roundCosts(" 1.5 , 2 ") == [1.5, 2])
+        for raw in [
+            nil, "", "0", "off", "1.6,", "1.6;1.8", "0.9,1.8", "1.6,nan", "1,1,1,1,1,1,1,1",
+        ] {
+            #expect(Gemma4CBv2MTPDrafter.roundCosts(raw) == nil, "\(raw ?? "unset")")
+        }
+    }
+
     /// Request-probe mode under the automatic verification envelope (`B * (1 + depth) <= limit`): 8 on M3-M5 with 2-4
     /// concurrent requests, 4 on M1/M2 with 1-2. The assistant's random drafts are rejected, so ordinary decode must win
     /// after the probe and the measuring windows, and the controller never asks for a depth the envelope refuses.
@@ -1596,6 +2036,46 @@ struct CBv2MTPEngineParityTests {
         #expect(
             metrics.depthSelections[0, default: 0] >= maxTokens / 2,
             "ordinary decode steps: \(metrics.depthSelections)")
+    }
+
+    /// With a depth table two to four rows draft at their own depth from the start, and a request that writes alone
+    /// afterwards opens with its probe and stays within the first entry. Greedy tokens equal target-only decode.
+    @Test(arguments: [2, 3, 4])
+    func companyDraftsByTableAndALoneRequestStillProbes(_ rows: Int) async throws {
+        let fixture = try makeFixture(deterministicTarget: true)
+        let table = [2, 2, 1, 1, 0]
+        let prompts = (0 ... rows).map { row in
+            makePromptTokens(
+                length: 9 + row * 6, seed: UInt64(700 + rows * 10 + row), vocabSize: vocabSize)
+        }
+        var expected: [[Int]] = []
+        for (row, prompt) in prompts.enumerated() {
+            expected.append(
+                try await baseline(fixture, prompt: prompt, maxTokens: 96, id: UInt64(row + 1))
+                    .tokens)
+        }
+        let engine = makeEngine(
+            target: fixture.target, drafter: try realDrafter(fixture), maxSpeculativeBatch: 4,
+            verificationMode: .automatic, requestProbeDepth: 2, adaptiveMaxDepth: 4,
+            probedDepths: table)
+        let streams = try (0 ..< rows).map { row in
+            try engine.submit(request(id: UInt64(row + 1), prompt: prompts[row], maxTokens: 96))
+        }
+        for (row, stream) in streams.enumerated() {
+            #expect(await cbv2SchedCollect(stream).tokens == expected[row], "B=\(rows) row \(row)")
+        }
+        let company = try #require(engine.mtpMetricsSnapshot())
+        #expect(company.controllerFallbacks["probed_by_rows", default: 0] > 10)
+        #expect(
+            company.depthSelections[table[rows - 1], default: 0] > 10, "\(company.depthSelections)")
+        let probes = company.controllerFallbacks["probe", default: 0]
+        let alone = try await run(
+            engine, request(id: UInt64(rows + 1), prompt: prompts[rows], maxTokens: 96))
+        let metrics = try #require(engine.mtpMetricsSnapshot())
+        await engine.shutdown()
+        #expect(alone.tokens == expected[rows])
+        #expect(metrics.controllerFallbacks["probe", default: 0] > probes)
+        #expect(metrics.depthSelections.keys.allSatisfy { $0 <= 2 }, "\(metrics.depthSelections)")
     }
 
     @Test func b2AndB4RaggedBatchesMatchSoloTargetDecode() async throws {

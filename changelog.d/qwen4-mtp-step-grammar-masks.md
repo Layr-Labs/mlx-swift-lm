@@ -1,0 +1,1 @@
+- Qwen4 can draw constrained rows inside the verify step (`DARKBLOOM_QWEN4_MTP_GRAMMAR_STEP_MASKS=1`, off by default): the host builds the masks of all verified positions from the drafts while the GPU runs the layers. A JSON answer, at any temperature, no longer takes the early draft from the requests beside it and needs no launch per position.

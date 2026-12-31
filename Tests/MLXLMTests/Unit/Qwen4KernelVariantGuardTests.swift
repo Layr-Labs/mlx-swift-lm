@@ -44,6 +44,7 @@ extension UnitTests {
             "Libraries/MLXLMCommon/AffineQuantizedVectors.swift",
             "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2ParallelArgMax.swift",
             "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2TopKFirstDraw.swift",
+            "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2TopPDraw.swift",
             "Libraries/MLXLMCommon/ContinuousBatchingV2/CBv2TopTwo.swift",
             "Libraries/MLXLMCommon/ExactGeGLU.swift",
             "Libraries/MLXLMCommon/GatedDelta.swift",
@@ -168,6 +169,21 @@ extension UnitTests {
             window("Qwen4ExpPlaneHead.swift", "TC = rows", "for rows in 2 ... 4"),
             window("Qwen4ExpVerifyTile8.swift", "TC = rows", "for rows in 2 ... 4"),
             Entry(
+                "Qwen4ExpHCCohort.swift", ["ROWS = rows", "CHUNK = chunk(rows)"],
+                .bounded(
+                    variants: "6, 8, 9, 12", "joint rows, all prepared at load", owner: "DECODE",
+                    relies: [("Qwen4ExpHCCohort.swift", "static let widths = [6, 8, 9, 12]")])),
+            Entry(
+                "Qwen4ExpWideSelect.swift", [#"\(blocks)"#],
+                .bounded(
+                    variants: "8, 16, 32", "keys a subtile, one value per process", owner: "DECODE",
+                    relies: [
+                        (
+                            "Qwen4ExpWideSelect.swift",
+                            #"return raw == "8" ? 8 : raw == "16" ? 16 : 32"#
+                        )
+                    ])),
+            Entry(
                 "Qwen4ExpVerifyTile8.swift", [#"\(rows)"#],
                 .bounded(
                     variants: "2 or ROWS", "literal Metal loop bounds", owner: "MTP",
@@ -289,6 +305,31 @@ extension UnitTests {
             Entry(
                 "Qwen4ExpHCPrefillNax.swift", ["DB = sm == 1"],
                 .bounded(variants: "true, false", "double buffering", owner: "PREFILL", relies: [])),
+            Entry(
+                "Qwen4ExpHCPrefillDown.swift", ["P = plan.down", "IP = plan.inject"],
+                .bounded(
+                    variants: "3 (4 + 32 to 512 rows, 4 + 16 to 1,024, 2 + 8 to 2,048)",
+                    "MLX's K partitions for the down and inject banks at a prompt window's width; "
+                        + "the load-time comparison compiles all three",
+                    owner: "PREFILL",
+                    relies: [
+                        (
+                            "Qwen4ExpHCPrefillDown.swift",
+                            "guard (449 ... 2048).contains(rows) else { return nil }"
+                        ),
+                        (
+                            "Qwen4ExpHCPrefillDown.swift",
+                            "while split < 4, tiles * split * 2 <= 256"
+                        ),
+                        (
+                            "Qwen4ExpHCPrefillDown.swift",
+                            "static let wideChecks = [449, 480, 513, 700, 1024, 1025, 1601, 2048]"
+                        ),
+                        (
+                            "Qwen4ExpHCPrefillDown.swift",
+                            "CBv2Qwen4HCInjectDirect.partitions(rows: rows, inputs: 8192)"
+                        ),
+                    ])),
             Entry(
                 "Qwen4ExpHCUpmixLanes.swift", ["PACKS_PER_THREAD = packs"],
                 .perModel("HC projection width")),
@@ -568,6 +609,58 @@ extension UnitTests {
                     variants: "1, 2, 4, 8, 16, 32 (default 32)", "the value partitions",
                     owner: "DECODE", relies: [valuePartitions])),
             Entry(
+                "Qwen4ExpCacheAttention.swift",
+                [
+                    "DC = min(64, Rows.headDim / partitions)", "OPARTS = partitions",
+                    #"\(bindings)"#, #"\(cases)"#, #"\(position)"#,
+                    #"\(row(bindings: bindings, segment: segment, start: start, position: "selected_pos[k]", values: false))"#,
+                ],
+                .bounded(
+                    variants: "8, 16, 32",
+                    "the value partitions; always eight segments; the position is one of two texts",
+                    owner: "OP3",
+                    relies: [
+                        valuePartitions, ("PagedJointPages.swift", "static let segmentLimit = 8"),
+                    ])),
+            Entry(
+                "ExactGeGLU.swift", ["W = width"],
+                .perModel("Gemma's gate and up width: the dense one and the experts'")),
+            Entry(
+                "Qwen4ExpAttentionPlaces.swift",
+                ["OPARTS = partitions", #"\(cases)"#, #"\(resident)"#],
+                .bounded(
+                    variants: "1", "always 32 value partitions and eight segments", owner: "C",
+                    relies: [
+                        ("Qwen4ExpAttentionPlaces.swift", "static let gqa = 8, partitions = 32"),
+                        ("PagedJointPages.swift", "static let segmentLimit = 8"),
+                    ])),
+            Entry(
+                "Qwen4ExpSelectTiles.swift", [#"\(bindings)"#, #"\(select)"#],
+                .bounded(
+                    variants: "1, 2, 4, 8", "the rows' binding class (the index pair's scores)",
+                    owner: "C",
+                    relies: [
+                        (
+                            "Qwen4ExpBatchedSparseSelect.swift",
+                            "static let bindingClasses = [1, 2, 4, 8]"
+                        )
+                    ])),
+            Entry(
+                "Qwen4ExpSelectTiles.swift", [#"\(count)"#],
+                .bounded(
+                    variants: "2", "one of two texts: where the kernel reads a row's blocks",
+                    owner: "C",
+                    relies: [
+                        ("Qwen4ExpSelectTiles.swift", #"count: "scores_shape[2]")"#),
+                        ("Qwen4ExpSelectTiles.swift", #"count: "row_blocks[row]")"#),
+                    ])),
+            Entry(
+                "Qwen4ExpPackedHead.swift", ["TC = rows"],
+                .bounded(
+                    variants: "4, 6, 8", "the group head's row counts, all built at load",
+                    owner: "TC",
+                    relies: [("Qwen4ExpPackedHead.swift", "static let groupWidths = [4, 6, 8]")])),
+            Entry(
                 "Qwen4ExpBatchedSparseSelect.swift", [#"\(bindings)"#, #"\(select)"#],
                 .bounded(
                     variants: "1, 2, 4, 8", "the rows' binding class (stage B's score kernel)",
@@ -738,6 +831,11 @@ extension UnitTests {
                 .bounded(
                     variants: "1, 4, 8, 17", "segment binding classes",
                     owner: "base CBv2 paged (nearest BATCH)", relies: [bindingClasses])),
+            Entry(
+                "PagedJointSelectedGather.swift", [#"\(copies)"#, #"\(bindings)"#],
+                .bounded(
+                    variants: "1, 4, 8, 17", "segment binding classes, all compiled at load",
+                    owner: "OP3", relies: [bindingClasses])),
             Entry(
                 "PagedCoveringRangeGather.swift", [#"\(copies)"#, #"\(bindings)"#],
                 .bounded(

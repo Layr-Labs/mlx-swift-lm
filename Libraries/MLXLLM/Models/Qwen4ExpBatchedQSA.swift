@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+
 #if canImport(os)
 import os
 #endif
@@ -175,6 +176,27 @@ public enum Qwen4ExpMultirow {
         return !["0", "false", "off", "no"].contains(raw ?? "")
     }()
 
+    /// Rows that carry their own positions (a request with images) share the
+    /// exact multirow path of text rows: one rotary launch over the batch
+    /// (`Qwen4ExpAttention.rotatedRows`), the dense rows' one bank attention,
+    /// and layers submitted while the step is still being built. Each row
+    /// keeps the bits of its one-request call.
+    /// On by default on an M5 Ultra only (`Qwen4ExpImageRowDefault`).
+    /// `DARKBLOOM_QWEN4_MULTIROW_POSITIONS=0` attends every row of a batch that
+    /// holds one alone and submits the step once, as before.
+    static let rowPositionsKey = "DARKBLOOM_QWEN4_MULTIROW_POSITIONS"
+    static let rowPositionsByEnvironment = rowPositionsEnabled(
+        environment: Qwen4ExpEnvironment.snapshot)
+    static func rowPositionsEnabled(
+        environment: [String: String], gpu: String = Qwen4ExpImageRowDefault.gpu
+    ) -> Bool {
+        Qwen4ExpImageRowDefault.isOn(environment[rowPositionsKey], gpu: gpu)
+    }
+    /// Tests only (nil: the environment's choice). A static, not a task
+    /// local: the engine runs the forward on its own queue.
+    nonisolated(unsafe) static var rowPositionsForTesting: Bool?
+    static var rowPositions: Bool { rowPositionsForTesting ?? rowPositionsByEnvironment }
+
     static let denseRows: Bool = {
         let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MULTIROW_DENSE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -199,6 +221,17 @@ public enum Qwen4ExpMultirow {
     nonisolated(unsafe) static var mixedDenseRowsForTesting: Bool?
     static var mixedDenseRows: Bool { mixedDenseRowsForTesting ?? mixedDenseRowsByEnvironment }
 
+    /// The rows past the QSA budget of a batch that also holds rows below it take the launches of
+    /// a batch of their own (`Qwen4ExpAttention.attendLongRows`): one index window, one
+    /// selection, one K/V write and one attention, where each went alone because one short
+    /// request was there. Off unless `DARKBLOOM_QWEN4_MIXED_LONG_ROWS=1`.
+    static let mixedLongRowsByEnvironment =
+        Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_MIXED_LONG_ROWS"] == "1"
+    /// Tests only (nil: the environment's choice). A static, not a task
+    /// local: the engine runs the forward on its own queue.
+    nonisolated(unsafe) static var mixedLongRowsForTesting: Bool?
+    static var mixedLongRows: Bool { mixedLongRowsForTesting ?? mixedLongRowsByEnvironment }
+
     /// Decode-shaped multirow input `[B, 1, ...]` with `2 ... maximumRows` rows.
     static func isMultirowDecode(_ x: MLXArray) -> Bool {
         x.ndim >= 2 && x.dim(1) == 1 && (2 ... maximumRows).contains(x.dim(0))
@@ -207,6 +240,44 @@ public enum Qwen4ExpMultirow {
     /// Multirow decode rows or MTP cohort verify windows `[B, T, ...]`:
     /// `2 ... maximumRows` rows of `1 ... maximumWindow` tokens. Qwen4 has no
     /// packed prefill, so a multirow call is never a prompt chunk.
+    /// `DARKBLOOM_QWEN4_COHORT_ONE_WINDOW=1`: a verify window of several requests with two to
+    /// four rows together runs its mixers, projections and experts as one request's window of
+    /// that many rows. None of them looks at another row, and each launch is checked bit for bit
+    /// at load, so a row's values don't depend on whose it is. Attention and GDN stay per request.
+    static let oneWindowEnabled =
+        Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_COHORT_ONE_WINDOW"] == "1"
+
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var oneWindowOverride: Bool?
+
+    static func asOneWindow(rows: Int, width: Int) -> Bool {
+        (oneWindowOverride ?? oneWindowEnabled) && rows > 1 && width > 1
+            && (rows * width <= 4 || largerWindows.contains(rows * width))
+    }
+
+    /// `DARKBLOOM_QWEN4_COHORT_WINDOW_ROWS=N` (with `COHORT_ONE_WINDOW=1`; unset: 4): windows of
+    /// 6, 8, 9 and 12 rows, up to N, run their experts as one window too and search the output
+    /// head in one pass. No kernel table lists these widths, so a load takes the launches on
+    /// their bits alone. Mixers have their own launches (`Qwen4ExpHCCohort`); one launch for the
+    /// 8-bit projections of all rows cost the whole step more than it saved.
+    static let largerWindows: [Int] = {
+        let raw = Qwen4ExpEnvironment.processSnapshot["DARKBLOOM_QWEN4_COHORT_WINDOW_ROWS"]
+        guard oneWindowEnabled, let widest = raw.flatMap({ Int($0) }) else { return [] }
+        return [6, 8, 9, 12].filter { $0 <= widest }
+    }()
+
+    /// The rows of the larger window whose experts run or are being checked: they keep the
+    /// row kernels past the width where a lone request's calls change to matrix kernels.
+    @TaskLocal static var largerWindowRows: Int?
+
+    /// `body` as the experts of a joint window of `rows` rows run: never sorted, and with more
+    /// than four rows on `largerWindowRows`.
+    static func withExperts<T>(rows: Int, _ body: () throws -> T) rethrows -> T {
+        try $largerWindowRows.withValue(rows > 4 ? rows : nil) {
+            try SwitchGLUSortScope.$minimumAssignments.withValue(Int.max, operation: body)
+        }
+    }
+
     static func isMultirowWindow(_ x: MLXArray) -> Bool {
         x.ndim >= 2 && (2 ... maximumRows).contains(x.dim(0))
             && (1 ... maximumWindow).contains(x.dim(1))
@@ -248,6 +319,20 @@ final class Qwen4ExpIndexRowBatch {
     private var positions: MLXArray?
     private var owners: [ObjectIdentifier] = []
     private var handed: [(keys: MLXArray, positions: MLXArray)] = []
+
+    /// A row of the bank appended a window by itself (`updateIndexer`). That
+    /// write goes into the very arrays the bank handed out, so their identity
+    /// no longer tells that the bank holds the row's history: drop the bank.
+    /// The next cohort append copies every row's own history into a new one.
+    func forget(_ cache: any CBv2Qwen4GatheredCache) {
+        guard !owners.isEmpty, let row = (cache as? PagedLayerCache)?.rows.first,
+            owners.contains(ObjectIdentifier(row))
+        else { return }
+        keys = nil
+        positions = nil
+        owners = []
+        handed = []
+    }
 
     /// Append `rawKeys` `[B, L, D]` and text `positions` `[B, L]` at each row's
     /// `offsets[row]` with `updateIndexer`'s frontier rules. False (nothing
@@ -370,6 +455,24 @@ enum Qwen4ExpBatchedQSA {
         environment[environmentKey] == "1"
     }
 
+    /// The `[B, L]` text form of a multirow window's positions, and which rows
+    /// carry their own; every other row's values are its cache-offset ramp
+    /// (`CBv2PositionState.decodeTextPositionIds`). Nil for one row, for
+    /// broadcast planes and with `Qwen4ExpMultirow.rowPositions` off.
+    static func rowPositions(
+        _ positions: MLXArray?, batch: Int, length: Int
+    ) -> (positions: MLXArray, explicit: [Bool])? {
+        guard Qwen4ExpMultirow.rowPositions, batch > 1, let positions,
+            positions.ndim == 2, positions.shape == [batch, length], positions.dtype == .int32
+        else { return nil }
+        return (
+            positions,
+            (0 ..< batch).map {
+                CBv2Qwen4PositionScope.explicitPosition(row: $0, batch: batch) ?? true
+            }
+        )
+    }
+
     /// Text positions are [B,L]; M-RoPE positions are [3,B,L]. Preserve the
     /// request's complete three-plane slice, including non-text history.
     static func positions(_ positions: MLXArray?, row: Int, batch: Int, length: Int) -> MLXArray? {
@@ -391,6 +494,23 @@ enum Qwen4ExpBatchedQSA {
             positions.ndim == 3 && positions.shape == [3, batch, length],
             "Qwen4 batched positions must retain a distinct request axis")
         return positions[0..., row ..< row + 1, 0...]
+    }
+}
+
+/// Attention calls whose rows with their own positions took the shared
+/// multirow path: rotated together, and attended by one bank call.
+public enum Qwen4ExpRowPositionsInvocation {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var rotated = 0
+    nonisolated(unsafe) private static var attended = 0
+    static func record(rotated: Int = 0, attended: Int = 0) {
+        lock.withLock {
+            self.rotated += rotated
+            self.attended += attended
+        }
+    }
+    public static func snapshot() -> (rotated: Int, attended: Int) {
+        lock.withLock { (rotated, attended) }
     }
 }
 

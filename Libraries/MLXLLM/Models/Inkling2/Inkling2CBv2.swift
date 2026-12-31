@@ -129,7 +129,7 @@ final class Inkling2EngineStepState: Inkling2StepState {
     private var zeroSingleRowSlot: PackedConvSlot?
     private var outputs: [Int: [Inkling2ConvKind: (state: MLXArray, input: MLXArray)]] = [:]
     // The current prefill visit stages this together with its two post-convolution states.
-    private var packedPrefillKV: (slot: Int, conv: MLXArray)?
+    private(set) var packedPrefillKV: (slot: Int, conv: MLXArray)?
     private(set) var stagedRoots: [MLXArray] = []
     private(set) var flushedStagedRootCount = 0
     private var pendingFlushSlots: [Int] = []
@@ -783,8 +783,11 @@ extension Inkling2Model: CBv2DecodeCommandBufferLimitsProviding {
     static let decodeCommandBufferOperationsKey = "DARKBLOOM_INKLING2_DECODE_CB_OPS"
     static let decodeCommandBufferOperations = resolvedDecodeOperations()
 
-    static func resolvedDecodeOperations(environment: [String: String] = Inkling2Env.current) -> Int? {
-        commandBufferOperations(Inkling2Env.raw(decodeCommandBufferOperationsKey, environment: environment))
+    static func resolvedDecodeOperations(environment: [String: String] = Inkling2Env.current)
+        -> Int?
+    {
+        commandBufferOperations(
+            Inkling2Env.raw(decodeCommandBufferOperationsKey, environment: environment))
     }
 
     public var prefillCommandBufferLimits: GPU.CommandBufferLimits? {

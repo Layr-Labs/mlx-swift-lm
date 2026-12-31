@@ -415,7 +415,8 @@ extension SchedulerV2 {
         // The projection does not model the opt-in prompt-row ceiling, so it
         // refuses to forecast under it.
         // The existing forecast cannot bound rotating cells and credit holds.
-        guard config.schedulerPolicy == .current, !fairShareConfigured, config.maxConcurrentPartialPrefills == 1,
+        guard config.schedulerPolicy == .current, !fairShareConfigured,
+            config.maxConcurrentPartialPrefills == 1,
             config.maxConcurrentRequests > 0,
             config.maxBatchedTokensPerStep > 0,
             config.prefillChunkSize > 0,
@@ -428,6 +429,9 @@ extension SchedulerV2 {
         }
         guard record(for: id) != nil else {
             return .unbounded(reason: .targetMissing)
+        }
+        guard arrivalOrderTurn() == nil else {
+            return .unbounded(reason: .unsupportedScheduler)
         }
         // A grid cell that did not fit holds a first claim on the next step
         // (`prefillChunkAlignment`); the projection does not model the claim.
@@ -1208,7 +1212,8 @@ extension SchedulerV2 {
             var projectedAssignments: [CBv2ProjectionAssignment] = []
             projectedAssignments.reserveCapacity(inFlightAssignments.count)
             for assignment in inFlightAssignments {
-                if assignment.numTokens == 1, rows[assignment.id] == nil, Self.retiredInFlightEnabled,
+                if assignment.numTokens == 1, rows[assignment.id] == nil,
+                    Self.retiredInFlightEnabled,
                     record(for: assignment.id) == nil
                 {
                     // Finished at the predecessor's finalization: its launched

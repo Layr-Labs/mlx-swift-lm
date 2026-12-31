@@ -8,6 +8,8 @@ struct CBv2MTPCommittedGoodputClock {
     struct Sample: Equatable {
         let wallTimeNanos: UInt64
         let committedTokens: Int
+        /// The part of `wallTimeNanos` the plain steps before the round took.
+        var seedNanos: UInt64 = 0
     }
 
     private var previousRows: Set<CBv2RequestID> = []
@@ -65,6 +67,7 @@ struct CBv2MTPCommittedGoodputClock {
         defer { pendingSeed = nil }
         return Sample(
             wallTimeNanos: interval &+ (pendingSeed?.wallTimeNanos ?? 0),
-            committedTokens: committedTokens + (pendingSeed?.committedTokens ?? 0))
+            committedTokens: committedTokens + (pendingSeed?.committedTokens ?? 0),
+            seedNanos: pendingSeed?.wallTimeNanos ?? 0)
     }
 }

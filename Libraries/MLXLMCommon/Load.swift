@@ -48,6 +48,18 @@ private func prefetchShards(_ urls: [URL]) {
 private func prefetchShards(_ urls: [URL]) {}
 #endif
 
+/// The files to give the read-ahead hint. A file with a verified source is left out: the source
+/// reads around the file cache, or has just filled it, so the hint would only read the file from
+/// disk again beside the load and leave a copy of it in memory. `DARKBLOOM_FAST_WEIGHT_READ=0`
+/// gives every file the hint.
+func shardsToPrefetch(
+    _ files: [CheckpointFile],
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> [URL] {
+    let all = environment["DARKBLOOM_FAST_WEIGHT_READ"] == "0"
+    return files.filter { all || $0.source == nil }.map(\.url)
+}
+
 /// One tensor's byte range in a safetensors file, from the file's own header.
 struct SafetensorSpan {
     let name: String
@@ -230,10 +242,12 @@ func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bo
 
 /// Only tensors whose names pass `isRead` are read. A file with a verified source is read only
 /// through it, header included; the mapped loader, which maps files by path, reads only a load
-/// with no verified file.
+/// with no verified file. Files whose tensors were held in memory when they were verified are not
+/// read again (`HeldWeightTensors`).
 func loadModelCheckpoint(files: [CheckpointFile], isRead: @escaping @Sendable (String) -> Bool)
     throws -> ModelCheckpoint
 {
+    if let held = HeldWeightTensors.checkpoint(files: files, isRead: isRead) { return held }
     if MappedWeightResidency.isEnabled(), files.allSatisfy({ $0.source == nil }),
         let mapped =
             (try? MappedWeightLoading.loadModelCheckpoint(urls: files.map(\.url), isRead: isRead))
@@ -320,6 +334,41 @@ func loadModelCheckpoint(files: [CheckpointFile], isRead: @escaping @Sendable (S
 /// filter is only for checkpoint tensors the model proves it will never
 /// materialize (for example Qwen4's SSD-backed learned PLE table).
 public typealias CheckpointWeightLoadFilter = @Sendable (String) -> Bool
+
+/// Lets a caller of a model load follow it. The closures run on the loading thread.
+public struct WeightLoadObserver: Sendable {
+    /// Called once when `loadWeights` starts, with the model built from its configuration. Its
+    /// parameters are placeholders until the weights are installed: only its shape is final.
+    public var willReadWeights: @Sendable (_ model: BaseLanguageModel) -> Void
+    /// Called once when `loadWeights` has every weight in memory and will not read its files
+    /// again, with the files whose every loaded byte came from a verified source
+    /// (``WeightFileSnapshot``): the source checked the bytes in the buffer they were loaded
+    /// into, so a change to one of these files since its verification either failed the load
+    /// or did not reach the model. A file read by its path is not among them. Not called by a
+    /// load that keeps reading its files (mapped weights, a table left on disk).
+    public var didReadWeights: @Sendable (_ verified: [URL]) -> Void
+    /// Called once before a model times kernels against each other. Return when the caller's
+    /// own work no longer uses the CPU or the GPU.
+    public var willTimeKernels: @Sendable () -> Void
+
+    public init(
+        willReadWeights: @escaping @Sendable (_ model: BaseLanguageModel) -> Void = { _ in },
+        didReadWeights: @escaping @Sendable (_ verified: [URL]) -> Void = { _ in },
+        willTimeKernels: @escaping @Sendable () -> Void = {}
+    ) {
+        self.willReadWeights = willReadWeights
+        self.didReadWeights = didReadWeights
+        self.willTimeKernels = willTimeKernels
+    }
+
+    @TaskLocal public static var current: WeightLoadObserver?
+}
+
+/// Implemented by models that choose between checked kernels by their measured time while they
+/// prepare their inference state. Other work on the machine can change such a choice.
+public protocol LoadTimeKernelTiming {
+    var timesKernelsAtLoad: Bool { get }
+}
 
 /// Implemented by models that must exclude some checkpoint tensors before
 /// bulk materialization. The returned closure must capture only immutable,
@@ -650,6 +699,7 @@ public func loadWeights(
         }
     }
 
+    WeightLoadObserver.current?.willReadWeights(model)
     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
     let weightFiles = try checkpointFiles(
         in: modelDirectory,
@@ -712,7 +762,7 @@ public func loadWeights(
         // would explicitly pull the 30 GiB SSD table into the unified buffer
         // cache even though the key filter below never evaluates those arrays.
         if filterOwner?.skipWholeShardPrefetch != true {
-            prefetchShards(weightFiles.map(\.url))
+            prefetchShards(shardsToPrefetch(weightFiles))
             mark("rdadvise")
         } else {
             mark("rdadvise skipped (checkpoint filter)")
@@ -783,6 +833,19 @@ public func loadWeights(
             mark("bf16 convert")
         }
 
+        if let observer = WeightLoadObserver.current {
+            // The loader evaluated every array it read, so the files are done with
+            // unless an array maps one or the model reads a table from them.
+            if packedCheckpoint == nil, mappedRangeHolders.isEmpty,
+                filterOwner?.skipWholeShardPrefetch != true
+            {
+                observer.didReadWeights(weightFiles.filter { $0.source != nil }.map(\.url))
+            }
+            if (model as? any LoadTimeKernelTiming)?.timesKernelsAtLoad == true {
+                observer.willTimeKernels()
+            }
+        }
+
         // Build derived inference-only state and realize the model while the loader
         // still has exclusive access. Forward passes must remain read-only.
         materializeModelForInference(model)
@@ -831,18 +894,21 @@ public func loadWeights(
     let model = SendableBox(model)
     try await withCheckedThrowingContinuation {
         (continuation: CheckedContinuation<Void, any Error>) in
+        let observer = WeightLoadObserver.current
         DispatchQueue.global(qos: .userInitiated).async {
-            // The caller's withError does not reach this thread.
+            // The caller's withError and task-local values do not reach this thread.
             continuation.resume(
                 with: Result {
-                    try withLoaderThreadError {
-                        try loadWeights(
-                            modelDirectory: modelDirectory, model: model.consume(),
-                            quantization: quantization,
-                            perLayerQuantization: perLayerQuantization,
-                            weightFileSelection: weightFileSelection,
-                            excludedComponents: excludedComponents,
-                            componentLoading: componentLoading)
+                    try WeightLoadObserver.$current.withValue(observer) {
+                        try withLoaderThreadError {
+                            try loadWeights(
+                                modelDirectory: modelDirectory, model: model.consume(),
+                                quantization: quantization,
+                                perLayerQuantization: perLayerQuantization,
+                                weightFileSelection: weightFileSelection,
+                                excludedComponents: excludedComponents,
+                                componentLoading: componentLoading)
+                        }
                     }
                 })
         }

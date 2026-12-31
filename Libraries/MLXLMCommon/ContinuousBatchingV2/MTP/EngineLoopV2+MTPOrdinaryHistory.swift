@@ -56,7 +56,7 @@ extension EngineLoopV2 {
     ) -> [(id: CBv2RequestID, index: Int, preemptions: Int)] {
         guard mtpFeedsHistoryFromOrdinaryDecode else { return [] }
         return ids.enumerated().compactMap { index, id in
-            guard let rec = scheduler.record(for: id), mtpHistoryEligible(rec),
+            guard let rec = scheduler.record(for: id), mtpPlanHistoryEligible(rec),
                 let state = kvStates[id], Self.mtpStorageEligible(state)
             else { return nil }
             return (id, index, rec.preemptionCount)
@@ -78,9 +78,10 @@ extension EngineLoopV2 {
         var maintenance: [MLXArray] = []
         for (id, index, preemptions) in history.rows {
             // A chained plan may preempt a row of this in-flight step; its
-            // history was released and restarts with the recompute.
+            // history was released and restarts with the recompute. So was the
+            // history of an image row a later plan holds (`mtpHoldsMediaRow`).
             guard !step.discard.contains(id), let rec = scheduler.record(for: id),
-                rec.preemptionCount == preemptions
+                rec.preemptionCount == preemptions, !mtpHoldsMediaRow(rec)
             else { continue }
             let hidden = history.hidden[index ..< index + 1, 0..., 0...]
             do {

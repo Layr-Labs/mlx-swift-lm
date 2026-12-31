@@ -100,6 +100,165 @@ struct Qwen4SelectedBlockGatherTests {
 
     /// The served geometry (2 KV heads of 256) on 1 MB segments: a 16K row
     /// spans more segments than one pass binds.
+    /// `PagedJointSelectedGather`: its own load check, then real rows of one
+    /// pool: one request's window in its layout, and two to four requests with
+    /// page tables, lengths and segments of their own in one launch, against
+    /// each row's own gather.
+    @Test(arguments: [1 << 20, 64 << 20])
+    func jointGatherMatchesEachRowsOwn(segmentSizeBytes: Int) throws {
+        PagedJointSelectedGather.resetForTesting()
+        #expect(PagedJointSelectedGather.check())
+        let kind = CBv2LayerKind(attention: .full, headDim: 256, kvHeads: 2, queryHeads: 16)
+        let backend = try PagedKVBackend(
+            layerKinds: [kind],
+            config: .init(
+                capacityBytes: 128 << 20, dtype: .bfloat16, maxPrefillChunk: 5_000,
+                nominalMaxSequenceLength: 5_000, segmentSizeBytes: segmentSizeBytes))
+        var states: [[(any CBv2SequenceKV)?]] = []
+        var rows: [PagedSequenceKV] = []
+        for (index, length) in [2_052, 4_117, 4_203, 3_001].enumerated() {
+            let state = try backend.makeSequenceState(
+                layerKinds: [kind], promptLength: 0, maxLength: length)
+            states.append(state)
+            let row = try #require(state[0] as? PagedSequenceKV)
+            let kv = (0 ..< 2).map {
+                MLXRandom.normal(
+                    [2, length, 256], key: MLXRandom.key(UInt64(9_800 + 2 * index + $0))
+                )
+                .asType(.bfloat16)
+            }
+            row.write(keys: kv[0], values: kv[1])
+            row.gatherV2 = true
+            rows.append(row)
+        }
+        defer { for state in states { backend.release(state) } }
+        let group = backend.pool.group(rows[0].groupKey)
+        #expect(PagedJointSelectedGather.accepts(group: group))
+        for width in [1, 2, 3, 4] {
+            let offsets = rows.map { $0.absoluteOffset - width }
+            let selected = rows.indices.map {
+                Self.selectedBlocks(
+                    offset: offsets[$0], width: width, seed: UInt64(9_900 + 10 * $0 + width))
+            }
+            let alone = rows.indices.map {
+                rows[$0].gatherSelectedBlocks(
+                    selected[$0], queryOffset: offsets[$0], keyTokens: rows[$0].absoluteOffset)
+            }
+            for (index, row) in rows.enumerated() {
+                let window = PagedJointSelectedGather.$override.withValue(true) {
+                    row.gatherSelectedBlocks(
+                        selected[index], queryOffset: offsets[index], keyTokens: row.absoluteOffset)
+                }
+                #expect(window.keys.shape == alone[index].keys.shape)
+                #expect(Self.bytes(window.keys) == Self.bytes(alone[index].keys))
+                #expect(Self.bytes(window.values) == Self.bytes(alone[index].values))
+            }
+            for count in 2 ... 4 {
+                let joint = PagedJointSelectedGather.gather(
+                    group: group,
+                    requests: (0 ..< count).map {
+                        rows[$0].jointGatherRequest(
+                            offset: offsets[$0], keyTokens: rows[$0].absoluteOffset)
+                    }, selected: concatenated(Array(selected[0 ..< count]), axis: 1), width: width)
+                guard let joint else {  // more segments than one launch binds
+                    #expect(segmentSizeBytes < 64 << 20)
+                    continue
+                }
+                for index in 0 ..< count {
+                    let range = index * width ..< (index + 1) * width
+                    for (half, own) in [alone[index].keys, alone[index].values].enumerated() {
+                        let mine = joint[half ..< half + 1, range].squeezed(axis: 0)
+                            .transposed(1, 0, 2, 3).reshaped(own.shape)
+                        #expect(
+                            Self.bytes(contiguous(mine)) == Self.bytes(own),
+                            "requests \(count) width \(width) request \(index) half \(half)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// The second of three requests is refused after the first has reserved: no
+    /// slot is written or gathered, and the call itself records the fault that
+    /// makes the engine drop the step.
+    @Test func refusedRequestFaultsTheWholeJointWrite() throws {
+        #expect(PagedJointSelectedGather.check())
+        let kind = CBv2LayerKind(attention: .full, headDim: 256, kvHeads: 2, queryHeads: 16)
+        for refused in [nil, 0, 1, 2] as [Int?] {
+            let backend = try PagedKVBackend(
+                layerKinds: [kind],
+                config: .init(
+                    capacityBytes: 128 << 20, dtype: .bfloat16, maxPrefillChunk: 5_000,
+                    nominalMaxSequenceLength: 5_000, segmentSizeBytes: 64 << 20))
+            var states: [[(any CBv2SequenceKV)?]] = []
+            defer { for state in states { backend.release(state) } }
+            var layers: [PagedLayerCache] = []
+            var rows: [PagedSequenceKV] = []
+            let offsets = [2_052, 4_117, 3_001]
+            let width = 2
+            for (index, length) in offsets.enumerated() {
+                let state = try backend.makeSequenceState(
+                    layerKinds: [kind], promptLength: 0, maxLength: length + 8)
+                states.append(state)
+                let row = try #require(state[0] as? PagedSequenceKV)
+                row.gatherV2 = true
+                let kv = MLXRandom.normal(
+                    [2, length, 256], key: MLXRandom.key(UInt64(9_700 + index))
+                )
+                .asType(.bfloat16)
+                row.write(keys: kv, values: kv)
+                let layer = try #require(backend.makeLayerCaches().first)
+                layer.setRetainsChunkForBorrowers(false)
+                layer.setRows([row])
+                layers.append(layer)
+                rows.append(row)
+            }
+            let group = backend.pool.group(rows[0].groupKey)
+            eval(group.writeFence)
+            let fence = group.writeFence.item(Int32.self)
+            let window = offsets.indices.map {
+                MLXRandom.normal([1, 2, width, 256], key: MLXRandom.key(UInt64(9_750 + $0)))
+                    .asType(.bfloat16)
+            }
+            let batch = PagedSelectedBlockBatch(capacity: 3 * width)
+            let took = PagedJointSelectedGather.$override.withValue(true) {
+                PagedJointSelectedGather.$refusedRequest.withValue(refused) {
+                    PagedLayerCache.qwen4UpdateAndGatherSelectedBlocks(
+                        together: layers, keys: window, values: window,
+                        selected: concatenated(
+                            offsets.map {
+                                Self.selectedBlocks(offset: $0, width: width, seed: nil)
+                            },
+                            axis: 1), offsets: offsets, into: batch)
+                }
+            }
+            #expect(took)
+            #expect(backend.pool.writeValidation.isFaulted == (refused != nil))
+            #expect(layers.allSatisfy { $0.qwen4HasWriteFault == (refused != nil) })
+            #expect(batch.count == (refused == nil ? 3 * width : 0))
+            #expect((group.writeFence.item(Int32.self) == fence) == (refused != nil))
+            if refused != nil {
+                #expect(throws: (any Error).self) { try backend.pool.writeValidation.check() }
+                backend.pool.writeValidation.clearAfterRetirement()
+            }
+        }
+    }
+
+    /// The two halves as views have the bytes, shape and layout of the copies,
+    /// also for a kernel that needs row-contiguous input.
+    @Test
+    func keysAndValuesAsViewsHaveTheCopiesBytes() {
+        let rows = MLXRandom.normal([2, 1, 2, 2_051 * 3, 256], key: MLXRandom.key(7))
+            .asType(.bfloat16)
+        let copied = PagedSelectedBlockGather.keysAndValues(rows, views: false)
+        let viewed = PagedSelectedBlockGather.keysAndValues(rows, views: true)
+        for (a, b) in [(copied.keys, viewed.keys), (copied.values, viewed.values)] {
+            #expect(a.shape == b.shape && a.dtype == b.dtype)
+            #expect(Self.bytes(a) == Self.bytes(b))
+            #expect(Self.bytes(contiguous(a + a)) == Self.bytes(contiguous(b + b)))
+        }
+    }
+
     @Test
     func segmentedRowsAcrossBindingGroupsMatchTokenIndices() throws {
         try check(

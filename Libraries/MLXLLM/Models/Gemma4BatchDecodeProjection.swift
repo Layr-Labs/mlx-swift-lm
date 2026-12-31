@@ -1,4 +1,5 @@
 import MLX
+import MLXLMCommon
 import MLXNN
 
 /// Explicit ordinary Gemma decode scope. A caller must bind independent CBv2
@@ -32,7 +33,10 @@ enum Gemma4BatchDecodeProjection {
         if Gemma4PrefillProjection.applies(input) {
             return Gemma4PrefillProjection.linear(linear, input)
         }
-        guard applies(input) else { return linear(input) }
+        guard applies(input) else {
+            return Gemma4PlainStepProjection.linear(linear, input)
+                ?? wideWindow(linear, input) ?? linear(input)
+        }
         // Subclasses can rotate inputs, add adapters, or have another numeric
         // contract. Preserve their actual forward method instead of reading
         // base-class arrays and bypassing the override.
@@ -58,8 +62,37 @@ enum Gemma4BatchDecodeProjection {
         return result
     }
 
+    /// A verify window of 8 to 11 rows whose drafter keeps it on the programs of
+    /// smaller steps (`Gemma4CBv2MTPDrafter.wideWindowsKey`; its sort scope marks
+    /// the window). From 8 rows on MLX takes a matrix kernel for large outputs,
+    /// which rounds differently from the row kernel of 2 to 7 rows. It does so
+    /// for two-dimensional weights only: a view with a leading dimension keeps
+    /// the row kernel, whose bits do not depend on the number of rows. With 12
+    /// rows and more than 4,096 outputs an M5 Ultra leaves it for such a view too.
+    private static func wideWindow(_ linear: Linear, _ input: MLXArray) -> MLXArray? {
+        guard SwitchGLUSortScope.minimumAssignments != nil, input.ndim == 3,
+            (8 ... 11).contains(input.dim(0) * input.dim(1)),
+            type(of: linear) == QuantizedLinear.self,
+            let packed = linear as? QuantizedLinear, packed.globalScale == nil,
+            supports(
+                packed.mode, bits: packed.bits, groupSize: packed.groupSize, input: input,
+                scales: packed.scales)
+        else { return nil }
+        let result = quantizedMM(
+            input.reshaped(1, input.dim(0) * input.dim(1), input.dim(2)),
+            packed.weight.expandedDimensions(axis: 0),
+            scales: packed.scales.expandedDimensions(axis: 0),
+            biases: packed.biases.map { $0.expandedDimensions(axis: 0) }, transpose: true,
+            groupSize: packed.groupSize, bits: packed.bits
+        ).reshaped(input.dim(0), input.dim(1), -1)
+        return packed.bias.map { result + $0 } ?? result
+    }
+
     static func embedding(_ embedding: Embedding, _ input: MLXArray) -> MLXArray {
-        guard applies(input) else { return embedding.asLinear(input) }
+        guard applies(input) else {
+            return Gemma4PlainStepProjection.embedding(embedding, input)
+                ?? embedding.asLinear(input)
+        }
         guard type(of: embedding) == QuantizedEmbedding.self,
             let packed = embedding as? QuantizedEmbedding, packed.globalScale == nil
         else { return perRow(input, embedding.asLinear) }

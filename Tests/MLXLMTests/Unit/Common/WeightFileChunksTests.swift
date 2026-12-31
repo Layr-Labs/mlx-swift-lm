@@ -20,7 +20,7 @@ extension UnitTests {
                 url = FileManager.default.temporaryDirectory.appendingPathComponent(
                     "weight-chunks-\(UUID())")
                 bytes = Data(
-                    (0 ..< size).map { UInt8(truncatingIfNeeded: $0 &* 2_654_435_761 >> 9) })
+                    (0 ..< size).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 24) })
                 try bytes.write(to: url)
             }
             /// Changes one byte in place; the size stays the same.
@@ -67,6 +67,76 @@ extension UnitTests {
             #expect(measured.chunks == streamed.chunks)
             #expect(measured.sha256 == streamed.sha256)
             #expect(measured.sha256 == SHA256.hash(data: file.bytes))
+        }
+
+        /// Reads are 8 MiB: less than one, exactly two, and several with a short last one.
+        @Test(arguments: [0, 1, 5000, 16 << 20, (33 << 20) + 5], [false, true])
+        func readingAheadAndCachingChangeNoDigest(size: Int, cached: Bool) throws {
+            let file = try PatternFile(size: size)
+            let block = WeightFileBlockDigests.defaultBlockSize
+            let ranges =
+                size > 20 << 20 ? [100 ..< 9000, (8 << 20) - block ..< (24 << 20) + 1] : []
+            let plain = try ChunkVerifiedWeightFile.measuring(url: file.url, blockRanges: ranges)
+            let ahead = try ChunkVerifiedWeightFile.measuring(
+                url: file.url, blockRanges: ranges, cached: cached, readsAhead: true)
+            #expect(ahead.sha256 == SHA256.hash(data: file.bytes))
+            #expect(ahead.sha256 == plain.sha256)
+            #expect(ahead.file.chunkDigests == plain.file.chunkDigests)
+            #expect(try read(ahead.file, 0, size) == file.bytes)
+        }
+
+        /// A changed byte is refused when the reads that follow come from the file cache.
+        @Test func aCachedFileIsCheckedInTheBufferItIsReadInto() throws {
+            let file = try PatternFile(size: 9 << 20)
+            let measured = try ChunkVerifiedWeightFile.measuring(
+                url: file.url, cached: true, readsAhead: true)
+            try file.flip(at: (3 << 20) + 17)
+            #expect(throws: WeightFileReadError.chunkMismatch(path: file.url.path, chunk: 3)) {
+                try read(measured.file, 0, 9 << 20)
+            }
+            #expect(try read(measured.file, 0, 3 << 20) == file.bytes.prefix(3 << 20))
+        }
+
+        private final class FailingSource: WeightFileSource {
+            struct Refused: Error {}
+            let byteCount = 40 << 20
+            let failsAt: Int
+            init(failsAt: Int) { self.failsAt = failsAt }
+            func read(into buffer: UnsafeMutableRawBufferPointer, at offset: Int) throws {
+                if offset <= failsAt, failsAt < offset + buffer.count { throw Refused() }
+                buffer.initializeMemory(as: UInt8.self, repeating: 1)
+            }
+        }
+
+        @Test(arguments: [0, 8 << 20, (40 << 20) - 1], [false, true])
+        func aFailedReadFailsTheMeasurement(failsAt: Int, readsAhead: Bool) throws {
+            #expect(throws: FailingSource.Refused.self) {
+                try WeightFileChunkDigests.measure(
+                    source: FailingSource(failsAt: failsAt), readsAhead: readsAhead)
+            }
+        }
+
+        /// Windows that end inside a chunk, on its edge and past several chunks.
+        @Test(arguments: [1, 4096, 5000, 1 << 20])
+        func hashingAFileAndItsChunksSideBySideGivesTheSameDigests(window: Int) throws {
+            let size = window == 1 ? 9000 : Self.size
+            let bytes = Data(
+                (0 ..< size).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 24) })
+            var serial = WeightFileChunkDigests.Builder(chunkSize: Self.chunkSize)
+            var concurrent = WeightFileChunkDigests.Builder(
+                chunkSize: Self.chunkSize, expectedByteCount: size)
+            bytes.withUnsafeBytes { bytes in
+                serial.update(bytes)
+                for start in stride(from: 0, to: size, by: window) {
+                    concurrent.updateConcurrently(
+                        UnsafeRawBufferPointer(rebasing: bytes[start ..< min(start + window, size)])
+                    )
+                }
+            }
+            let (expected, actual) = (serial.finalize(), concurrent.finalize())
+            #expect(actual.chunks == expected.chunks)
+            #expect(actual.sha256 == expected.sha256)
+            #expect(actual.sha256 == SHA256.hash(data: bytes))
         }
 
         @Test func readsReturnTheVerifiedBytesAcrossChunkEdges() throws {
@@ -250,6 +320,70 @@ extension UnitTests {
             #expect(
                 try copy(5000 ..< 6000, through: WeightFileVerifiedBlock())
                     == file.bytes[5000 ..< 6000])
+        }
+
+        @Test func contentsWithoutASourceAreTheRegularFilesBytes() throws {
+            let file = try PatternFile(size: 5000)
+            let link = file.url.appendingPathExtension("link")
+            let empty = file.url.appendingPathExtension("empty")
+            defer {
+                try? FileManager.default.removeItem(at: link)
+                try? FileManager.default.removeItem(at: empty)
+            }
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file.url)
+            try Data().write(to: empty)
+            #expect(try weightFileContents(of: file.url) == file.bytes)
+            #expect(try weightFileContents(of: link) == file.bytes)
+            #expect(try weightFileContents(of: empty).isEmpty)
+            #expect(try regularFileContents(of: file.url, maximumBytes: 5000) == file.bytes)
+            #expect(throws: CocoaError.self) {
+                try regularFileContents(of: file.url, maximumBytes: 4999)
+            }
+        }
+
+        /// Model factories show this error to users.
+        @Test func aMissingFileThrowsTheErrorFoundationThrows() throws {
+            let missing = FileManager.default.temporaryDirectory.appendingPathComponent(
+                "missing-\(UUID())/config.json")
+            func error(_ read: (URL) throws -> Data) -> NSError? {
+                do { _ = try read(missing) } catch { return error as NSError }
+                return nil
+            }
+            let expected = try #require(error { try Data(contentsOf: $0) })
+            let actual = try #require(error(weightFileContents(of:)))
+            #expect(actual.domain == expected.domain && actual.code == expected.code)
+            #expect(actual.localizedDescription == expected.localizedDescription)
+        }
+
+        @Test func aProtectedFileThrowsTheErrorFoundationThrows() throws {
+            let file = try PatternFile(size: 10)
+            #expect(chmod(file.url.path, 0) == 0)
+            defer { chmod(file.url.path, 0o600) }
+            func error(_ read: (URL) throws -> Data) -> NSError? {
+                do { _ = try read(file.url) } catch { return error as NSError }
+                return nil
+            }
+            let expected = try #require(error { try Data(contentsOf: $0) })
+            // A privacy denial (EPERM) cannot be made in a test; Foundation reports it like EACCES.
+            let denied = try #require(foundationReadError(for: file.url, errno: EPERM)) as NSError
+            for actual in [try #require(error(weightFileContents(of:))), denied] {
+                #expect(actual.domain == expected.domain && actual.code == expected.code)
+                #expect(actual.localizedDescription == expected.localizedDescription)
+            }
+            #expect(foundationReadError(for: file.url, errno: EIO) == nil)
+        }
+
+        /// Opening a FIFO for reading waits for a writer.
+        @Test(.timeLimit(.minutes(1))) func aFIFOInAFilesPlaceIsRefusedWithoutWaiting() throws {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+                "weight-fifo-\(UUID())")
+            #expect(mkfifo(url.path, 0o600) == 0)
+            defer { try? FileManager.default.removeItem(at: url) }
+            // An earlier failure's errno must not become this one's reason.
+            #expect(open(url.path + "-missing", O_RDONLY) == -1)
+            #expect(throws: WeightFileReadError.unreadable(path: url.path, errno: EINVAL)) {
+                try weightFileContents(of: url)
+            }
         }
 
         @Test func contentsAreReadThroughAnInstalledSource() throws {

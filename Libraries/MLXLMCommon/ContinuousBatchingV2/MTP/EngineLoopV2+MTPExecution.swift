@@ -171,7 +171,8 @@ package enum CBv2CopiedVerify {
             let packed = MLXArray(ids, [1, ids.count])
             try fault.check()
             guard packed.ndim == 2, packed.dim(0) == 1, packed.dim(1) == ids.count,
-                packed.dtype == .int32 else { return nil }
+                packed.dtype == .int32
+            else { return nil }
             return packed
         }
     }
@@ -191,6 +192,9 @@ struct CBv2MTPRowWork {
     let historyCarry: CBv2MTPCarry?
     /// Synthetic continuation row for a layer-sliced prompt chunk (Q14).
     var isSliceContinuation: Bool = false
+    /// The row reads two prompt pieces, the first this long
+    /// (`CBv2StepPlan.firstPromptPieceTokens`).
+    var firstPieceTokens: Int? = nil
 }
 
 struct CBv2MTPGraphBuild {
@@ -208,6 +212,7 @@ struct CBv2MTPGraphBuild {
     let seedHidden: MLXArray?
     let seedPolicyTopTwoValues: MLXArray?
     let recurrentEvaluations: [CBv2RequestID: CBv2RecurrentStateEvaluation]
+    let promptPieceBoundaries: [CBv2RequestID: CBv2PromptPieceBoundary]
     /// Prompt chunks still mid-slice after this step (no computed-range
     /// publication yet).
     let unfinishedSliceIDs: Set<CBv2RequestID>
@@ -321,7 +326,10 @@ extension EngineLoopV2 {
                         isDecode && (mtp.isSeedMarked(id) || preserveHistorySeed),
                     carry: nil,
                     historyCarry: mtp.pendingHistoryCarry(for: id),
-                    isSliceContinuation: false))
+                    isSliceContinuation: false,
+                    firstPieceTokens: plan.firstPromptPieceTokens.flatMap {
+                        count > $0 ? $0 : nil
+                    }))
         }
         return work
     }
@@ -345,6 +353,7 @@ extension EngineLoopV2 {
         var seedHidden: MLXArray?
         var seedPolicyTopTwoValues: MLXArray?
         var recurrentEvaluations: [CBv2RequestID: CBv2RecurrentStateEvaluation] = [:]
+        var promptPieceBoundaries: [CBv2RequestID: CBv2PromptPieceBoundary] = [:]
         var committedObservationRows: [CBv2MTPRoundInFlight.CommittedObservationRow] = []
         var committedObservationEvalTargets: [MLXArray] = []
         var observationsTransferred = false
@@ -362,7 +371,8 @@ extension EngineLoopV2 {
 
         @discardableResult
         func observeCommittedTarget(
-            row: CBv2MTPRowWork, tokens: MLXArray, hidden: MLXArray
+            row: CBv2MTPRowWork, tokens: MLXArray, hidden: MLXArray,
+            firstPiece: (tokens: MLXArray, hidden: MLXArray)? = nil
         ) throws -> Bool {
             guard
                 let state = try mtpTakeHistoryState(
@@ -390,21 +400,37 @@ extension EngineLoopV2 {
                 retainObservationFence()
                 committedObservationEvalTargets.append(carry.hidden)
             }
-            mtp.observeCommittedTarget(
-                id: row.rec.id,
-                observation: CBv2MTPCommittedTargetObservation(
-                    tokens: tokens, hidden: hidden),
-                startingAt: row.start,
-                detachedState: state)
-            observationDrafter?.observeCommittedHostTokens(
-                row.rec.tokens[row.start ..< row.start + row.count], startingAt: row.start,
-                requestState: state)
-            retainObservationFence()
+            func observe(_ tokens: MLXArray, _ hidden: MLXArray, _ range: Range<Int>) {
+                mtp.observeCommittedTarget(
+                    id: row.rec.id,
+                    observation: CBv2MTPCommittedTargetObservation(
+                        tokens: tokens, hidden: hidden),
+                    startingAt: range.lowerBound,
+                    detachedState: state)
+                observationDrafter?.observeCommittedHostTokens(
+                    row.rec.tokens[range], startingAt: range.lowerBound,
+                    requestState: state)
+                retainObservationFence()
+                // Both arrays are evaluated with this step, so history's views of
+                // them drop the step's Metal event at finalize.
+                committedObservationEvalTargets.append(contentsOf: [tokens, hidden])
+            }
+            var start = row.start
+            if let firstPiece {
+                let end = start + firstPiece.tokens.dim(1)
+                observe(firstPiece.tokens, firstPiece.hidden, start ..< end)
+                // The second piece moves the history on, so the first one's
+                // checkpoint takes its (lazy) copy here.
+                if promptPieceBoundaries[row.rec.id] != nil {
+                    promptPieceBoundaries[row.rec.id]!.assistant =
+                        (observationDrafter as? any CBv2MTPPrefixCheckpointDrafter)?
+                        .capturePrefixCheckpoint(requestState: state, targetInputCount: end)
+                }
+                start = end
+            }
+            observe(tokens, hidden, start ..< row.start + row.count)
             committedObservationRows.append(
                 .init(id: row.rec.id, assistantState: state))
-            // Both arrays are evaluated with this step, so history's views of
-            // them drop the step's Metal event at finalize.
-            committedObservationEvalTargets.append(contentsOf: [tokens, hidden])
             return true
         }
         if !decodeRows.isEmpty {
@@ -618,6 +644,7 @@ extension EngineLoopV2 {
                 row.samples ? .lastPositionLogits : .evaluationOnly
             let output: MLXArray
             var observedHidden: MLXArray?
+            var pieces: (first: MLXArray, second: MLXArray, firstHidden: MLXArray)?
             // ONE `multimodalByID` lookup per prefill row; the span test
             // iterates spans without allocating and runs only for rows that
             // carry multimodal input. The row's prefill-chunk timing stamp
@@ -633,13 +660,77 @@ extension EngineLoopV2 {
                     stripe: !visionChunk && row.count > scheduler.config.prefillChunkSize,
                     launchNanos: launchNanos)
             }
-            let certified: CBv2CertifiedTokenRequest? =
+            var certified: CBv2CertifiedTokenRequest? =
                 row.samples && !visionChunk && rec.prefillSlice == nil
                     && !(prefillCarryMargins && !mtp.requiresTargetOnlyMedia(rec.request))
                 ? prefillCertifiedTokenRequest(for: rec)
                 : nil
             var sliceFinished = true
-            if row.isSliceContinuation
+            if let firstTokens = row.firstPieceTokens {
+                flushDeferredRecurrentCommits()
+                guard let model = mtp.model as? any CBv2PromptPiecesSteppableModel,
+                    let evaluation = try? recurrentStates[rec.id]?.bind(),
+                    let leading = evaluation.makeLeadingWindow()
+                else { preconditionFailure("CBv2 prompt pieces planned for a row that has none") }
+                let split = row.start + firstTokens
+                func window(_ range: Range<Int>) -> MLXArray {
+                    MLXArray(rec.tokens[range].map(Int32.init)).reshaped([1, range.count])
+                }
+                let first = window(row.start ..< split)
+                let second = window(split ..< row.start + row.count)
+                let firstPooledIndexBlocks: Int
+                if multimodal != nil {
+                    let front = mediaPromptPiece(first, start: row.start, id: rec.id)
+                    let back = mediaPromptPiece(second, start: split, id: rec.id)
+                    // As for that piece alone: no certified token over image rows.
+                    let offered =
+                        multimodal?.hasSpans(start: split, count: second.dim(1)) == true
+                        ? nil
+                        : certified ?? (row.samples ? prefillCertifiedTokenRequest(for: rec) : nil)
+                    let forward = try CBv2CertifiedTokenRequest.$current.withValue(offered) {
+                        try checkedModelForward(phase: .prefill) {
+                            model.prefillPromptPieces(
+                                first: front, second: back, caches: caches, leading: leading,
+                                recurrentState: evaluation, requirement: requirement)
+                        }
+                    }
+                    output = forward.output
+                    certified = offered
+                    firstPooledIndexBlocks = forward.firstPooledIndexBlocks
+                } else {
+                    let forward = try withQwen4PositionScope(ids: [rec.id], positionIds: nil) {
+                        try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                            try checkedModelForward(phase: .prefill) {
+                                model.forwardPromptPieces(
+                                    first: first, second: second, caches: caches, leading: leading,
+                                    recurrentState: evaluation, requirement: requirement)
+                            }
+                        }
+                    }
+                    output = narrowPrefillOutput(forward.logits, requirement: requirement)
+                    observedHidden = forward.lastHidden
+                    pieces = (first, second, forward.firstHidden)
+                    firstPooledIndexBlocks = forward.firstPooledIndexBlocks
+                }
+                // By the requests in the step: one alone, more beside writers.
+                CBv2WayCounts.took(.promptPairs, work.count)
+                if multimodal != nil { CBv2WayCounts.took(.imagePromptPairs, work.count) }
+                do {
+                    cacheInnerState.append(contentsOf: try evaluation.evaluate())
+                } catch {
+                    preconditionFailure("CBv2 prompt pieces evaluation failed: \(error)")
+                }
+                recurrentEvaluations[rec.id] = evaluation
+                if hybridPrefixCache != nil || completeCheckpointCapture != nil,
+                    let layers = leading.leadingWindowStates
+                {
+                    promptPieceBoundaries[rec.id] = .init(
+                        position: split, layers: layers,
+                        pooledIndexBlocks: firstPooledIndexBlocks)
+                    cacheInnerState.append(
+                        contentsOf: layers.values.flatMap { [$0.conv, $0.ssm].compactMap { $0 } })
+                }
+            } else if row.isSliceContinuation
                 || (rec.prefillSlice == nil
                     && layerSliceEligible(
                         rec: rec, hasMultimodal: visionChunk, hasPositions: positions != nil,
@@ -793,7 +884,9 @@ extension EngineLoopV2 {
             }
             let observedPrompt =
                 try observedHidden.map {
-                    try observeCommittedTarget(row: row, tokens: inputs, hidden: $0)
+                    try observeCommittedTarget(
+                        row: row, tokens: pieces?.second ?? inputs, hidden: $0,
+                        firstPiece: pieces.map { ($0.first, $0.firstHidden) })
                 } ?? false
             if observedPrompt, row.samples,
                 let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
@@ -860,7 +953,10 @@ extension EngineLoopV2 {
 
         try CBv2NativePagedMTPWork.current?.finishOrdinaryConstruction()
         let verifyRows = singleVerify ? work : work.filter { $0.carry != nil }
-        if verifyRows.isEmpty { mtp.discardPrelaunchedDraft() }
+        if verifyRows.isEmpty {
+            mtp.discardPrelaunchedDraft()
+            mtp.draftsAhead = nil
+        }
         let verify = try mtpBuildVerifyGraph(
             verifyRows, driver: mtp, singleton: work.count == 1,
             cacheInnerState: &cacheInnerState)
@@ -946,6 +1042,7 @@ extension EngineLoopV2 {
             seedHidden: seedHidden,
             seedPolicyTopTwoValues: seedPolicyTopTwoValues,
             recurrentEvaluations: recurrentEvaluations,
+            promptPieceBoundaries: promptPieceBoundaries,
             unfinishedSliceIDs: unfinishedSliceIDs,
             committedObservationRows: committedObservationRows,
             committedObservationArrays: committedObservationEvalTargets,
@@ -1244,11 +1341,13 @@ extension EngineLoopV2 {
             captured.reserveCapacity(2 * batch)
         }
 
+        let ahead = mtp.takeDraftsAhead(for: verifyRows, k: plannedDepth)
         for row in verifyRows {
             let state = kvStates[row.rec.id]!
             let carry = row.carry!
             let storageRows = state.compactMap { $0 }
-            if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter {
+            if let captureLayers = mtp.captureLayers, !mtp.usesRequestStatefulDrafter, ahead == nil
+            {
                 // Capture before target verification writes the speculative
                 // columns; paged storage is fenced below before those writes.
                 let fullRow = state[captureLayers.full]!
@@ -1306,6 +1405,8 @@ extension EngineLoopV2 {
         var copiedWindow: MLXArray?
         var blockDraftIDs: MLXArray?
         var assistantEvalTargets: [MLXArray] = []
+        // Draft steps submitted on their own, left out of the target's submission.
+        var submittedDraftTargets: [MLXArray] = []
         var lookupHit = false
         var skippedDrafter = false
         var externalBypassRefused = false
@@ -1491,14 +1592,14 @@ extension EngineLoopV2 {
                             let request = verifyRows[index].rec.request
                             copyState.singleRequestCopyDepth =
                                 batch == 1 && mtp.config.acceptance == .exact
-                                && mtp.config.verificationMode != .serialTarget
-                                && request.tokenConstraint == nil && request.multimodal == nil
-                                && request.positionState == nil
-                                && request.sampling.temperature == 0
-                                && request.sampling.topLogprobs == 0
-                                && request.sampling.logitBias.isEmpty
-                                && !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
-                                && logitDiagnostic == nil && !CBv2StepProfiler.enabled
+                                    && mtp.config.verificationMode != .serialTarget
+                                    && request.tokenConstraint == nil && request.multimodal == nil
+                                    && request.positionState == nil
+                                    && request.sampling.temperature == 0
+                                    && request.sampling.topLogprobs == 0
+                                    && request.sampling.logitBias.isEmpty
+                                    && !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
+                                    && logitDiagnostic == nil && !CBv2StepProfiler.enabled
                                 ? plannedDepth : nil
                         }
                         result = stateful.draftStep(
@@ -1525,6 +1626,7 @@ extension EngineLoopV2 {
                     batch > 1
                     || !stateful.draftStepHasNoDeviceWork(requestStates[0], planned: plannedDepth)
                 if submitsStep { allDirect = false }
+                var stepSubmitted = false
                 if submitsStep, draftIndex == 0 || stateful.submitsEveryDraftStepEarly {
                     retainNativeWork(
                         stepEvalTargets,
@@ -1540,12 +1642,18 @@ extension EngineLoopV2 {
                         asyncEval(stepEvalTargets)
                         try nativeWorkSubmitted()
                         mtp.recordEarlyDraftSubmission()
+                        stepSubmitted = true
                     } else if CBv2MTPActivationWindow.enabled {
                         let line = "CBV2_B3_PREFOLD_JOIN_V1 rows=3 depth=1\n"
                         try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
                     }
                 }
-                assistantEvalTargets.append(contentsOf: stepEvalTargets)
+                if stepSubmitted, CBv2MTPDraftsSubmittedOnce.active {
+                    submittedDraftTargets.append(contentsOf: stepEvalTargets)
+                    CBv2WayCounts.took(.draftsSubmittedOnce, batch)
+                } else {
+                    assistantEvalTargets.append(contentsOf: stepEvalTargets)
+                }
                 let stepTokens = nextRows.count == 1 ? nextRows[0] : concatenated(nextRows, axis: 0)
                 draftSteps.append(stepTokens)
                 currentTokens = nextRows.map { $0.reshaped([1, 1]) }
@@ -1553,6 +1661,15 @@ extension EngineLoopV2 {
                 if batch == 1,
                     let narrowed = stateful.narrowedDraftDepth(
                         requestState: requestStates[0], drafted: draftIndex + 1,
+                        planned: plannedDepth),
+                    narrowed <= draftIndex + 1
+                {
+                    draftSteps.removeLast(draftIndex + 1 - max(narrowed, 1))
+                    break
+                }
+                if batch > 1,
+                    let narrowed = stateful.narrowedCohortDepth(
+                        requestStates: requestStates, drafted: draftIndex + 1,
                         planned: plannedDepth),
                     narrowed <= draftIndex + 1
                 {
@@ -1573,6 +1690,8 @@ extension EngineLoopV2 {
             {
                 copiedWindow = try CBv2CopiedVerify.pack(seed: seedTokens[0], drafts: draftSteps)
             }
+        } else if let ahead {
+            draftSteps = ahead
         } else {
             let prepared = mtp.drafter.prepare(rows: captures)
             let coupled = (mtp.drafter as? any CBv2MTPCoupledStepDrafter).flatMap { drafter in
@@ -1626,7 +1745,10 @@ extension EngineLoopV2 {
                 mtp.markRound(row.rec.id, k: k)
             }
         }
-        let targetColumns = blockDraftIDs == nil ? [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) } : [seedColumn]
+        if batch > 1 { CBv2WayCounts.took(.drafts, k) }
+        let targetColumns =
+            blockDraftIDs == nil
+            ? [seedColumn] + draftSteps.map { $0.reshaped([batch, 1]) } : [seedColumn]
         let canPackTokens =
             batch == 1 && !draftSteps.isEmpty && seedColumn.ndim == 2
             && seedColumn.dim(0) == 1 && seedColumn.dim(1) == 1
@@ -1716,11 +1838,14 @@ extension EngineLoopV2 {
         let target = try CBv2MTPSiblingVerifyFlag.$current.withValue(siblingFlag.map { .init($0) })
         {
             try CBv2MTPVerificationRowLimit.$current.withValue(rowLimit.map { .init($0) }) {
-                try CBv2CopiedVerify.withWindow(copiedWindow, roots: assistantEvalTargets) {
+                try CBv2CopiedVerify.withWindow(
+                    copiedWindow, roots: assistantEvalTargets + submittedDraftTargets
+                ) {
                     try mtpBuildTargetVerification(
                         columns: targetColumns, draftBlock: blockDraftIDs, rows: verifyRows,
                         driver: mtp, packedTokens: packedTokens, accept3: accept3,
-                        hostVerifyTokens: hostVerifyTokens, copyPrefixAssistantState: copyPrefixAssistantState)
+                        hostVerifyTokens: hostVerifyTokens,
+                        copyPrefixAssistantState: copyPrefixAssistantState)
                 }
             }
         }
@@ -1829,6 +1954,8 @@ extension EngineLoopV2 {
         result.activationWindow = target.activationWindow
         result.usedRectangularTarget = target.usedRectangularTarget
         result.constraintLogits = target.constraintLogits
+        result.naturalGrammar = target.naturalGrammar
+        result.stepGrammarFailures = target.stepGrammarFailures
         result.logprobs = target.logprobs
         result.diagnostics = target.diagnostics
         result.includesAssistantPrefill = skippedDrafter ? false : includesAssistantPrefill
@@ -1840,7 +1967,7 @@ extension EngineLoopV2 {
     /// Freeze the round's pre-write KV captures against the in-place writes
     /// the very same graph is about to perform. See `CBv2MTPCaptureFence`
     /// for the hazard and the mechanism.
-    private func mtpFreezeCaptures(
+    func mtpFreezeCaptures(
         _ captured: [(row: CBv2SequenceKV, keys: MLXArray, values: MLXArray)]
     ) throws {
         // Contiguous rows are ARC-owned by their views and need nothing.

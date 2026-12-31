@@ -4,6 +4,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import MLX
+import MLXLLM
 import MLXLMCommon
 import Testing
 
@@ -207,6 +208,64 @@ extension KernelTests {
                     input: UserInput(chat: [
                         .user("Watch.", videos: [.avAsset(AVMutableComposition())])
                     ]))
+            }
+        }
+
+        /// A clip with intact tables and NAL lengths but inverted samples: no frame
+        /// decodes on any Mac.
+        private static func damagedClip() async throws -> (URL, URL) {
+            let (folder, url) = try await temporaryClip(frames: 20, fps: 10)
+            var bytes = try Data(contentsOf: url)
+            func integer(_ at: Int, _ count: Int) -> Int {
+                bytes[at ..< at + count].reduce(0) { $0 << 8 | Int($1) }
+            }
+            var offset = 0
+            while offset + 16 <= bytes.count {
+                let short = integer(offset, 4)
+                let size = short == 1 ? integer(offset + 8, 8) : short
+                let header = short == 1 ? 16 : 8
+                guard size >= header, offset + size <= bytes.count else { break }
+                if bytes[offset + 4 ..< offset + 8].elementsEqual("mdat".utf8) {
+                    var unit = offset + header
+                    while unit + 5 <= offset + size {
+                        let end = unit + 4 + integer(unit, 4)
+                        guard end > unit + 5, end <= offset + size else { break }
+                        for index in unit + 5 ..< end { bytes[index] = ~bytes[index] }
+                        unit = end
+                    }
+                }
+                offset += size
+            }
+            try bytes.write(to: url)
+            return (folder, url)
+        }
+
+        /// The damage is the media's on every path that reads frames with an image
+        /// generator, which reports it as a decoder malfunction: not a fault that a
+        /// retry clears.
+        @Test
+        func clipWhoseSamplesDoNotDecodeIsTheMediasFault() async throws {
+            let (folder, url) = try await Self.damagedClip()
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let clip = UserInput.Video.avAsset(AVURLAsset(url: url))
+            do {
+                _ = try await KernelTests.QwenVLProcessorTests.qwen3().prepare(
+                    input: UserInput(chat: [.user("Watch.", videos: [clip])]))
+                Issue.record("the timestamped reader accepted the clip")
+            } catch let failure as VideoReaderFailure {
+                #expect(!failure.isTransient, "timestamped reader: \(failure)")
+            }
+            do {
+                _ = try await MediaProcessing.asProcessedSequence(clip, samplesPerSecond: 2)
+                Issue.record("asProcessedSequence accepted the clip")
+            } catch let failure as VideoReaderFailure {
+                #expect(!failure.isTransient, "asProcessedSequence: \(failure)")
+            }
+            do {
+                _ = try await DiffusionGemmaVideoFrames.sample(clip) { $0.timeStamp.seconds }
+                Issue.record("DiffusionGemma accepted the clip")
+            } catch {
+                #expect(error is DiffusionGemmaModelError, "DiffusionGemma: \(error)")
             }
         }
 

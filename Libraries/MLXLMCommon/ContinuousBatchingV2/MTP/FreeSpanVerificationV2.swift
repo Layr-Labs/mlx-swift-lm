@@ -15,6 +15,22 @@ struct CBv2MTPFreeSpan {
     func continues(with token: Int) -> Bool {
         constraint.isFreeSpanContinuation(state: state, tokenID: token)
     }
+
+    /// How many of `depth` drafts this step may accept, with `remainingTokens`
+    /// output tokens left at its first position. The step draws every position
+    /// under the first one's mask, so a draft counts only while the position
+    /// after it still has that mask. Where the budget changes the mask (a
+    /// thought that must end), the next step draws under the new one, and the
+    /// output is that of one token per step at any draft depth.
+    func acceptableDrafts(_ depth: Int, remainingTokens: Int) -> Int {
+        guard CBv2MTPConfig.envFreeSpanBudget, depth > 0,
+            let key = constraint.maskCacheKey(state: state, remainingTokens: remainingTokens)
+        else { return depth }
+        let changed = (1 ... depth).first {
+            constraint.maskCacheKey(state: state, remainingTokens: remainingTokens - $0) != key
+        }
+        return changed.map { $0 - 1 } ?? depth
+    }
 }
 
 extension EngineLoopV2 {

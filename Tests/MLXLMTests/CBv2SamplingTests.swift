@@ -526,6 +526,51 @@ final class CBv2SamplingSamplerTests: XCTestCase {
         XCTAssertEqual(proposal.item(Int32.self), 0)
     }
 
+    /// A named random stream draws what an engine ID of that value draws, in
+    /// the step draw, MTP verification and coupled proposals, with the
+    /// top-k-first draw and without; the engine ID itself then has no effect.
+    func testNamedRandomStreamDrawsAsThatEngineID() {
+        let steps = 12
+        for topK in [0, 5] {
+            let byID = row(id: 77, temperature: 2, topK: topK, seed: 42)
+            var named = byID
+            named.id = CBv2RequestID(5)
+            named.params.randomStream = 77
+            let unnamed = row(id: 5, temperature: 2, topK: topK, seed: 42)
+
+            func open(_ row: CBv2SamplerRow) -> [Int] {
+                run(rows: [row], steps: steps) { [rowXLogits(step: $0)] }[0]
+            }
+            XCTAssertEqual(open(named), open(byID))
+            XCTAssertNotEqual(open(unnamed), open(byID))
+
+            let window = batchArray((0 ..< steps).map(rowXLogits)).reshaped([1, steps, vocab])
+            func engine(_ row: CBv2SamplerRow) -> [[Int32]] {
+                LogitsPipelineV2.$topKFirstForTesting.withValue(topK > 0) {
+                    let sampler = CBv2DefaultSampler(fallbackSeed: 0)
+                    if topK > 0 { sampler.enableTopKFirstDraw(vocabulary: vocab) }
+                    let step = (0 ..< steps).map { _ in
+                        sampler.sample(
+                            logits: window[0..., 0, 0...], params: [row.params],
+                            requestIDs: [row.id], stepIndex: 0, pendingSampledTokens: nil,
+                            rowContext: { [row] }
+                        ).item(Int32.self)
+                    }
+                    let verified = sampler.mtpVerifySample(
+                        logits: window, params: [row.params], requestIDs: [row.id], stepBases: [0])
+                    let proposal = sampler.mtpCoupledProposal(
+                        logits: window[0..., ..<1, 0...], params: [row.params],
+                        requestIDs: [row.id], stepBases: [3])
+                    return [
+                        step, verified?.asArray(Int32.self) ?? [], proposal.asArray(Int32.self),
+                    ]
+                }
+            }
+            XCTAssertEqual(engine(named), engine(byID))
+            XCTAssertNotEqual(engine(unnamed), engine(byID))
+        }
+    }
+
     func testMixDependsOnAllThreeInputs() {
         let base = SamplerV2.mix(seed: 1, id: 2, step: 3)
         XCTAssertNotEqual(base, SamplerV2.mix(seed: 9, id: 2, step: 3))

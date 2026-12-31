@@ -136,6 +136,28 @@ struct Gemma4ExpertOptimizationEligibilityTests {
         }
     }
 
+    /// The served checkpoint quantizes its experts in groups of 32: the coupled
+    /// pair stays off, and accelerator GPUs still reduce in one launch.
+    @Test func acceleratorsReduceExpertsInOneLaunchForAnyQuantization() throws {
+        for c in [try config(groupSize: 32), try config(), try config(bits: 8)] {
+            #expect(gemma4ReducesExpertsInOneLaunch(c, requested: true, naxAvailable: true))
+            #expect(!gemma4ReducesExpertsInOneLaunch(c, requested: true, naxAvailable: false))
+            #expect(!gemma4ReducesExpertsInOneLaunch(c, requested: false, naxAvailable: true))
+        }
+        let other = try config(productionTopology: false)
+        #expect(!gemma4ReducesExpertsInOneLaunch(other, requested: true, naxAvailable: true))
+    }
+
+    @Test func oneLaunchReductionIsOnByDefaultOnlyOnM5Ultra() {
+        #expect(gemma4FusedExpertReductionFlag(nil, gpu: "Apple M5 Ultra"))
+        #expect(!gemma4FusedExpertReductionFlag("0", gpu: "Apple M5 Ultra"))
+        for gpu in ["Apple M5 Max", "Apple M5 Pro", "Apple M5", "Apple M3 Ultra", ""] {
+            #expect(!gemma4FusedExpertReductionFlag(nil, gpu: gpu), "\(gpu)")
+            #expect(!gemma4FusedExpertReductionFlag("0", gpu: gpu), "\(gpu)")
+            #expect(gemma4FusedExpertReductionFlag("1", gpu: gpu), "\(gpu)")
+        }
+    }
+
     /// Unquantized and half-declared checkpoints cannot satisfy the selector,
     /// so neither half of the pair may engage on them.
     @Test func unquantizedOrPartialQuantizationMetadataIsIneligibleForBoth() throws {

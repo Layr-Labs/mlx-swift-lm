@@ -1,0 +1,1 @@
+- Gemma 4 can draw constrained rows inside the verify step, as Qwen4 does. Two new `CBv2MTPConfig` settings, both off: `constrainedSpeculationNeedsPreview` lets only grammars with a pure preview draft, `constrainedRowsDraftOnlyInCompany` keeps a constrained row that decodes alone target-only. `DARKBLOOM_GEMMA4_MTP_GRAMMAR_STEP_MASKS=0` samples such rows at finalize.

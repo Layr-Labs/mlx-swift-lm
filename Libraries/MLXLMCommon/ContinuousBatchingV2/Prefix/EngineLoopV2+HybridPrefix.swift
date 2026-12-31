@@ -16,7 +16,7 @@ extension EngineLoopV2 {
         var nativeCaptureWork: CBv2NativeCompletePrefixWork?
         defer { nativeCaptureWork?.finishAfterDroppingConsumers() }
         var roots: [MLXArray] = []
-        for (id, range) in step.computedRanges {
+        for (id, range, boundary) in step.checkpointRanges {
             recurrentGeometryObserverForTesting?(
                 id, range, step.recurrentCheckpointChunkSizes[id],
                 step.packedPrefixRows.contains(id), "range", "")
@@ -100,7 +100,7 @@ extension EngineLoopV2 {
                 enabled: CBv2HybridPrefixCache.promptEndSubBlockDefaultEnabled,
                 boundaryCaptured: captureBoundary)
             guard captureBoundary || promptEndSubBlock,
-                let layers = recurrentStates[id]?.confirmedStateSnapshot()
+                let layers = boundary?.layers ?? recurrentStates[id]?.confirmedStateSnapshot()
             else { continue }
             if captureBoundary, let completeCheckpointCapture,
                 !completeCheckpointCapture.codec.historicalRecurrent,
@@ -131,7 +131,9 @@ extension EngineLoopV2 {
                     contentsOf: completeCheckpointCapture.capture(
                         requestID: id, position: range.upperBound, chunkSize: cap,
                         layers: layers, assistantState: assistantState,
+                        assistantCheckpoint: boundary?.assistant,
                         rowStates: kvStates[id] ?? [],
+                        maximumPooledIndexBlocks: boundary?.pooledIndexBlocks ?? .max,
                         mediaIdentity: rec.request.hybridPrefixIdentity,
                         mediaTargetOnly: rec.request.usesTargetOnlyMediaCheckpoint,
                         hintTokens: rec.request.prefixCheckpointTargetTokens,
@@ -154,16 +156,18 @@ extension EngineLoopV2 {
                     let observation = step.mtpRound?.committedObservationRows.first(where: {
                         $0.id == id
                     }),
-                    let checkpoint = drafter.capturePrefixCheckpoint(
-                        requestState: observation.assistantState, targetInputCount: range.upperBound
-                    )
+                    let checkpoint = boundary?.assistant
+                        ?? drafter.capturePrefixCheckpoint(
+                            requestState: observation.assistantState,
+                            targetInputCount: range.upperBound)
                 else { continue }
                 assistant = checkpoint
             }
             guard
                 let qwen4 = try? CBv2HybridQwen4State.snapshot(
                     model: model, layerKinds: layerKinds, rows: kvStates[id] ?? [],
-                    position: range.upperBound)
+                    position: range.upperBound,
+                    maximumPooledBlocks: boundary?.pooledIndexBlocks ?? .max)
             else { continue }
             roots.append(
                 contentsOf: cache.capture(

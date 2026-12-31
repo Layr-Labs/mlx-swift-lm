@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+
 #if canImport(os)
 import os
 #endif
@@ -159,6 +160,7 @@ enum Qwen4ExpCompactQSA {
         offset: Int, indexerHeadDim: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        fusedKey: Qwen4ExpPooledKeyKernel.Source? = nil,
         decodeSelector: Bool = false,
         selectorV2: Bool = false,
         modelType: String = "",
@@ -178,12 +180,14 @@ enum Qwen4ExpCompactQSA {
             queries: queries, keys: keys, values: values, indexQueries: indexQueries,
             cache: cache, offset: offset, indexerHeadDim: indexerHeadDim,
             indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
+            fusedKey: fusedKey,
             decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
             fusedGather: fusedGather,
             decodeCore: decodeCore, decodeQK: decodeQK, incrementalDecode: incrementalDecode,
             compactVerify: compactVerify, pooledInPlace: pooledInPlace,
             selectorRefresh: selectorRefresh,
-            overlayActive: overlayActive, overlayBatch: overlayBatch, qsaGQA8Depad: qsaGQA8Depad, gate: nil,
+            overlayActive: overlayActive, overlayBatch: overlayBatch, qsaGQA8Depad: qsaGQA8Depad,
+            gate: nil,
             environment: environment)?.output
     }
 
@@ -196,6 +200,7 @@ enum Qwen4ExpCompactQSA {
         offset: Int, indexerHeadDim: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        fusedKey: Qwen4ExpPooledKeyKernel.Source? = nil,
         decodeSelector: Bool = false,
         selectorV2: Bool = false,
         modelType: String = "",
@@ -216,12 +221,14 @@ enum Qwen4ExpCompactQSA {
             queries: queries, keys: keys, values: values, indexQueries: indexQueries,
             cache: cache, offset: offset, indexerHeadDim: indexerHeadDim,
             indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
+            fusedKey: fusedKey,
             decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
             fusedGather: fusedGather,
             decodeCore: decodeCore, decodeQK: decodeQK, incrementalDecode: incrementalDecode,
             compactVerify: compactVerify, pooledInPlace: pooledInPlace,
             selectorRefresh: selectorRefresh,
-            overlayActive: overlayActive, overlayBatch: overlayBatch, qsaGQA8Depad: qsaGQA8Depad, gate: gate,
+            overlayActive: overlayActive, overlayBatch: overlayBatch, qsaGQA8Depad: qsaGQA8Depad,
+            gate: gate,
             environment: environment)
     }
 
@@ -231,6 +238,7 @@ enum Qwen4ExpCompactQSA {
         offset: Int, indexerHeadDim: Int,
         indexKeyNorm: (MLXArray) -> MLXArray,
         applyIndexRope: (MLXArray, MLXArray) -> MLXArray,
+        fusedKey: Qwen4ExpPooledKeyKernel.Source? = nil,
         decodeSelector: Bool = false,
         selectorV2: Bool = false,
         modelType: String = "",
@@ -249,13 +257,16 @@ enum Qwen4ExpCompactQSA {
     ) -> (output: MLXArray, gated: Bool)? {
         let width = queries.dim(2)
         if width > Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens {
-            let tile78 = (width == 7 || width == 8) && wideVerifyTiledEnabled(environment: environment)
+            let tile78 =
+                (width == 7 || width == 8) && wideVerifyTiledEnabled(environment: environment)
             if !tile78 {
                 guard environment[longSuffixKey] == "1", compactVerify,
-                    Qwen4ExpBatchedSparseQSA.pending == nil, Device.defaultDevice().deviceType == .gpu,
+                    Qwen4ExpBatchedSparseQSA.pending == nil,
+                    Device.defaultDevice().deviceType == .gpu,
                     longSuffixRequested(
                         offset: offset, width: width, modelType: modelType,
-                        gpu: Qwen4ExpInexactOptIn.gpuName, architecture: GPU.deviceInfo().architecture,
+                        gpu: Qwen4ExpInexactOptIn.gpuName,
+                        architecture: GPU.deviceInfo().architecture,
                         environment: environment)
                 else { return nil }
             }
@@ -297,7 +308,7 @@ enum Qwen4ExpCompactQSA {
         }
         let pooled = Qwen4ExpPooledIndex.reuseOrCompute(
             cache: cache, compressRatio: 4, logicalTokens: keyTokens,
-            indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope,
+            indexKeyNorm: indexKeyNorm, applyIndexRope: applyIndexRope, fusedKey: fusedKey,
             incrementalDecode: incrementalDecode, overlayEligible: overlayEligible,
             overlayActive: overlayActive, pooledInPlace: pooledInPlace)
         var rowOverlay: Qwen4ExpBatchedRowOverlay?
@@ -341,6 +352,10 @@ enum Qwen4ExpCompactQSA {
             ? (cache as AnyObject) : nil
         let diagKey: ObjectIdentifier? =
             diagOwner != nil ? W7FDiagnostics.key(cache) : nil
+        let early =
+            fusedGather && deferral == nil && diagKey == nil && gate == nil
+            ? Qwen4ExpCacheAttention.early(
+                queries: queries, keys: keys, values: values, indexQueries: indexQueries) : nil
         let refreshActive = Qwen4ExpSelectorRefresh.refreshActive(
             selectorRefresh: selectorRefresh, decodeSelector: decodeSelector,
             deferred: deferral != nil)
@@ -357,7 +372,7 @@ enum Qwen4ExpCompactQSA {
                     maxBlocks: keyTokens / 4, blockBudget: 512
                 ) {
                     Qwen4ExpGatheredQSA.decodeSelectedBlocks(
-                        indexQueries: indexQueries, pooledIndexKeys: pooled,
+                        indexQueries: early?.indexQueries ?? indexQueries, pooledIndexKeys: pooled,
                         keyTokens: keyTokens, indexerHeadDim: indexerHeadDim,
                         maxBlocks: keyTokens / 4, blockBudget: 512,
                         decodeSelector: decodeSelector, selectorV2: selectorV2,
@@ -372,7 +387,8 @@ enum Qwen4ExpCompactQSA {
                 selected = result.selection
             } else {
                 let fresh = Qwen4ExpGatheredQSA.decodeSelectedBlocks(
-                    indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
+                    indexQueries: early?.indexQueries ?? indexQueries, pooledIndexKeys: pooled,
+                    keyTokens: keyTokens,
                     indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4, blockBudget: 512,
                     decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
                     overlayActive: overlayActive, diagKey: diagKey, diagOwner: diagOwner)
@@ -382,23 +398,27 @@ enum Qwen4ExpCompactQSA {
                 selected = fresh
             }
         } else if refreshActive {
-            selected = Qwen4ExpSelectorRefresh.select(
-                owner: cache as AnyObject, key: ObjectIdentifier(cache as AnyObject),
-                width: width, offset: offset, keyTokens: keyTokens,
-                maxBlocks: keyTokens / 4, blockBudget: 512
-            ) {
-                Qwen4ExpGatheredQSA.verifySelectedBlocks(
-                    indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
-                    indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4,
-                    blockBudget: 512, ratio: 4,
-                    decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
-                    overlayActive: overlayBatch && overlayActive,
-                    diagKey: overlayBatch && overlayActive ? W7FDiagnostics.key(cache) : nil,
-                    diagOwner: overlayBatch && overlayActive ? (cache as AnyObject) : nil)
-            }.selection
+            selected =
+                Qwen4ExpSelectorRefresh.select(
+                    owner: cache as AnyObject, key: ObjectIdentifier(cache as AnyObject),
+                    width: width, offset: offset, keyTokens: keyTokens,
+                    maxBlocks: keyTokens / 4, blockBudget: 512
+                ) {
+                    Qwen4ExpGatheredQSA.verifySelectedBlocks(
+                        indexQueries: early?.indexQueries ?? indexQueries, pooledIndexKeys: pooled,
+                        keyTokens: keyTokens,
+                        indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4,
+                        blockBudget: 512, ratio: 4,
+                        decodeSelector: decodeSelector, selectorV2: selectorV2,
+                        modelType: modelType,
+                        overlayActive: overlayBatch && overlayActive,
+                        diagKey: overlayBatch && overlayActive ? W7FDiagnostics.key(cache) : nil,
+                        diagOwner: overlayBatch && overlayActive ? (cache as AnyObject) : nil)
+                }.selection
         } else {
             selected = Qwen4ExpGatheredQSA.verifySelectedBlocks(
-                indexQueries: indexQueries, pooledIndexKeys: pooled, keyTokens: keyTokens,
+                indexQueries: early?.indexQueries ?? indexQueries, pooledIndexKeys: pooled,
+                keyTokens: keyTokens,
                 indexerHeadDim: indexerHeadDim, maxBlocks: keyTokens / 4, blockBudget: 512,
                 ratio: 4,
                 decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
@@ -419,10 +439,36 @@ enum Qwen4ExpCompactQSA {
             Qwen4ExpSelectedKVInvocation.record(width: width, logicalTokens: keyTokens)
             return (placeholder, false)
         }
+        let gateForKernel: MLXArray? = {
+            guard let gate, gate.ndim == 4, gate.dtype == queries.dtype,
+                gate.shape == [1, width, queries.dim(1), queries.dim(3)],
+                Qwen4ExpDecodePV.gateFusionReady(
+                    gqa: queries.dim(1) / Qwen4ExpNativeSparseGQA.kvHeads, dtype: queries.dtype)
+            else { return nil }
+            return gate
+        }()
         let compact: (keys: MLXArray, values: MLXArray)
-        let gatherSelected: MLXArray = (diagKey != nil && W7FDiagnostics.gatherPin)
+        let gatherSelected: MLXArray =
+            (diagKey != nil && W7FDiagnostics.gatherPin)
             ? MLXArray.zeros([1, width, 512], dtype: .int32) : selected.asType(.int32)
-        if fusedGather, cache.qwen4CanGatherSelectedBlocks(keys: keys, values: values) {
+        let alone =
+            fusedGather && diagKey == nil && gateForKernel == nil
+            ? Qwen4ExpCacheAttention.attendAlone(
+                queries: queries, rows: early?.rows, keys: early?.keys ?? keys,
+                values: early?.values ?? values, selected: gatherSelected,
+                cache: cache, offset: offset, depad: qsaGQA8Depad) : nil
+        if case .attended(let output)? = alone {
+            if width == 1 {
+                Qwen4ExpQSAInvocation.recordDecode()
+            } else {
+                Qwen4ExpQSAInvocation.recordVerify()
+            }
+            Qwen4ExpSelectedKVInvocation.record(width: width, logicalTokens: keyTokens)
+            return (output, false)
+        }
+        if case .copied(let keys, let values)? = alone {
+            compact = (keys, values)
+        } else if fusedGather, cache.qwen4CanGatherSelectedBlocks(keys: keys, values: values) {
             compact = cache.qwen4UpdateAndGatherSelectedBlocks(
                 keys: keys, values: values, selectedBlocks: gatherSelected,
                 queryOffset: offset)
@@ -434,20 +480,14 @@ enum Qwen4ExpCompactQSA {
         if diagKey != nil, W7FDiagnostics.skipAttend {
             let dep =
                 (compact.keys.reshaped([-1])[0 ..< 1].sum()
-                + compact.values.reshaped([-1])[0 ..< 1].sum()) * Float(0)
-            return (MLXArray.zeros(queries.shape, dtype: queries.dtype)
-                + dep.asType(queries.dtype), false)
+                    + compact.values.reshaped([-1])[0 ..< 1].sum()) * Float(0)
+            return (
+                MLXArray.zeros(queries.shape, dtype: queries.dtype)
+                    + dep.asType(queries.dtype), false
+            )
         }
         // All optional checks preceded the write. A nil here is a programming
         // error, never permission to write/advance this row a second time.
-        let gateForKernel: MLXArray? = {
-            guard let gate, gate.ndim == 4, gate.dtype == queries.dtype,
-                gate.shape == [1, width, queries.dim(1), queries.dim(3)],
-                Qwen4ExpDecodePV.gateFusionReady(
-                    gqa: queries.dim(1) / Qwen4ExpNativeSparseGQA.kvHeads, dtype: queries.dtype)
-            else { return nil }
-            return gate
-        }()
         let partitions =
             width == 1
             ? Qwen4ExpGatheredQSA.decodeOutputPartitions()

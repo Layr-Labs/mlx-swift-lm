@@ -692,7 +692,9 @@ struct Qwen4ExpBatchedSparseQSATests {
         return concatenated([source, pad], axis: 1).take(MLXArray(indices), axis: 1)
     }
 
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1"))
+    @Test(
+        .enabled(
+            if: ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1"))
     func blockGatherKeepsAllRequestBytes() throws {
         let backend = try PagedKVBackend(
             layerKinds: [Self.kind],
@@ -730,8 +732,9 @@ struct Qwen4ExpBatchedSparseQSATests {
         let disjoint = first.map { $0 + 3 }
         let lists = [(adversarial, adversarial), (even, shifted), (first, disjoint)]
         for mode in [PagedSelectedBlockBatch.BlockMode.blocks, .pair] {
-            let plan = try #require(PagedSelectedBlockBatch.BlockPlan.checked(
-                mode, compare: Qwen4ExpExpertFront.matches))
+            let plan = try #require(
+                PagedSelectedBlockBatch.BlockPlan.checked(
+                    mode, compare: Qwen4ExpExpertFront.matches))
             for (width, slots) in [(1, 4), (2, 4), (2, 1)] {
                 let batch = PagedSelectedBlockBatch(capacity: 3 * width)
                 batch.blockPlan = plan
@@ -763,8 +766,11 @@ struct Qwen4ExpBatchedSparseQSATests {
                     for q in 0 ..< width {
                         let slot = i * width + q
                         let range = (q * 2051) ..< ((q + 1) * 2051)
-                        #expect(Self.bytes(output.keys[slot]) == Self.bytes(expected[i].0[0..., range]))
-                        #expect(Self.bytes(output.values[slot]) == Self.bytes(expected[i].1[0..., range]))
+                        #expect(
+                            Self.bytes(output.keys[slot]) == Self.bytes(expected[i].0[0..., range]))
+                        #expect(
+                            Self.bytes(output.values[slot])
+                                == Self.bytes(expected[i].1[0..., range]))
                     }
                 }
             }
@@ -831,7 +837,8 @@ struct Qwen4ExpBatchedSparseQSATests {
                         #expect(
                             Self.bytes(gathered.values[slot])
                                 == Self.bytes(alone[index].values[0..., 0..., colRange, 0...]),
-                            "multi-slot B=\(lengths.count) L=\(width) row=\(index) col=\(col) values")
+                            "multi-slot B=\(lengths.count) L=\(width) row=\(index) col=\(col) values"
+                        )
                     }
                 }
             }
@@ -870,10 +877,121 @@ struct Qwen4ExpBatchedSparseQSATests {
         }
     }
 
+    /// One write and one gather for all requests, integers from the host: the
+    /// collector's rows keep their one-row bits, with two to four requests.
+    @Test func jointKVCollectorMatchesPerRowBits() throws {
+        try Batched.$architectureOverride.withValue("applegpu_g17d") {
+            Batched.resetVerdictsForTesting()
+            Qwen4ExpBatchedSparseSelect.resetVerdictsForTesting()
+            Qwen4ExpWideSelect.resetVerdictsForTesting()
+            PagedJointSelectedGather.resetForTesting()
+            #expect(PagedJointSelectedGather.check())
+            for check in [
+                Batched.preCheck(gqa: 8, dtypes: [.bfloat16], verify: true, optimizations: .all),
+                Qwen4ExpBatchedSparseSelect.preCheck(dtypes: [.bfloat16], verify: true),
+                Qwen4ExpWideSelect.preCheck(dtypes: [.bfloat16], verify: true, adaptiveGrid: true),
+            ] { #expect(check.failed == 0) }
+            try PagedJointSelectedGather.$override.withValue(true) {
+                // With CACHE_ATTENTION in the environment nothing would be copied.
+                try Qwen4ExpCacheAttention.$override.withValue(false) {
+                    try Qwen4ExpHostIndexIntegers.$override.withValue(true) {
+                        for (rows, offsets) in [
+                            (2, [2_055, 3_102]), (3, [2_100, 3_205, 2_055]),
+                            (4, [2_055, 3_103, 2_560, 2_821]),
+                        ] {
+                            for width in 1 ... 4 {
+                                for (flags, segment) in [
+                                    (.all, 4), (.pipelined, 64), (.all, 1),
+                                ] as [(Qwen4ExpSparseBatchOptimizations.Flags, Int)] {
+                                    let before = PagedJointSelectedGather.jointCalls
+                                    try checkOptimizedCollector(
+                                        rows: rows, width: width, selects: true,
+                                        optimizations: flags,
+                                        offsets: offsets, jointKV: true, segmentBytes: segment << 20
+                                    )
+                                    // 1 MB segments hold 256 tokens: more than one launch binds,
+                                    // so each request keeps its own gather.
+                                    #expect(
+                                        PagedJointSelectedGather.jointCalls
+                                            == before + (segment > 1 ? 1 : 0))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// `b3parts16` / `b3parts8`: precheck fills the base 32 verdict and the
     /// requested partition's, B=3 L=1 batched rows keep the per-row bits with
     /// that partition and record its activation, and an unchecked candidate
     /// falls back to the base 32 partitions with no activation counter.
+    /// Keys and values read straight from the pages: the same rows with the same
+    /// bits as each request alone, and a fence that orders the next write.
+    @Test func cacheAttentionCollectorMatchesPerRowBits() throws {
+        try Batched.$architectureOverride.withValue("applegpu_g17d") {
+            Batched.resetVerdictsForTesting()
+            Qwen4ExpBatchedSparseSelect.resetVerdictsForTesting()
+            Qwen4ExpWideSelect.resetVerdictsForTesting()
+            PagedJointSelectedGather.resetForTesting()
+            Qwen4ExpCacheAttention.resetForTesting()
+            #expect(PagedJointSelectedGather.check())
+            for check in [
+                Batched.preCheck(gqa: 8, dtypes: [.bfloat16], verify: true, optimizations: .all),
+                Batched.preCheck(
+                    gqa: 8, dtypes: [.bfloat16], verify: true, optimizations: .all, depad: true),
+                Qwen4ExpBatchedSparseSelect.preCheck(dtypes: [.bfloat16], verify: true),
+                Qwen4ExpWideSelect.preCheck(dtypes: [.bfloat16], verify: true, adaptiveGrid: true),
+            ] { #expect(check.failed == 0) }
+            let kinds = Batched.pipelinedKinds
+            #expect(kinds.contains { $0.depad } && kinds.contains { !$0.depad })
+            for kind in kinds { #expect(Qwen4ExpCacheAttention.check(kind), "\(kind)") }
+            Qwen4ExpAttentionPlaces.resetForTesting()
+            for kind in kinds {
+                let covered = kind.partitions == 32 && !kind.depad
+                #expect(Qwen4ExpAttentionPlaces.check(kind) == covered, "\(kind)")
+            }
+            try PagedJointSelectedGather.$override.withValue(true) {
+                try Qwen4ExpCacheAttention.$override.withValue(true) {
+                    for (rows, offsets) in [
+                        (2, [2_055, 3_102]), (3, [2_100, 3_205, 2_055]),
+                        (4, [2_055, 3_103, 2_560, 2_821]),
+                    ] {
+                        for width in 1 ... 4 {
+                            for (flags, segment) in [
+                                (.all, 8), (.pipelined, 64), (.all, 1),
+                            ] as [(Qwen4ExpSparseBatchOptimizations.Flags, Int)] {
+                                for places in [true, false] {
+                                    let taken = Qwen4ExpAttentionPlaces.calls.pages
+                                    try Qwen4ExpAttentionPlaces.$override.withValue(places) {
+                                        try checkOptimizedCollector(
+                                            rows: rows, width: width, selects: true,
+                                            optimizations: flags, offsets: offsets, jointKV: true,
+                                            segmentBytes: segment << 20)
+                                    }
+                                    // `.all` may split the values into fewer than 32 parts,
+                                    // which keep their kernels; the app runs `pipe`.
+                                    let calls = Qwen4ExpAttentionPlaces.calls.pages - taken
+                                    #expect(places && segment > 1 ? calls <= 1 : calls == 0)
+                                    if flags == .pipelined { #expect(calls == (places ? 1 : 0)) }
+                                }
+                                let before = Qwen4ExpCacheAttention.calls
+                                try checkOptimizedCollector(
+                                    rows: rows, width: width, selects: true, optimizations: flags,
+                                    offsets: offsets, jointKV: true, segmentBytes: segment << 20)
+                                // 1 MB segments hold 256 tokens: more than one launch binds,
+                                // so the window keeps the copy.
+                                #expect(
+                                    Qwen4ExpCacheAttention.calls == before + (segment > 1 ? 1 : 0))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Test func b3DecodePartitionOverridesKeepOneRowBitsAndFallBackWhenUnchecked() throws {
         try Batched.$architectureOverride.withValue("applegpu_g17d") {
             Qwen4ExpBatchedSparseSelect.resetVerdictsForTesting()
@@ -1067,12 +1185,21 @@ struct Qwen4ExpBatchedSparseQSATests {
     private func checkOptimizedCollector(
         rows: Int, width: Int, selects: Bool,
         optimizations: Qwen4ExpSparseBatchOptimizations.Flags = .all,
-        joint: Qwen4ExpAttention? = nil, offsets: [Int]? = nil
+        joint: Qwen4ExpAttention? = nil, offsets: [Int]? = nil, jointKV: Bool = false,
+        segmentBytes: Int? = nil
     ) throws -> [UInt8] {
-        let lengths = offsets ?? (rows == 3 ? [2_100, 3_205, 2_055] : [2_055, 3_103, 2_560, 2_821])
+        if PagedJointSelectedGather.override == nil {  // not the environment's choice
+            return try PagedJointSelectedGather.$override.withValue(jointKV) {
+                try checkOptimizedCollector(
+                    rows: rows, width: width, selects: selects, optimizations: optimizations,
+                    joint: joint, offsets: offsets, jointKV: jointKV)
+            }
+        }
+        let lengths =
+            offsets ?? (rows == 3 ? [2_100, 3_205, 2_055] : [2_055, 3_103, 2_560, 2_821])
         let limit = max(4_096, (lengths.max() ?? 0) + width)
         let capacity = max(128 << 20, rows * limit * 2_048 + (64 << 20))
-        let segment = joint == nil ? 1 << 20 : 32 << 20
+        let segment = segmentBytes ?? (joint == nil ? 1 << 20 : 32 << 20)
         struct Pool {
             let backend: PagedKVBackend
             var states: [[CBv2SequenceKV?]] = []
@@ -1117,7 +1244,12 @@ struct Qwen4ExpBatchedSparseQSATests {
         }
         let perRow = try makePool()
         let batched = try makePool()
+        // Each row on its own again, read from the pages (`CACHE_ATTENTION_ALONE`).
+        let readsAlone = Qwen4ExpCacheAttention.override == true && joint == nil
+        // As today, and written while the blocks are being chosen (`=2`).
+        let aloneWays = readsAlone ? [(false, try makePool()), (true, try makePool())] : []
         defer {
+            aloneWays.forEach { _, pool in pool.states.forEach { pool.backend.release($0) } }
             perRow.states.forEach { perRow.backend.release($0) }
             batched.states.forEach { batched.backend.release($0) }
         }
@@ -1150,6 +1282,29 @@ struct Qwen4ExpBatchedSparseQSATests {
                     decodeSelector: true, fusedGather: true,
                     decodeCore: false, decodeQK: false,
                     incrementalDecode: false, compactVerify: true))
+            for (early, alone) in aloneWays {
+                let before = Qwen4ExpCacheAttention.aloneCalls
+                let read = try Qwen4ExpCacheAttention.$aloneOverride.withValue(true) {
+                    try Qwen4ExpCacheAttention.$earlyOverride.withValue(early) {
+                        try #require(
+                            Qwen4ExpCompactQSA.attend(
+                                queries: queries, keys: keys, values: values,
+                                indexQueries: indexQueries, cache: alone.layers[index],
+                                offset: length, indexerHeadDim: 128,
+                                indexKeyNorm: norm, applyIndexRope: rope,
+                                decodeSelector: true, fusedGather: true,
+                                decodeCore: true, decodeQK: true,
+                                incrementalDecode: false, compactVerify: true))
+                    }
+                }
+                #expect(
+                    Self.bytes(read) == Self.bytes(refOut),
+                    "one request, \(length) tokens, \(width) rows, early \(early)")
+                // Segments of 1 MB: more than a launch binds, so the copy again.
+                #expect(
+                    Qwen4ExpCacheAttention.aloneCalls == before + (segment > 1 << 20 ? 1 : 0))
+                #expect(alone.rows[index].absoluteOffset == length + width)
+            }
             referenceRows.append(refOut.reshaped(1, width, -1))
             let placeholder = try Batched.$pending.withValue(
                 Batched.Pending(collector: collector, row: index)
@@ -1219,9 +1374,13 @@ struct Qwen4ExpBatchedSparseQSATests {
         }
         let fenceA = perRow.backend.pool.group(perRow.rows[0].groupKey).writeFence
         let fenceB = batched.backend.pool.group(batched.rows[0].groupKey).writeFence
-        #expect(
-            fenceB.item(Int32.self) == fenceA.item(Int32.self),
-            "B=\(rows) L=\(width) selects=\(selects) fence")
+        if jointKV {  // fewer launches, so fewer steps of the fence
+            #expect(fenceB.item(Int32.self) < fenceA.item(Int32.self))
+        } else {
+            #expect(
+                fenceB.item(Int32.self) == fenceA.item(Int32.self),
+                "B=\(rows) L=\(width) selects=\(selects) fence")
+        }
         if joint != nil {
             try #require(batchedOut.dtype == .bfloat16 && expectedOut.dtype == .bfloat16)
             try #require(batchedOut.shape == [3, width, 16 * 256])
@@ -1249,7 +1408,7 @@ struct Qwen4ExpBatchedSparseQSATests {
         } else {
             #expect(counters.pipelinedRows == 0, "pipelined rows B=\(rows) L=\(width)")
         }
-        if optimizations.contains(.gatherSlots) {
+        if optimizations.contains(.gatherSlots), !jointKV {
             #expect(counters.gatherSlotRows > 0, "gather slots B=\(rows) L=\(width)")
         } else {
             #expect(counters.gatherSlotRows == 0, "gather slots B=\(rows) L=\(width)")

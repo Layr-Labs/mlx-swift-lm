@@ -51,6 +51,9 @@ private class VisionRMSNorm: Module, UnaryLayer {
     }
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         if fused { return MLXFast.rmsNorm(x, weight: weight, eps: eps) }
+        if !usePower, Gemma4VisionFastPath.isEnabled {
+            return Gemma4VisionFastPath.rmsNorm(x, weight: weight, eps: eps)
+        }
         let xf = x.asType(.float32)
         let v = (usePower ? DiffusionGemmaVisionMath.square(xf) : xf * xf).mean(
             axis: -1, keepDims: true)
@@ -66,6 +69,9 @@ func rmsNormNoScale(_ x: MLXArray, eps: Float = 1e-6) -> MLXArray {
 private func visionRmsNormNoScale(_ x: MLXArray, eps: Float = 1e-6, usePower: Bool = false)
     -> MLXArray
 {
+    if !usePower, Gemma4VisionFastPath.isEnabled {
+        return Gemma4VisionFastPath.rmsNorm(x, weight: nil, eps: eps)
+    }
     let xf = x.asType(.float32)
     let v = (usePower ? DiffusionGemmaVisionMath.square(xf) : xf * xf).mean(
         axis: -1, keepDims: true)
@@ -318,6 +324,7 @@ private class VisionAttn: Module {
 
     func callAsFunction(
         _ x: MLXArray, positions: MLXArray, mask: MLXArray?,
+        rope: Gemma4VisionFastPath.RopeTables? = nil,
         trace: ((String, MLXArray) -> Void)? = nil
     ) -> MLXArray {
         let (B, L) = (x.dim(0), x.dim(1))
@@ -340,8 +347,15 @@ private class VisionAttn: Module {
         trace?("qNorm", q)
         trace?("kNorm", k)
         trace?("vNorm", v)
-        q = applyMultidimensionalRope(q, positions: positions, base: ropeBase, contract: contract)
-        k = applyMultidimensionalRope(k, positions: positions, base: ropeBase, contract: contract)
+        if let rope, rope.dtype == q.dtype, rope.dtype == k.dtype {
+            q = rope.rotate(q)
+            k = rope.rotate(k)
+        } else {
+            q = applyMultidimensionalRope(
+                q, positions: positions, base: ropeBase, contract: contract)
+            k = applyMultidimensionalRope(
+                k, positions: positions, base: ropeBase, contract: contract)
+        }
         trace?("qRope", q)
         trace?("kRope", k)
         q = q.transposed(0, 2, 1, 3)
@@ -434,11 +448,13 @@ private class VisionBlock: Module {
 
     func callAsFunction(
         _ x: MLXArray, positions: MLXArray, mask: MLXArray?,
+        rope: Gemma4VisionFastPath.RopeTables? = nil,
         trace: ((String, MLXArray) -> Void)? = nil
     ) -> MLXArray {
         let normalized = inputLN(x)
         trace?("inputNorm", normalized)
-        let post = postAttnLN(selfAttn(normalized, positions: positions, mask: mask, trace: trace))
+        let post = postAttnLN(
+            selfAttn(normalized, positions: positions, mask: mask, rope: rope, trace: trace))
         trace?("postAttention", post)
         var h = x + post
         trace?("residual", h)
@@ -532,6 +548,7 @@ private class VisionEncoder: Module {
     }
     func callAsFunction(
         _ x: MLXArray, pos: MLXArray, mask: MLXArray?,
+        rope: Gemma4VisionFastPath.RopeTables? = nil,
         trace: ((String, MLXArray) -> Void)? = nil
     ) -> MLXArray {
         var h = x
@@ -539,7 +556,7 @@ private class VisionEncoder: Module {
             let observe: ((String, MLXArray) -> Void)? = trace.map { callback in
                 { name, array in callback("block\(index)." + name, array) }
             }
-            h = layer(h, positions: pos, mask: mask, trace: observe)
+            h = layer(h, positions: pos, mask: mask, rope: rope, trace: observe)
         }
         return h
     }
@@ -640,7 +657,12 @@ class Gemma4VisionTower: Module {
         mask = MLX.where(mask .> MLXArray(Float(0), dtype: mask.dtype), zeroVal, negInfVal)
         mask = expandedDimensions(mask, axis: 1)
 
-        var h = encoder(emb, pos: patchPos, mask: mask)
+        let rope =
+            Gemma4VisionFastPath.isEnabled
+            ? Gemma4VisionFastPath.RopeTables(
+                positions: patchPos, headDim: cfg.headDim, base: cfg.ropeTheta, dtype: emb.dtype)
+            : nil
+        var h = encoder(emb, pos: patchPos, mask: mask, rope: rope)
         let (pooled, _) = pooler(h, patchPos: patchPos, padPos: padPos, outputLen: outLen)
         // Return all `outLen` features — the processor inserts exactly that many
         // image/video soft tokens, so maskedScatter needs them all to match.
@@ -705,15 +727,18 @@ func gemma4ScatterVisualRows(
         mask.shape == Array(input.shape.dropLast()), mask.size <= Int(Int32.max),
         source.ndim > 0, source.dim(-1) == input.dim(-1), source.dtype == input.dtype
     else {
-        return try maskedScatter(input: input,
-            mask: MLX.broadcast(expandedDimensions(mask, axis: -1), to: input.shape), source: source)
+        return try maskedScatter(
+            input: input,
+            mask: MLX.broadcast(expandedDimensions(mask, axis: -1), to: input.shape), source: source
+        )
     }
     let flat = mask.flattened()
     let count = flat.asType(.int32).sum().item(Int.self)
     guard count > 0 else { return input }
     let width = input.dim(-1)
     guard source.size == count * width else {
-        throw VLMError.processing("Gemma4 expected \(count) visual rows of width \(width), got \(source.shape)")
+        throw VLMError.processing(
+            "Gemma4 expected \(count) visual rows of width \(width), got \(source.shape)")
     }
     let indices = MLXArray(0 ..< flat.size).asType(.int32)
     let ordered = sorted(MLX.where(flat, indices, MLXArray(Int32.max)), axis: 0)
@@ -854,9 +879,8 @@ public class Gemma4: Module, VLMModel, KVCacheDimensionProvider {
         featuresList.reserveCapacity(B)
         let p = config.visionConfig.patchSize
         let poolSq = config.visionConfig.poolingKernelSize * config.visionConfig.poolingKernelSize
-        // All frames of one video share the same resized size, so this per-frame
-        // count is uniform within a video and matches the processor's placeholder
-        // expansion (both derive it from the same video-budget-resized grid).
+        // This per-frame count matches the processor's placeholder expansion:
+        // both derive it from the frame's video-budget-resized grid.
         func videoOutputLength(h: Int, w: Int) -> Int {
             max(1, ((h / p) * (w / p)) / max(1, poolSq))
         }
@@ -1207,8 +1231,11 @@ public struct Gemma4Processor: UserInputProcessor {
         let sm = config.poolingKernelSize * ps
         var tH = Int(floor(f * Float(h) / Float(sm))) * sm
         var tW = Int(floor(f * Float(w) / Float(sm))) * sm
-        if tH == 0 { tH = sm }
-        if tW == 0 { tW = sm }
+        // A side below one pooling cell becomes one cell, and the other is held to
+        // the budget, as `aspectPreservingTargetSize` does. A longer side has more
+        // patches than the tower takes.
+        if tH == 0 { (tH, tW) = (sm, min(tW, budget * sm)) }
+        if tW == 0 { (tH, tW) = (min(tH, budget * sm), sm) }
         let resized = MediaProcessing.resampleBicubic(ci, to: CGSize(width: tW, height: tH))
         return MediaProcessing.inSRGBToneCurveSpace(resized)
     }
@@ -1257,12 +1284,12 @@ public struct Gemma4Processor: UserInputProcessor {
         // lower per-frame VIDEO soft-token budget (`video_processor.max_soft_tokens`,
         // ~70) rather than the image budget (280), then stored the same flat way.
         // Per-frame timestamps (seconds) are captured for the `mm:ss` prompt prefix
-        // (HF `Gemma4Processor.replace_video_token`); the per-video soft-token count
-        // is data-driven from the resized frame grid so it matches the vision tower's
-        // pooled output exactly.
+        // (HF `Gemma4Processor.replace_video_token`); each frame's soft-token count
+        // is data-driven from its resized grid so it matches the vision tower's
+        // pooled output exactly, also when a clip changes its frame size.
         var processedVideo: LMInput.ProcessedVideo?
         var videoTimestamps: [[Double]] = []
-        var videoSoftTokenCounts: [Int] = []
+        var videoSoftTokenCounts: [[Int]] = []
         if !input.videos.isEmpty {
             var frames: [MLXArray] = []
             let poolSq = config.poolingKernelSize * config.poolingKernelSize
@@ -1278,18 +1305,14 @@ public struct Gemma4Processor: UserInputProcessor {
                 }
                 videoTimestamps.append(
                     sequence.timestamps.map { $0.seconds.isFinite ? $0.seconds : 0 })
-                // All frames of one video share the same resized size, so the
-                // per-frame soft-token count is uniform; derive it from the first
-                // frame's grid (`(h/patch)*(w/patch)/pool^2`), matching the model's
+                // Per frame, `(h/patch)*(w/patch)/pool^2`: the model's
                 // `videoOutputLength` and the placeholder expansion below.
-                if let first = sequence.frames.first {
-                    let h = first.dim(2)
-                    let w = first.dim(3)
-                    videoSoftTokenCounts.append(
-                        max(1, ((h / config.patchSize) * (w / config.patchSize)) / max(1, poolSq)))
-                } else {
-                    videoSoftTokenCounts.append(config.videoMaxSoftTokens)
-                }
+                videoSoftTokenCounts.append(
+                    sequence.frames.map { frame in
+                        let patches =
+                            (frame.dim(2) / config.patchSize) * (frame.dim(3) / config.patchSize)
+                        return max(1, patches / max(1, poolSq))
+                    })
                 frames.append(contentsOf: sequence.frames)
             }
             if !frames.isEmpty {
@@ -1340,10 +1363,10 @@ public struct Gemma4Processor: UserInputProcessor {
                     // count); `count` is the per-frame video budget.
                     let timestamps =
                         videoIndex < videoTimestamps.count ? videoTimestamps[videoIndex] : []
-                    let count =
+                    let counts =
                         videoIndex < videoSoftTokenCounts.count
-                        ? videoSoftTokenCounts[videoIndex] : config.videoMaxSoftTokens
-                    for (frameIdx, seconds) in timestamps.enumerated() {
+                        ? videoSoftTokenCounts[videoIndex] : []
+                    for (frameIdx, (seconds, count)) in zip(timestamps, counts).enumerated() {
                         let totalSeconds = max(0, Int(seconds.rounded(.towardZero)))
                         let tsString = String(
                             format: "%02d:%02d", totalSeconds / 60, totalSeconds % 60)

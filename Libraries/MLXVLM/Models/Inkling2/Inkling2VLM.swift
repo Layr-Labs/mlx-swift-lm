@@ -103,6 +103,12 @@ public final class Inkling2VLM: Module, VLMModel {
         return languageModel.forwardNoCache(nil, inputEmbedding: embeddings).logits
     }
 
+    /// `LanguageModel.prepare()`, at load: only the coded attention tiles, off by default. The text
+    /// model's other prepared weights stay unbuilt here, as before.
+    public func prepare() throws {
+        languageModel.prepareCodedTiles()
+    }
+
     public func prepare(
         _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
     ) throws -> PrepareResult {
@@ -250,8 +256,11 @@ extension Inkling2VLM: CBv2MTPDynamicTreeVerifying, CBv2CertifiedTokenModel {
     }
 
     public var cbv2SupportsCertifiedTokens: Bool { languageModel.cbv2SupportsCertifiedTokens }
-    public var cbv2SupportsPrefillCertifiedTokens: Bool { languageModel.cbv2SupportsPrefillCertifiedTokens }
+    public var cbv2SupportsPrefillCertifiedTokens: Bool {
+        languageModel.cbv2SupportsPrefillCertifiedTokens
+    }
     public var cbv2CertifiedVocabularySize: Int { languageModel.cbv2CertifiedVocabularySize }
+    public var cbv2CertifiedBanCeiling: Float? { languageModel.cbv2CertifiedBanCeiling }
     public func cbv2WarmCertifiedTokens() { languageModel.cbv2WarmCertifiedTokens() }
 }
 

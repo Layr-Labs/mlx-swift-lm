@@ -256,7 +256,7 @@ enum Qwen4ExpGDNGatedNorm {
 
     // MARK: Prompt windows
 
-    /// Prompt windows (more than 16 rows) take the same launch where the
+    /// Qualified prompt windows take the same launch where the
     /// load-time check matched the two launches at prompt widths. MLX picks
     /// `rms_single_row` with one SIMD group for a 128-value axis at any row
     /// count. `DARKBLOOM_QWEN4_GDN_PROMPT_FUSED_NORM=0` keeps two launches.
@@ -286,7 +286,8 @@ enum Qwen4ExpGDNGatedNorm {
         guard promptEnabled, promptLock.withLock({ promptVerified }), Qwen4ExpFusions.isEnabled,
             Device.defaultDevice().deviceType == .gpu,
             ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
-            out.ndim == 4, out.dim(1) > 16, out.dim(-1) == 128, out.dtype == .bfloat16,
+            out.ndim == 4, out.dim(0) == 1, (481 ... 2048).contains(out.dim(1)),
+            out.dim(2) == 32, out.dim(-1) == 128, out.dtype == .bfloat16,
             gate.shape == out.shape, gate.dtype == .bfloat16,
             weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16
         else { return nil }
@@ -317,30 +318,35 @@ enum Qwen4ExpGDNGatedNorm {
         promptLock.withLock { promptVerified = false }
         guard promptEnabled, Qwen4ExpFusions.isEnabled, Device.defaultDevice().deviceType == .gpu,
             ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
-            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16, valueHeads > 0
+            weight.ndim == 1, weight.dim(0) == 128, weight.dtype == .bfloat16, valueHeads == 32
         else { return false }
         prepare(eps: eps)
         var failed = 0
-        let widths = [17, 77, 512]
+        let widths = [17, 77, 512, 2048]
         let ok: Bool? = try? withError { error -> Bool in
             for (index, width) in widths.enumerated() {
                 for (trial, magnitude) in [Float(0.02), 1, 40].enumerated() {
                     let key = MLXRandom.split(
                         key: MLXRandom.key(UInt64(0x4E4F_0000 + index * 8 + trial)), into: 2)
-                    let out = (MLXRandom.normal([1, width, valueHeads, 128], key: key[0])
-                        * magnitude).asType(.bfloat16)
                     let zDim = valueHeads * 128
+                    let special = width >= 512 && trial != 0
+                    let out = Qwen4ExpPromptProbe.rows(
+                        width, columns: zDim, key: key[0], scale: magnitude, special: special
+                    ).reshaped(1, width, valueHeads, 128)
+                    let z = Qwen4ExpPromptProbe.rows(
+                        width, columns: zDim, key: key[1], scale: 3, special: special, atEnd: true)
                     let gate: MLXArray
                     if promptZStridedEnabled, trial % 2 == 1 {
                         // Strided view matching Qwen35 fused in-projection (`stride = 12352`).
-                        let fusedWidth = max(12_352, 8192 + zDim)
-                        let fused = (MLXRandom.normal([1, width, fusedWidth], key: key[1]) * 3)
-                            .asType(.bfloat16)
+                        let fused = concatenated(
+                            [
+                                MLXArray.zeros([1, width, 8192], dtype: .bfloat16), z,
+                                MLXArray.zeros([1, width, 64], dtype: .bfloat16),
+                            ], axis: 2)
                         gate = fused[0..., 0..., 8192 ..< (8192 + zDim)]
                             .reshaped(1, width, valueHeads, 128)
                     } else {
-                        gate = (MLXRandom.normal([1, width, valueHeads, 128], key: key[1]) * 3)
-                            .asType(.bfloat16)
+                        gate = z.reshaped(1, width, valueHeads, 128)
                     }
                     let got = launchPrompt(out: out, gate: gate, weight: weight, eps: eps)
                     let want = Qwen4ExpFusions.gatedNormFinish(
@@ -356,6 +362,7 @@ enum Qwen4ExpGDNGatedNorm {
                     if !same.item(Bool.self) { failed += 1 }
                 }
             }
+            try error.check()
             return failed == 0
         }
         let passed = ok == true
@@ -366,7 +373,8 @@ enum Qwen4ExpGDNGatedNorm {
                     + (passed
                         ? "\(widths.count * 3) probes matched\n"
                         : (ok == nil ? "launch error" : "\(failed) probes mismatched")
-                            + ", two launches kept\n")).utf8))
+                            + ", two launches kept\n"))
+                    .utf8))
         return passed
     }
 
@@ -552,13 +560,19 @@ enum Qwen4ExpGDNFusedStep {
                 $0.shape == [1, valueHeads, 128, 128] && $0.dtype == .float32
             })
         else { return nil }
-        // The kernel indexes each state row-major: `contiguous` shares a
-        // row-contiguous row's buffer (no copy) and copies any other.
+        // Up to `maximumInPlaceStateRows` rows read their states through
+        // their strides. A committed row is a view of its cohort's stack, and
+        // MLX's `contiguous` copies a view of a larger buffer.
         // Unused slots repeat row 0's state (never read).
-        let rows = ssmRows.map { contiguous($0) }
-        let pad = maximumStateRows - rows.count
+        let inPlace = statesInPlace && ssmRows.count <= maximumInPlaceStateRows
+        let rows = inPlace ? ssmRows : ssmRows.map { contiguous($0) }
+        let pad = (inPlace ? maximumInPlaceStateRows : maximumStateRows) - rows.count
+        let vector = Qwen4ExpGDNVecState.scope
         return launch(
-            Qwen4ExpGDNVecState.scope ? rowsVecKernel : rowsKernel, convStates: [convState],
+            inPlace
+                ? (vector ? inPlaceRowsVecKernel : inPlaceRowsKernel)
+                : (vector ? rowsVecKernel : rowsKernel),
+            convStates: [convState],
             states: rows + Array(repeating: rows[0], count: pad), qkv: qkv, z: z, a: a,
             b: b, convWeight: convWeight, aLog: aLog, dtBias: dtBias, qScale: qScale,
             normWeight: normWeight, eps: eps, keyHeads: keyHeads, valueHeads: valueHeads)
@@ -573,6 +587,22 @@ enum Qwen4ExpGDNFusedStep {
     /// Tests only (nil: the environment's choice).
     @TaskLocal static var rowStatesOverride: Bool?
     static var rowStates: Bool { rowStatesOverride ?? rowStatesByEnvironment }
+
+    /// Two to four rows read their FP32 states through their strides, with no
+    /// copy (a copy is about 2 MiB a row a layer). Four state slots and their
+    /// strides fill the launch's 31 buffers; more rows keep the copies. The
+    /// same values either way. `DARKBLOOM_QWEN4_GDN_STATES_IN_PLACE=0` copies.
+    static let maximumInPlaceStateRows = 4
+    static func statesInPlace(environment: [String: String]) -> Bool {
+        let raw = environment["DARKBLOOM_QWEN4_GDN_STATES_IN_PLACE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["0", "false", "off", "no"].contains(raw ?? "")
+    }
+    static let statesInPlaceByEnvironment = statesInPlace(
+        environment: Qwen4ExpEnvironment.snapshot)
+    /// Tests only (nil: the environment's choice).
+    @TaskLocal static var statesInPlaceOverride: Bool?
+    static var statesInPlace: Bool { statesInPlaceOverride ?? statesInPlaceByEnvironment }
 
     static func eligible(
         qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray, convWeight: MLXArray,
@@ -617,8 +647,8 @@ enum Qwen4ExpGDNFusedStep {
 
     private static let launchCacheLimit = 64
     private static let launchCacheLock = NSLock()
-    nonisolated(unsafe) private static var launchCache:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] =
+        [:]
 
     private static func cachedLaunch(
         for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
@@ -732,6 +762,24 @@ enum Qwen4ExpGDNFusedStep {
         source: vecStateSource(rowsSource, rows: true), header: header,
         ensureRowContiguous: false)
 
+    /// `rowsKernel` / `rowsVecKernel` for at most `maximumInPlaceStateRows`
+    /// rows, each state read through its own strides.
+    private static let inPlaceRowsKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_window_step_rows_in_place",
+        inputNames: ["qkv", "zg", "ga", "gb", "st", "cw"]
+            + (0 ..< maximumInPlaceStateRows).map { "state_in\($0)" }
+            + ["alog", "dtb", "qs", "nw", "eps"],
+        outputNames: ["y", "conv_stack", "state_stack"],
+        source: inPlaceRowsSource(vector: false), header: header, ensureRowContiguous: false)
+
+    private static let inPlaceRowsVecKernel = MLXFast.metalKernel(
+        name: "qwen4_gdn_window_step_rows_in_place_vec",
+        inputNames: ["qkv", "zg", "ga", "gb", "st", "cw"]
+            + (0 ..< maximumInPlaceStateRows).map { "state_in\($0)" }
+            + ["alog", "dtb", "qs", "nw", "eps"],
+        outputNames: ["y", "conv_stack", "state_stack"],
+        source: inPlaceRowsSource(vector: true), header: header, ensureRowContiguous: false)
+
     /// The state row read (one lane's four keys of value row `dv_row`) of
     /// `source`, and of `rowsSource` (its own row-major state).
     static let stateLoad = """
@@ -832,6 +880,40 @@ enum Qwen4ExpGDNFusedStep {
             out = out.replacingOccurrences(of: old, with: new)
         }
         return out
+    }
+
+    /// `source` (its state read and write moved as `float4`s where `vector`)
+    /// with threadgroup row `bb` reading state slot `bb` through that slot's
+    /// strides. Only the address of the state read changes.
+    static func inPlaceRowsSource(vector: Bool) -> String {
+        let select = (1 ..< maximumInPlaceStateRows).map { row in
+            "  case \(row): row_state = state_in\(row); row_strides = state_in\(row)_strides; break;"
+        }.joined(separator: "\n")
+        let prologue = """
+            const uint hk = hv / uint(HV / HK);
+            // This row's own FP32 state [1, HV, D, D] (slot bb) and its strides.
+            const device float* row_state = state_in0;
+            const constant int64_t* row_strides = state_in0_strides;
+            switch (bb) {
+            \(select)
+              default: break;
+            }
+            """
+        var rows = vector ? vecStateSource(source, rows: false) : source
+        let hk = "const uint hk = hv / uint(HV / HK);"
+        precondition(
+            rows.components(separatedBy: hk).count == 2,
+            "Qwen4 GDN window step source must declare its key head exactly once")
+        rows = rows.replacingOccurrences(of: hk, with: prologue)
+            .replacingOccurrences(of: "bb * state_in_strides[0] + hv", with: "hv")
+            .replacingOccurrences(of: "state_in_strides[", with: "row_strides[")
+            .replacingOccurrences(of: "state_in[", with: "row_state[")
+            .replacingOccurrences(of: "row_ptr = state_in +", with: "row_ptr = row_state +")
+        precondition(
+            !rows.contains("state_in[") && !rows.contains("state_in_strides")
+                && !rows.contains("state_in +"),
+            "Qwen4 GDN window step source still reads one shared state")
+        return rows
     }
 
     static let rowsSource: String = {

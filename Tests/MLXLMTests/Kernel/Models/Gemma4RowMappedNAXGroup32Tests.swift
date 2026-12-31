@@ -781,6 +781,26 @@ extension KernelTests {
             }
             #expect(cases == 16)
         }
+
+        /// The route comparison above reduces both sides the same way, so it
+        /// can't tell the one launch from the three passes.
+        @Test("one launch reduces expert rows to the bytes of unsort, multiply and sum")
+        func reductionMatchesThreePasses() throws {
+            try #require(GPU.gemma4ExpertQMMDiagnostics().naxAvailable)
+            let banks = O.banks(groupSize: 32, randomized: true)
+            let model = try O.model(banks, groupSize: 32)
+            for rows in [64, 257, 578, 1152, 2048] {
+                for hot in [false, true] {
+                    let input = O.inputs(rows, hot: hot)
+                    let passes = O.measuredCall(model, input, fused: false)
+                    let one = O.measuredCall(model, input, fused: true)
+                    #expect(O.customNodes(one.graph) == O.customNodes(passes.graph) + 1)
+                    #expect(passes.output.shape == [rows, 2816])
+                    #expect(abs(passes.output).max().item(Float.self) > 0)
+                    O.expectExact(one.output, passes.output, label: "T\(rows) hot\(hot)")
+                }
+            }
+        }
     }
 }
 #endif

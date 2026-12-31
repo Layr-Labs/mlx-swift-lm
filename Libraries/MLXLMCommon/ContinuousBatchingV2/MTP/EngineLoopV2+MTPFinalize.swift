@@ -3,13 +3,14 @@
 // Finalize-time target-authoritative acceptance, streaming, and KV rollback.
 
 import Cmlx
+import Foundation
+import MLX
+
 #if canImport(Darwin)
 import Darwin
 #else
 import Glibc
 #endif
-import Foundation
-import MLX
 
 extension EngineLoopV2 {
     static let deferRecurrentDropEnabled: Bool = CBv2MTPEnv.bool(
@@ -453,7 +454,7 @@ extension EngineLoopV2 {
             round.seedHidden == nil,
             round.prefillCarries.isEmpty,
             verify.rows.count == 1,
-            verify.constraintLogits == nil,
+            !verify.settlesGrammar,
             verify.logprobs == nil,
             verify.diagnostics.isEmpty,
             !verify.hasAcceptMask,
@@ -894,7 +895,9 @@ extension EngineLoopV2 {
                     siblingBranch2 = true
                 }
             } else if let span = metadata.freeSpan {
-                while accepted < k, targets[accepted] == drafts[accepted],
+                let acceptable = span.acceptableDrafts(
+                    k, remainingTokens: span.constraint.maxTokens - rec.generatedTokenCount)
+                while accepted < acceptable, targets[accepted] == drafts[accepted],
                     span.continues(with: drafts[accepted])
                 {
                     accepted += 1
@@ -957,27 +960,8 @@ extension EngineLoopV2 {
                     siblingBranch2: siblingBranch2))
         }
 
-        if let logits = verify.constraintLogits {
-            let grammarRows = outcomes.filter {
-                $0.rec.request.tokenConstraint != nil && $0.metadata.freeSpan == nil
-            }
-            // Column-by-column grammar sampling: one host read per verified column.
-            let sampledPrefixes = CBv2StepProfiler.time("v2.mtp.grammar.columns") {
-                mtpSampleAndConfirmConstrainedPrefixes(
-                    logits: logits,
-                    rows: grammarRows.map {
-                        CBv2MTPGrammarRow(
-                            batchIndex: $0.batchIndex, context: Self.samplerRow($0.rec),
-                            stopTokens: $0.rec.request.stopTokens,
-                            nonFinite: $0.targets.map {
-                                $0 == Int(CBv2NonFiniteLogits.invalidTarget)
-                            })
-                    },
-                    draftPacket: Array(host.prefix(draftCount)), depth: k,
-                    commonLimit: commonEmitted, independentWidths: perRowWidth, step: step,
-                    nativeCommitHeld: &nativeCommitHeld)
-            }
-            guard let prefixes = sampledPrefixes else { return false }
+        /// Puts the settled prefixes of the constrained rows into `outcomes`.
+        func settleGrammar(_ prefixes: [CBv2RequestID: CBv2MTPGrammarPrefix]) {
             for index in outcomes.indices.reversed() {
                 guard let prefix = prefixes[outcomes[index].metadata.id] else { continue }
                 if prefix.nonFinite {
@@ -1000,14 +984,71 @@ extension EngineLoopV2 {
             commonEmitted = outcomes.map(\.naturalEmitted).min() ?? 0
         }
 
+        if let logits = verify.constraintLogits {
+            let grammarRows = outcomes.filter {
+                $0.rec.request.tokenConstraint != nil && $0.metadata.freeSpan == nil
+            }
+            // Column-by-column grammar sampling: one host read per verified column.
+            let sampledPrefixes = CBv2StepProfiler.time("v2.mtp.grammar.columns") {
+                mtpSampleAndConfirmConstrainedPrefixes(
+                    logits: logits,
+                    rows: grammarRows.map {
+                        CBv2MTPGrammarRow(
+                            batchIndex: $0.batchIndex, context: Self.samplerRow($0.rec),
+                            stopTokens: $0.rec.request.stopTokens,
+                            nonFinite: $0.targets.map {
+                                $0 == Int(CBv2NonFiniteLogits.invalidTarget)
+                            })
+                    },
+                    draftPacket: Array(host.prefix(draftCount)), depth: k,
+                    commonLimit: commonEmitted, independentWidths: perRowWidth, step: step,
+                    nativeCommitHeld: &nativeCommitHeld)
+            }
+            guard let prefixes = sampledPrefixes else { return false }
+            settleGrammar(prefixes)
+        }
+
+        if verify.grammarFollowsTargets {
+            if verify.stepGrammarFailures != nil {
+                mtp.recordControllerFallback("grammar_drawn_in_step")
+            }
+            let grammarRows = outcomes.filter {
+                $0.rec.request.tokenConstraint != nil && $0.metadata.freeSpan == nil
+            }
+            let settled = CBv2StepProfiler.time("v2.mtp.grammar.targeted") {
+                mtpConfirmTargetedConstrainedPrefixes(
+                    verify: verify,
+                    rows: grammarRows.map {
+                        CBv2MTPGrammarRow(
+                            batchIndex: $0.batchIndex, context: Self.samplerRow($0.rec),
+                            stopTokens: $0.rec.request.stopTokens,
+                            nonFinite: $0.targets.map {
+                                $0 == Int(CBv2NonFiniteLogits.invalidTarget)
+                            })
+                    },
+                    targets: grammarRows.map(\.targets),
+                    draftPacket: Array(host.prefix(draftCount)), commonLimit: commonEmitted,
+                    independentWidths: perRowWidth)
+            }
+            for id in settled.refused {
+                mtp.recordControllerFallback("grammar_refused_target")
+                if let state = verify.rows.first(where: { $0.id == id })?.assistantState {
+                    verify.naturalGrammar?.dropPrefold(requestState: state)
+                }
+            }
+            settleGrammar(settled.prefixes)
+        }
+
         var prelaunchedAssistantFinalized = false
+        mtp.draftsAhead?.accepted = Dictionary(
+            uniqueKeysWithValues: outcomes.map { ($0.metadata.id, $0.accepted) })
         var speculationHandledEarly = false
         var fastAdaptiveObserved = false
         if CBv2MTPPostVerifyOverlap.enabled, CBv2MTPPrelaunchedDraft.enabled,
             nativeShutdownState == nil,
             !(verify.skippedDrafter && Self.mtpLookupSkipDSparkEnabled),
             !outcomes.isEmpty, outcomes.count == verify.rows.count,
-            verify.constraintLogits == nil, verify.logprobs == nil,
+            !verify.settlesGrammar, verify.logprobs == nil,
             verify.diagnostics.isEmpty, !verify.includesAssistantPrefill,
             scheduler.waiting.isEmpty, scheduler.running.count == outcomes.count,
             mtp.config.fixedDraftTokens.map({ $0 > 0 }) ?? false,
@@ -1074,7 +1115,7 @@ extension EngineLoopV2 {
                             && emittedCount == acc + 1 && row.committedDrafts == acc
                             && ((outcome.siblingBranch2 && col == k && acc == siblingAt)
                                 || (!outcome.siblingBranch2 && col == acc))
-                            && acc <= k && !verify.hasAcceptMask && verify.constraintLogits == nil
+                            && acc <= k && !verify.hasAcceptMask && !verify.settlesGrammar
                             && outcome.metadata.freeSpan == nil
                             && outcome.committed[acc] == outcome.targets[col]
                         if matchesDeviceExact {
@@ -1101,6 +1142,42 @@ extension EngineLoopV2 {
                 }
                 prelaunchedAssistantFinalized = mtpTryPrelaunchNextDraft(
                     driver: mtp, verify: verify, rows: prelaunchRows)
+            }
+        }
+
+        // One request alone: its drafter settles and its second draft goes out first. Until then
+        // the device only has the first one to do, which is over before the tokens are counted
+        // and sent and the next round is planned.
+        var settledFirst: (id: CBv2RequestID, copied: Bool)?
+        if !prelaunchedAssistantFinalized, nativeShutdownState == nil,
+            let drafter = mtp.drafter as? any CBv2MTPSecondDraftFirst,
+            drafter.submitsSecondDraftFirst, verify.rows.count == 1, outcomes.count == 1,
+            scheduler.waiting.isEmpty, scheduler.running.count == 1
+        {
+            let outcome = outcomes[0]
+            let rec = outcome.rec
+            let tokens = outcome.committed.prefix(outcome.naturalEmitted)
+            // Only where every token stays and the request goes on.
+            if let state = outcome.metadata.assistantState,
+                outcome.naturalEmitted == outcome.accepted + 1,
+                tokens.count == outcome.naturalEmitted, !outcome.siblingBranch2,
+                outcome.constraintFailure == nil, !outcome.nonFiniteAfterPrefix,
+                !rec.cancelRequested, !rec.isPaused, rec.request.stopStrings.isEmpty,
+                rec.generatedTokenCount + tokens.count + 2 < rec.request.maxTokens,
+                !tokens.contains(where: { rec.request.stopTokens.contains($0) })
+            {
+                settledFirst = (outcome.metadata.id, drafter.roundUsesCopiedDrafts(state))
+                let row = outcome.batchIndex ..< outcome.batchIndex + 1
+                drafter.finalizeRound(
+                    requestState: state, confirmedInputTokens: 1 + outcome.accepted,
+                    committedDraftTokens: verify.draftIDs[row, 0 ..< outcome.accepted],
+                    committedTargetHidden: verify.lastHidden[row, 0 ..< outcome.accepted, 0...])
+                drafter.observeCommittedHostTokens(
+                    tokens, startingAt: rec.tokens.count, requestState: state)
+                if let targets = drafter.secondDraftTargets(requestState: state) {
+                    asyncEval(targets)
+                    CBv2WayCounts.took(.secondDraftFirst, 1)
+                }
             }
         }
 
@@ -1267,7 +1344,7 @@ extension EngineLoopV2 {
                             let keepPos =
                                 (outcome.siblingBranch2 && confirmed == siblingAt + 1)
                                 ? k + 1 : confirmed
-                            if deferRecurrentCommitsForTesting ?? Self.defersRecurrentCommits,
+                            if defersRecurrentCommits,
                                 nativeShutdownState == nil, hybridPrefixCache == nil,
                                 completeCheckpointCapture == nil
                             {
@@ -1276,7 +1353,8 @@ extension EngineLoopV2 {
                                 deferredRecurrentCommits.append {
                                     do { try evaluation.commit(keepPositions: keep) } catch {
                                         preconditionFailure(
-                                            "CBv2 captured MTP finalization failed for \(id): \(error)")
+                                            "CBv2 captured MTP finalization failed for \(id): \(error)"
+                                        )
                                     }
                                 }
                             } else {
@@ -1320,7 +1398,9 @@ extension EngineLoopV2 {
             // A round whose drafts were copied from the context does not train
             // the depth policy's acceptance estimates.
             var copiedRound = false
-            if !prelaunchedAssistantFinalized,
+            if let settledFirst, settledFirst.id == id {
+                copiedRound = settledFirst.copied
+            } else if !prelaunchedAssistantFinalized,
                 confirmed > 0, let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 let state = metadata.assistantState
             {
@@ -1507,7 +1587,7 @@ extension EngineLoopV2 {
                         && ((outcome.siblingBranch2 && hiddenColumn == k && accepted == siblingAt)
                             || (!outcome.siblingBranch2 && hiddenColumn == accepted))
                         && accepted <= k && !verify.hasAcceptMask
-                        && verify.constraintLogits == nil && metadata.freeSpan == nil
+                        && !verify.settlesGrammar && metadata.freeSpan == nil
                         && kept[accepted] == outcome.targets[hiddenColumn]
                     if matchesDeviceExact {
                         speculator.confirmSpeculation(
@@ -1573,7 +1653,7 @@ extension EngineLoopV2 {
             verify.k > 0,
             !verify.hasAcceptMask,
             verify.shortlistIDs == nil,
-            verify.constraintLogits == nil,
+            !verify.settlesGrammar,
             verify.rows[0].freeSpan == nil,
             let rec = scheduler.record(for: verify.rows[0].id),
             rec.request.tokenConstraint == nil,

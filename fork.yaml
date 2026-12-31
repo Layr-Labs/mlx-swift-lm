@@ -589,6 +589,7 @@ def:
         - "Tests/MLXLMTests/ResidualRMSNormM4GateTests.swift"
         - "Tests/MLXLMTests/ModelComponentTests.swift"
         - "Tests/MLXLMTests/WeightFileSnapshotTests.swift"
+        - "Tests/MLXLMTests/LoadWeightsTests.swift"
         - "Tests/MLXLMTests/ReasoningEventEmitterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/StopStringFilterUnicodeEdgeTests.swift"
         - "Tests/MLXLMTests/VideoReaderRetryTests.swift"
@@ -690,11 +691,16 @@ def:
         (`GeneratedJSON`, `JSONValue.maximumDecodingDepth`): deeper call text is not read as a call,
         Gemma 4's strict reader opens at most 63 levels inside a call's arguments, and the bare-key
         rewrite (`BareKeyJSONParser`) reads at most 64.
+        Arguments read from generated text with Foundation are checked before they are written back
+        out (`WritableJSON`): its parser reads a negative number past the double range as -infinity,
+        which its writer raises on, so such a call is no call and `ToolCall.execute` throws.
       globs:
         - "Tests/MLXLMTests/DSMLToolTests.swift"
         - "Tests/MLXLMTests/LFM2ToolCallParserTests.swift"
         - "changelog.d/generated-json-depth.md"
         - "Tests/MLXLMTests/Unit/Tool/GeneratedJSONDepthTests.swift"
+        - "Tests/MLXLMTests/Unit/Tool/WritableJSONTests.swift"
+        - "changelog.d/writable-json.md"
         - "changelog.d/glm5-tool-grammar-only.md"
         - "changelog.d/tool-pattern-work.md"
         - "Tests/MLXLMTests/Unit/Tool/ToolPatternWorkTests.swift"
@@ -1400,8 +1406,12 @@ def:
         pair with the media (QwenVL, the Qwen timestamped video prompt, Inkling 2), and `videoNotDecodable` /
         `imageProcessingFailure` for a clip the Qwen video preparation cannot use, on both Qwen processors.
         `VideoMetadata.isSelfContained` says whether an in-memory video keeps its samples in its own bytes.
+        A still image above the checkpoint path's 200:1 limit is `imageProcessingFailure` too. Gemma 4 holds a
+        thin image's long side to the soft-token budget and counts each video frame's tokens from its own size.
+        A frame the presentation-time reader drops twice is a `VideoReaderFailure` with the generator's error.
       globs:
         - "Libraries/MLXVLM/**"
+        - "changelog.d/media-dimension-client-errors.md"
         - "changelog.d/media-input-client-errors.md"
         - "changelog.d/qwen3vl-video-reference-layout.md"
         - "scripts/qwen35_video_layout_golden.py"

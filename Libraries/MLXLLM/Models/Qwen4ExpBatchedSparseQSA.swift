@@ -3,6 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+
 #if canImport(os)
 import os
 #endif
@@ -154,7 +155,8 @@ enum Qwen4ExpBatchedSparseQSA {
             guard trace, lock.withLock({ traced.insert(width * 10 + requests).inserted })
             else { return }
             let mode = width == 1 ? "blocks" : plan.mode.rawValue
-            let receipt = "CBV2_QSA_BLOCK_GATHER_V1 planned_requests=\(requests)"
+            let receipt =
+                "CBV2_QSA_BLOCK_GATHER_V1 planned_requests=\(requests)"
                 + " bank=\(bank) width=\(width) mode=\(mode)\n"
             try? FileHandle.standardError.write(contentsOf: Data(receipt.utf8))
         }
@@ -196,6 +198,8 @@ enum Qwen4ExpBatchedSparseQSA {
         /// Query columns per row (`L`, 1 for decode or 2 ... 6 for MTP verify).
         let width: Int
         let batch: PagedSelectedBlockBatch
+        /// The pages the attention reads itself, in place of `batch`'s rows.
+        private var pages: PagedJointPages?
         /// Stage B (`Qwen4ExpBatchedSparseSelect`): rows defer before their
         /// selection; `resolve` selects every row in one launch pair, then
         /// writes and gathers each row in row order.
@@ -221,6 +225,22 @@ enum Qwen4ExpBatchedSparseQSA {
         let score3Bank: ObjectIdentifier?
         private(set) var entries: [Entry] = []
         private(set) var kind: Kind?
+        /// Every row's window as the call built it, before it was cut into rows:
+        /// `[B, H, L, D]` queries, keys and values, `[B, 4, L, 128]` index queries.
+        struct Whole {
+            let queries: MLXArray
+            let keys: MLXArray
+            let values: MLXArray
+            let indexQueries: MLXArray
+        }
+        /// Set where the rows' index windows were appended together. Saves the
+        /// copies that would join the rows' parts again; read only when every row
+        /// of the call deferred.
+        var whole: Whole?
+        private var wholeWindow: Whole? {
+            entries.count == rows && entries.enumerated().allSatisfy { $0.offset == $0.element.row }
+                ? whole : nil
+        }
 
         init(
             rows: Int, width: Int = 1, selects: Bool = false, wide: Bool = false,
@@ -239,18 +259,23 @@ enum Qwen4ExpBatchedSparseQSA {
             self.wide = selects && wide
             self.bitmap = bitmap && rows == 3
             self.optimizations = optimizations
-            let compatible = selects && wide && !bitmap && keyMajorBank == nil && longBank == nil
+            let compatible =
+                selects && wide && !bitmap && keyMajorBank == nil && longBank == nil
                 && gather == nil
             self.headpack = compatible ? headpack : nil
             self.overlayBatch = compatible && headpack != nil && overlayBatch
             self.qsaGQA8Depad = qsaGQA8Depad
-            self.keyMajorBank = selects && !bitmap && rows == 3 && (width == 1 || (wide && width == 2))
+            self.keyMajorBank =
+                selects && !bitmap && rows == 3 && (width == 1 || (wide && width == 2))
                 ? keyMajorBank.flatMap { (0 ..< 10).contains($0) ? $0 : nil } : nil
             self.longBank = selects && !bitmap ? longBank : nil
-            self.gather = selects && !bitmap && wide && rows == 3 && (width == 1 || width == 2)
-                && optimizations == .all && longBank == nil && keyMajorBank == nil ? gather : nil
-            self.score3Bank = selects && !bitmap && !wide && rows == 3 && width <= 2
-                && keyMajorBank == nil && longBank == nil ? score3Bank : nil
+            self.gather =
+                selects && !bitmap && wide && rows == 3 && (width == 1 || width == 2)
+                    && optimizations == .all && longBank == nil && keyMajorBank == nil
+                ? gather : nil
+            self.score3Bank =
+                selects && !bitmap && !wide && rows == 3 && width <= 2
+                    && keyMajorBank == nil && longBank == nil ? score3Bank : nil
         }
 
         fileprivate func append(_ entry: Entry, slot: Int?, kind: Kind) {
@@ -260,6 +285,24 @@ enum Qwen4ExpBatchedSparseQSA {
             precondition(self.kind == nil || self.kind == kind)
             self.kind = kind
             entries.append(entry)
+        }
+
+        /// Whether the rows' kind runs the pipelined kernels.
+        private var pipelined: Bool {
+            guard let kind else { return false }
+            return optimizations.contains(.pipelined)
+                && Qwen4ExpBatchedSparseQSA.pipelinedPartitions.contains(kind.partitions)
+                && Qwen4ExpDecodePV.covers(
+                    valueTile: min(64, Qwen4ExpBatchedSparseQSA.headDim / kind.partitions),
+                    partitions: kind.partitions, compactKV: true)
+                && Qwen4ExpBatchedSparseQSA.pipelinedVerdict(kind) == true
+        }
+
+        /// Whether the attention can read the pages itself (`Qwen4ExpCacheAttention`).
+        private var readsPages: Bool {
+            guard let kind else { return false }
+            return pipelined && Qwen4ExpCacheAttention.active(kind)
+                && entries.allSatisfy { $0.queries.dtype == .bfloat16 }
         }
 
         /// Stage B: every deferred row's blocks in one score and one top-k
@@ -285,16 +328,43 @@ enum Qwen4ExpBatchedSparseQSA {
                     && entries[1].row == 1 && entries[2].row == 2 ? longBank : nil,
                 bitmap: bitmap,
                 score3Bank: entries.count == 3 && entries[0].row == 0
-                    && entries[1].row == 1 && entries[2].row == 2 ? score3Bank : nil
+                    && entries[1].row == 1 && entries[2].row == 2 ? score3Bank : nil,
+                joined: wholeWindow?.indexQueries
             ).selected
             if let gather, entries.count == 3,
-                entries.enumerated().allSatisfy({ $0.offset == $0.element.row
-                    && (2048 ... (393_216 - width)).contains($0.element.offset) }),
-                writes.allSatisfy({ $0.cache.qwen4SelectedGatherVectorized
-                    && $0.keys.dtype == .bfloat16 && $0.values.dtype == .bfloat16 })
+                entries.enumerated().allSatisfy({
+                    $0.offset == $0.element.row
+                        && (2048 ... (393_216 - width)).contains($0.element.offset)
+                }),
+                writes.allSatisfy({
+                    $0.cache.qwen4SelectedGatherVectorized
+                        && $0.keys.dtype == .bfloat16 && $0.values.dtype == .bfloat16
+                })
             {
                 batch.blockPlan = gather.plan
             }
+            if entries.count > 1, batch.blockPlan == nil,
+                PagedLayerCache.qwen4UpdateAndGatherSelectedBlocks(
+                    together: writes.map(\.cache), keys: writes.map(\.keys),
+                    values: writes.map(\.values),
+                    joined: wholeWindow.map { ($0.keys, $0.values) }, selected: selected,
+                    offsets: entries.map(\.offset), into: batch,
+                    reading: readsPages ? { self.pages = $0 } : nil)
+            {
+                Qwen4ExpCacheAttention.notice(
+                    pages.map { "\(entries.count) requests read \($0.storage.count) segments" }
+                        ?? "\(entries.count) requests keep the copy"
+                        + (readsPages ? ", in too many segments" : ", kernels not in use"))
+                guard pages != nil || batch.count == entries.count * width else { return nil }
+                // As below, once every row's KV frontier is in place.
+                for write in writes
+                where !write.cache.qwen4HasWriteFault && write.cache.rows.count == 1 {
+                    CBv2Qwen4IndexerBind.harvest(write.cache, into: write.cache.rows[0])
+                }
+                Qwen4ExpBatchedSparseQSAInvocation.recordSelect()
+                return selected
+            }
+            Qwen4ExpCacheAttention.notice("\(entries.count) requests: no joint write")
             var gatherSlotRows = 0
             for (index, entry) in entries.enumerated() {
                 let write = writes[index]
@@ -304,7 +374,8 @@ enum Qwen4ExpBatchedSparseQSA {
                 else { return nil }
                 let base = index * width
                 let slots =
-                    optimizations.contains(.gatherSlots) && write.cache.qwen4SelectedGatherVectorized
+                    optimizations.contains(.gatherSlots)
+                        && write.cache.qwen4SelectedGatherVectorized
                     ? Qwen4ExpBatchedSparseQSA.gatherSlotsPerThreadgroup : 1
                 if slots > 1 { gatherSlotRows += width }
                 let slot = write.cache.qwen4UpdateAndGatherSelectedBlocks(
@@ -341,7 +412,7 @@ enum Qwen4ExpBatchedSparseQSA {
             let blocks: MLXArray
             if selects {
                 guard let selected = selectWriteAndGather() else { return (rows, nil) }
-                blocks = selected.asType(.uint32).reshaped(
+                blocks = Qwen4ExpHostIndexIntegers.unsigned(selected).reshaped(
                     [totalQueries, 1, 1, Qwen4ExpBatchedSparseQSA.blockBudget])
             } else {
                 blocks = concatenated(
@@ -351,10 +422,14 @@ enum Qwen4ExpBatchedSparseQSA {
                     },
                     axis: 0)
             }
-            guard let gathered = batch.gathered() else { return (rows, nil) }
-            precondition(gathered.keys.dim(0) == totalQueries)
+            let gathered = pages == nil ? batch.gathered() : nil
+            guard pages != nil || gathered != nil else { return (rows, nil) }
+            precondition(gathered.map { $0.keys.dim(0) == totalQueries } ?? true)
             let queries: MLXArray
-            if width == 1 {
+            if let whole = wholeWindow {
+                queries = whole.queries.transposed(0, 2, 1, 3).reshaped(
+                    [totalQueries, whole.queries.dim(1), 1, Qwen4ExpBatchedSparseQSA.headDim])
+            } else if width == 1 {
                 queries = concatenated(entries.map(\.queries), axis: 0)
             } else {
                 queries = concatenated(
@@ -371,20 +446,23 @@ enum Qwen4ExpBatchedSparseQSA {
                     }
                 }, [totalQueries, 2])
             let partitions = kind.partitions
-            let pipelined =
-                optimizations.contains(.pipelined)
-                && Qwen4ExpBatchedSparseQSA.pipelinedPartitions.contains(partitions)
-                && Qwen4ExpDecodePV.covers(
-                    valueTile: min(64, Qwen4ExpBatchedSparseQSA.headDim / partitions),
-                    partitions: partitions, compactKV: true)
-                && Qwen4ExpBatchedSparseQSA.pipelinedVerdict(kind) == true
+            let pipelined = pipelined
             if pipelined {
                 Qwen4ExpSparseBatchOptInvocation.recordPipelined(rows: totalQueries)
             }
-            let attended = Qwen4ExpBatchedSparseQSA.attendRows(
-                queries: queries, keys: gathered.keys, values: gathered.values, blocks: blocks,
-                offsets: offsets, gqa: kind.gqa, partitions: partitions, pipelined: pipelined,
-                qsaGQA8Depad: qsaGQA8Depad)
+            let attended: MLXArray
+            if let pages {
+                CBv2WayCounts.took(.cacheAttention, queries.dim(0))
+                attended = Qwen4ExpCacheAttention.attend(
+                    queries: queries, blocks: blocks, offsets: offsets, pages: pages, gqa: kind.gqa,
+                    partitions: partitions, depad: qsaGQA8Depad)
+            } else {
+                attended = Qwen4ExpBatchedSparseQSA.attendRows(
+                    queries: queries, keys: gathered!.keys, values: gathered!.values,
+                    blocks: blocks,
+                    offsets: offsets, gqa: kind.gqa, partitions: partitions, pipelined: pipelined,
+                    qsaGQA8Depad: qsaGQA8Depad)
+            }
             let flat = attended.transposed(0, 2, 1, 3).reshaped(entries.count, width, -1)
                 .asType(dtype)
             for _ in entries {
@@ -813,7 +891,8 @@ enum Qwen4ExpBatchedSparseQSA {
                 pipelinedPartitions.contains(partitions)
                     && Qwen4ExpDecodePV.covers(
                         valueTile: min(64, headDim / partitions), partitions: partitions,
-                        compactKV: true))
+                        compactKV: true)
+            )
             let kernels =
                 depadActive
                 ? pipelinedKernelsGQA8Depad
@@ -899,6 +978,10 @@ enum Qwen4ExpBatchedSparseQSA {
 
     /// A kind's pipelined-kernel verdict (nil: not checked; the rows keep the
     /// unpipelined batched kernels).
+    static var pipelinedKinds: [Kind] {
+        lock.withLock { pipelinedVerdicts.filter(\.value).map(\.key) }
+    }
+
     static func pipelinedVerdict(_ kind: Kind) -> Bool? {
         lock.withLock { pipelinedVerdicts[kind] }
     }
@@ -925,7 +1008,8 @@ enum Qwen4ExpBatchedSparseQSA {
                 pipelinedPartitions.contains(partitions)
                     && Qwen4ExpDecodePV.covers(
                         valueTile: min(64, headDim / partitions), partitions: partitions,
-                        compactKV: true))
+                        compactKV: true)
+            )
         }
         let heads = gqa * kvHeads
         let slots = Qwen4ExpCompactQSA.slotsPerQuery
@@ -1025,7 +1109,8 @@ enum Qwen4ExpBatchedSparseQSA {
             for rows in 2 ... Qwen4ExpMultirow.maximumRows {
                 for width in 1 ... Qwen4ExpGatheredQSA.optimizedVerifyMaxQueryTokens {
                     candidates.insert(
-                        adaptivePartitions(rows: rows, width: width, kvHeads: kvHeads, base: basePartitions))
+                        adaptivePartitions(
+                            rows: rows, width: width, kvHeads: kvHeads, base: basePartitions))
                 }
             }
         }

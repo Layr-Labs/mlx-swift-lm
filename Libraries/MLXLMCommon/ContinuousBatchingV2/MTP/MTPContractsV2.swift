@@ -272,6 +272,20 @@ public struct CBv2MTPRowCapture {
 /// per-row captures (padded/stacked batch KV, per-row masks, positions).
 public protocol CBv2MTPPreparedCapture: AnyObject {}
 
+/// What the measured time of a draft round is multiplied by, for a request at temperature 0
+/// and for one that draws its tokens: drawing takes a different share of a round.
+public struct CBv2MTPRoundCostFactor: Equatable, Sendable {
+    public let greedy: Double
+    public let drawn: Double
+
+    public init(greedy: Double, drawn: Double) {
+        self.greedy = greedy
+        self.drawn = drawn
+    }
+
+    public init(_ both: Double) { self.init(greedy: both, drawn: both) }
+}
+
 /// The engine's view of a drafter. Implemented in MLXLLM by an adapter over
 /// `Gemma4AssistantDraftModel` bound to the engine's target model (the
 /// adapter owns target-embedding lookup, mask construction, and greedy
@@ -301,6 +315,8 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// (row, column) pairs as rows of one decode dispatch
     /// (`mtpBatchesRectangularColumnsAsRows`). Default false.
     var batchesVerifyColumnsAsDecodeRows: Bool { get }
+    /// The same for a window of so many decode rows. Default: the answer above.
+    func batchesVerifyColumnsAsDecodeRows(rows: Int) -> Bool
     /// True when this drafter may run only under `.exact` acceptance; the
     /// engine then does not activate MTP with any other rule. Default false.
     var requiresExactAcceptance: Bool { get }
@@ -313,6 +329,11 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// expert while it builds this drafter's verify windows
     /// (`SwitchGLUSortScope`). nil keeps the target's own threshold.
     var verifySortMinimumAssignments: Int? { get }
+    /// True when the target computes a verify window under
+    /// `CBv2MTPPlainStepWindow` with the bits of plain steps. The engine sets it
+    /// for a grammar-verified row that decodes alone, whose columns then attend as
+    /// decode rows (`mtpBatchesRectangularColumnsAsRows`). Default false.
+    var verifiesLoneGrammarRowAsPlainSteps: Bool { get }
     /// True when the marginal depth policy keeps its measured round costs
     /// fresh (`CBv2MTPRawCostEstimator.refreshesColdEstimates`): the first
     /// isolated plain (depth-zero) step cost is a warm-up, like the first
@@ -324,6 +345,19 @@ public protocol CBv2MTPDrafter: AnyObject {
     /// width's first kernel compiles) holds the depth choice for the engine's
     /// life: the deepest depth or none. Tokens are unaffected. Default false.
     var refreshesColdCostEstimates: Bool { get }
+    /// True when `DARKBLOOM_INKLING2_ADAPTIVE_DEPTH` may pick this drafter's
+    /// depth below its fixed one. The switch is process-wide and other
+    /// request-stateful drafters run at a fixed depth too, so only Inkling 2's
+    /// answers true. Tokens are unaffected. Default false.
+    var followsInklingAdaptiveDepth: Bool { get }
+    /// Request-probe mode: what a round of a row that decodes alone costs, by
+    /// depth in plain steps (entry 0: one draft), instead of the engine's
+    /// measured times (`CBv2MTPDepthController.loneRoundCosts`). Default nil.
+    var loneRoundCosts: [Double]? { get }
+    /// Request-probe mode: factors on the measured cost of a round of a row that
+    /// decodes alone, by depth (`CBv2MTPDepthController.loneRoundCostFactors`).
+    /// Default nil.
+    var loneRoundCostFactors: [CBv2MTPRoundCostFactor]? { get }
     /// Draft positions (0-based) up to which a fully accepted round lends the
     /// next position bounded optimism in the marginal policy's per-request
     /// acceptance estimate (`CBv2MTPRequestAcceptanceState.observe`): a round
@@ -380,10 +414,17 @@ extension CBv2MTPDrafter {
     public var supportsEarlyDraftSubmission: Bool { false }
     public var prefersBatchedRectangularAttention: Bool { false }
     public var batchesVerifyColumnsAsDecodeRows: Bool { false }
+    public func batchesVerifyColumnsAsDecodeRows(rows: Int) -> Bool {
+        batchesVerifyColumnsAsDecodeRows
+    }
     public var requiresExactAcceptance: Bool { false }
     public var commitsAcceptedPrefixPerRow: Bool { false }
     public var verifySortMinimumAssignments: Int? { nil }
+    public var verifiesLoneGrammarRowAsPlainSteps: Bool { false }
     public var refreshesColdCostEstimates: Bool { false }
+    public var followsInklingAdaptiveDepth: Bool { false }
+    public var loneRoundCosts: [Double]? { nil }
+    public var loneRoundCostFactors: [CBv2MTPRoundCostFactor]? { nil }
     public var fullAcceptanceOptimismLimit: Int? { nil }
 }
 
@@ -572,6 +613,15 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// round's outcome does not train the policy's acceptance estimates.
     /// Default 0.
     func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int
+    /// Whether the drafter asks for steps of one request's own with many copied
+    /// drafts (`planCopyStep`). Default false.
+    var plansCopySteps: Bool { get }
+    /// Whether only a request that writes alone takes such steps. Default false.
+    var copyStepsOnlyAlone: Bool { get }
+    /// Copied drafts, at most `limit`, for a step this request takes alone (0: none). The
+    /// round then drafts exactly those, unless `dropCopyStep` takes the offer back.
+    func planCopyStep(requestState: any CBv2MTPRequestState, limit: Int) -> Int
+    func dropCopyStep(requestState: any CBv2MTPRequestState)
     /// True between a round's first draft step and its finalize/discard when
     /// the round's drafts were copied from the context. Default false.
     func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool
@@ -625,6 +675,10 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
     ) -> Int?
+    /// The same for a round of several requests: one depth for all. Default nil.
+    func narrowedCohortDepth(
+        requestStates: [any CBv2MTPRequestState], drafted: Int, planned: Int
+    ) -> Int?
     /// Called after ordinary-decode history observed a row, when every array
     /// the state holds comes from finished steps. A drafter may rewrite its
     /// queued history here (the same rows in the same order) and returns the
@@ -641,6 +695,18 @@ public protocol CBv2MTPRequestStatefulDrafter: CBv2MTPDrafter {
     /// takes speculative writes (`EngineLoopV2.mtpStorageEligible`), as
     /// ordinary-decode history requires. Default false.
     var stepHistoryRequiresSpeculativeStorage: Bool { get }
+    /// Opt in when this history may start at any committed position: a draft
+    /// round needs no row of the prompt. A request with images then speculates
+    /// from its first answer token. Its prompt runs exactly as it does without
+    /// the opt-in and is never observed (embedding-spliced forwards return no
+    /// hidden rows). Used only with exact acceptance, where a history changes
+    /// which tokens are proposed, never which are emitted. Default false.
+    var mediaHistoryStartsAtAnswer: Bool { get }
+    /// With `mediaHistoryStartsAtAnswer`: opt in to draft a request with images
+    /// only while no other request runs. Beside another one, both plan as they
+    /// do without `mediaHistoryStartsAtAnswer`; the history starts again when
+    /// the request is alone again. Policy only. Default false.
+    var mediaRowsDraftOnlyAlone: Bool { get }
     /// Called by the MTP-step prompt path right after the final prompt chunk
     /// was observed (the row that samples the first token). A drafter may fold
     /// the queued prompt history into its own state there and return the
@@ -660,6 +726,8 @@ extension CBv2MTPRequestStatefulDrafter {
     }
     public var compactsStepObservedHistory: Bool { false }
     public var stepHistoryRequiresSpeculativeStorage: Bool { false }
+    public var mediaHistoryStartsAtAnswer: Bool { false }
+    public var mediaRowsDraftOnlyAlone: Bool { false }
     public var requiresCommittedObservationFence: Bool { false }
     public var supportsOrdinaryDecodeHistory: Bool { false }
     public var supportsDepthZeroChaining: Bool { false }
@@ -680,6 +748,10 @@ extension CBv2MTPRequestStatefulDrafter {
         requestState: any CBv2MTPRequestState
     ) {}
     public func copiedDraftCount(requestState: any CBv2MTPRequestState, limit: Int) -> Int { 0 }
+    public var plansCopySteps: Bool { false }
+    public var copyStepsOnlyAlone: Bool { false }
+    public func planCopyStep(requestState: any CBv2MTPRequestState, limit: Int) -> Int { 0 }
+    public func dropCopyStep(requestState: any CBv2MTPRequestState) {}
     public func roundUsesCopiedDrafts(_ requestState: any CBv2MTPRequestState) -> Bool { false }
     public func prefoldVerifyWindow(
         targetHidden: MLXArray, targetTokens: MLXArray, draftTokens: MLXArray,
@@ -692,6 +764,9 @@ extension CBv2MTPRequestStatefulDrafter {
     public var draftShortlistSize: Int? { nil }
     public func narrowedDraftDepth(
         requestState: any CBv2MTPRequestState, drafted: Int, planned: Int
+    ) -> Int? { nil }
+    public func narrowedCohortDepth(
+        requestStates: [any CBv2MTPRequestState], drafted: Int, planned: Int
     ) -> Int? { nil }
     public func draftRowsStep(
         tokens: [MLXArray], hiddens: [MLXArray], shortlists: [MLXArray?],
@@ -976,6 +1051,14 @@ public struct CBv2MTPConfig: Sendable {
     /// Opt-in grammar-aware target-prefix verification. Unset/off preserves
     /// target-only constrained rows. Enabled by `DARKBLOOM_CBV2_MTP_GRAMMAR=1`.
     public var constrainedSpeculation: Bool
+    /// With `constrainedSpeculation`: only rows whose constraint has a pure preview
+    /// (`CBv2TokenConstraint.allowsSpeculativeGrammarPreview`) take part, so that their masks
+    /// can be drawn in the step; any other constrained row stays target-only. Default false.
+    public var constrainedSpeculationNeedsPreview = false
+    /// With `constrainedSpeculation`: a constrained row that decodes alone stays target-only
+    /// and drafts from two decode rows on. A target whose lone plain step and verify step
+    /// round differently then writes a lone constrained answer as before. Default false.
+    public var constrainedRowsDraftOnlyInCompany = false
     public static var envConstrainedSpeculation: Bool {
         let value = ProcessInfo.processInfo.environment["DARKBLOOM_CBV2_MTP_GRAMMAR"]
         return value.map { ["1", "true", "yes", "on"].contains($0.lowercased()) } ?? false
@@ -1120,7 +1203,21 @@ public struct CBv2MTPConfig: Sendable {
     /// requests), or ordinary decode, re-probing on a backed-off interval
     /// (`CBv2MTPDepthController`). nil keeps the incremental controller.
     public var requestProbeDepth: Int?
-    public static let envRequestProbeDepth: Int? = envSwitch("DARKBLOOM_CBV2_MTP_REQUEST_PROBE") ? 2 : nil
+    /// Request-probe mode only: the deepest draft depth by planned decode rows
+    /// (`table[min(N, count) - 1]`, the last entry covers every larger width).
+    /// A lone row probes and chooses within the first entry; two or more rows
+    /// draft at theirs, a fixed depth, or decode ordinarily where it is zero.
+    /// nil: every width probes within the automatic envelope.
+    public var probedDraftTokensByDecodeRows: [Int]?
+    /// This engine's plain-token accounting (`CBv2MTPMetrics.plainEmittedTokens`).
+    /// nil follows the process switch `DARKBLOOM_CBV2_MTP_ACCOUNTING`.
+    public var countsPlainEmissions: Bool?
+    /// Whether this engine queues captured recurrent commits until just before
+    /// the next verify. nil follows the process switch
+    /// `DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT`. Tokens are unaffected.
+    public var defersRecurrentCommits: Bool?
+    public static let envRequestProbeDepth: Int? =
+        envSwitch("DARKBLOOM_CBV2_MTP_REQUEST_PROBE") ? 2 : nil
     /// Process-level kill switch: `DARKBLOOM_CBV2_MTP=0/false/no/off`
     /// disables MTP even when the provider enables it (same convention as
     /// `DARKBLOOM_CBV2_COMPILED`). Unset or any other value: no override.
@@ -1130,6 +1227,10 @@ public struct CBv2MTPConfig: Sendable {
     public static let envOrdinaryDecodeHistory = envSwitch("DARKBLOOM_TTFT_QWEN_MTP_CHAINED")
     /// `DARKBLOOM_TTFT_QWEN_MTP_CARRY=0/false/no/off` defaults `prefillCarry` off.
     public static let envPrefillCarry = envSwitch("DARKBLOOM_TTFT_QWEN_MTP_CARRY")
+    /// False for `DARKBLOOM_CONSTRAINT_SPAN_BUDGET=0/false/no/off`: accepted
+    /// drafts may then run past the point where the output budget changes a
+    /// free span's mask. Read once.
+    static let envFreeSpanBudget = envSwitch("DARKBLOOM_CONSTRAINT_SPAN_BUDGET")
 
     /// False only for `0`, `false`, `no` or `off` in any letter case.
     private static func envSwitch(_ key: String) -> Bool {
@@ -1161,9 +1262,14 @@ public struct CBv2MTPConfig: Sendable {
         maxDraftPromptTokens: Int? = nil,
         coupledProposals: Bool = false,
         logitBiasSpeculation: Bool = false,
-        requestProbeDepth: Int? = Self.envRequestProbeDepth
+        requestProbeDepth: Int? = Self.envRequestProbeDepth,
+        probedDraftTokensByDecodeRows: [Int]? = nil,
+        countsPlainEmissions: Bool? = nil,
+        defersRecurrentCommits: Bool? = nil
     ) {
         self.enabled = enabled
+        self.countsPlainEmissions = countsPlainEmissions
+        self.defersRecurrentCommits = defersRecurrentCommits
         self.logitBiasSpeculation = logitBiasSpeculation
         self.coupledProposals = coupledProposals
         self.allowsAdaptiveSerialRounds = allowsAdaptiveSerialRounds
@@ -1195,6 +1301,12 @@ public struct CBv2MTPConfig: Sendable {
         self.requestProbeDepth = requestProbeDepth.flatMap {
             resolvedMax > 0 && fixedDraftTokens == nil ? min(max($0, 1), resolvedMax) : nil
         }
+        self.probedDraftTokensByDecodeRows =
+            self.requestProbeDepth == nil
+            ? nil
+            : probedDraftTokensByDecodeRows.flatMap { table in
+                table.isEmpty ? nil : table.map { min(max($0, 0), resolvedMax) }
+            }
     }
 
     /// The effective on/off state (config AND env kill switch).
@@ -1296,6 +1408,8 @@ public struct CBv2MTPMetrics: Sendable {
     /// steps) while this driver is attached. Counted only when the opt-in
     /// `DARKBLOOM_CBV2_MTP_ACCOUNTING=1` is set; zero otherwise.
     public var plainEmittedTokens: Int = 0
+    /// Whether this engine counts `plainEmittedTokens` at all.
+    public var countsPlainEmissions = false
     /// perPositionAccepted[i] = rounds in which draft position i (0-based)
     /// was accepted. Monotonically non-increasing over i within a run.
     public var perPositionAccepted: [Int] = []

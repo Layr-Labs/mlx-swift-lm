@@ -94,11 +94,18 @@ public final class LogitsPipelineV2 {
         /// Stage (4)'s top-k-first candidates, when `topKFirstDraw` leaves
         /// the scatter and the draw to `SamplerV2.sample(from:topKFirst:)`.
         public let topKFirst: TopKFirstRows?
+        /// The rows' top-p `[B, 1]`, when `topPDraw` leaves stage (4) and the
+        /// draw to `SamplerV2.sample(from:topP:)`: `sampling` is then its input.
+        let topPOnly: MLXArray?
 
-        init(sampling: MLXArray, rawLogprobs: MLXArray?, topKFirst: TopKFirstRows? = nil) {
+        init(
+            sampling: MLXArray, rawLogprobs: MLXArray?, topKFirst: TopKFirstRows? = nil,
+            topPOnly: MLXArray? = nil
+        ) {
             self.sampling = sampling
             self.rawLogprobs = rawLogprobs
             self.topKFirst = topKFirst
+            self.topPOnly = topPOnly
         }
     }
 
@@ -134,6 +141,11 @@ public final class LogitsPipelineV2 {
     /// before `setRows`.
     var topKFirstDraw = false
 
+    /// `DARKBLOOM_CBV2_TOPP_DRAW` via `CBv2ModelCapabilities.topPDrawVocabulary`:
+    /// batches with top-p and neither top-k nor min-p draw without the full
+    /// sort (`CBv2TopPDraw`). Set once, before `setRows`.
+    var topPDraw = false
+
     public let vocabSize: Int
 
     /// True when every row is greedy (temperature < `greedyEpsilon`).
@@ -155,6 +167,7 @@ public final class LogitsPipelineV2 {
     private var anyFrequencyPresence = false
     private var anyTemperature = false
     private var anyTopKPMinP = false
+    private var anyTopKOrMinP = false
 
     // Per-row parameter tensors, [B, 1] float32 unless noted. Built once in
     // `setRows`; never touched in the step path.
@@ -233,6 +246,7 @@ public final class LogitsPipelineV2 {
         anyFrequencyPresence = false
         anyTemperature = false
         anyTopKPMinP = false
+        anyTopKOrMinP = false
 
         for (i, row) in rows.enumerated() {
             let p = row.params
@@ -246,6 +260,7 @@ public final class LogitsPipelineV2 {
                 if p.topK > 0, p.topK < vocabSize {
                     topKs[i] = Int32(p.topK)
                     anyTopKPMinP = true
+                    anyTopKOrMinP = true
                 }
                 if p.topP > 0, p.topP < 1 {
                     topPs[i] = p.topP
@@ -258,6 +273,7 @@ public final class LogitsPipelineV2 {
                 if p.minP > 0 {
                     minPs[i] = min(p.minP, 1)
                     anyTopKPMinP = true
+                    anyTopKOrMinP = true
                 }
             }
             if p.topLogprobs > 0 { wantsLogprobs = true }
@@ -432,6 +448,9 @@ public final class LogitsPipelineV2 {
 
         // (4) top-k / top-p / min-p via one descending sort + cumsum.
         if anyTopKPMinP, let topK, let topP, let minP {
+            if topPDraw, !anyTopKOrMinP, CBv2TopPDraw.covers(x) {
+                return Output(sampling: x, rawLogprobs: rawLogprobs, topPOnly: topP)
+            }
             if topKFirstDraw, let plan = topKFirst, !plan.needsFullSort {
                 return Output(
                     sampling: x, rawLogprobs: rawLogprobs,
@@ -669,11 +688,18 @@ public final class LogitsPipelineV2 {
     ) -> TopKFirstRows {
         precondition(!plan.needsFullSort, "the top-k-first draw takes no full-sort row")
         let width = plan.width
-        let candidates = argPartition(-logits, kth: width - 1, axis: -1)[0..., ..<width]
-        let candidateLogits = takeAlong(logits, candidates, axis: -1)
-        let order = argSort(-candidateLogits, axis: -1)
-        let sortedIndices = takeAlong(candidates, order, axis: -1)
-        let sortedLogits = takeAlong(candidateLogits, order, axis: -1)
+        let sortedIndices: MLXArray
+        let sortedLogits: MLXArray
+        if let best = CBv2TopKRows.select(logits, k: width) {
+            CBv2WayCounts.took(.draw, logits.dim(0))
+            (sortedIndices, sortedLogits) = best
+        } else {
+            let candidates = argPartition(-logits, kth: width - 1, axis: -1)[0..., ..<width]
+            let candidateLogits = takeAlong(logits, candidates, axis: -1)
+            let order = argSort(-candidateLogits, axis: -1)
+            sortedIndices = takeAlong(candidates, order, axis: -1)
+            sortedLogits = takeAlong(candidateLogits, order, axis: -1)
+        }
         let probs = exp(sortedLogits - logSumExp(logits, axis: -1, keepDims: true))
         let keep = topKFirstKept(
             probs: probs, ranks: ranks(width), topK: topK, topP: topP, minP: minP)

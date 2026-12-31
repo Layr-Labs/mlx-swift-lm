@@ -3,7 +3,7 @@ import MLX
 import MLXFast
 
 #if canImport(os)
-    import os
+import os
 #endif
 
 /// Selected-row copies only: no attention math, selector readback, or backing
@@ -373,7 +373,8 @@ extension PagedSelectedBlockGather {
             slots: slots, width: width, capacity: batch.capacity, first: slot, h: h, d: d,
             page: group.pageSize, dtype: group.dtype, offset: queryOffset, tokens: keyTokens,
             length: length)
-        let kernelForPass: (Int, Bool, Bool) -> MLXFast.MLXFastKernel = { bindings, fresh, zeroElse in
+        let kernelForPass: (Int, Bool, Bool) -> MLXFast.MLXFastKernel = {
+            bindings, fresh, zeroElse in
             if vectorized {
                 return slots > 1
                     ? batchedMultiSlotKernel(
@@ -395,10 +396,12 @@ extension PagedSelectedBlockGather {
         ]
         if !vectorized { common.append(("R", count)) }
         if slots > 1 { common.append(("R", count)) }
-        let grid = mode != nil ? (256, 1, width * 513) :
-            slots > 1
-            ? (gridX * slots, h, (count + slots - 1) / slots)
-            : (gridX, h, count)
+        let grid =
+            mode != nil
+            ? (256, 1, width * 513)
+            : slots > 1
+                ? (gridX * slots, h, (count + slots - 1) / slots)
+                : (gridX, h, count)
         let threads = slots > 1 ? (tgX * slots, 1, 1) : (tgX, 1, 1)
         PagedSelectedGatherInvocation.record(
             pages: plan.pageCount, segments: plan.segmentIDs.count,
@@ -951,10 +954,11 @@ enum PagedSelectedBlockGather {
             ("T", DType.bfloat16), ("H", 2), ("D", 256), ("S", 16), ("R", width * 2051),
         ]
         let grid = mode == nil ? (256, 2, (width * 2051 + 3) / 4) : (256, 1, width * 513)
-        let table = MLXArray((0 ..< 256).map { i -> Int32 in
-            let segment = i % (2 * bindings)
-            return Int32(3 * segment + 1 + (i / (2 * bindings)) % 2)
-        })
+        let table = MLXArray(
+            (0 ..< 256).map { i -> Int32 in
+                let segment = i % (2 * bindings)
+                return Int32(3 * segment + 1 + (i / (2 * bindings)) % 2)
+            })
         let pages = (0 ..< 2 * bindings).map { i in
             MLXRandom.normal([2 * storageSize], key: MLXRandom.key(UInt64(5730 + i)))
                 .asType(.bfloat16)
@@ -969,8 +973,10 @@ enum PagedSelectedBlockGather {
             let ids = row == 1 ? other : inputs
             let selected = MLXArray(width == 1 ? ids : ids + (row == 0 ? other : inputs))
                 .reshaped([1, width, 512])
-            let rows = [table, selected, MLXArray([Int32(length - width), Int32(length)]),
-                MLXArray([Int32(length)])]
+            let rows = [
+                table, selected, MLXArray([Int32(length - width), Int32(length)]),
+                MLXArray([Int32(length)]),
+            ]
             let base = MLXArray([Int64(row * width * stride), Int64(capacity * stride)])
             for pass in 0 ..< 2 {
                 let range = (pass * bindings) ..< ((pass + 1) * bindings)
@@ -981,9 +987,11 @@ enum PagedSelectedBlockGather {
                     bindings: bindings, fresh: output == nil, zeroElse: pass == 0,
                     slots: 4, mode: mode)
                 if let destination = output {
-                    fence = kernel(
-                        head + [destination] + tail, template: args, grid: grid,
-                        threadGroup: (256, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])[0]
+                    fence =
+                        kernel(
+                            head + [destination] + tail, template: args, grid: grid,
+                            threadGroup: (256, 1, 1), outputShapes: [[1]], outputDTypes: [.int32])[
+                            0]
                 } else {
                     let result = kernel(
                         head + tail, template: args, grid: grid, threadGroup: (256, 1, 1),
@@ -1009,9 +1017,10 @@ enum PagedSelectedBlockGather {
             if let cached = segmentedKernels[key] { return cached }
             let segments = (0 ..< bindings).map { "segment\($0)" }
             let rows = ["table", "selected", "q_offset", "length"]
-            let source = mode.map {
-                blockCopies(bindings: bindings, zeroElse: zeroElse, pair: $0 == .pair)
-            } ?? multiSlotCopies(bindings: bindings, zeroElse: zeroElse, slots: slots)
+            let source =
+                mode.map {
+                    blockCopies(bindings: bindings, zeroElse: zeroElse, pair: $0 == .pair)
+                } ?? multiSlotCopies(bindings: bindings, zeroElse: zeroElse, slots: slots)
             let kernel =
                 fresh
                 ? MLXFast.metalKernel(
@@ -1139,7 +1148,21 @@ enum PagedSelectedBlockGather {
             group.writeFence = fence
             output = depends(input: destination!, dependencies: [fence])
         }
-        return (output[0], output[1])
+        return keysAndValues(output)
+    }
+
+    /// `DARKBLOOM_QWEN4_SELECTED_KV_VIEWS=1`: hand out the two halves of the
+    /// gathered `[2, 1, H, slots, D]` rows as views. A single index is a `take`
+    /// in MLX and copies its half, 6 MB a layer each for three verify rows,
+    /// between the gather and the attention that waits for it.
+    static let viewsRequested =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_SELECTED_KV_VIEWS"] == "1"
+
+    static func keysAndValues(_ rows: MLXArray, views: Bool = viewsRequested)
+        -> (keys: MLXArray, values: MLXArray)
+    {
+        guard views else { return (rows[0], rows[1]) }
+        return (rows[0 ..< 1].squeezed(axis: 0), rows[1 ..< 2].squeezed(axis: 0))
     }
 }
 
@@ -1226,6 +1249,15 @@ public final class PagedSelectedBlockBatch {
         return (ordered[0, 0 ..< count], ordered[1, 0 ..< count])
     }
 
+    /// Takes every slot at once (`PagedJointSelectedGather`).
+    func fill(_ rows: MLXArray, group: PagedKVGroup) {
+        precondition(destination == nil && count == 0, "the batch already holds rows")
+        geometry = (group.key.kvHeads, group.key.headDim, group.dtype)
+        _ = claim(count: capacity)
+        destination = rows
+        fences = [group.writeFence]
+    }
+
     fileprivate func claim(count added: Int = 1) -> Int {
         precondition(added >= 1 && count + added <= capacity, "selected-block batch is full")
         let first = count
@@ -1237,10 +1269,10 @@ public final class PagedSelectedBlockBatch {
 public enum PagedSelectedGatherInvocation: Sendable {
     private static let lock = NSLock()
     #if canImport(os)
-        private static let logger = Logger(subsystem: "darkbloom", category: "PagedSelectedGather")
+    private static let logger = Logger(subsystem: "darkbloom", category: "PagedSelectedGather")
     #else
-        private static let logger = LinuxLogger(
-            subsystem: "darkbloom", category: "PagedSelectedGather")
+    private static let logger = LinuxLogger(
+        subsystem: "darkbloom", category: "PagedSelectedGather")
     #endif
     private static let diagnoseFirstPlan =
         Qwen4ExpEnvironment.snapshot[

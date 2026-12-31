@@ -52,13 +52,15 @@ extension EngineLoopV2 {
     /// A window position whose target logits hold NaN or infinity scores
     /// `CBv2NonFiniteLogits.invalidTarget`, so finalize can refuse to commit it.
     func mtpBuildTargetVerification(
-        columns: [MLXArray], draftBlock: MLXArray? = nil, rows: [CBv2MTPRowWork], driver mtp: CBv2MTPRoundDriver,
+        columns: [MLXArray], draftBlock: MLXArray? = nil, rows: [CBv2MTPRowWork],
+        driver mtp: CBv2MTPRoundDriver,
         packedTokens: MLXArray? = nil, accept3: CBv2ParallelArgMax.Accept3? = nil,
         hostVerifyTokens: [Int]? = nil,
         copyPrefixAssistantState: (any CBv2MTPRequestState)? = nil
     ) throws -> (
         scores: MLXArray, nonFinite: MLXArray?, accept: MLXArray?, hidden: MLXArray,
-        constraintLogits: MLXArray?,
+        constraintLogits: MLXArray?, naturalGrammar: (any CBv2MTPNaturalGrammarSource)?,
+        stepGrammarFailures: [CBv2RequestID: [String?]]?,
         shortlist: (ids: MLXArray, massScaled: MLXArray)?,
         policyTopTwo: (ids: MLXArray, values: MLXArray)?,
         cacheInnerState: [MLXArray],
@@ -99,10 +101,18 @@ extension EngineLoopV2 {
         let verifyWidth = draftBlock.map { 1 + $0.dim(1) } ?? columns.count
         let caches = eagerCaches(rowStates: rows.map { kvStates[$0.rec.id]! })
         // Raw logits are retained only for grammar-verified rows; rows in an
-        // opted-in free span are scored on the masked window below.
-        let hasConstraints = rows.contains {
-            $0.rec.request.tokenConstraint != nil && mtpFreeSpan($0.rec) == nil
-        }
+        // opted-in free span are scored on the masked window below. Neither
+        // where the target's own tokens stand for the constrained draws.
+        let naturalGrammar = mtpNaturalGrammarSource(rows, driver: mtp)
+        let hasConstraints =
+            naturalGrammar == nil
+            && rows.contains {
+                $0.rec.request.tokenConstraint != nil && mtpFreeSpan($0.rec) == nil
+            }
+        let masksGrammarInStep = hasConstraints && mtpMasksGrammarInStep(rows, driver: mtp)
+        // The window's logits under every position's masks, once
+        // `mtpMaskStepGrammar` has built them; no `constraintLogits` then.
+        var stepMasked: (logits: MLXArray, failures: [CBv2RequestID: [String?]])?
         var constraintColumns: [MLXArray] = []
         var constraintLogits: MLXArray?
         // Rows that request logprobs (admitted by `mtpLogprobRowEligible`)
@@ -177,7 +187,8 @@ extension EngineLoopV2 {
         let spanSampler =
             rows.contains { mtpFreeSpan($0.rec) != nil }
             ? sampler as? any CBv2FreeSpanSampler : nil
-        let verifyIDs = (useTargetPrefix || spanSampler != nil || threePair) ? rows.map(\.rec.id) : []
+        let verifyIDs =
+            (useTargetPrefix || spanSampler != nil || threePair) ? rows.map(\.rec.id) : []
         // Per-request output-step index of window position 0: the seed token
         // (already confirmed output) was drawn at index base-1, so position j
         // of the window is output index base + j.
@@ -201,7 +212,8 @@ extension EngineLoopV2 {
             _ rawLogits: MLXArray, columnOffset: Int, drafts: MLXArray?
         ) -> (scores: MLXArray, accept: MLXArray?) {
             let logits =
-                spanSampler?.maskFreeSpanVerification(rawLogits, requestIDs: verifyIDs)
+                stepMasked?.logits
+                ?? spanSampler?.maskFreeSpanVerification(rawLogits, requestIDs: verifyIDs)
                 ?? rawLogits
             guard useTargetPrefix else {
                 return (argMax(logits, axis: -1).asType(.int32), nil)
@@ -432,12 +444,16 @@ extension EngineLoopV2 {
             if logprobK > 0 { windowLogits = concatenated(logprobColumns, axis: 1) }
 
         } else {
+            let asPlainSteps =
+                recurrentModel == nil && verifyWidth > 1 && mtpVerifiesAsPlainSteps(rows.map(\.rec))
             for cache in serializingCaches {
                 cache.mtpSerializesRectangularAttention = true
                 cache.mtpBatchesRectangularAttention =
                     mtp.drafter.prefersBatchedRectangularAttention
+                // Where every position has its plain step's bits, the draft places
+                // cannot change a word: the faster attention is free to move them.
                 cache.mtpBatchesRectangularColumnsAsRows =
-                    mtp.drafter.batchesVerifyColumnsAsDecodeRows
+                    asPlainSteps || mtp.drafter.batchesVerifyColumnsAsDecodeRows(rows: rows.count)
             }
             defer {
                 for cache in serializingCaches {
@@ -513,7 +529,8 @@ extension EngineLoopV2 {
                         && request.positionState == nil && request.sampling.topLogprobs == 0
                 }),
                 threePair, columns.count == 2, mtp.config.acceptance == .exact,
-                verifyIDs[0] != verifyIDs[1], verifyIDs[0] != verifyIDs[2], verifyIDs[1] != verifyIDs[2],
+                verifyIDs[0] != verifyIDs[1], verifyIDs[0] != verifyIDs[2],
+                verifyIDs[1] != verifyIDs[2],
                 verifyParams.allSatisfy({
                     $0.temperature == 0 && $0.logitBias.isEmpty
                         && !CBv2MTPVerifyPenalties.appliesAny($0)
@@ -528,19 +545,27 @@ extension EngineLoopV2 {
                 ? (mtp.model as? any CBv2MTPPolicyTopTwoNonFiniteProviding)
                     .flatMap { $0.cbv2MTPTopTwoNonFiniteAvailable ? $0 : nil }
                 : nil
+            // A bias that only bans one token leaves a greedy choice the model can still prove. If
+            // it declines the offer, `useTargetPrefix` scores the full logits with the bias below.
+            let bans =
+                !useTargetPrefix
+                ? nil
+                : (model as? any CBv2CertifiedTokenModel)?.certifiedBans(
+                    rows.map(\.rec.request.sampling.logitBias))
             // Only offer a placeholder when no consumer requires full logits.
             let certified: CBv2CertifiedTokenRequest? = {
                 guard Self.mtpCertifiedVerifyEnabled, !needsPolicyTopTwo,
                     mtp.config.acceptance == .exact,
                     rows.allSatisfy({ row in
                         let request = row.rec.request
-                        return request.sampling.temperature == 0 && request.sampling.logitBias.isEmpty
+                        return request.sampling.temperature == 0
+                            && (request.sampling.logitBias.isEmpty || bans != nil)
                             && !CBv2MTPVerifyPenalties.appliesAny(request.sampling)
                             && request.reasoningBudget == nil
                     }),
                     CBv2CertifiedTokenRequest.enabled, recurrentModel != nil,
-                    !useTargetPrefix, spanSampler == nil, !hasConstraints, logprobK == 0,
-                    logitDiagnostic == nil, !mtp.usesMarginalPolicy,
+                    !useTargetPrefix || bans != nil, spanSampler == nil, !hasConstraints,
+                    logprobK == 0, logitDiagnostic == nil, !mtp.usesMarginalPolicy,
                     (mtp.drafter as? any CBv2MTPRequestStatefulDrafter)?.draftShortlistSize == nil,
                     let certifying = model as? any CBv2CertifiedTokenModel,
                     certifying.cbv2SupportsCertifiedTokens
@@ -548,8 +573,13 @@ extension EngineLoopV2 {
                 return CBv2CertifiedTokenRequest(
                     vocabularySize: certifying.cbv2CertifiedVocabularySize,
                     greedy: Array(repeating: true, count: tokens.dim(0) * tokens.dim(1)),
-                    temperature: nil, noise: nil)
+                    temperature: nil, noise: nil,
+                    bans: bans?.flatMap { Array(repeating: $0, count: tokens.dim(1)) })
             }()
+            if masksGrammarInStep, draftBlock == nil {
+                // Ahead of the layers, so that they finish first.
+                asyncEval(Array(columns.dropFirst()))
+            }
             let output: (logits: MLXArray, lastHidden: MLXArray)
             if let recurrentModel {
                 // Capture-verify: ONE transaction per row spans the whole
@@ -610,7 +640,7 @@ extension EngineLoopV2 {
                             && stagedCopyPrefix?.isFiller == true),
                     rows.count == 1, columns.count == 4,
                     hostVerifyTokens?.count == 4, tokens.dim(1) == 4,
-                    !useTargetPrefix, !hasConstraints, spanSampler == nil,
+                    !useTargetPrefix, !hasConstraints, naturalGrammar == nil, spanSampler == nil,
                     logprobK == 0, logitDiagnostic == nil, positionIds == nil,
                     CBv2DeferredHostFill.current == nil, !eagerCompositionStale,
                     mtp.config.acceptance == .exact, mtp.config.verificationMode != .serialTarget,
@@ -660,8 +690,11 @@ extension EngineLoopV2 {
                                 try CBv2MTPCopyPrefixScope.$current.withValue(
                                     activeCopyPrefixAdoption
                                 ) {
-                                    try CBv2MTPVerificationDraftTokens.$current.withValue(verifyDrafts) {
-                                        try CBv2CertifiedTokenRequest.$current.withValue(certified) {
+                                    try CBv2MTPVerificationDraftTokens.$current.withValue(
+                                        verifyDrafts
+                                    ) {
+                                        try CBv2CertifiedTokenRequest.$current.withValue(certified)
+                                        {
                                             try self.checkedModelForward(phase: .mtpVerification) {
                                                 recurrentModel.forwardWithHiddenCaptured(
                                                     tokens: tokens, caches: caches,
@@ -697,13 +730,16 @@ extension EngineLoopV2 {
                 precondition(
                     CBv2MTPSiblingVerifyFlag.current == nil,
                     "CBv2 sibling verification requires recurrent capture-verify target")
+                if asPlainSteps { CBv2WayCounts.took(.exactRounds, tokens.dim(1) - 1) }
                 let runForward: () throws -> (logits: MLXArray, lastHidden: MLXArray) = {
                     try CBv2ParallelArgMax.$deferredValidVocab.withValue(deferredTailMask) {
                         try SwitchGLUSortScope.$minimumAssignments.withValue(
                             mtp.drafter.verifySortMinimumAssignments
                         ) {
-                            try self.checkedModelForward(phase: .mtpVerification) {
-                                mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                            try CBv2MTPPlainStepWindow.$active.withValue(asPlainSteps) {
+                                try self.checkedModelForward(phase: .mtpVerification) {
+                                    mtp.model.forwardWithHidden(tokens: tokens, caches: caches)
+                                }
                             }
                         }
                     }
@@ -718,7 +754,14 @@ extension EngineLoopV2 {
             if let nativePagedWork, let windowWork {
                 try nativePagedWork.closeWindow(windowWork)
             }
-            if hasConstraints { constraintLogits = output.logits }
+            if masksGrammarInStep, draftBlock == nil {
+                stepMasked = try mtpMaskStepGrammar(
+                    output.logits,
+                    layers: [output.lastHidden] + eagerCacheInnerState(caches) + capturedInnerState,
+                    columns: columns, rows: rows)
+                if stepMasked != nil { CBv2WayCounts.took(.stepMasks, rows.count) }
+            }
+            if hasConstraints, stepMasked == nil { constraintLogits = output.logits }
             if logprobK > 0 { windowLogits = output.logits }
             if let certified, let targets = certified.tokens, let flags = certified.nonFinite {
                 // `output.logits` is a placeholder; tokens and flags are the
@@ -749,7 +792,8 @@ extension EngineLoopV2 {
                         && request.positionState == nil && request.sampling.topLogprobs == 0
                 }),
                 threePair, columns.count == 2, mtp.config.acceptance == .exact,
-                verifyIDs[0] != verifyIDs[1], verifyIDs[1] != verifyIDs[2], verifyIDs[0] != verifyIDs[2],
+                verifyIDs[0] != verifyIDs[1], verifyIDs[1] != verifyIDs[2],
+                verifyIDs[0] != verifyIDs[2],
                 verifyParams.allSatisfy({
                     $0.temperature == 0 && $0.logitBias.isEmpty
                         && !CBv2MTPVerifyPenalties.appliesAny($0)
@@ -772,7 +816,7 @@ extension EngineLoopV2 {
                 nonFinite = nil
                 joined = picked
             } else if !needsPolicyTopTwo && !useTargetPrefix && spanSampler == nil,
-                useParallelArgMax, output.logits.ndim == 3,
+                stepMasked == nil, useParallelArgMax, output.logits.ndim == 3,
                 let picked = CBv2ParallelArgMax.pick(
                     output.logits.reshaped([
                         output.logits.dim(0) * output.logits.dim(1), output.logits.dim(2),
@@ -807,7 +851,7 @@ extension EngineLoopV2 {
                         topTwo.values.reshaped([batch, width, 2]).asType(.float32)
                     )
                 }
-                if useTargetPrefix || spanSampler != nil {
+                if useTargetPrefix || spanSampler != nil || stepMasked != nil {
                     let drafts: MLXArray? =
                         typicalDelta != nil
                         ? (draftBlock ?? concatenated(Array(columns.dropFirst()), axis: 1)) : nil
@@ -839,17 +883,21 @@ extension EngineLoopV2 {
             Self.mtpWindowLogprobs(logits: $0, tokens: scores, k: logprobK)
         }
         let deferredNonFinite: MLXArray?
-        if let nonFinite, windowLogits == nil && shortlist == nil && accept == nil
-            && scores.ndim == 1 && scores.dtype == .int32
-            && nonFinite.ndim == 1 && nonFinite.dtype == .int32
+        if let nonFinite,
+            windowLogits == nil && shortlist == nil && accept == nil
+                && scores.ndim == 1 && scores.dtype == .int32
+                && nonFinite.ndim == 1 && nonFinite.dtype == .int32
         {
             deferredNonFinite = nonFinite
         } else {
-            if let nonFinite { scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite) }
+            if let nonFinite {
+                scores = CBv2NonFiniteLogits.invalidatingTargets(scores, flags: nonFinite)
+            }
             deferredNonFinite = nil
         }
         return (
-            scores, deferredNonFinite, accept, hidden, constraintLogits, shortlist, policyTopTwo,
+            scores, deferredNonFinite, accept, hidden, constraintLogits, naturalGrammar,
+            stepMasked?.failures, shortlist, policyTopTwo,
             eagerCacheInnerState(caches) + capturedInnerState, diagnostics, recurrent,
             logprobs, joined, activationWindow, useRectangular
         )

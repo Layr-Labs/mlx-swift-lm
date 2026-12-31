@@ -106,7 +106,8 @@ extension KernelTests {
             model.prepareDerivedWeights()
             return Inkling2DSparkDrafter(
                 model: model, target: target, requiredVerificationMode: .rectangularExact,
-                commitsAcceptedPrefixPerRow: true)
+                commitsAcceptedPrefixPerRow: true
+            ).withServingLimits()
         }
 
         private static func makeEngine(
@@ -118,7 +119,8 @@ extension KernelTests {
             let paged = try PagedKVBackend(
                 layerKinds: kinds,
                 config: .init(
-                    capacityBytes: 16 << 20, dtype: dtype, maxPrefillChunk: 32,
+                    capacityBytes: Inkling2DSparkDrafter.roomForTests(16 << 20), dtype: dtype,
+                    maxPrefillChunk: 32,
                     nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20, layerDTypes: types))
             let storage = paged.makeLayerCaches()
             let caches = model.newCacheV2 { index, _ in storage[index] }
@@ -875,9 +877,10 @@ extension KernelTests {
                 let drafter = try Self.makeSyntheticDSparkDrafter(target: target)
                 let engine = try Self.makeEngine(target, drafter: drafter, rows: 1)
                 do {
-                    let victim = try engine.submit(.init(
-                        id: .init(7), promptTokens: prompt, sampling: .init(temperature: 0),
-                        maxTokens: 128, prefixCacheEnabled: false))
+                    let victim = try engine.submit(
+                        .init(
+                            id: .init(7), promptTokens: prompt, sampling: .init(temperature: 0),
+                            maxTokens: 128, prefixCacheEnabled: false))
                     var received = 0
                     var cancelled = false
                     for await event in victim {
@@ -893,7 +896,8 @@ extension KernelTests {
                     #expect(drafter.postVerifySpeculationCountForTesting > 0)
                     let replay = try await Self.runRequests(engine, prompts: [prompt], tokens: 12)
                     let reference = try Self.makeEngine(target, drafter: nil, rows: 1)
-                    let expected = try await Self.runRequests(reference, prompts: [prompt], tokens: 12)
+                    let expected = try await Self.runRequests(
+                        reference, prompts: [prompt], tokens: 12)
                     await reference.shutdown()
                     #expect(replay == expected)
                 } catch {
@@ -2348,7 +2352,8 @@ extension KernelTests {
                     let paged = try PagedKVBackend(
                         layerKinds: kinds,
                         config: .init(
-                            capacityBytes: 16 << 20, dtype: .bfloat16, maxPrefillChunk: 32,
+                            capacityBytes: Inkling2DSparkDrafter.roomForTests(16 << 20),
+                            dtype: .bfloat16, maxPrefillChunk: 32,
                             nominalMaxSequenceLength: 256, segmentSizeBytes: 1 << 20,
                             layerDTypes: types))
                     let storage = paged.makeLayerCaches()
@@ -2619,7 +2624,8 @@ extension KernelTests {
                 model.prepareDerivedWeights()
                 return Inkling2DSparkDrafter(
                     model: model, target: target, requiredVerificationMode: .rectangularExact,
-                    commitsAcceptedPrefixPerRow: true)
+                    commitsAcceptedPrefixPerRow: true
+                ).withServingLimits()
             }
 
             try Inkling2DSparkDrafter.$certifiedOverride.withValue(false) {

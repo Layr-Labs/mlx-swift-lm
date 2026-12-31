@@ -22,6 +22,13 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         static let modelSeed: UInt64 = 0xC0FFEE
     }
 
+    /// The head certifies one row only on a chip whose MLX row limit it does not know (GitHub's
+    /// runners): the known multi-row failures exist there and nowhere else.
+    private static var isLimitedToOneRow: Bool {
+        Gemma4CertifiedHead.safeBatchRows(
+            columns: Fixture.hiddenSize, vocabulary: Fixture.vocabSize) == 1
+    }
+
     private func requireGPU(file: StaticString = #filePath, line: UInt = #line) throws {
         try XCTSkipUnless(
             Device.defaultDevice().deviceType == .gpu,
@@ -418,7 +425,7 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: one-row limit prevents greedy certification; default off; 0.11.1",
-            strict: true,
+            enabled: Self.isLimitedToOneRow, strict: true,
             issueMatcher: { issue in
                 let text = issue.compactDescription
                 return text.hasSuffix(" - tiny fixture must allow rows up to 8")
@@ -436,7 +443,8 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
                 temperature: nil, noise: nil, multiRow: true, temperatureOption: false)
             XCTAssertEqual(outcome.stats.offers, 1, "rows \(rows)")
             XCTAssertTrue(outcome.request.isFulfilled, "rows \(rows) must certify")
-            XCTAssertEqual(outcome.stats.certified, 1, "greedy certification count for rows \(rows)")
+            XCTAssertEqual(
+                outcome.stats.certified, 1, "greedy certification count for rows \(rows)")
             XCTAssertEqual(outcome.stats.fallbacks, 0, "greedy fallback count for rows \(rows)")
             let tokens = try XCTUnwrap(
                 outcome.request.tokens, "missing greedy tokens for rows \(rows)"
@@ -480,11 +488,12 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: one-row limit prevents temperature certification; default off; 0.11.1",
-            strict: true,
+            enabled: Self.isLimitedToOneRow, strict: true,
             issueMatcher: { issue in
                 let text = issue.compactDescription
                 return text.contains("tiny fixture must allow rows up to 8")
-                    || (text.contains("certified zero") && (text.contains("rows 2 T") || text.contains("rows 4 T")))
+                    || (text.contains("certified zero")
+                        && (text.contains("rows 2 T") || text.contains("rows 4 T")))
             })
         #endif
         XCTAssertGreaterThanOrEqual(maxRows, 8, "tiny fixture must allow rows up to 8")
@@ -547,7 +556,8 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: mixed rows fail to certify; default off; 0.11.1",
-            strict: true, issueMatcher: { $0.compactDescription.hasPrefix("XCTAssertGreaterThan failed") })
+            enabled: Self.isLimitedToOneRow, strict: true,
+            issueMatcher: { $0.compactDescription.hasPrefix("XCTAssertGreaterThan failed") })
         #endif
         XCTAssertGreaterThan(certified, 0)
         // With the temperature sub-switch off, a mixed batch must fall back.
@@ -717,9 +727,11 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: exact stage unavailable for multi-row projection; default off; 0.11.1",
-            strict: true,
-            issueMatcher: { $0.compactDescription.contains("XCTUnwrap failed")
-                && $0.compactDescription.contains("paddedIds") })
+            enabled: Self.isLimitedToOneRow, strict: true,
+            issueMatcher: {
+                $0.compactDescription.contains("XCTUnwrap failed")
+                    && $0.compactDescription.contains("paddedIds")
+            })
         #endif
         for rows in 1 ... 8 {
             let hidden3D = try embeddingRowHidden(model, rows: rows)
@@ -870,7 +882,7 @@ final class Gemma4CertifiedHeadV2Tests: XCTestCase {
         #if canImport(Darwin)
         XCTExpectFailure(
             "Gemma 4 certified head: engine certifies no multi-row greedy steps; default off; 0.11.1",
-            strict: true,
+            enabled: Self.isLimitedToOneRow, strict: true,
             issueMatcher: { issue in
                 let text = issue.compactDescription
                 return text.hasSuffix(" - engine must certify greedy steps")
@@ -1086,8 +1098,10 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
             if mode == "certified", rows > 1, support {
                 // This engine is isolated to `rows` requests. The maximum possible
                 // certified row count proves every successful step used that shape.
-                func requireFullBatch(_ stats: Gemma4ModelCertifiedTokenStats.Snapshot,
-                    _ count: Int, _ acceptedRows: Int) {
+                func requireFullBatch(
+                    _ stats: Gemma4ModelCertifiedTokenStats.Snapshot,
+                    _ count: Int, _ acceptedRows: Int
+                ) {
                     XCTAssertGreaterThan(stats.offers, 0)
                     XCTAssertEqual(stats.fallbacks, 0)
                     XCTAssertEqual(stats.certified, stats.offers)
@@ -1096,7 +1110,8 @@ final class Gemma4CertifiedHeadRealModelV2Tests: XCTestCase {
                 }
                 requireFullBatch(greedySnapshot, greedySteps, greedyCertifiedRows)
                 if benchTemperature {
-                    requireFullBatch(sampledSnapshot, totalSteps - greedySteps, totalRows - greedyCertifiedRows)
+                    requireFullBatch(
+                        sampledSnapshot, totalSteps - greedySteps, totalRows - greedyCertifiedRows)
                 }
             }
             if mode == "baseline" {

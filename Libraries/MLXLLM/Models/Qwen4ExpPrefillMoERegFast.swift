@@ -108,7 +108,8 @@ enum Qwen4ExpPrefillMoERegFast {
     /// Zero-spill `splitEarly` kernel (`96 GPR`, `0 B` spill, `0 B` TGP vs `126 GPR` / `48 B` spill
     /// in `earlyKernel`): single-shuffle packed `(scale, bias)` uint, split-fetch `2x packed_uint4`,
     /// per-`s4` early activation loads for BOTH `gate+up` and `down`, launched at `GX = 64`.
-    private static let splitEarlyKernel = splitEarlyMode != .off && splitRows && earlyX ? makeSplitEarlyKernel() : nil
+    private static let splitEarlyKernel =
+        splitEarlyMode != .off && splitRows && earlyX ? makeSplitEarlyKernel() : nil
 
     private static func makeSplitEarlyKernel() -> MLXFast.MLXFastKernel? {
         var header = Qwen4ExpPrefillMoENax.tileHeader(
@@ -175,15 +176,15 @@ enum Qwen4ExpPrefillMoERegFast {
         header.replaceSubrange(k0.lowerBound ..< k1.lowerBound, with: splitEarlyKStep)
         let oldLoop = "  for (int kb = 0; kb < K_it; kb++) {\n    k_step(Ws, kb);\n  }"
         let newLoop = """
-          loader.fetch(0);
-          if (m_frags <= 1) {
-            STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
-              k_step(Ws, kb, metal::integral_constant<short, 1>{});
-          } else {
-            STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
-              k_step(Ws, kb, metal::integral_constant<short, kTM>{});
-          }
-        """
+              loader.fetch(0);
+              if (m_frags <= 1) {
+                STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
+                  k_step(Ws, kb, metal::integral_constant<short, 1>{});
+              } else {
+                STEEL_PRAGMA_NO_UNROLL for (int kb = 0; kb < K_it; kb++)
+                  k_step(Ws, kb, metal::integral_constant<short, kTM>{});
+              }
+            """
         guard header.components(separatedBy: oldLoop).count == 2 else {
             log("splitEarly: loop pattern not found once: off")
             return nil
@@ -195,47 +196,47 @@ enum Qwen4ExpPrefillMoERegFast {
     }
 
     private static let splitEarlyKStep = #"""
-  auto k_step = [&](const threadgroup T* wb, const int kb, auto frags) {
-    constexpr short kF = decltype(frags)::value;
-    uint4 sh_sb;
-    STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
-      sh_sb[r] = simd_shuffle(loader.sb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
-    }
-    STEEL_PRAGMA_NO_UNROLL
-    for (short s4 = 0; s4 < 4; s4++) {
-      const int k = kb * kBK + int(s4) * 16;
-      NAXTile<T, 1, 1> Acur[kF];
-      STEEL_PRAGMA_UNROLL for (short i = 0; i < kF; i++) {
-        STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
-          const vec<T, 4> a0 = *(const device vec<T, 4>*)(x + x_off[i][h] + k);
-          STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) Acur[i].frag_at(0, 0)[h * 4 + c] = a0[c];
-        }
-      }
-      const uint2 w2 = (s4 == 0) ? uint2(loader.r0.x, loader.r0.y)
-          : (s4 == 1) ? uint2(loader.r0.z, loader.r0.w)
-          : (s4 == 2) ? uint2(loader.r1.x, loader.r1.y) : uint2(loader.r1.z, loader.r1.w);
-      if (s4 == 1 && kb + 1 < K_it) loader.fetch_lo(kb + 1);
-      else if (s4 == 3 && kb + 1 < K_it) loader.fetch_hi(kb + 1);
-      NAXTile<T, kTN, 1> Btile;
-      const ushort4 packs = transpose_packs(w2, lane);
-      STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
-        const ushort2 u = as_type<ushort2>(sh_sb[r]);
-        const float sr = float(as_type<T>(u.x)), br = float(as_type<T>(u.y));
-        STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
-          const uint q = (uint(packs[r]) >> (4 * j)) & 0xfu;
-          Btile.frag_at(r / 2, 0)[(r & 1) * 4 + j] = static_cast<T>(sr * float(q) + br);
-        }
-      }
-      STEEL_PRAGMA_UNROLL for (short i = 0; i < kF; i++) {
-        BaseNAXFrag::mma(
-            D.frag_at(i, 0), D.frag_at(i, 1), Acur[i].frag_at(0, 0),
-            metal::bool_constant<false>{}, Btile.frag_at(0, 0), Btile.frag_at(1, 0),
-            metal::bool_constant<true>{});
-      }
-    }
-  };
+          auto k_step = [&](const threadgroup T* wb, const int kb, auto frags) {
+            constexpr short kF = decltype(frags)::value;
+            uint4 sh_sb;
+            STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
+              sh_sb[r] = simd_shuffle(loader.sb, ushort((lane & ~9u) | uint((r & 1) + (r >> 1) * 8)));
+            }
+            STEEL_PRAGMA_NO_UNROLL
+            for (short s4 = 0; s4 < 4; s4++) {
+              const int k = kb * kBK + int(s4) * 16;
+              NAXTile<T, 1, 1> Acur[kF];
+              STEEL_PRAGMA_UNROLL for (short i = 0; i < kF; i++) {
+                STEEL_PRAGMA_UNROLL for (short h = 0; h < 2; h++) {
+                  const vec<T, 4> a0 = *(const device vec<T, 4>*)(x + x_off[i][h] + k);
+                  STEEL_PRAGMA_UNROLL for (short c = 0; c < 4; c++) Acur[i].frag_at(0, 0)[h * 4 + c] = a0[c];
+                }
+              }
+              const uint2 w2 = (s4 == 0) ? uint2(loader.r0.x, loader.r0.y)
+                  : (s4 == 1) ? uint2(loader.r0.z, loader.r0.w)
+                  : (s4 == 2) ? uint2(loader.r1.x, loader.r1.y) : uint2(loader.r1.z, loader.r1.w);
+              if (s4 == 1 && kb + 1 < K_it) loader.fetch_lo(kb + 1);
+              else if (s4 == 3 && kb + 1 < K_it) loader.fetch_hi(kb + 1);
+              NAXTile<T, kTN, 1> Btile;
+              const ushort4 packs = transpose_packs(w2, lane);
+              STEEL_PRAGMA_UNROLL for (short r = 0; r < 4; r++) {
+                const ushort2 u = as_type<ushort2>(sh_sb[r]);
+                const float sr = float(as_type<T>(u.x)), br = float(as_type<T>(u.y));
+                STEEL_PRAGMA_UNROLL for (short j = 0; j < 4; j++) {
+                  const uint q = (uint(packs[r]) >> (4 * j)) & 0xfu;
+                  Btile.frag_at(r / 2, 0)[(r & 1) * 4 + j] = static_cast<T>(sr * float(q) + br);
+                }
+              }
+              STEEL_PRAGMA_UNROLL for (short i = 0; i < kF; i++) {
+                BaseNAXFrag::mma(
+                    D.frag_at(i, 0), D.frag_at(i, 1), Acur[i].frag_at(0, 0),
+                    metal::bool_constant<false>{}, Btile.frag_at(0, 0), Btile.frag_at(1, 0),
+                    metal::bool_constant<true>{});
+              }
+            }
+          };
 
-"""#
+        """#
 
     // The record's register kernel text with kBM 32 and the weight prefetch.
     private static func makeKernel(earlyX: Bool, packed: Bool = false) -> MLXFast.MLXFastKernel? {
@@ -371,7 +372,8 @@ enum Qwen4ExpPrefillMoERegFast {
             }
             if earlyX {
                 let a = "          NAXTile<T, 1, 2> Atile;"
-                let b = "          STEEL_PRAGMA_UNROLL\n          for (short kk = 0; kk < 2; kk++) {\n            BaseNAXFrag::mma("
+                let b =
+                    "          STEEL_PRAGMA_UNROLL\n          for (short kk = 0; kk < 2; kk++) {\n            BaseNAXFrag::mma("
                 let c = "    float4 scale, bias;\n"
                 guard [a, b, c].allSatisfy({ header.components(separatedBy: $0).count == 2 }),
                     let from = header.range(of: a), let to = header.range(of: b),
@@ -707,8 +709,10 @@ enum Qwen4ExpPrefillMoERegFast {
                     if tokens == 4096 {
                         let upTile = bf16([64, 2048])
                         let downTile = bf16([64 * 8, 512])
-                        xGateUp = concatenated(Array(repeating: upTile, count: tokens / 64), axis: 0)
-                        xDown = concatenated(Array(repeating: downTile, count: tokens / 64), axis: 0)
+                        xGateUp = concatenated(
+                            Array(repeating: upTile, count: tokens / 64), axis: 0)
+                        xDown = concatenated(
+                            Array(repeating: downTile, count: tokens / 64), axis: 0)
                     } else {
                         xGateUp = bf16([tokens, 2048])
                         xDown = bf16([tokens * 8, 512])
@@ -737,7 +741,8 @@ enum Qwen4ExpPrefillMoERegFast {
                             x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
                             weight: bank.weight, scales: bank.scales, biases: bank.biases,
                             swiGLU: gateUp, tileMajor: true, splitEarly: false)
-                        let seGot: MLXArray? = (gateUp ? splitEarlyOK.up : splitEarlyOK.down)
+                        let seGot: MLXArray? =
+                            (gateUp ? splitEarlyOK.up : splitEarlyOK.down)
                             ? launch(
                                 x: x, sorted: s32, rowMap: gateUp ? s32.rowMap : nil,
                                 weight: bank.weight, scales: bank.scales, biases: bank.biases,
@@ -763,14 +768,21 @@ enum Qwen4ExpPrefillMoERegFast {
                             try checkedEval(packedGot)
                             if !Qwen4ExpPrefillMoE.sameBits(want, packedGot) {
                                 packedOK = false
-                                lines.append("\(name) \(gateUp ? "gateup" : "down") packed scales: DIFFERENT")
+                                lines.append(
+                                    "\(name) \(gateUp ? "gateup" : "down") packed scales: DIFFERENT"
+                                )
                             }
                         }
                         if let seGot {
                             try checkedEval(seGot)
                             if !Qwen4ExpPrefillMoE.sameBits(want, seGot) {
-                                if gateUp { splitEarlyOK.up = false } else { splitEarlyOK.down = false }
-                                lines.append("\(name) \(gateUp ? "gateup" : "down") splitEarly: DIFFERENT")
+                                if gateUp {
+                                    splitEarlyOK.up = false
+                                } else {
+                                    splitEarlyOK.down = false
+                                }
+                                lines.append(
+                                    "\(name) \(gateUp ? "gateup" : "down") splitEarly: DIFFERENT")
                             }
                         }
                         let same =
@@ -778,7 +790,8 @@ enum Qwen4ExpPrefillMoERegFast {
                             && Qwen4ExpPrefillMoE.sameBits(want, got)
                         if !Qwen4ExpPrefillMoE.sameBits(want, byTile) {
                             tileMajorOK = false
-                            lines.append("\(name) \(gateUp ? "gateup" : "down") tile-major: DIFFERENT")
+                            lines.append(
+                                "\(name) \(gateUp ? "gateup" : "down") tile-major: DIFFERENT")
                         }
                         lines.append(
                             "\(name) \(gateUp ? "gateup" : "down") \(got.shape): "
@@ -816,7 +829,10 @@ enum Qwen4ExpPrefillMoERegFast {
             for gateUp in [true, false] {
                 let tag = gateUp ? "up" : "down"
                 let passed = gateUp ? splitEarlyOK.up : splitEarlyOK.down
-                guard passed else { seNotes.append("\(tag)=bad"); continue }
+                guard passed else {
+                    seNotes.append("\(tag)=bad")
+                    continue
+                }
                 if splitEarlyMode == .force {
                     if gateUp { splitEarlyServed.up = true } else { splitEarlyServed.down = true }
                     seNotes.append("\(tag)=forced")
@@ -825,8 +841,10 @@ enum Qwen4ExpPrefillMoERegFast {
                 var ps = [Qwen4ExpPrefillMoEAhead.RaceProbe]()
                 for p in aheadProbes where p.gateUp == gateUp { ps.append(p) }
                 guard !ps.isEmpty else { continue }
-                let res = try? withError { fault -> (won: Bool, ratio: Double) in
-                    let r = try Qwen4ExpPrefillMoEAhead.coldRace(pairs: 12, cutoff: 0.985) { alt in
+                let res = try? withError { fault -> Qwen4ExpColdRace in
+                    let r = try Qwen4ExpPrefillMoEAhead.coldRace(
+                        "prompt expert \(tag) split early vs registers", pairs: 12, cutoff: 0.985
+                    ) { alt in
                         var outs = [MLXArray]()
                         outs.reserveCapacity(ps.count)
                         for p in ps {
@@ -845,9 +863,13 @@ enum Qwen4ExpPrefillMoERegFast {
                 }
                 if let res {
                     if res.won {
-                        if gateUp { splitEarlyServed.up = true } else { splitEarlyServed.down = true }
+                        if gateUp {
+                            splitEarlyServed.up = true
+                        } else {
+                            splitEarlyServed.down = true
+                        }
                     }
-                    seNotes.append(String(format: "%@=%.4f(%@)", tag, res.ratio, res.won ? "win" : "kept"))
+                    seNotes.append("\(tag)=\(res.text)(\(res.won ? "win" : "kept"))")
                 }
             }
         }

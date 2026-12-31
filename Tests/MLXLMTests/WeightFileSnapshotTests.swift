@@ -4,6 +4,7 @@ import Foundation
 import MLX
 import MLXNN
 import XCTest
+import os
 
 @testable import MLXLLM
 @testable import MLXLMCommon
@@ -134,6 +135,49 @@ final class WeightFileSnapshotTests: XCTestCase {
     }
 
     // MARK: - Shard choice
+
+    /// A load of a verified directory names the files it read through their verified sources,
+    /// and the bytes a file holds by then do not reach the model.
+    func testALoadReportsTheFilesItReadThroughVerifiedSources() throws {
+        let folders = try ModelFolders()
+        defer { folders.remove() }
+        try folders.writeLayer([1, 2, 3, 4], to: "model.safetensors")
+        let reported = OSAllocatedUnfairLock(initialState: [[String]]())
+        func load() throws -> [Float] {
+            let model = LayerModel()
+            try WeightLoadObserver.$current.withValue(
+                WeightLoadObserver(didReadWeights: { files in
+                    reported.withLock { $0.append(files.map(\.lastPathComponent)) }
+                })
+            ) { try loadWeights(modelDirectory: folders.directory, model: model) }
+            return model.layer.weight.asArray(Float.self)
+        }
+
+        try MeasuredWeightFileSnapshot(measuring: folders.directory).install()
+        try folders.writeLayer([5, 6, 7, 8], to: "model.safetensors")
+        XCTAssertEqual(try load(), [1, 2, 3, 4])
+        XCTAssertEqual(reported.withLock { $0 }, [["model.safetensors"]])
+
+        WeightFileSnapshots.setResolver(nil)
+        XCTAssertEqual(try load(), [5, 6, 7, 8])
+        XCTAssertEqual(reported.withLock { $0 }, [["model.safetensors"], []])
+    }
+
+    func testOnlyFilesWithoutAVerifiedSourceGetTheReadAheadHint() throws {
+        final class Source: WeightFileSource {
+            let byteCount = 0
+            func read(into buffer: UnsafeMutableRawBufferPointer, at offset: Int) throws {}
+        }
+        let plain = URL(fileURLWithPath: "/plain")
+        let verified = URL(fileURLWithPath: "/verified")
+        let files = [
+            CheckpointFile(url: plain), CheckpointFile(url: verified, source: Source()),
+        ]
+        XCTAssertEqual(shardsToPrefetch(files, environment: [:]), [plain])
+        let key = "DARKBLOOM_FAST_WEIGHT_READ"
+        XCTAssertEqual(shardsToPrefetch(files, environment: [key: "1"]), [plain])
+        XCTAssertEqual(shardsToPrefetch(files, environment: [key: "0"]), [plain, verified])
+    }
 
     func testAParentFolderReplacedAfterVerificationLeavesTheVerifiedWeights() throws {
         for (verifiedIndex, replacement, replacementIndex) in [

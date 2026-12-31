@@ -119,13 +119,13 @@ func gemma4SupportsSafeExpertQMMQuantization(_ config: Gemma4TextConfiguration) 
         && !config.hasExpertQuantizationOverrides
 }
 
-/// Direct weighted unsort and the safe expert-QMM (R1) kernel are one measured
-/// unit. Weighted unsort on its own is materially slower than the retained
-/// baseline, so it must never engage on a checkpoint where safe R1
-/// categorically cannot — which is any checkpoint outside the exact production
-/// topology *and* the selector's 4-bit / group-size-64 quantization contract.
-/// Both features gate on this single predicate, so reported eligibility
-/// matches real dispatch and no weighted-only state is reachable.
+/// Without accelerators, direct weighted unsort and the safe expert-QMM (R1)
+/// kernel are one measured unit. Weighted unsort on its own is materially
+/// slower there than the retained baseline, so it must never engage on a
+/// checkpoint where safe R1 categorically cannot, which is any checkpoint
+/// outside the exact production topology *and* the selector's 4-bit /
+/// group-size-64 quantization contract. Accelerator GPUs never run safe R1 and
+/// use weighted unsort alone: see `gemma4ReducesExpertsInOneLaunch`.
 func gemma4SupportsCoupledExpertOptimizations(_ config: Gemma4TextConfiguration) -> Bool {
     gemma4SupportsProductionExpertTopology(config)
         && gemma4SupportsSafeExpertQMMQuantization(config)
@@ -142,6 +142,42 @@ func gemma4ShouldFuseWeightedUnsort(
     requested: Bool = gemma4FusedWeightedUnsortRequested
 ) -> Bool {
     requested && gemma4SupportsCoupledExpertOptimizations(config)
+}
+
+private let gemma4FusedExpertReductionRequested = gemma4FusedExpertReductionFlag(
+    ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_FUSED_EXPERT_REDUCTION"])
+
+/// `DARKBLOOM_GEMMA4_FUSED_EXPERT_REDUCTION`: on by default on an M5 Ultra, the
+/// only chip it was timed on, where `0` keeps unsort, multiply and sum. Any
+/// other chip needs `1`, `true`, `yes` or `on`.
+func gemma4FusedExpertReductionFlag(
+    _ raw: String?, gpu: String = Qwen4ExpInexactOptIn.gpuName
+) -> Bool {
+    let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    return gpu == "Apple M5 Ultra" ? value != "0" : ["1", "true", "yes", "on"].contains(value)
+}
+
+private let gemma4NAXAvailable: Bool = {
+    #if os(macOS) || os(iOS) || os(tvOS) || os(visionOS)
+    return GPU.gemma4ExpertQMMDiagnostics().naxAvailable
+    #else
+    return false
+    #endif
+}()
+
+/// Whether a scheduled prompt reduces its sorted expert rows with
+/// `weightedExpertUnsort` although the coupled pair above does not apply, as
+/// for the served checkpoint, whose experts are quantized in groups of 32. The
+/// kernel reads the rows' values only, so the experts' quantization is no
+/// condition. "Slower on its own" was measured without accelerators: there the
+/// safe-R1 kernel never runs, and on an M5 Ultra one launch replaces three
+/// passes over the expanded rows in a third of their time, with the same bytes.
+func gemma4ReducesExpertsInOneLaunch(
+    _ config: Gemma4TextConfiguration,
+    requested: Bool = gemma4FusedExpertReductionRequested,
+    naxAvailable: Bool = gemma4NAXAvailable
+) -> Bool {
+    requested && naxAvailable && gemma4SupportsProductionExpertTopology(config)
 }
 
 /// Chunks shorter than this keep the unnarrowed final layer: the saving
@@ -960,11 +996,15 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
         }
     }
 
+    var denseBanks: [Module?] {
+        (fusedQKV.fused.map { [$0] } ?? [qProj, kProj, vProj]) + [oProj]
+    }
+
     /// Project `(qRaw, kRaw, vRaw)` via the fused QKV projection when prepared,
     /// keeping `k_eq_v` (`vProj == nil`) zero-copy (`vRaw == kRaw`).
     func projectQKV(
         _ x: MLXArray, useBatchDecodeProjection: Bool
-    ) -> (qRaw: MLXArray, kRaw: MLXArray, vRaw: MLXArray) {
+    ) -> (qRaw: MLXArray, kRaw: MLXArray, vRaw: MLXArray, joined: MLXArray?) {
         let qDim = nHeads * effectiveHeadDim
         let kvDim = nKvHeads * effectiveHeadDim
         if let fused = fusedQKV.fused {
@@ -974,10 +1014,10 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
                 : fused(x)
             if vProj != nil {
                 let parts = split(combined, indices: [qDim, qDim + kvDim], axis: -1)
-                return (parts[0], parts[1], parts[2])
+                return (parts[0], parts[1], parts[2], combined)
             } else {
                 let parts = split(combined, indices: [qDim], axis: -1)
-                return (parts[0], parts[1], parts[1])
+                return (parts[0], parts[1], parts[1], combined)
             }
         }
         guard let kProj else {
@@ -994,7 +1034,7 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
         } else {
             vRaw = kRaw
         }
-        return (qRaw, kRaw, vRaw)
+        return (qRaw, kRaw, vRaw, nil)
     }
 
     func callAsFunction(
@@ -1202,13 +1242,16 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
         let queryInput = lastQueryCache == nil ? x : x[0..., outputStart..., 0...]
         let queryLength = queryInput.dim(1)
 
-        let projected = lastQueryCache == nil && hasFusedQKV && tensorParallel == nil && !training
+        let projected =
+            lastQueryCache == nil && hasFusedQKV && tensorParallel == nil && !training
             ? projectQKV(x, useBatchDecodeProjection: true) : nil
-        let projectedQueries = projected?.qRaw ?? Gemma4BatchDecodeProjection.linear(qProj, queryInput)
+        let projectedQueries =
+            projected?.qRaw ?? Gemma4BatchDecodeProjection.linear(qProj, queryInput)
         if lastQueryCache == nil, !usesSharedKV,
             let rotation = fusedPrologueRotation(projectedQueries),
             let result = forwardV2FusedPrologue(
-                x, projectedQueries: projectedQueries, projectedKV: projected, layerCache: layerCache,
+                x, projectedQueries: projectedQueries, projectedKV: projected,
+                layerCache: layerCache,
                 rotation: rotation, outputStart: outputStart)
         {
             return result
@@ -1256,7 +1299,8 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
         // array, never by mutating this one, so the reference is the
         // pre-update snapshot without a copy kernel. KV-shared consumers of
         // this layer reuse this exact snapshot via the returned PositionOffset.
-        let capturedOffsets = PagedLayerCache.skipNoOps && layerCache is PagedLayerCache
+        let capturedOffsets =
+            PagedLayerCache.skipNoOps && layerCache is PagedLayerCache
             ? layerCache.positionOffsets : layerCache.positionOffsets + 0
         let captured = Gemma4.PositionOffset.batch(capturedOffsets)
 
@@ -1356,7 +1400,8 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
     /// values as the unfused path, bit for bit.
     private func forwardV2FusedPrologue(
         _ x: MLXArray, projectedQueries: MLXArray,
-        projectedKV: (qRaw: MLXArray, kRaw: MLXArray, vRaw: MLXArray)?, layerCache: any CBv2AttendingLayerCache,
+        projectedKV: (qRaw: MLXArray, kRaw: MLXArray, vRaw: MLXArray, joined: MLXArray?)?,
+        layerCache: any CBv2AttendingLayerCache,
         rotation: Gemma4FusedNorms.Rotation, outputStart: Int
     ) -> (MLXArray, Gemma4SharedKVState, Gemma4.PositionOffset)? {
         guard let kProj, let kNorm else {
@@ -1368,15 +1413,28 @@ class Gemma4Attention: Module, ParameterUpdateObserving {
         let captured = Gemma4.PositionOffset.batch(capturedOffsets)
         let projectedKeys = projectedKV?.kRaw ?? Gemma4BatchDecodeProjection.linear(kProj, x)
         let projectedValues =
-            projectedKV?.vRaw ?? vProj.map { Gemma4BatchDecodeProjection.linear($0, x) } ?? projectedKeys
+            projectedKV?.vRaw ?? vProj.map { Gemma4BatchDecodeProjection.linear($0, x) }
+            ?? projectedKeys
         guard projectedKeys.dtype == projectedQueries.dtype,
             projectedValues.dtype == projectedQueries.dtype
         else { return nil }
-        let (queries, k, v) = Gemma4FusedNorms.attentionPrologue(
-            queries: projectedQueries, keys: projectedKeys, values: projectedValues,
-            queryHeads: nHeads, keyValueHeads: nKvHeads, headDim: effectiveHeadDim,
-            queryWeight: qNorm.weight, keyWeight: kNorm.weight, offsets: capturedOffsets,
-            rotation: rotation, eps: config.rmsNormEps)
+        let (queries, k, v): (MLXArray, MLXArray, MLXArray)
+        if Gemma4FusedNorms.readsJoined, Gemma4FusedNorms.takesFewerLaunches(rows: B),
+            let joined = projectedKV?.joined
+        {
+            CBv2WayCounts.took(.joinedPrologue, B)
+            (queries, k, v) = Gemma4FusedNorms.attentionPrologue(
+                joined: joined, hasValues: vProj != nil,
+                queryHeads: nHeads, keyValueHeads: nKvHeads, headDim: effectiveHeadDim,
+                queryWeight: qNorm.weight, keyWeight: kNorm.weight, offsets: capturedOffsets,
+                rotation: rotation, eps: config.rmsNormEps)
+        } else {
+            (queries, k, v) = Gemma4FusedNorms.attentionPrologue(
+                queries: projectedQueries, keys: projectedKeys, values: projectedValues,
+                queryHeads: nHeads, keyValueHeads: nKvHeads, headDim: effectiveHeadDim,
+                queryWeight: qNorm.weight, keyWeight: kNorm.weight, offsets: capturedOffsets,
+                rotation: rotation, eps: config.rmsNormEps)
+        }
 
         let outputDType = queries.dtype
         let attentionQueries =
@@ -1640,13 +1698,30 @@ class Gemma4MLP: Module, ParameterUpdateObserving {
         }
     }
 
+    var denseBanks: [Module?] {
+        (fusedGateUp.fused.map { [$0] } ?? [gateProj, upProj]) + [downProj]
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         Gemma4BatchDecodeProjection.linear(downProj, activated(x))
+    }
+
+    /// The joined `[gate | up]` projection where the GeGLU reads it in place, run after `ready`.
+    func joinedGateUp(_ x: MLXArray, after ready: MLXArray) -> MLXArray? {
+        guard ExactGeGLU.joinedInScope, let fused = fusedGateUp.fused else { return nil }
+        let combined = Gemma4BatchDecodeProjection.linear(
+            fused, depends(input: x, dependencies: [ready]))
+        return ExactGeGLU.supports(joined: combined) ? combined : nil
+    }
+
+    func output(joinedGateUp combined: MLXArray) -> MLXArray {
+        Gemma4BatchDecodeProjection.linear(downProj, ExactGeGLU.apply(joined: combined))
     }
 
     private func activated(_ x: MLXArray) -> MLXArray {
         if let fused = fusedGateUp.fused {
             let combined = Gemma4BatchDecodeProjection.linear(fused, x)
+            if ExactGeGLU.supports(joined: combined) { return ExactGeGLU.apply(joined: combined) }
             let parts = split(combined, parts: 2, axis: -1)
             return gemma4GeluProduct(parts[0], parts[1])
         }
@@ -1703,9 +1778,13 @@ public class Gemma4DecoderLayer: Module {
     var tensorParallel: Gemma4TensorParallelContext?
     private let compiledFeedforward = Gemma4CompiledFeedforwardCache()
     private let compiledFusedMiddle = Gemma4CompiledFeedforwardCache()
+    /// Steps below `Gemma4FusedNorms.takesFewerLaunches`: a holder keeps one form, and
+    /// a second request that joins or leaves would otherwise retrace every layer.
+    private let compiledLoneMiddle = Gemma4CompiledFeedforwardCache(plainStepWindows: false)
 
     var feedforwardTraceIsCompiled: Bool { compiledFeedforward.isCompiled }
     var fusedMiddleTraceIsCompiled: Bool { compiledFusedMiddle.isCompiled }
+    var loneMiddleTraceIsCompiled: Bool { compiledLoneMiddle.isCompiled }
 
     public init(
         _ config: Gemma4TextConfiguration, layerIdx: Int, forceSharedKV: Bool = false,
@@ -1963,9 +2042,39 @@ public class Gemma4DecoderLayer: Module {
             // row its own lane, so the tail adds the rows in order.
             let expertRows =
                 Gemma4FusedNorms.isExpertSumEnabled && !isExpertPrefill && router.topK <= 8
+            let tokens = x.dim(0) * x.dim(1)
+            let fewerLaunches = Gemma4FusedNorms.takesFewerLaunches(rows: x.dim(0))
+            let joinedGeGLU =
+                fewerLaunches && exactGeGLU && Gemma4FusedNorms.readsJoined && mlp.hasFusedGateUp
+                && tokens * mlp.gateProj.shape.0 <= ExactGeGLU.maximumElements
+            if joinedGeGLU { CBv2WayCounts.took(.joinedGeGLU, x.dim(0)) }
+            // Both kernels are checked in the first step whatever its rows, so a second
+            // request that joins later doesn't wait for it.
+            let frontReady =
+                exactGeGLU && expertRows
+                && experts.map {
+                    GeGLUExpertFront.prepare(
+                        $0.switchGLU, assignments: tokens * router.topK, dtype: x.dtype)
+                } == true
+            let downReady =
+                frontReady
+                && experts.map { GeGLUExpertFront.prepareDown($0.switchGLU, dtype: x.dtype) }
+                    == true
+            if !fewerLaunches, Gemma4FusedNorms.readsJoined || frontReady {
+                CBv2WayCounts.took(.keptLaunches, x.dim(1))
+            }
+            let expertFront = fewerLaunches && frontReady
+            if expertFront { CBv2WayCounts.took(.expertFront, x.dim(0)) }
+            if tokens >= 8, SwitchGLUSortScope.minimumAssignments != nil {
+                CBv2WayCounts.took(.wideWindows, tokens)
+            }
+            let expertDown = fewerLaunches && downReady
+            if expertDown { CBv2WayCounts.took(.expertDown, x.dim(0)) }
             let middle = Gemma4CompiledFeedforwardCache.Middle(
-                routing: routing, expertRows: expertRows, exactGeGLU: exactGeGLU)
-            if let outputs = compiledFusedMiddle.call(
+                routing: routing, expertRows: expertRows, exactGeGLU: exactGeGLU,
+                joinedGeGLU: joinedGeGLU, expertFront: expertFront, expertDown: expertDown)
+            let compiledMiddle = fewerLaunches ? compiledFusedMiddle : compiledLoneMiddle
+            if let outputs = compiledMiddle.call(
                 self, norms, middle: middle, isExpertPrefill: isExpertPrefill)
             {
                 (dense, expertOutput) = (outputs[0], outputs[1])
@@ -1973,7 +2082,8 @@ public class Gemma4DecoderLayer: Module {
             } else {
                 (dense, expertOutput, expertWeights) = fusedFeedforwardMiddle(
                     norms[0], norms[1], norms[2], isExpertPrefill: isExpertPrefill,
-                    routing: routing, expertRows: expertRows, exactGeGLU: exactGeGLU)
+                    routing: routing, expertRows: expertRows, exactGeGLU: exactGeGLU,
+                    joinedGeGLU: joinedGeGLU, expertFront: expertFront, expertDown: expertDown)
             }
             guard dense.dtype == x.dtype, expertOutput.dtype == x.dtype else {
                 let summed =
@@ -2026,13 +2136,20 @@ public class Gemma4DecoderLayer: Module {
     func fusedFeedforwardMiddle(
         _ dense: MLXArray, _ experts: MLXArray, _ router: MLXArray, isExpertPrefill: Bool,
         routing: Gemma4FusedNorms.Routing? = nil, expertRows: Bool = false,
-        exactGeGLU: Bool = false
+        exactGeGLU: Bool = false, joinedGeGLU: Bool = false, expertFront: Bool = false,
+        expertDown: Bool = false
     ) -> (MLXArray, MLXArray, MLXArray?) {
         // The dense MLP's and the experts' GeGLU may run as `ExactGeGLU` here.
         ExactGeGLU.$inScope.withValue(exactGeGLU) {
-            fusedFeedforwardMiddleBody(
-                dense, experts, router, isExpertPrefill: isExpertPrefill, routing: routing,
-                expertRows: expertRows)
+            ExactGeGLU.$joinedInScope.withValue(joinedGeGLU) {
+                GeGLUExpertFront.$inScope.withValue(expertFront) {
+                    GeGLUExpertFront.$downInScope.withValue(expertDown) {
+                        fusedFeedforwardMiddleBody(
+                            dense, experts, router, isExpertPrefill: isExpertPrefill,
+                            routing: routing, expertRows: expertRows)
+                    }
+                }
+            }
         }
     }
 
@@ -2044,6 +2161,15 @@ public class Gemma4DecoderLayer: Module {
             preconditionFailure("Gemma4: the fused feed-forward middle needs experts")
         }
         let (topKIndices, topKWeights) = routerModule.route(normalized: router, fused: routing)
+        // Without copies behind it MLX would run the dense projection beside the
+        // experts. Beside the routing it fills a stage that has little to do.
+        var experts = experts
+        var gateUp: MLXArray?
+        if let joined = mlp.joinedGateUp(dense, after: topKIndices) {
+            gateUp = joined
+            experts = depends(input: experts, dependencies: [joined])
+        }
+        func denseOutput() -> MLXArray { gateUp.map(mlp.output(joinedGateUp:)) ?? mlp(dense) }
         if expertRows,
             let rows = expertsModule.rowsBeforeSum(
                 experts, topKIndices: topKIndices, topKWeights: topKWeights,
@@ -2051,10 +2177,10 @@ public class Gemma4DecoderLayer: Module {
             rows.dtype == experts.dtype, topKWeights.dtype == experts.dtype,
             topKIndices.dim(-1) <= 32
         {
-            return (mlp(dense), rows, topKWeights)
+            return (denseOutput(), rows, topKWeights)
         }
         return (
-            mlp(dense),
+            denseOutput(),
             expertsModule(
                 experts, topKIndices: topKIndices, topKWeights: topKWeights,
                 isExpertPrefill: isExpertPrefill),
@@ -2728,7 +2854,8 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
     let certifiedTokenStats = Gemma4ModelCertifiedTokenStats()
 
     public init(_ config: Gemma4TextConfiguration) {
-        let fuseWeightedUnsort = gemma4ShouldFuseWeightedUnsort(config)
+        let fuseWeightedUnsort =
+            gemma4ShouldFuseWeightedUnsort(config) || gemma4ReducesExpertsInOneLaunch(config)
         self.config = config
         self.vocabularySize = config.vocabSize
         // Per-layer KV head counts must agree with `Gemma4Attention.init`:
@@ -2761,6 +2888,14 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
         Gemma4FusedNorms.prepareObserverForTesting?()
         guard Gemma4FusedNorms.isEnabled else { return }
         _ = Gemma4FusedNorms.warmUp(width: config.hiddenSize, dtype: model.norm.weight.dtype)
+    }
+
+    /// The dense banks every decode step multiplies, as the forward pass holds them.
+    var plainStepBanks: [Module] {
+        let layers: [Module?] = model.layers.flatMap { layer in
+            layer.selfAttn.denseBanks + layer.mlp.denseBanks + [layer.router?.proj]
+        }
+        return (layers + [lmHead ?? model.embedTokens]).compactMap { $0 }
     }
 
     public func prepare(
@@ -2990,7 +3125,8 @@ extension Gemma4TextModel: DFlashTargetModel {
     public func forwardForDFlash(
         _ inputs: MLXArray, cache: [KVCache]?, targetLayerIds: [Int]
     ) throws -> DFlashTargetForward {
-        try DFlashTargetValidation.validateTargetLayerIds(targetLayerIds, layerCount: dFlashLayerCount)
+        try DFlashTargetValidation.validateTargetLayerIds(
+            targetLayerIds, layerCount: dFlashLayerCount)
         guard inputs.ndim == 2, inputs.dim(1) > 0,
             cache == nil || cache?.count == config.numHiddenLayers - config.numKvSharedLayers,
             config.useBidirectionalAttention != "all", !Gemma4CertifiedHeadGate.enabled
@@ -3003,7 +3139,8 @@ extension Gemma4TextModel: DFlashTargetModel {
                 if selected.contains(index) { captured[index] = hidden }
             })
         return DFlashTargetForward(
-            logits: applyLMHead(result.postNorm), hiddenStates: targetLayerIds.map { captured[$0]! })
+            logits: applyLMHead(result.postNorm), hiddenStates: targetLayerIds.map { captured[$0]! }
+        )
     }
 }
 
@@ -3210,7 +3347,9 @@ extension Gemma4TextModel: CBv2HistoricalAttentionCheckpointProviding {
 extension Gemma4TextModel: CBv2ModelCapabilityProviding {
     public var cbv2Capabilities: CBv2ModelCapabilities {
         var capabilities = CBv2ModelCapabilities.attentionOnly
-        capabilities.parallelArgMaxSampling = Gemma4ParallelArgMax.overrideForTesting ?? wave4.parallelArgMax
+        capabilities.parallelArgMaxSampling =
+            Gemma4ParallelArgMax.overrideForTesting ?? wave4.parallelArgMax
+        capabilities.topPDrawVocabulary = vocabularySize
         return capabilities
     }
 }
@@ -3220,11 +3359,14 @@ extension Gemma4TextModel: CBv2IdleWakeModel {
     public var cbv2IdleWakeLongBackoff: Bool {
         guard cbv2WakesIdleEngine else { return false }
         let raw = ProcessInfo.processInfo.environment[Gemma4IdleWake.longBackoffKey]
-        return Gemma4IdleWake.longBackoffOverrideForTesting ?? (raw == nil || Gemma4IdleWake.isOn(raw))
+        return Gemma4IdleWake.longBackoffOverrideForTesting
+            ?? (raw == nil || Gemma4IdleWake.isOn(raw))
     }
     public var cbv2IdleWakeCoalesce: Bool {
-        cbv2WakesIdleEngine && (Gemma4IdleWake.coalesceOverrideForTesting
-            ?? Gemma4IdleWake.isOn(ProcessInfo.processInfo.environment[Gemma4IdleWake.coalesceKey]))
+        cbv2WakesIdleEngine
+            && (Gemma4IdleWake.coalesceOverrideForTesting
+                ?? Gemma4IdleWake.isOn(
+                    ProcessInfo.processInfo.environment[Gemma4IdleWake.coalesceKey]))
     }
 }
 

@@ -147,6 +147,8 @@ public final class Qwen3NextAttention: Module {
 }
 
 final class Qwen3NextMLP: Module, UnaryLayer {
+    /// Qwen4 MoE only, after the wide shared expert comparison at load.
+    var qwen4WideSharedStream: StreamOrDevice?
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear

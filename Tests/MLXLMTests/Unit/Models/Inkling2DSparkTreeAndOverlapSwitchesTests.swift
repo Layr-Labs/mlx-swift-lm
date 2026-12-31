@@ -78,7 +78,7 @@ extension UnitTests {
                     "DARKBLOOM_INKLING2_SIBLING_VERIFY=\(on)")
             }
             if !Inkling2Env.isSet("DARKBLOOM_INKLING2_SIBLING_VERIFY") {
-                #expect(Inkling2SiblingVerify.enabled)
+                #expect(!Inkling2SiblingVerify.enabled)
             }
             Inkling2SiblingVerify.$enabledOverride.withValue(true) {
                 #expect(Inkling2SiblingVerify.enabled)
@@ -243,7 +243,9 @@ extension UnitTests {
                 #expect(!Inkling2DSparkDrafter.contiguousKVEnabled)
             }
             if !Inkling2Env.isSet("DARKBLOOM_INKLING2_DSPARK_POST_VERIFY_SPEC") {
-                #expect(Inkling2DSparkDrafter.postVerifySpeculationEnabled == CBv2MTPPostVerifyOverlap.enabled)
+                #expect(
+                    Inkling2DSparkDrafter.postVerifySpeculationEnabled
+                        == CBv2MTPPostVerifyOverlap.enabled)
             }
             if !Inkling2Env.isSet("DARKBLOOM_INKLING2_DEFER_RECURRENT_DROP") {
                 #expect(!EngineLoopV2.deferRecurrentDropEnabled)

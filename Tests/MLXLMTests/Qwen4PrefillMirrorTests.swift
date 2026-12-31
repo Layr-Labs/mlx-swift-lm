@@ -896,8 +896,18 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
         let unbounded = try run([off: "0", Qwen4ExpPrefillMirror.boundedGatherEnvFlag: "0"])
         // The bounded gather's K and V as copies instead of views of its one gather.
         let copied = try run([off: "0", Qwen4ExpPrefillMirror.gatherViewsEnvFlag: "0"])
+        // Without the wait after each sparse layer.
+        let ahead = try Qwen4ExpPrefillMirror.$shortRangeAheadOverride.withValue(true) {
+            try run([off: "0"])
+        }
         XCTAssertEqual(bounded.count, unbounded.count)
         XCTAssertEqual(bounded.count, copied.count)
+        XCTAssertEqual(bounded.count, ahead.count)
+        for (index, (a, b)) in zip(bounded, ahead).enumerated() {
+            XCTAssertEqual(
+                Qwen4ExpKernelSupport.bitPatterns(a), Qwen4ExpKernelSupport.bitPatterns(b),
+                "call \(index) ahead")
+        }
         for (index, (a, (b, c))) in zip(bounded, zip(unbounded, copied)).enumerated() {
             XCTAssertEqual(
                 Qwen4ExpKernelSupport.bitPatterns(a), Qwen4ExpKernelSupport.bitPatterns(b),
@@ -905,6 +915,43 @@ final class Qwen4PrefillMirrorTests: XCTestCase {
             XCTAssertEqual(
                 Qwen4ExpKernelSupport.bitPatterns(a), Qwen4ExpKernelSupport.bitPatterns(c),
                 "call \(index) vs copies")
+        }
+    }
+
+    /// Short ranges: a forward holds at most two layers it went past, a long
+    /// range or a decode window waits as before, and admission declares the
+    /// further ranges only with the switch on.
+    func testShortRangesGoAheadByTwoLayersAndAreDeclared() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        typealias Mirror = Qwen4ExpPrefillMirror
+        XCTAssertFalse(Mirror.shortRangeAhead)
+        Mirror.withAhead(rows: 2_048) { XCTAssertNil(Mirror.ahead) }
+        let model = model(modelType: "qwen4_moe")
+        let before = try XCTUnwrap(model.prefillGatherAllocationSpec)
+        XCTAssertEqual(before.tokenPadding, 0)
+        try Mirror.$shortRangeAheadOverride.withValue(true) {
+            Mirror.withAhead(rows: Mirror.maximumVerifyRows) { XCTAssertNil(Mirror.ahead) }
+            Mirror.withAhead(rows: 2_048) {
+                let ahead = Mirror.ahead!
+                for layer in 1 ... 5 {
+                    Mirror.layerBoundary(
+                        MLXArray.ones([4]) * layer, rangeBytes: Mirror.shortRangeBytes)
+                    XCTAssertEqual(ahead.outputs.count, min(layer, 2))
+                }
+                Mirror.layerBoundary(MLXArray.ones([4]), rangeBytes: Mirror.shortRangeBytes + 1)
+                XCTAssertEqual(ahead.outputs.count, 2)
+            }
+            let spec = try XCTUnwrap(model.prefillGatherAllocationSpec)
+            XCTAssertEqual(spec.bytesPerToken, before.bytesPerToken)
+            XCTAssertEqual(spec.tokenPadding * spec.bytesPerToken, 2 * Mirror.shortRangeBytes)
+            // Three ranges up to the limit, one above it: both are covered.
+            for tokens in [2_049, 16_384, 131_072] {
+                let range = tokens * spec.bytesPerToken
+                let alive = range <= Mirror.shortRangeBytes ? 3 * range : range
+                XCTAssertGreaterThanOrEqual(
+                    (tokens + spec.tokenPadding) * spec.bytesPerToken, alive)
+            }
         }
     }
 
@@ -1742,8 +1789,10 @@ extension Qwen4PrefillMirrorTests {
             cold.write(keys: kv20.0.squeezed(axis: 0), values: kv20.1.squeezed(axis: 0))
             XCTAssertFalse(cache.hasLivePrefillMirror(for: cold), "same frontier, stale generation")
             for charged in [false, true] {
-                XCTAssertFalse(Qwen4ExpPrefillMirror.admits(
-                    cache, keys: kv20.0, charged: charged, environment: [:], physicalMemory: 64 << 30))
+                XCTAssertFalse(
+                    Qwen4ExpPrefillMirror.admits(
+                        cache, keys: kv20.0, charged: charged, environment: [:],
+                        physicalMemory: 64 << 30))
             }
         }
     }
@@ -1837,7 +1886,8 @@ extension Qwen4PrefillMirrorTests {
                         indexQueries: indexQueries,
                         cache: cache, offset: item.offset, indexerHeadDim: 128,
                         indexKeyNorm: { $0 }, applyIndexRope: { states, _ in states },
-                        decodeSelector: true, selectorV2: selectorV2, modelType: "", fusedGather: true,
+                        decodeSelector: true, selectorV2: selectorV2, modelType: "",
+                        fusedGather: true,
                         decodeCore: true, decodeQK: true,
                         incrementalDecode: false, environment: [:]))
                 eval([tiled] + cache.innerState())

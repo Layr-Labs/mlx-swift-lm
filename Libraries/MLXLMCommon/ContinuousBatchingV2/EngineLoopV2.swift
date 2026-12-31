@@ -24,6 +24,7 @@
 import Cmlx
 import Foundation
 import MLX
+
 #if canImport(os)
 import os
 #endif
@@ -510,6 +511,15 @@ public struct CBv2EngineLoopConfig: Sendable {
     /// `true`, `yes` or `on`: true). Default off keeps the parent grouping,
     /// which packs only equal-length chunks with the same samples flag.
     public var packedPrefillMixesSamples: Bool? = nil
+    /// Whether this engine's prompts ask other engines of the process for room,
+    /// or give it (`CBv2PromptRoom`).
+    public var promptRoom: CBv2PromptRoomRole = .none
+    /// Whether other engines of the process may know that this one has requests.
+    public var announcesRequests = false
+    /// Whether rounds sample constrained rows at finalize instead of under
+    /// masks in the step (`CBv2MTPStepGrammarSource`) while an announcing
+    /// engine has requests: the GPU then has gaps between this engine's steps.
+    public var stepMasksMakeWay = false
     /// Per-engine phase profiler and counters (`EngineProfilerV2`). nil takes
     /// `DARKBLOOM_CBV2_ENGINE_PROFILE` (unset: off); an explicit config
     /// with `enabled == false` forces it off.
@@ -634,6 +644,8 @@ final class CBv2InFlightStep {
     var recurrentEvaluations: [CBv2RequestID: CBv2RecurrentStateEvaluation] = [:]
     var forwardShapes: CBv2ForwardShapeStep?
     var recurrentCheckpointChunkSizes: [CBv2RequestID: Int] = [:]
+    /// Rows that read two prompt pieces in this step.
+    var promptPieceBoundaries: [CBv2RequestID: CBv2PromptPieceBoundary] = [:]
     var historicalCheckpoints: [CBv2RequestID: [CBv2CapturedCompleteCheckpoint]] = [:]
     var nativeHistoricalCheckpointWork: [CBv2RequestID: CBv2NativeCompletePrefixWork] = [:]
     var permitsChainedSuccessor: Bool {
@@ -1459,6 +1471,8 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// `beginMTPPlan` and read by `mtpPlanSpeculation` in the same plan) to
     /// avoid re-scanning all 48 KV layers four times per round.
     var mtpPlanSingleStorageEligible: (id: CBv2RequestID, eligible: Bool)?
+    /// This plan's `mtpHoldsMediaRow` verdict: another request runs.
+    var mtpMediaRowsHeld = false
     var mtpPlanStorageEligibleByID: [CBv2RequestID: Bool] = [:]
 
     func flushPendingMTPPostFinalize(clearOnly: Bool = false) {
@@ -1485,10 +1499,14 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// any new transaction is bound, any recurrent release, any preemption and
     /// at the end of the engine step.
     var deferredRecurrentCommits: [() -> Void] = []
-    var deferRecurrentCommitsForTesting: Bool?
     var pendingBeforeHiddenBindForTesting: ((Int) -> Void)?
-    static let defersRecurrentCommits =
+    static let envDefersRecurrentCommits =
         ProcessInfo.processInfo.environment["DARKBLOOM_MTP_DEFER_RECURRENT_COMMIT"] == "1"
+    /// The engine's own setting (`CBv2MTPConfig.defersRecurrentCommits`), else
+    /// the process switch.
+    var defersRecurrentCommits: Bool {
+        mtp?.config.defersRecurrentCommits ?? Self.envDefersRecurrentCommits
+    }
 
     func flushDeferredRecurrentCommits() {
         guard !deferredRecurrentCommits.isEmpty else { return }
@@ -1796,7 +1814,8 @@ public final class EngineLoopV2: @unchecked Sendable {
             .flatMap { $0.enabled ? CBv2EngineProfiler(configuration: $0) : nil }
         scheduler.layerSlicedPrefillMaxPendingChunks =
             CBv2LayerSlicedPrefillConfig.maxPendingChunks
-        let slicingLayers = (model as? any CBv2LayerSlicedPrefillSteppableModel)?
+        let slicingLayers =
+            (model as? any CBv2LayerSlicedPrefillSteppableModel)?
             .cbv2PrefillLayerCount ?? 0
         scheduler.layerSlicedPrefillEnabled =
             slicingLayers > 1 && CBv2LayerSlicedPrefillConfig.layers > 0
@@ -2885,6 +2904,7 @@ public final class EngineLoopV2: @unchecked Sendable {
                 }
                 do {
                     let record = try scheduler.enqueue(request)
+                    publishPromptRoom()
                     record.timing.prefixLookupNanos = prefixLookup.lookupNanos
                     record.timing.enqueueBacklogNanos =
                         record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
@@ -3108,6 +3128,7 @@ public final class EngineLoopV2: @unchecked Sendable {
 
                     do {
                         let record = try scheduler.enqueue(request)
+                        publishPromptRoom()
                         record.timing.prefixLookupNanos = prefixLookup.lookupNanos
                         record.timing.enqueueBacklogNanos =
                             record.enqueuedNanos &- min(record.enqueuedNanos, enqueueCalledNanos)
@@ -3606,7 +3627,7 @@ public final class EngineLoopV2: @unchecked Sendable {
             } else {
                 scheduler.resume(id)
                 scheduler.record(for: id)?.recordResumed(now: now)
-                recurrentStates[id]?.setPaused(false)
+                recurrentStates[id]?.setPaused(scheduler.record(for: id)?.isPaused ?? false)
                 // Clear the backpressure lease and grant a fresh progress
                 // window — the paused interval was not the engine's fault.
                 if var lease = leasesByID[id] {
@@ -3691,6 +3712,11 @@ public final class EngineLoopV2: @unchecked Sendable {
         }
         processCancellations(now: stepNow)
         processLeaseExpiry(now: stepNow)
+        for id in scheduler.updateShortAnswersFirst(now: stepNow) {
+            // As for a slow reader (`setPaused`): a waiting row must not keep its
+            // last step's whole recurrent batch alive.
+            recurrentStates[id]?.setPaused(scheduler.record(for: id)?.isPaused ?? false)
+        }
         pruneStalePrefillSlices()
         // Process memory pressure reclaims retained free KV segments.
         (backend as? PagedKVBackend)?.pool.releaseRetainedSegmentsIfRequested()
@@ -3755,7 +3781,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         {
             let profilePlanStart = engineProfiler.beginProfile(.plan)
             beginMTPPlan()
-            let plan = scheduler.plan()
+            let plan = planGivingRoom()
             engineProfiler.endProfile(.plan, startedAt: profilePlanStart)
             if isPureDecodePlan(plan, matching: ids) {
                 if CBv2StepProfiler.enabled {
@@ -3896,7 +3922,9 @@ public final class EngineLoopV2: @unchecked Sendable {
             leasePreemptionsPendingFinalize.removeAll(keepingCapacity: true)
         }
 
+        publishPromptRoom()
         guard scheduler.hasWork else {
+            CBv2WayCounts.logWhenIdle()
             flushPendingMTPPostFinalize()
             // Idle: no future step will rebind the eager caches, so drop
             // their row bindings now — otherwise the last batch's (retired)
@@ -3951,17 +3979,32 @@ public final class EngineLoopV2: @unchecked Sendable {
         // running rows in markAdmitted below.
         let waitingBeforePlan =
             scheduler.waiting.isEmpty ? Set<CBv2RequestID>() : Set(scheduler.waiting.map(\.id))
-        let plan = scheduler.plan()
+        var plan = planGivingRoom()
+        // A prompt's last two pieces in one step, where its model reads them so
+        // and the step takes the MTP prompt path.
+        if let mtp, mtp.tracksPersistentHistory,
+            let pieces = mtp.model as? any CBv2PromptPiecesSteppableModel,
+            pieces.readsPromptPiecesTogether, pendingPrefillSlices.isEmpty
+        {
+            var reach = pieces.promptPiecesReach
+            reach.images = reach.images && planReadsImagePrompt(plan)
+            if reach.images || mtpRoundNeeded(plan) {
+                scheduler.joinLastPromptPiece(&plan, reach: reach)
+            }
+        }
         if CBv2StepProfiler.enabled {
             CBv2StepProfiler.record("v2.plan", seconds: lmWallTimeNow() - planStart)
         }
         engineProfiler.endProfile(.plan, startedAt: profilePlanStart)
         if !plan.preemptions.isEmpty { applyPlannedPreemptions(plan.preemptions, now: stepNow) }
-        guard !plan.assignments.isEmpty || pendingPrefillSlices.contains(where: { id, pending in
-            guard let rec = scheduler.record(for: id) else { return false }
-            return pending.owns(rec) && !rec.isPaused && !rec.cancelRequested
-                && scheduler.layerSlicedPrefillPending.contains(id)
-        }) else {
+        guard
+            !plan.assignments.isEmpty
+                || pendingPrefillSlices.contains(where: { id, pending in
+                    guard let rec = scheduler.record(for: id) else { return false }
+                    return pending.owns(rec) && !rec.isPaused && !rec.cancelRequested
+                        && scheduler.layerSlicedPrefillPending.contains(id)
+                })
+        else {
             engineProfiler.noteProfileEvent(.planEmpty)
             flushPendingMTPPostFinalize()
             publishGauges()
@@ -3986,7 +4029,7 @@ public final class EngineLoopV2: @unchecked Sendable {
         releaseNativeCommit()
         do {
             let speculative =
-                mtpRoundNeeded(plan)
+                mtpRoundNeeded(plan) || plan.firstPromptPieceTokens != nil
                 || (mtp?.tracksPersistentHistory == true
                     && pendingPrefillSlices.values.contains { $0.forMTPHistory })
             let profileLaunchStart = engineProfiler.beginProfile(
@@ -4050,6 +4093,32 @@ public final class EngineLoopV2: @unchecked Sendable {
 
     private func scheduleNextStep() {
         engineQueue.async { [weak self] in self?.engineStep() }
+    }
+
+    /// Tells other engines whether a prompt here waits for its first token and
+    /// whether there are requests at all: after each finalize, when the loop
+    /// finds no work, and when a request joins the queue.
+    private func publishPromptRoom() {
+        if config.promptRoom == .asks {
+            CBv2PromptRoom.shared.publish(scheduler.newestPromptArrival, of: ObjectIdentifier(self))
+        }
+        if config.announcesRequests {
+            CBv2PromptRoom.shared.publish(
+                hasRequests: scheduler.hasWork, of: ObjectIdentifier(self))
+        }
+    }
+
+    /// `scheduler.plan()`, without prompt work while another engine's prompt
+    /// asks for room. A plan left empty is looked at again by the idle recheck.
+    private func planGivingRoom() -> CBv2StepPlan {
+        guard case .gives(let nanos) = config.promptRoom, nanos > 0 else { return scheduler.plan() }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let (plan, began) = scheduler.plan(
+            givingRoom: CBv2PromptRoom.shared.asks(
+                until: nanos, now: now, besides: ObjectIdentifier(self)),
+            limit: 2 &* nanos, now: now)
+        if began > 0 { CBv2WayCounts.took(.promptRoom, began) }
+        return plan
     }
 
     private func scheduleIdleRecheck() {
@@ -5410,11 +5479,13 @@ public final class EngineLoopV2: @unchecked Sendable {
                     scheduler.layerSlicedPrefillPending.contains(id),
                     ensureKVState(rec) != nil
                 else {
-                    cbv2LayerSliceLog("mixed pending dropped start=\(pending.start) count=\(pending.count)")
+                    cbv2LayerSliceLog(
+                        "mixed pending dropped start=\(pending.start) count=\(pending.count)")
                     continue
                 }
                 if plan.assignments.contains(where: { $0.id == id }) {
-                    cbv2LayerSliceLog("mixed pending ALSO assigned start=\(pending.start) count=\(pending.count)")
+                    cbv2LayerSliceLog(
+                        "mixed pending ALSO assigned start=\(pending.start) count=\(pending.count)")
                 }
                 work.append(
                     RowWork(
@@ -5811,7 +5882,9 @@ public final class EngineLoopV2: @unchecked Sendable {
                     rec: rec, hasMultimodal: visionChunk, hasPositions: positions != nil,
                     count: row.count, hasDecodeCompany: !decodeRows.isEmpty)
             {
-                cbv2LayerSliceLog("mixed slice start=\(row.start) count=\(row.count) cont=\(sliceContinuation) decodeRows=\(decodeRows.count) work=\(work.count) samples=\(row.samples)")
+                cbv2LayerSliceLog(
+                    "mixed slice start=\(row.start) count=\(row.count) cont=\(sliceContinuation) decodeRows=\(decodeRows.count) work=\(work.count) samples=\(row.samples)"
+                )
                 let sliced = try runLayerSliceForward(
                     rec: rec, inputs: inputs, caches: caches, positionIds: positions,
                     requirement: requirement, forMTPHistory: false,
@@ -6099,6 +6172,27 @@ public final class EngineLoopV2: @unchecked Sendable {
         return (forward.logits, forward.recurrent, forward.innerState)
     }
 
+    /// The inputs `multimodalChunkForward` (image rows) or `targetForward` (none)
+    /// gives the model for this piece of a causal-image prompt.
+    func mediaPromptPiece(_ tokens: MLXArray, start: Int, id: CBv2RequestID) -> CBv2PromptPiece {
+        let count = tokens.dim(1)
+        let positions = scheduler.record(for: id)?.request.positionState?.promptSlice(
+            start ..< start + count)
+        var embeddings: MLXArray?
+        if let multimodal = multimodalByID[id], multimodal.hasSpans(start: start, count: count) {
+            guard let mmModel = model as? CBv2MultimodalSteppableModel else {
+                preconditionFailure(
+                    "CBv2 multimodal chunk reached a model without embedding-forward support")
+            }
+            embeddings = CBv2MultimodalPlan.spliceEmbeddings(
+                textEmbeddings: mmModel.embedPromptTokens(tokens), chunkStart: start,
+                spans: multimodal.spansInChunk(start: start, count: count))
+        }
+        return CBv2PromptPiece(
+            tokens: tokens, embeddings: embeddings, positionIds: positions,
+            textPositions: qwen4TextPositions(positions))
+    }
+
     /// Rectangular counterpart of `multimodalChunkForward`. Each row keeps
     /// its own token embeddings, image splice coordinates, KV state, and
     /// optional span mask while the model traverses the cohort layer-major.
@@ -6154,6 +6248,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     // MARK: Finalization (deferred stop detection)
 
     private func finalize(_ step: CBv2InFlightStep, now: ContinuousClock.Instant) {
+        defer { publishPromptRoom() }
         // Registered before the other defers so it runs last, after the native
         // commit lock is released and the retirement group depth unwinds.
         var finishAllocatorGovernor = false
@@ -7776,14 +7871,14 @@ public final class EngineLoopV2: @unchecked Sendable {
         var expired: [(CBv2RequestID, CBv2TerminalCause)] = []
         for rec in scheduler.running {
             if let cause = leasesByID[rec.id]?.expiredCause(
-                now: now, isRunning: true, isPaused: rec.isPaused)
+                now: now, isRunning: true, isPaused: rec.isBackpressured)
             {
                 expired.append((rec.id, cause))
             }
         }
         for rec in scheduler.waiting {
             if let cause = leasesByID[rec.id]?.expiredCause(
-                now: now, isRunning: false, isPaused: rec.isPaused)
+                now: now, isRunning: false, isPaused: rec.isBackpressured)
             {
                 expired.append((rec.id, cause))
             }
@@ -8263,7 +8358,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     /// Engine-queue-synchronized snapshot of paused (backpressured) rows.
     /// Blocks until the current step boundary; test/telemetry use only.
     func pausedIDsSnapshot() -> Set<CBv2RequestID> {
-        engineQueue.sync { Set(scheduler.running.filter(\.isPaused).map(\.id)) }
+        engineQueue.sync { Set(scheduler.running.filter(\.isBackpressured).map(\.id)) }
     }
 
     // MARK: Gauges
@@ -8371,6 +8466,7 @@ public final class EngineLoopV2: @unchecked Sendable {
     }
 
     deinit {
+        CBv2PromptRoom.shared.remove(ObjectIdentifier(self))
         watchdogTimer?.cancel()
         unregisterIdleAllocatorCacheTrim()
     }
@@ -8620,6 +8716,11 @@ extension EngineLoopV2 {
         {
             holds = false
             prepHoldDeferredCount += 1
+        }
+        // Under arrival order a long prompt is read alone, so its peers' arrival
+        // changes nothing for it.
+        if holds, let row = scheduler.waiting.first, scheduler.arrivalOrderReadsAlone(row) {
+            holds = false
         }
         if holds || idleWakeCoalesce {
             if holds { prepHoldCount += 1 }

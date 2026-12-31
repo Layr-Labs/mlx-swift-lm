@@ -220,7 +220,7 @@ struct Gemma4MTPColumnsAsRowsGrammarTests {
     }
 
     private func makeEngine(
-        target: Gemma4TextModel, mtpDrafter: (any CBv2MTPDrafter)?
+        target: Gemma4TextModel, mtpDrafter: (any CBv2MTPDrafter)?, probe: Int? = nil
     ) throws -> (engine: EngineV2, caches: [PagedLayerCache]) {
         let kinds = target.cbv2LayerKinds
         let maxKVHeads = kinds.map(\.kvHeads).max() ?? 1
@@ -243,8 +243,9 @@ struct Gemma4MTPColumnsAsRowsGrammarTests {
             mtpDrafter: mtpDrafter,
             mtpConfig: CBv2MTPConfig(
                 enabled: mtpDrafter != nil, maxDraftTokens: k, maxSpeculativeBatch: 4,
-                fixedDraftTokens: k, verificationMode: .rectangular,
-                maxAutomaticRectangularTokens: 8, constrainedSpeculation: true))
+                fixedDraftTokens: probe == nil ? k : nil, verificationMode: .rectangular,
+                maxAutomaticRectangularTokens: 8, constrainedSpeculation: true,
+                requestProbeDepth: probe))
         return (engine, caches)
     }
 
@@ -311,6 +312,37 @@ struct Gemma4MTPColumnsAsRowsGrammarTests {
             drafter: drafter, target: target, batchesVerifyColumnsAsDecodeRows: true)
         try Gemma4MTPColumnsAsRows.$overrideForTesting.withValue(false) {
             #expect(forcedOn.batchesVerifyColumnsAsDecodeRows)
+        }
+    }
+
+    /// `lone`: rounds of one row take the joined dispatch, rounds of two keep the
+    /// loop, and the answers are the loop's.
+    @Test func loneTakesOneRowOnly() throws {
+        let key = Gemma4MTPColumnsAsRows.environmentKey
+        for raw in ["lone", " Lone "] {
+            #expect(!Gemma4MTPColumnsAsRows.enabled(environment: [key: raw]))
+            #expect(Gemma4MTPColumnsAsRows.enabledForLoneRow(environment: [key: raw]))
+        }
+        #expect(Gemma4MTPColumnsAsRows.enabledForLoneRow(environment: [key: "1"]))
+        for environment in [[:], [key: "0"], [key: "alone"]] {
+            #expect(!Gemma4MTPColumnsAsRows.enabledForLoneRow(environment: environment))
+        }
+        let target = Gemma4TextModel(try targetConfig())
+        let model = try Gemma4AssistantDraftModel(config: drafterConfig())
+        let bound = try Gemma4CBv2MTPDrafter(drafter: model, target: target)
+        func answers(_ drafter: Gemma4CBv2MTPDrafter) -> [Bool] {
+            [1, 2, 4].map { drafter.batchesVerifyColumnsAsDecodeRows(rows: $0) }
+        }
+        #expect(answers(bound) == [false, false, false])
+        try Gemma4MTPColumnsAsRows.$loneRowOverrideForTesting.withValue(true) {
+            #expect(!bound.batchesVerifyColumnsAsDecodeRows)
+            #expect(answers(bound) == [true, false, false])
+            let forcedOff = try Gemma4CBv2MTPDrafter(
+                drafter: model, target: target, batchesVerifyColumnsAsDecodeRows: false)
+            #expect(answers(forcedOff) == [false, false, false])
+        }
+        Gemma4MTPColumnsAsRows.$overrideForTesting.withValue(true) {
+            #expect(answers(bound) == [true, true, true])
         }
     }
 
@@ -488,6 +520,139 @@ struct Gemma4MTPColumnsAsRowsGrammarTests {
         #expect(outputs[true] == outputs[false])
         #expect(calls[false] == 0)
         #expect((calls[true] ?? 0) > 0)
+    }
+
+    /// `lone` in the engine: a request alone takes the joined dispatch, rounds of
+    /// several requests never do, and every answer is the loop's.
+    @Test(.tags(.integration))
+    func loneRoundsAloneAttendColumnsAsRows() async throws {
+        MLXRandom.seed(0x6E54)
+        let target = Gemma4TextModel(try kvSharedTargetConfig())
+        let model = try Gemma4AssistantDraftModel(config: kvSharedDrafterConfig())
+        eval(target, model)
+        func requests() -> [CBv2Request] {
+            [80, 160, 120].enumerated().map { index, length in
+                greedyRequest(
+                    id: UInt64(40 + index),
+                    prompt: makePromptTokens(
+                        length: length, seed: UInt64(91 + index), vocabSize: vocabSize),
+                    maxTokens: 24, stopTokens: [255])
+            }
+        }
+        var answers: [Bool: [[Int]]] = [:]
+        for lone in [false, true] {
+            let drafter = try Gemma4CBv2MTPDrafter(
+                drafter: model, target: target, batchesVerifyColumnsAsDecodeRows: nil,
+                loneRow: lone)
+            func counted() -> [Int: UInt64] { CBv2WayCounts.bySize(.draftColumns) }
+            func taken(since before: [Int: UInt64]) -> [Int: UInt64] {
+                counted().merging(before) { $0 - $1 }.filter { $0.value > 0 }
+            }
+            let (alone, _) = try makeEngine(target: target, mtpDrafter: drafter)
+            var before = counted()
+            var found = [try await run(alone, requests()[0]).tokens]
+            #expect(try #require(alone.mtpMetricsSnapshot()).rectangularVerificationRounds > 0)
+            await alone.shutdown()
+            #expect(taken(since: before).keys.sorted() == (lone ? [1] : []))
+
+            let (together, _) = try makeEngine(target: target, mtpDrafter: drafter)
+            before = counted()
+            let streams = try requests().map { try together.submit($0) }
+            async let first = cbv2SchedCollect(streams[0])
+            async let second = cbv2SchedCollect(streams[1])
+            async let third = cbv2SchedCollect(streams[2])
+            found += await [first.tokens, second.tokens, third.tokens]
+            #expect(try #require(together.mtpMetricsSnapshot()).rounds > 0)
+            await together.shutdown()
+            // A request may be alone at the start or the end.
+            #expect(taken(since: before).keys.allSatisfy { lone && $0 == 1 })
+            answers[lone] = found
+        }
+        #expect(answers[true] == answers[false])
+        #expect(answers[true]?.allSatisfy { !$0.isEmpty } == true)
+    }
+
+    /// `DARKBLOOM_GEMMA4_MTP_EXACT_JSON` in the engine: only a grammar row's rounds
+    /// alone are plain-step windows, their columns attend in one launch, and its
+    /// answer is the one without drafts, in either number format. Without the setting
+    /// that holds only where float32 matmuls stay float32.
+    @Test(.tags(.integration))
+    func loneGrammarRoundsAreVerifiedAsPlainSteps() async throws {
+        MLXRandom.seed(0x6E55)
+        let target = Gemma4TextModel(try kvSharedTargetConfig())
+        let model = try Gemma4AssistantDraftModel(config: kvSharedDrafterConfig())
+        eval(target, model)
+        let maxTokens = 16
+        func request(_ id: UInt64, grammar: Bool) -> CBv2Request {
+            var item = greedyRequest(
+                id: id, prompt: makePromptTokens(length: 80, seed: id, vocabSize: vocabSize),
+                maxTokens: maxTokens, stopTokens: grammar ? [0] : [255])
+            if grammar {
+                item.tokenConstraint = Gemma4ColumnsBranchConstraint(maxTokens: maxTokens)
+            }
+            return item
+        }
+        func counted(_ way: CBv2WayCounts.Way) -> UInt64 {
+            CBv2WayCounts.bySize(way).values.reduce(0, +)
+        }
+        let expected = try await oracle(target: target, request: request(61, grammar: true))
+        for exact in [false, true] {
+            let drafter = try Gemma4CBv2MTPDrafter(
+                drafter: model, target: target, batchesVerifyColumnsAsDecodeRows: nil,
+                exactJSON: exact)
+            #expect(!drafter.batchesVerifyColumnsAsDecodeRows(rows: 1))
+            let (alone, caches) = try makeEngine(target: target, mtpDrafter: drafter)
+            let before = counted(.exactRounds)
+            let found = try await run(alone, request(61, grammar: true)).tokens
+            if exact || !MatmulPrecision.isReducedFloat32 {
+                #expect(found == expected.tokens, "exact \(exact)")
+            } else if found != expected.tokens {
+                let at = zip(found, expected.tokens).enumerated()
+                    .first { $0.element.0 != $0.element.1 }?.offset
+                print("[exact-test] coarse matmuls, exact false: other word at \(at ?? -1)")
+            }
+            #expect(try #require(alone.mtpMetricsSnapshot()).rectangularVerificationRounds > 0)
+            #expect((counted(.exactRounds) > before) == exact)
+            let joined = sumColumnsAsRowsCalls(caches)
+            #expect((joined > 0) == exact)
+            let after = counted(.exactRounds)
+            #expect(try await !run(alone, request(62, grammar: false)).tokens.isEmpty)
+            #expect(counted(.exactRounds) == after && sumColumnsAsRowsCalls(caches) == joined)
+            await alone.shutdown()
+        }
+    }
+
+    /// The engine moves to the exact rounds' own prices for a lone grammar row and
+    /// back for the next request.
+    @Test(.tags(.integration))
+    func exactGrammarRoundsLearnTheirOwnPrices() async throws {
+        MLXRandom.seed(0x6E56)
+        let target = Gemma4TextModel(try kvSharedTargetConfig())
+        let model = try Gemma4AssistantDraftModel(config: kvSharedDrafterConfig())
+        eval(target, model)
+        for exact in [false, true] {
+            let drafter = try Gemma4CBv2MTPDrafter(
+                drafter: model, target: target, batchesVerifyColumnsAsDecodeRows: nil,
+                exactJSON: exact)
+            let (engine, _) = try makeEngine(target: target, mtpDrafter: drafter, probe: 2)
+            func learnsApart() throws -> Bool {
+                let driver = try #require(engine.loopForTesting.mtp)
+                let controller = Mirror(reflecting: driver).descendant("depthController")
+                return try #require(controller as? CBv2MTPDepthController).learnsPlainStepRounds
+            }
+            #expect(try !learnsApart())
+            for (id, grammar) in [(71, true), (72, false), (73, true), (74, false)]
+                as [(UInt64, Bool)]
+            {
+                var item = greedyRequest(
+                    id: id, prompt: makePromptTokens(length: 80, seed: id, vocabSize: vocabSize),
+                    maxTokens: 16, stopTokens: grammar ? [0] : [255])
+                if grammar { item.tokenConstraint = Gemma4ColumnsBranchConstraint(maxTokens: 16) }
+                #expect(try await !run(engine, item).tokens.isEmpty)
+                #expect(try learnsApart() == (exact && grammar))
+            }
+            await engine.shutdown()
+        }
     }
 
     /// Seeded sampled constrained decoding keeps the same tokens with the

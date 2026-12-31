@@ -1781,12 +1781,29 @@ public class ToolCallProcessor {
     /// Process chunk for tagged formats. Text segments concatenate to the
     /// historical visible text; call segments appear only in streaming mode.
     private func frameTaggedChunk(_ chunk: String, into segments: inout [ToolCallStreamSegment]) {
+        var rest = frameTaggedPiece(chunk, into: &segments)
+        // What follows a closed call may hold the next one: one pass per call.
+        while let piece = rest {
+            var trailing: [ToolCallStreamSegment] = []
+            rest = frameTaggedPiece(piece, into: &trailing)
+            segments += trailing.filter { segment in
+                if case .text(let text) = segment { return !text.isEmpty }
+                return true
+            }
+        }
+    }
+
+    /// Processes `chunk` up to the end of the first call it closes; the text behind that call
+    /// when another one may start in it, else nil.
+    private func frameTaggedPiece(
+        _ chunk: String, into segments: inout [ToolCallStreamSegment]
+    ) -> String? {
         let startTags = parser.acceptedStartTags
         var endTags = activeEndTags ?? parser.acceptedEndTags
 
         guard !startTags.isEmpty else {
             segments.append(.text(chunk))
-            return
+            return nil
         }
 
         guard
@@ -1794,7 +1811,7 @@ public class ToolCallProcessor {
                 || state != .normal
         else {
             segments.append(.text(chunk))
-            return
+            return nil
         }
 
         // An earlier chunk ended in what may be the start of a start tag.
@@ -1805,7 +1822,8 @@ public class ToolCallProcessor {
         // that precedes a still-open frame in the same chunk; so do the other
         // Qwen XML formats, `.json` and Gemma (`ToolParserFixes`).
         let keepsLeadingText =
-            qwenStructuredFrames || flintFrames || format == .lfm2 || format == .dsml || streaming != nil
+            qwenStructuredFrames || flintFrames || format == .lfm2 || format == .dsml
+            || streaming != nil
             || (ToolParserFixes.isEnabled && Self.keepsTextBeforeAnOpenFrame.contains(format))
 
         switch state {
@@ -1835,7 +1853,7 @@ public class ToolCallProcessor {
                     // Text before a partial start tag is never part of the
                     // tag, so it is visible now in every format.
                     appendText(leadingToken, to: &segments)
-                    return
+                    return nil
                 }
             } else if resumesHeldStart {
                 // The held text was not a start tag after all. Only its first
@@ -1848,18 +1866,18 @@ public class ToolCallProcessor {
                 let (first, rest) = splittingFirst(of: buffer)
                 segments.append(.text(first))
                 if !rest.isEmpty { frameTaggedChunk(rest, into: &segments) }
-                return
+                return nil
             } else {
                 // No start tag, whole or split at the end, in this chunk.
                 state = .normal
                 let buffer = toolCallBuffer
                 toolCallBuffer = ""
                 segments.append(.text((leadingToken ?? "") + buffer))
-                return
+                return nil
             }
         case .collectingToolCall:
             guard !endTags.isEmpty else {
-                return
+                return nil
             }
 
             if let endRange = completedEndRange(endTags, appendedChunk: chunk) {
@@ -1891,24 +1909,17 @@ public class ToolCallProcessor {
                 toolCallBuffer = ""
 
                 // If the token contains the start character, there may be more tool calls to come
-                if let trailingToken, mayHoldStartTag(trailingToken) {
-                    var trailing: [ToolCallStreamSegment] = []
-                    frameTaggedChunk(trailingToken, into: &trailing)
-                    segments += trailing.filter { segment in
-                        if case .text(let text) = segment { return !text.isEmpty }
-                        return true
-                    }
-                } else {
-                    appendText(trailingToken, to: &segments)
-                }
+                if let trailingToken, mayHoldStartTag(trailingToken) { return trailingToken }
+                appendText(trailingToken, to: &segments)
             } else {
                 if keepsLeadingText { appendText(leadingToken, to: &segments) }
                 feedCallStream(chunk: chunk, endTags: endTags, into: &segments)
             }
 
         case .collectingJSONToolCall, .quarantiningOversizedToolCall:
-            return
+            return nil
         }
+        return nil
     }
 
     private func appendText(_ text: String?, to segments: inout [ToolCallStreamSegment]) {
@@ -2181,7 +2192,8 @@ public class ToolCallProcessor {
     /// dropped). The Qwen and Flint frames and every streamed format always
     /// keep it.
     private static let keepsTextBeforeAnOpenFrame: Set<ToolCallFormat> = [
-        .nemotron, .xmlFunction, .json, .gemma, .gemma4, .lfm2, .dsml, .glm4, .minimaxM2, .atem, .gptOSS,
+        .nemotron, .xmlFunction, .json, .gemma, .gemma4, .lfm2, .dsml, .glm4, .minimaxM2, .atem,
+        .gptOSS,
         .kimiK2,
     ]
 

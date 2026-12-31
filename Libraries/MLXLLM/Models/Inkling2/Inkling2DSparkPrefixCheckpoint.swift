@@ -266,11 +266,19 @@ extension Inkling2DSparkDrafter: CBv2HistoricalMTPPrefixCheckpointCoding {
         guard let paged = s.paged else { return }
         precondition(paged.written == 0, "Inkling2 DSpark restore into a used state")
         let c = configuration
+        // Bounded: no write for the skipped positions, and the rest runs piece by piece, so
+        // that the copies of only `restoreChunks` chunks live at once.
+        let bounded = boundedPrice != nil
+        let restoreChunks = 8
         for (layer, cache) in paged.caches.enumerated() {
             let keys = checkpoint.keys[layer]
             let values = checkpoint.values[layer]
             let retained = keys.dim(2)
             var skipped = checkpoint.contextCount - retained
+            if bounded, skipped > 0 {
+                paged.rows[layer].fastForward(to: skipped)
+                skipped = 0
+            }
             while skipped > 0 {
                 let n = min(skipped, Self.contextChunk)
                 let zeros = MLXArray.zeros(
@@ -283,6 +291,10 @@ extension Inkling2DSparkDrafter: CBv2HistoricalMTPPrefixCheckpointCoding {
                 s.roots += cache.appendTrusted(
                     keys: keys[0..., 0..., start ..< end, 0...],
                     values: values[0..., 0..., start ..< end, 0...])
+                if bounded, end == retained || (end / Self.contextChunk) % restoreChunks == 0 {
+                    eval(s.roots)
+                    s.roots.removeAll(keepingCapacity: true)
+                }
             }
         }
     }

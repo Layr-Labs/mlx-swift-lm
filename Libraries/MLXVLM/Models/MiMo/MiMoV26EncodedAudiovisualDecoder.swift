@@ -260,7 +260,9 @@ public enum MiMoV26EncodedAudiovisualDecoder {
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
         guard reader.canAdd(output) else { throw Failure.invalidAudio }
         reader.add(output)
-        guard reader.startReading() else { throw Failure.invalidAudio }
+        guard reader.startReading() else {
+            throw VideoReaderFailure(reader: reader, medium: .audio)
+        }
         defer { reader.cancelReading() }
         var values: [Float] = []
         values.reserveCapacity(plan.frameCount)
@@ -342,7 +344,9 @@ public enum MiMoV26EncodedAudiovisualDecoder {
                             bitPattern: UInt32(low)
                                 | UInt32(raw[at + 2]) << 16 | UInt32(raw[at + 3]) << 24)
                     }
-                    guard value.isFinite else { throw Failure.nonfiniteSamples }
+                    guard value.magnitude <= MiMoV26DecodedPCM.maximumMagnitude else {
+                        throw Failure.nonfiniteSamples
+                    }
                     values.append(value)
                 }
             }

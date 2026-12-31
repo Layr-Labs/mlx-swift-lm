@@ -189,7 +189,7 @@ final class CBv2MTPDepthController {
         /// `recordsExecutedDraftDepth`): exploration does not pick them again.
         var narrowedDepths: Set<Int> = []
         /// Request-probe mode: one round's measured cost by depth (a window's
-        /// charged time over its charged rounds), kept across requests.
+        /// charged time over its charged rounds, `roundNanos`), kept across requests.
         var roundCosts: [Int: CostState] = [:]
         /// Request-probe mode: this request's opening probe is still due.
         var probeDue = true
@@ -222,6 +222,23 @@ final class CBv2MTPDepthController {
     let recordsExecutedDraftDepth: Bool
     /// `CBv2MTPConfig.requestProbeDepth`, in committed-baseline adaptive mode only.
     let requestProbeDepth: Int?
+    /// `CBv2MTPConfig.probedDraftTokensByDecodeRows` is set: two or more rows
+    /// draft at the plan's ceiling, without probes.
+    let probesLoneRowOnly: Bool
+    /// Request-probe mode, a row that decodes alone: what a round costs by
+    /// depth in plain steps (entry 0: one draft), instead of this engine's
+    /// measured times (`CBv2MTPDrafter.loneRoundCosts`). Its depths then follow
+    /// from its own drafts alone, not from the clock, earlier requests or a
+    /// fresh engine. Depths past the last entry are not chosen. nil: measured.
+    let loneRoundCosts: [Double]?
+    /// Request-probe mode, a row that decodes alone: what the measured time of its
+    /// rounds is multiplied by (entry 0: one draft; a depth past the last entry
+    /// takes the last one), by whether the row draws its tokens. It enters
+    /// `roundCosts` when a window is measured, because that memory outlives the
+    /// request and the next one may be of the other kind. Plain steps, also one a
+    /// window charges before its first round, and all other stored values stay as
+    /// measured. `loneRoundCosts` leaves nothing measured, so it wins. nil: as measured.
+    let loneRoundCostFactors: [CBv2MTPRoundCostFactor]?
     private var buckets: [Int: BucketState] = [:]
     /// Request-probe mode: completed probe windows by outcome since the
     /// engine started: `won` (a depth beat ordinary decode), `lost` (ordinary
@@ -233,17 +250,31 @@ final class CBv2MTPDepthController {
     }
 
     private var warmedVerificationShapes: Set<VerificationShape> = []
+
+    /// What plain-step rounds (`CBv2MTPPlainStepWindow`) learn, apart from what
+    /// all other rows learn: their rounds cost more, and one shared price would
+    /// move the draft places of the next request, whose words depend on them.
+    /// Holds the other side's state while one side decodes.
+    private var otherRounds: (buckets: [Int: BucketState], warmed: Set<VerificationShape>) = (
+        [:], []
+    )
+    private(set) var learnsPlainStepRounds = false
     /// Per-bucket acceptance gates of a fixed depth (`CBv2MTPFixedDepthGate`).
     private var fixedGates: [Int: CBv2MTPFixedDepthGate] = [:]
     private var fixedGateRows: [CBv2RequestID] = []
     private var workloadRows: [CBv2RequestID] = []
+    /// Whether the row that decodes alone draws its tokens (`loneRoundCostFactors`).
+    private var workloadDraws = false
     private var lastDecision = CBv2MTPDepthDecision(
         depth: 0, decodeRowBucket: 0, reason: "inactive", isExploration: false)
 
     init(
         maxDepth: Int, fixedDepth: Int?, fixedDepthByDecodeRows: [Int]? = nil,
         maxDepthByDecodeRows: [Int]? = nil, useCommittedDecodeBaseline: Bool = false,
-        exactWidthKeys: Bool = false, recordsExecutedDraftDepth: Bool = false, requestProbeDepth: Int? = nil
+        exactWidthKeys: Bool = false, recordsExecutedDraftDepth: Bool = false,
+        requestProbeDepth: Int? = nil,
+        probesLoneRowOnly: Bool = false, loneRoundCosts: [Double]? = nil,
+        loneRoundCostFactors: [CBv2MTPRoundCostFactor]? = nil
     ) {
         let resolvedMax = min(max(maxDepth, 0), CBv2MTPConfig.testedMaxDraftTokens)
         self.maxDepth = resolvedMax
@@ -260,8 +291,40 @@ final class CBv2MTPDepthController {
         self.requestProbeDepth =
             self.usesCommittedDecodeBaseline && resolvedMax > 0
             ? requestProbeDepth.map { min(max($0, 1), resolvedMax) } : nil
+        self.probesLoneRowOnly = probesLoneRowOnly && self.requestProbeDepth != nil
+        self.loneRoundCosts =
+            self.requestProbeDepth != nil && loneRoundCosts?.isEmpty == false ? loneRoundCosts : nil
+        self.loneRoundCostFactors =
+            self.requestProbeDepth != nil && self.loneRoundCosts == nil
+                && loneRoundCostFactors?.isEmpty == false ? loneRoundCostFactors : nil
     }
 
+    /// The constant round costs of this bucket; nil where it measures them. Plain-step
+    /// rounds measure theirs: no draft place can change their words.
+    private func constantCosts(bucket: Int) -> [Double]? {
+        bucket == 1 && !learnsPlainStepRounds ? loneRoundCosts : nil
+    }
+
+    /// The factors on this bucket's measured round costs; nil where they count as measured,
+    /// as plain-step rounds do.
+    private func costFactors(bucket: Int) -> [CBv2MTPRoundCostFactor]? {
+        bucket == 1 && !learnsPlainStepRounds ? loneRoundCostFactors : nil
+    }
+
+    /// One round's time in a measured window, its rounds on the scale of `loneRoundCostFactors`.
+    private func roundNanos(_ window: CBv2MTPCommittedWindow) -> UInt64 {
+        let rounds = UInt64(window.timedRounds)
+        let depth = window.decision.depth
+        guard let factors = costFactors(bucket: window.decision.decodeRowBucket) else {
+            return window.wallTimeNanos / rounds
+        }
+        CBv2WayCounts.took(workloadDraws ? .scaledDrawnWindows : .scaledGreedyWindows, depth)
+        let entry = factors[min(depth, factors.count) - 1]
+        let factor = workloadDraws ? entry.drawn : entry.greedy
+        guard factor != 1 else { return window.wallTimeNanos / rounds }
+        let scaled = Double(window.wallTimeNanos - window.seedNanos) * factor
+        return UInt64((scaled + Double(window.seedNanos)) / Double(rounds))
+    }
 
     /// A bucket's empty state; request-probe mode trusts acceptance sooner
     /// and averages its first observations.
@@ -357,12 +420,39 @@ final class CBv2MTPDepthController {
 
     /// Request membership changes require a fresh ordinary baseline and fresh
     /// workload profitability. Keep only shape warmup knowledge across requests.
-    func beginWorkload(rowIDs: [CBv2RequestID]) {
-        guard usesCommittedDecodeBaseline, Set(rowIDs) != Set(workloadRows) else { return }
+    func beginWorkload(
+        rowIDs: [CBv2RequestID], plainStepRounds: Bool = false, draws: Bool = false
+    ) {
+        guard usesCommittedDecodeBaseline else { return }
+        let sameRows = Set(rowIDs) == Set(workloadRows)
+        guard !sameRows || plainStepRounds != learnsPlainStepRounds else { return }
+        if !rowIDs.isEmpty, plainStepRounds != learnsPlainStepRounds { changeSides() }
+        guard !sameRows else { return }
         workloadRows = rowIDs
-        let bucket = rowKey(rowIDs.count)
+        workloadDraws = draws
+        renewBothSides(rowKey(rowIDs.count))
+    }
+
+    private func changeSides() {
+        learnsPlainStepRounds.toggle()
+        for bucket in buckets.keys { buckets[bucket]?.committedWindow = nil }
+        let left = (buckets: buckets, warmed: warmedVerificationShapes)
+        (buckets, warmedVerificationShapes) = otherRounds
+        otherRounds = left
+        // The isolated plain step belongs to both: it is the same step on either
+        // side, and the first request after it does not take another one.
+        for (bucket, state) in left.buckets where buckets[bucket]?.costs[0] == nil {
+            guard let plain = state.costs[0] else { continue }
+            buckets[bucket, default: freshBucket()].costs[0] = plain
+        }
+    }
+
+    private func renewBothSides(_ bucket: Int) {
         guard bucket > 0 else { return }
         buckets[bucket] = survivingState(buckets[bucket] ?? freshBucket())
+        if let other = otherRounds.buckets[bucket] {
+            otherRounds.buckets[bucket] = survivingState(other)
+        }
     }
 
     /// Back to a fresh controller's learning: every bucket's costs, baseline,
@@ -370,6 +460,7 @@ final class CBv2MTPDepthController {
     /// shapes stay known. Idle engine only (engine queue).
     func resetLearning() {
         buckets.removeAll(keepingCapacity: false)
+        otherRounds.buckets.removeAll(keepingCapacity: false)
         workloadRows.removeAll(keepingCapacity: false)
     }
 
@@ -380,8 +471,7 @@ final class CBv2MTPDepthController {
         guard usesCommittedDecodeBaseline else { return }
         let bucket = rowKey(workloadRows.count)
         workloadRows.removeAll(keepingCapacity: true)
-        guard bucket > 0 else { return }
-        buckets[bucket] = survivingState(buckets[bucket] ?? freshBucket())
+        renewBothSides(bucket)
     }
 
     /// Invalid/cohort-changing work cannot extend a contiguous observation.
@@ -398,7 +488,7 @@ final class CBv2MTPDepthController {
     @discardableResult
     func recordCommittedVerification(
         decision: CBv2MTPDepthDecision, wallTimeNanos: UInt64,
-        committedTokens: Int, rowCount: Int
+        committedTokens: Int, rowCount: Int, seedNanos: UInt64 = 0
     ) -> Bool {
         guard usesCommittedDecodeBaseline, decision.depth > 0,
             decision.depth <= maxDepth, wallTimeNanos > 0,
@@ -423,7 +513,8 @@ final class CBv2MTPDepthController {
             VerificationShape(rowCount: rowCount, depth: decision.depth)
         ).inserted
         window.observe(
-            wallTimeNanos: wallTimeNanos, committedTokens: committedTokens, warmup: warmup)
+            wallTimeNanos: wallTimeNanos, committedTokens: committedTokens, warmup: warmup,
+            seedNanos: seedNanos)
         guard window.isComplete else {
             state.committedWindow = window
             buckets[decision.decodeRowBucket] = state
@@ -432,7 +523,7 @@ final class CBv2MTPDepthController {
         state.committedWindow = nil
         if requestProbeDepth != nil, window.timedRounds > 0 {
             var round = state.roundCosts[decision.depth] ?? CostState()
-            round.observe(window.wallTimeNanos / UInt64(window.timedRounds), clampInnovation: false)
+            round.observe(roundNanos(window), clampInnovation: false)
             state.roundCosts[decision.depth] = round
         }
         var wall = state.costs[decision.depth] ?? CostState()
@@ -493,7 +584,9 @@ final class CBv2MTPDepthController {
     /// serving then calibrates its actual chained alternative separately;
     /// stateful/legacy policies continue using the isolated baseline.
     func requiresNonChainedDepthZeroProbe(_ decision: CBv2MTPDepthDecision) -> Bool {
-        guard decision.depth == 0, decision.decodeRowBucket > 0 else { return false }
+        guard decision.depth == 0, decision.decodeRowBucket > 0,
+            constantCosts(bucket: decision.decodeRowBucket) == nil
+        else { return false }
         return buckets[decision.decodeRowBucket]?.costs[0] == nil
     }
 
@@ -529,7 +622,10 @@ final class CBv2MTPDepthController {
                 // A warmup baseline must be measured non-chained. Once it
                 // exists, completed chained target work may drive the bounded
                 // exploration cadence without polluting the cost curve.
-                guard state.costs[0] != nil, !decision.isExploration else { return false }
+                guard
+                    state.costs[0] != nil || constantCosts(bucket: decision.decodeRowBucket) != nil,
+                    !decision.isExploration
+                else { return false }
                 complete(decision, state: &state)
                 buckets[decision.decodeRowBucket] = state
                 return true
@@ -548,6 +644,11 @@ final class CBv2MTPDepthController {
 
     func activeDepthForTesting(decodeRowBucket: Int) -> Int {
         buckets[decodeRowBucket]?.activeDepth ?? 0
+    }
+
+    /// The remembered cost of a round by depth, on the scale of the factors (`roundCosts`).
+    func roundCostsForTesting(decodeRowBucket: Int) -> [Int: Double] {
+        buckets[decodeRowBucket]?.roundCosts.mapValues(\.ewmaNanos) ?? [:]
     }
 
     func probeIntervalForTesting(decodeRowBucket: Int) -> Int {
@@ -627,13 +728,21 @@ final class CBv2MTPDepthController {
         if requestProbeDepth != nil, mutate {
             buckets[bucket, default: freshBucket()].depthCeiling = ceiling
         }
+        if probesLoneRowOnly, plannedDecodeRows > 1, ceiling > 0 {
+            return finish(
+                CBv2MTPDepthDecision(
+                    depth: ceiling, decodeRowBucket: bucket, reason: "probed_by_rows",
+                    isExploration: false),
+                mutate: mutate)
+        }
         // Request-probe mode runs depths past the acceptance frontier; clamping
         // its open window to the frontier would change the depth and discard it.
         let limit =
-            requestProbeDepth != nil ? ceiling : min(maxDepth, state.acceptance.frontier + 1, widthCap ?? maxDepth)
+            requestProbeDepth != nil
+            ? ceiling : min(maxDepth, state.acceptance.frontier + 1, widthCap ?? maxDepth)
         let decision: CBv2MTPDepthDecision
 
-        if state.costs[0] == nil {
+        if state.costs[0] == nil, constantCosts(bucket: bucket) == nil {
             decision = CBv2MTPDepthDecision(
                 depth: 0, decodeRowBucket: bucket, reason: "warmup_baseline",
                 isExploration: true)
@@ -740,15 +849,20 @@ final class CBv2MTPDepthController {
     /// (ordinary decode after a probe) by the hysteresis. A depth whose round
     /// cost was never measured comes first, for one window (`measuring`).
     /// Only depths within the plan's ceiling are measured or chosen.
-    private func depthAfterWindow(state: BucketState) -> (depth: Int, measuring: Bool) {
-        let ceiling = min(maxDepth, state.depthCeiling ?? maxDepth)
-        guard ceiling > 0, state.acceptance.frontier > 0,
-            let plain = effectiveCost(depth: 0, state: state), plain.ewmaNanos > 0
-        else { return (0, false) }
+    /// With `constants`, those are the costs and nothing is measured.
+    private func depthAfterWindow(
+        state: BucketState, constants: [Double]?
+    ) -> (depth: Int, measuring: Bool) {
+        let ceiling = min(
+            maxDepth, state.depthCeiling ?? maxDepth, constants?.count ?? maxDepth)
+        let plain = constants == nil ? effectiveCost(depth: 0, state: state)?.ewmaNanos ?? 0 : 1
+        guard ceiling > 0, state.acceptance.frontier > 0, plain > 0 else { return (0, false) }
         func goodput(_ depth: Int) -> Double? {
-            if depth == 0 { return 1 / plain.ewmaNanos }
-            guard let round = state.roundCosts[depth], round.ewmaNanos > 0 else { return nil }
-            return state.acceptance.expectedCommitted(depth: depth) / round.ewmaNanos
+            if depth == 0 { return 1 / plain }
+            guard let round = constants?[depth - 1] ?? state.roundCosts[depth]?.ewmaNanos,
+                round > 0
+            else { return nil }
+            return state.acceptance.expectedCommitted(depth: depth) / round
         }
         if let unmeasured = (1 ... ceiling).first(where: { goodput($0) == nil }) {
             return (unmeasured, true)
@@ -780,7 +894,12 @@ final class CBv2MTPDepthController {
             return
         }
         let wasProbe = decision.reason == "probe"
-        let (next, measuring) = depthAfterWindow(state: state)
+        let constants = constantCosts(bucket: decision.decodeRowBucket)
+        let (next, measuring) = depthAfterWindow(state: state, constants: constants)
+        if constants != nil { CBv2WayCounts.took(.constantRoundCosts, next) }
+        if costFactors(bucket: decision.decodeRowBucket) != nil, !measuring {
+            CBv2WayCounts.took(.scaledRoundCosts, next)
+        }
         if wasProbe {
             let outcome = next == 0 ? "lost" : measuring ? "measuring" : "won"
             probeOutcomes[outcome, default: 0] += 1
@@ -1507,9 +1626,11 @@ enum CBv2MTPFastAdaptiveConfig {
         return nil
     }()
 
-    static func effectiveEnabled(maxDraftTokens: Int) -> Bool {
-        guard maxDraftTokens >= 2 else { return false }
-        return envAdaptiveDepth ?? defaultAdaptiveDepth
+    static func effectiveEnabled(
+        maxDraftTokens: Int, drafter: any CBv2MTPDrafter,
+        enabled: Bool = envAdaptiveDepth ?? defaultAdaptiveDepth
+    ) -> Bool {
+        enabled && maxDraftTokens >= 2 && drafter.followsInklingAdaptiveDepth
     }
 
     /// Lower bound on selected draft depth when output budget allows

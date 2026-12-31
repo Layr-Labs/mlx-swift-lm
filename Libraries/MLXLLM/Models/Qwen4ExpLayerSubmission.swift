@@ -2,6 +2,7 @@ import Cmlx
 import Foundation
 import MLX
 import MLXLMCommon
+
 #if canImport(os)
 import os
 #endif
@@ -131,10 +132,11 @@ enum Qwen4ExpLayerSubmission {
 
     /// `maximumRows` is 1 except on exact multirow targets, whose decode and
     /// cohort verify rows keep their one-request arithmetic: only the
-    /// enqueue points move.
+    /// enqueue points move. Positions must be readback-free: `[1, L]` for one
+    /// row, `[B, L]` for more (`Qwen4ExpBatchedQSA.rowPositions`).
     static func plan(
         batchSize: Int, sequenceWidth: Int, hasEmbeddings: Bool, hasPositions: Bool,
-        positionsAreCanonicalText: Bool = false,
+        positionsAreCanonicalText: Bool = false, rowPositionsAreCanonicalText: Bool = false,
         caches: [any CBv2AttendingLayerCache], maximumRows: Int = 1, verifyLayers: Int = 0,
         modelType: String = "",
         gpu: String = Qwen4ExpInexactOptIn.gpuName,
@@ -144,13 +146,16 @@ enum Qwen4ExpLayerSubmission {
         let rowLimit = environment[multirowFlag, default: "1"] == "0" ? 1 : maximumRows
         guard enabled(environment: environment), (1 ... max(1, rowLimit)).contains(batchSize),
             (1 ... 6).contains(sequenceWidth), !hasEmbeddings,
-            !hasPositions || (batchSize == 1 && positionsAreCanonicalText), !caches.isEmpty
+            !hasPositions
+                || (batchSize == 1 ? positionsAreCanonicalText : rowPositionsAreCanonicalText),
+            !caches.isEmpty
         else { return nil }
         let native = caches.compactMap { $0 as? PagedLayerCache }
         guard native.count == caches.count,
             native.allSatisfy({ $0.rows.count == batchSize && !$0.qwen4HasWriteFault })
         else { return nil }
-        guard !(batchSize == 1 && sequenceWidth == 1 && plainSingleCBForModelInProcess(modelType)) else {
+        guard !(batchSize == 1 && sequenceWidth == 1 && plainSingleCBForModelInProcess(modelType))
+        else {
             return nil
         }
         let batch = batchEvery(
@@ -247,7 +252,9 @@ enum Qwen4ExpLayerSubmission {
                     // boundary, never wait. A ready branch or probe error submits.
                     if verifyLayersLeft > 0, layersSinceSubmit < 3, let oldest = recent.0 {
                         var ready = false
-                        if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready { return false }
+                        if _mlx_array_is_available(&ready, oldest.ctx) == 0 && !ready {
+                            return false
+                        }
                     }
                 }
             }
@@ -293,7 +300,8 @@ public enum Qwen4ExpLayerSubmissionInvocation {
     #if canImport(os)
     private static let logger = Logger(subsystem: "darkbloom", category: "Qwen4LayerSubmission")
     #else
-    private static let logger = LinuxLogger(subsystem: "darkbloom", category: "Qwen4LayerSubmission")
+    private static let logger = LinuxLogger(
+        subsystem: "darkbloom", category: "Qwen4LayerSubmission")
     #endif
     private static let diagnoseFirst =
         Qwen4ExpEnvironment.snapshot[

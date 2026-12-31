@@ -99,7 +99,8 @@ struct Inkling2DSparkTokenRangeTests {
         let directory = try Self.drafterDirectory(rows: 32, vocabulary: 32)
         defer { try? FileManager.default.removeItem(at: directory) }
         let unchecked = Inkling2DSparkDrafter(
-            model: try Inkling2DSparkModel.load(directory: directory), target: target)
+            model: try Inkling2DSparkModel.load(directory: directory), target: target
+        ).withServingLimits()
         #expect(!unchecked.cbv2AssistantTokenTables.assistantFits(targetLogitsWidth: 60))
     }
 
@@ -120,7 +121,8 @@ struct Inkling2DSparkTokenRangeTests {
             defer { try? FileManager.default.removeItem(at: directory) }
             let drafter = Inkling2DSparkDrafter(
                 model: try Inkling2DSparkModel.load(directory: directory), target: target,
-                requiredVerificationMode: .rectangularExact, commitsAcceptedPrefixPerRow: true)
+                requiredVerificationMode: .rectangularExact, commitsAcceptedPrefixPerRow: true
+            ).withServingLimits()
             let engine = try Inkling2DSparkTargetEngineTests.engine(
                 target, drafter: drafter, dtype: dtype, rows: 1)
             #expect(engine.loopForTesting.mtp == nil, "rows \(rows), vocabulary \(vocabulary)")

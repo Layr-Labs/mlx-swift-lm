@@ -158,6 +158,145 @@ extension KernelTests {
 
         // MARK: - 1. BF16 12-bit Window Codec (`Inkling2BytesProjection`)
 
+        /// `DARKBLOOM_INKLING2_PACKED_TILES_ONLY`: the attention's two banks at production shapes
+        /// keep their tiles alone, every step of 1 to 8 rows gives the raw kernel's bits, what needs
+        /// the row order declines, no matrix is coded a second time, and half the bytes are gone.
+        @Test func tilesOnlyKeepsBitsAndDropsTheRowOrder() throws {
+            let k = 2304
+            let sizes = [3072, 384, 24, 3072, 1024, 1024]
+            let parts = sizes.enumerated().map {
+                (MLXRandom.normal([$0.element, k], key: MLXRandom.key(UInt64(900 + $0.offset)))
+                    * 0.04)
+                    .asType(.bfloat16)
+            }
+            var out = MLXRandom.normal([2304, 3072], key: MLXRandom.key(910)) * 0.04
+            out[7, 11] = MLXArray(Float(1e-25))
+            out[2000, 3000] = MLXArray(Float(1e+20))
+            let output = out.asType(.bfloat16)
+            eval(parts + [output])
+            defer { Inkling2BytesProjection.invalidate(weights: parts + [output]) }
+            let segments = parts.map { Inkling2Kernels.Segment(input: 0, weight: $0) }
+            func with<T>(_ tilesOnly: Bool, _ body: () throws -> T) rethrows -> T {
+                try Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                    try Inkling2BytesProjection.$tilesOnlyOverride.withValue(
+                        tilesOnly, operation: body)
+                }
+            }
+            func bytes(_ tilesOnly: Bool) throws -> Int {
+                Inkling2BytesProjection.invalidate(weights: parts + [output])
+                return try with(tilesOnly) {
+                    let before = Inkling2BytesProjection.residentBytes()
+                    let inputs = try #require(
+                        Inkling2BytesProjection.codedBank(parts, preSizes: sizes))
+                    let one = try #require(
+                        Inkling2BytesProjection.codedBank([output], preSizes: [2304]))
+                    #expect(inputs.packedPreTile != nil && one.packedPreTile != nil)
+                    #expect((inputs.packed == nil) == tilesOnly && (one.packed == nil) == tilesOnly)
+                    #expect(Inkling2BytesProjection.hasTilesOnly(parts) == tilesOnly)
+                    let after = Inkling2BytesProjection.residentBytes()
+                    #expect((after.rows == before.rows) == tilesOnly)
+                    return after.rows + after.tiles - before.rows - before.tiles
+                }
+            }
+            let full = try bytes(false)
+            let lean = try bytes(true)
+            #expect(Double(lean) < 0.52 * Double(full), "\(lean) of \(full) bytes")
+
+            for rows in 1 ... 8 {
+                let x = (MLXRandom.normal([rows, k], key: MLXRandom.key(UInt64(920 + rows))) * 0.5)
+                    .asType(.bfloat16)
+                eval(x)
+                let raw = try #require(
+                    Inkling2DecodeSwitches.$losslessCodecOverride.withValue(false) {
+                        Inkling2Kernels.segmentedProduct([x], segments, outType: .bfloat16)
+                    })
+                let tiled = try #require(
+                    with(true) {
+                        Inkling2BytesProjection.segmentedProduct([x], segments, outType: .bfloat16)
+                    })
+                eval(raw, tiled)
+                #expect(Self.bitsEqual(tiled, raw), "\(rows) rows")
+            }
+
+            let y = (MLXRandom.normal([1, 3072], key: MLXRandom.key(930)) * 0.5).asType(.bfloat16)
+            let x = (MLXRandom.normal([1, k], key: MLXRandom.key(931)) * 0.5).asType(.bfloat16)
+            let gate = MLXRandom.normal([1, 8600], key: MLXRandom.key(932)).asType(.bfloat16)
+            let vals = MLXRandom.normal([1, 1, k], key: MLXRandom.key(933)).asType(.float32)
+            let tails = MLXRandom.normal([1, 1, 1], key: MLXRandom.key(934)).asType(.float32)
+            let norm = MLXRandom.normal([k], key: MLXRandom.key(935)).asType(.bfloat16)
+            eval(y, x, gate, vals, tails, norm)
+            let singles = Inkling2BytesProjection.cachedEntryCounts(for: parts + [output]).codes
+            try with(true) {
+                #expect(
+                    Inkling2BytesProjection.outputGateProduct(
+                        attended: y, products: gate, offset: 3480, weight: output,
+                        outType: .bfloat16) == nil)
+                let input = Inkling2Kernels.TransformedInput.gateTails(
+                    vals: vals, parts: tails, norms: [norm], eps: 1e-6)
+                #expect(
+                    Inkling2BytesProjection.transformedProduct(
+                        input, segments, k: k, dtype: .bfloat16, outType: .bfloat16) == nil)
+                let prepared = try #require(
+                    Inkling2Kernels.PreparedSegments(segments, k: k, dtype: .bfloat16))
+                #expect(
+                    Inkling2Kernels.transformedProduct(
+                        input, prepared: prepared, dtype: .bfloat16, outType: .bfloat16) == nil,
+                    "one row takes the tiles, not the raw weights")
+                #expect(Inkling2BytesProjection.product(x, parts[0]) == nil)
+                let single = try #require(Inkling2Kernels.rowProduct(x, transposedWeight: parts[0]))
+                let raw = try #require(
+                    Inkling2DecodeSwitches.$losslessCodecOverride.withValue(false) {
+                        Inkling2Kernels.rowProduct(x, transposedWeight: parts[0])
+                    })
+                eval(single, raw)
+                #expect(Self.bitsEqual(single, raw))
+            }
+            #expect(
+                Inkling2BytesProjection.cachedEntryCounts(for: parts + [output]).codes == singles)
+        }
+
+        /// `DARKBLOOM_INKLING2_PREFILL_UNEMBED=0`: no way to the output layer's product codes it, not
+        /// the prefill's and not the ordinary one, and the products keep their bits.
+        @Test func uncodedOutputLayerStaysUncodedOnEveryWay() throws {
+            let k = 2304
+            let w =
+                (MLXRandom.normal(
+                    [Inkling2BytesProjection.unembedRows, k], key: MLXRandom.key(940)) * 0.04)
+                .asType(.bfloat16)
+            let other = (MLXRandom.normal([1024, k], key: MLXRandom.key(941)) * 0.04).asType(
+                .bfloat16)
+            let x = (MLXRandom.normal([1, k], key: MLXRandom.key(942)) * 0.5).asType(.bfloat16)
+            eval(w, other, x)
+            defer { Inkling2BytesProjection.invalidate(weights: [w, other]) }
+            func with<T>(_ codes: Bool, _ body: () throws -> T) rethrows -> T {
+                try Inkling2DecodeSwitches.$losslessCodecOverride.withValue(true) {
+                    try Inkling2BytesProjection.$prefillUnembedOverride.withValue(
+                        codes, operation: body)
+                }
+            }
+            let raw = try #require(
+                Inkling2DecodeSwitches.$losslessCodecOverride.withValue(false) {
+                    Inkling2Kernels.rowProduct(x, transposedWeight: w)
+                })
+            let before = Inkling2BytesProjection.residentBytes().singles
+            try with(false) {
+                #expect(Inkling2BytesProjection.prefillGemv(x, w) == nil)
+                #expect(Inkling2BytesProjection.product(x, w) == nil)
+                #expect(Inkling2BytesProjection.coded(w) == nil)
+                let plain = try #require(Inkling2Kernels.rowProduct(x, transposedWeight: w))
+                eval(raw, plain)
+                #expect(Self.bitsEqual(plain, raw))
+            }
+            #expect(Inkling2BytesProjection.residentBytes().singles == before)
+            #expect(Inkling2BytesProjection.cachedEntryCounts(for: [w]).codes == 0)
+            // Every other matrix is still coded, and so is the output layer with the switch on.
+            #expect(with(false) { Inkling2BytesProjection.product(x, other) } != nil)
+            let coded = try #require(with(true) { Inkling2BytesProjection.product(x, w) })
+            eval(coded)
+            #expect(Self.bitsEqual(coded, raw))
+            #expect(Inkling2BytesProjection.residentBytes().singles > before)
+        }
+
         @Test func bf16WindowCodecZeroUlpParityFallbackAndKillSwitch() throws {
             let k = 2304
             let w0 = (MLXRandom.normal([1024, k], key: MLXRandom.key(201)) * 0.04)

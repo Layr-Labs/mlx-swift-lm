@@ -812,6 +812,12 @@ extension Inkling2Kernels {
         {
             return coded
         }
+        // The caller then scales the tails first and takes the bank's tiles.
+        if tryCoded, case .gateTails = input,
+            Inkling2BytesProjection.hasTilesOnly(spec.segments.map(\.weight))
+        {
+            return nil
+        }
         let (wt, k, total, sk) = (spec.weightType, spec.k, spec.total, spec.sk)
         let opt = operandType(x: dtype, weight: wt, dense: true)
         guard gemvSite("seg"), opt != .float32, 32 % sk == 0 else { return nil }
@@ -4566,12 +4572,14 @@ extension Inkling2Kernels {
         guard
             let down = precomputed
                 ?? pre.flatMap({ pre in
-                    gateDownFew(pre, weights: gates.map(\.down), outType: referenceRounding ? dtype : .float32)
+                    gateDownFew(
+                        pre, weights: gates.map(\.down),
+                        outType: referenceRounding ? dtype : .float32)
                         ?? segmentedProduct(
-                        (0 ..< nn).map { plane(pre, $0) },
-                        gates.enumerated().map {
-                            Segment(input: $0.offset, weight: $0.element.down)
-                        }, outType: referenceRounding ? dtype : .float32)
+                            (0 ..< nn).map { plane(pre, $0) },
+                            gates.enumerated().map {
+                                Segment(input: $0.offset, weight: $0.element.down)
+                            }, outType: referenceRounding ? dtype : .float32)
                 })
         else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current
@@ -4653,12 +4661,14 @@ extension Inkling2Kernels {
         guard
             let down = precomputed
                 ?? pre.flatMap({ pre in
-                    gateDownFew(pre, weights: gates.map(\.down), outType: referenceRounding ? dtype : .float32)
+                    gateDownFew(
+                        pre, weights: gates.map(\.down),
+                        outType: referenceRounding ? dtype : .float32)
                         ?? segmentedProduct(
-                        (0 ..< nn).map { plane(pre, $0) },
-                        gates.enumerated().map {
-                            Segment(input: $0.offset, weight: $0.element.down)
-                        }, outType: referenceRounding ? dtype : .float32)
+                            (0 ..< nn).map { plane(pre, $0) },
+                            gates.enumerated().map {
+                                Segment(input: $0.offset, weight: $0.element.down)
+                            }, outType: referenceRounding ? dtype : .float32)
                 })
         else { return nil }
         let lc = launchCache ?? LocalLaunchCache.current
@@ -4895,10 +4905,11 @@ extension Inkling2Kernels {
         guard
             let down = precomputed
                 ?? pre.flatMap({ pre in
-                    gateDownFew(pre, weights: [gate.down], outType: referenceRounding ? dtype : .float32)
+                    gateDownFew(
+                        pre, weights: [gate.down], outType: referenceRounding ? dtype : .float32)
                         ?? segmentedProduct(
-                        [plane(pre, 0)], [Segment(input: 0, weight: gate.down)],
-                        outType: referenceRounding ? dtype : .float32)
+                            [plane(pre, 0)], [Segment(input: 0, weight: gate.down)],
+                            outType: referenceRounding ? dtype : .float32)
                 })
         else { return nil }
         let mf = messages.dtype == .float32 ? 0 : messages.dtype == .bfloat16 ? 1 : 2

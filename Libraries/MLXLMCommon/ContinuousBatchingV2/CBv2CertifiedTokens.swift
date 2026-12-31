@@ -20,6 +20,11 @@ public protocol CBv2CertifiedTokenModel: AnyObject {
     /// The vocabulary size of the model's logits (the sampler is configured for it before the
     /// forward).
     var cbv2CertifiedVocabularySize: Int { get }
+    /// A `logit_bias` below this value takes its token out of any greedy choice (no two finite
+    /// logits of the model are that far apart), and the model fulfills a verify offer that names
+    /// such tokens (`CBv2CertifiedTokenRequest.bans`). nil, the default: the model takes no bans,
+    /// and every row with a bias keeps the full product.
+    var cbv2CertifiedBanCeiling: Float? { get }
     /// Builds whatever the certified path needs and compiles its kernels, so no request pays for
     /// it. EngineV2 calls it once at construction when the seam is on.
     func cbv2WarmCertifiedTokens()
@@ -27,6 +32,30 @@ public protocol CBv2CertifiedTokenModel: AnyObject {
 
 extension CBv2CertifiedTokenModel {
     public var cbv2SupportsPrefillCertifiedTokens: Bool { false }
+    public var cbv2CertifiedBanCeiling: Float? { nil }
+
+    /// Per row the one token its bias bans, -1 for a row without a bias. nil when no row has a
+    /// bias, the model takes no bans, a row's bias is anything else than one banned token, or two
+    /// rows ban different tokens.
+    func certifiedBans(_ biases: [[Int: Float]]) -> [Int32]? {
+        guard biases.contains(where: { !$0.isEmpty }), let ceiling = cbv2CertifiedBanCeiling
+        else { return nil }
+        var banned: Int32?
+        var rows: [Int32] = []
+        for bias in biases {
+            guard let (token, weight) = bias.first else {
+                rows.append(-1)
+                continue
+            }
+            guard bias.count == 1, weight.isFinite, weight < ceiling, token >= 0,
+                token < cbv2CertifiedVocabularySize, banned ?? Int32(token) == Int32(token)
+            else { return nil }
+            banned = Int32(token)
+            rows.append(Int32(token))
+        }
+        return rows
+    }
+
     public func cbv2WarmCertifiedTokens() {}
 }
 
@@ -75,6 +104,9 @@ public final class CBv2CertifiedTokenRequest: @unchecked Sendable {
     /// The `[B, vocab]` Exp(1) noise the sampler would draw this step (greedy rows 1), nil when
     /// every row is greedy. The sampler's token is `argmax(softmax(logits / T) / noise)`.
     public let noise: MLXArray?
+    /// Per row a token the greedy choice must leave out, -1 for none; nil when no row bans one.
+    /// Only a model with a `cbv2CertifiedBanCeiling` gets such an offer.
+    public let bans: [Int32]?
     /// False when the step still computes prompt tokens (a one-token prompt or a one-token final
     /// prompt chunk is decode-shaped but prefill phase). The engine never offers then; models
     /// that require decode phase check this too.
@@ -86,12 +118,14 @@ public final class CBv2CertifiedTokenRequest: @unchecked Sendable {
 
     init(
         vocabularySize: Int, greedy: [Bool], temperature: MLXArray?, noise: MLXArray?,
-        decodePhase: Bool = true
+        bans: [Int32]? = nil, decodePhase: Bool = true
     ) {
+        precondition(bans.map { $0.count == greedy.count } ?? true, "one ban entry per row")
         self.vocabularySize = vocabularySize
         self.greedy = greedy
         self.temperature = temperature
         self.noise = noise
+        self.bans = bans
         self.decodePhase = decodePhase
     }
 

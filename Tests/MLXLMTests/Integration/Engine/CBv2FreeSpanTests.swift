@@ -223,7 +223,7 @@ extension CBv2FreeSpanTests {
 
     private func makeSpanEngine(
         target: Gemma4TextModel, drafter: (any CBv2MTPDrafter)?,
-        mode: CBv2MTPVerificationMode, grammar: Bool, spans: Bool
+        mode: CBv2MTPVerificationMode, grammar: Bool, spans: Bool, drafts: Int = 3
     ) -> EngineV2 {
         let kinds = target.cbv2LayerKinds
         return EngineV2(
@@ -232,7 +232,7 @@ extension CBv2FreeSpanTests {
             cacheProvider: CBv2LayerCacheBank(layerKinds: kinds),
             mtpDrafter: drafter,
             mtpConfig: .init(
-                enabled: drafter != nil, maxDraftTokens: 3, fixedDraftTokens: 3,
+                enabled: drafter != nil, maxDraftTokens: 3, fixedDraftTokens: drafts,
                 verificationMode: mode, maxAutomaticRectangularTokens: 8,
                 constrainedSpeculation: grammar, freeSpanSpeculation: spans))
     }
@@ -302,5 +302,105 @@ extension CBv2FreeSpanTests {
         #expect(actualOrdinary.tokens == expectedOrdinary.tokens)
         #expect(actualOrdinary.finishReason == expectedOrdinary.finishReason)
         #expect(metrics.rounds > 0)
+    }
+}
+
+/// A thought that must leave `reserve` output tokens for its answer, as a JSON
+/// answer after thinking does: free until then, `close` alone from there on.
+private final class ReservedThoughtConstraint: CBv2FreeSpanTokenConstraint, @unchecked Sendable {
+    static let close = 100
+    let mode = CBv2TokenConstraintMode.auto
+    let initialState = 0
+    let maxTokens = 24
+    let fallbackTokenID = 255
+    let reserve: Int
+
+    init(reserve: Int) { self.reserve = reserve }
+
+    private func mustEnd(_ state: Int, _ remainingTokens: Int) -> Bool {
+        state == 0 && remainingTokens <= reserve
+    }
+
+    func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int] {
+        guard remainingTokens > 0 else { return [] }
+        return mustEnd(state, remainingTokens) ? [Self.close] : Array(0 ..< 255)
+    }
+
+    func maskCacheKey(state: Int, remainingTokens: Int) -> Int? {
+        guard remainingTokens > 0 else { return nil }
+        return mustEnd(state, remainingTokens) ? -1 : state
+    }
+
+    func nextState(state: Int, tokenID: Int) -> Int? {
+        guard (0 ..< 255).contains(tokenID) else { return nil }
+        return state == 0 && tokenID == Self.close ? 1 : state
+    }
+
+    func isFreeSpan(state: Int) -> Bool { state == 0 }
+    func isFreeSpanContinuation(state: Int, tokenID: Int) -> Bool {
+        state == 0 && tokenID != Self.close && (0 ..< 255).contains(tokenID)
+    }
+}
+
+extension CBv2FreeSpanTests {
+    /// The thought ends at the same token with 0, 1, 2 and 3 drafts, wherever
+    /// in a step its limit falls, alone and beside other rows.
+    @Test(arguments: [
+        CBv2MTPVerificationMode.serialTarget, .rectangular, .rectangularExact, .automatic,
+    ])
+    func aThoughtEndsAtItsLimitAtEveryDraftDepth(mode: CBv2MTPVerificationMode) async throws {
+        let target = try makeSpanTarget()
+        // The target counts up by one, and the script drafts exactly that.
+        let script = Array(4 ..< 40)
+        func thought(_ id: UInt64, prompt: [Int], reserve: Int) -> CBv2Request {
+            .init(
+                id: .init(id), promptTokens: prompt, sampling: .init(temperature: 0),
+                maxTokens: 24, stopTokens: [255],
+                tokenConstraint: ReservedThoughtConstraint(reserve: reserve))
+        }
+        func output(prompt: Int, reserve: Int) -> [Int] {
+            let free = 24 - reserve
+            return Array((prompt + 1) ..< (prompt + 1 + free))
+                + (0 ..< reserve).map { ReservedThoughtConstraint.close + $0 }
+        }
+        for drafts in 0 ... 3 {
+            for reserve in 6 ... 9 {
+                for company in [false, true] {
+                    let engine = makeSpanEngine(
+                        target: target,
+                        drafter: drafts == 0 ? nil : SpanDrafter(target: target, tokens: script),
+                        mode: mode, grammar: false, spans: true, drafts: max(1, drafts))
+                    let first = try engine.submit(
+                        thought(6, prompt: [1, 2, 3], reserve: reserve))
+                    var neighbours: [(AsyncStream<CBv2Event>, [Int])] = []
+                    if company {
+                        neighbours = [
+                            (
+                                try engine.submit(
+                                    .init(
+                                        id: .init(7), promptTokens: [1, 2, 3, 4],
+                                        sampling: .init(temperature: 0), maxTokens: 24,
+                                        stopTokens: [255])), Array(5 ..< 29)
+                            ),
+                            (
+                                try engine.submit(
+                                    thought(8, prompt: [1, 2, 3, 4, 5], reserve: reserve + 1)),
+                                output(prompt: 5, reserve: reserve + 1)
+                            ),
+                        ]
+                    }
+                    let label: Comment = "drafts \(drafts) reserve \(reserve) company \(company)"
+                    let result = await cbv2SchedCollect(first)
+                    #expect(result.tokens == output(prompt: 3, reserve: reserve), label)
+                    #expect(result.finishReason == .length, label)
+                    for (stream, expected) in neighbours {
+                        #expect(await cbv2SchedCollect(stream).tokens == expected, label)
+                    }
+                    let metrics = engine.mtpMetricsSnapshot()
+                    await engine.shutdown()
+                    if drafts > 0 { #expect(try #require(metrics).acceptedTokens > 0, label) }
+                }
+            }
+        }
     }
 }

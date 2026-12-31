@@ -161,13 +161,18 @@ final class MiMoV26EncodedAudioDecoderTests: XCTestCase {
         ] {
             XCTAssertThrowsError(try MiMoV26EncodedAudioDecoder.inspect(data, limits: limits))
         }
-        for value in [Float.infinity, Float.nan] {
+        // 3e38 is finite, but its spectrum is not.
+        for value in [Float.infinity, Float.nan, 3e38, -3e38] {
             let plan = try MiMoV26EncodedAudioDecoder.inspect(
                 wave(u32(value.bitPattern), code: 3, bits: 32), limits: limits)
             XCTAssertThrowsError(try MiMoV26EncodedAudioDecoder.decode(plan)) {
                 XCTAssertEqual($0 as? MiMoV26EncodedAudioDecoder.Failure, .nonfiniteSamples)
             }
         }
+        // Samples left on a 32-bit integer scale still decode.
+        let loud = try MiMoV26EncodedAudioDecoder.inspect(
+            wave(u32(Float(0x1p31).bitPattern), code: 3, bits: 32), limits: limits)
+        XCTAssertEqual(try MiMoV26EncodedAudioDecoder.decode(loud).samples, [0x1p31])
     }
     func testExactFrameWorkingByteAndChunkCeilingsRejectBeforeAllocation() throws {
         let data = wave(u16(1) + u16(2))

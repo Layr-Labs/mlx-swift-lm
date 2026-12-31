@@ -184,6 +184,20 @@ public enum MediaProcessing {
     ///   - colorSpace: Optional color space for rendering
     /// - Returns: The MLXArray representation of the image
     public static func asMLXArray(_ image: CIImage, colorSpace: CGColorSpace? = nil) -> MLXArray {
+        planar(bitmap(image, colorSpace: colorSpace))
+    }
+
+    /// An image rendered to interleaved RGBA float32, rows top down.
+    struct Bitmap: Sendable {
+        let data: Data
+        let width: Int
+        let height: Int
+    }
+
+    /// `asMLXArray`'s Core Image half. Safe from several threads at once: a `CIContext` is.
+    static func bitmap(
+        _ image: CIImage, colorSpace: CGColorSpace? = nil, clearsCaches: Bool = true
+    ) -> Bitmap {
         let size = image.extent.size
         let w = Int(size.width.rounded())
         let h = Int(size.height.rounded())
@@ -200,10 +214,17 @@ public enum MediaProcessing {
             context.render(
                 image, toBitmap: ptr.baseAddress!, rowBytes: bytesPerRow, bounds: image.extent,
                 format: format, colorSpace: colorSpace)
-            context.clearCaches()
+            if clearsCaches { context.clearCaches() }
         }
+        return Bitmap(data: data, width: w, height: h)
+    }
 
-        var array = MLXArray(data, [h, w, 4], type: Float32.self)
+    static func clearCaches() { context.clearCaches() }
+
+    /// `asMLXArray`'s MLX half.
+    static func planar(_ bitmap: Bitmap) -> MLXArray {
+        let (w, h) = (bitmap.width, bitmap.height)
+        var array = MLXArray(bitmap.data, [h, w, 4], type: Float32.self)
 
         // Drop 4th channel
         array = array[0..., 0..., ..<3]
@@ -654,6 +675,7 @@ public enum MediaProcessing {
         // Collect the frames
         var ciImages: [CIImage] = []
         var timestamps: [CMTime] = []
+        var decoderFault: (failure: VideoReaderFailure, time: CMTime)?
 
         for await result in generator.images(for: sampledTimes) {
             try Task.checkCancellation()
@@ -665,11 +687,26 @@ public enum MediaProcessing {
                 try Task.checkCancellation()
                 ciImages.append(try frame.image.asCIImage())
                 timestamps.append(frame.timeStamp)
-            case .failure(requestedTime: _, _):
-                break
+            case .failure(requestedTime: let requested, let error):
+                // The first one: the last time is the clip's end, where a reader
+                // has no frame to read.
+                if decoderFault == nil, let failure = VideoReaderFailure(explaining: error),
+                    failure.isTransient
+                {
+                    decoderFault = (failure, requested)
+                }
             }
         }
         try Task.checkCancellation()
+        // No frame, and the generator blames this machine's decoder. That is not
+        // an empty clip; a reader tells a damaged clip from a busy decoder.
+        if ciImages.isEmpty, let decoderFault,
+            let track = try await asset.loadTracks(withMediaType: .video).first
+        {
+            let rate = Double(try await track.load(.nominalFrameRate))
+            throw try VideoReaderFailure.readingFrame(
+                of: asset, track: track, at: decoderFault.time, fps: rate) ?? decoderFault.failure
+        }
 
         let framesAsArrays = try convertToArraysCheckingCancellation(ciImages)
         return ProcessedFrames(

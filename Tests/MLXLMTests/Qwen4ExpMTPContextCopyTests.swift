@@ -24,6 +24,17 @@ struct Qwen4ExpMTPContextCopyTests {
         #expect(copy.propose(limit: 4) == [114, 115, 116, 117])
     }
 
+    /// A request whose own copied steps keep failing sits out 4, 8, 16, then 32 chances, however
+    /// many failed in a row: `2 << 62` would be `Int.min`, and counting it down ends the process.
+    @Test func pauseAfterFailedCopyStepsStaysInItsRange() {
+        #expect(
+            (1 ... 6).map { Qwen4ExpInlineMTPAssistant.copyStepPause(misses: $0) }
+                == [4, 8, 16, 32, 32, 32])
+        for misses in 4 ... 100 {
+            #expect(Qwen4ExpInlineMTPAssistant.copyStepPause(misses: misses) == 32, "\(misses)")
+        }
+    }
+
     @Test func needsATwelveTokenMatch() {
         let copy = Qwen4ExpMTPContextCopy()
         copy.record((Self.stretch + [7, 7] + Array(Self.stretch.prefix(11)))[...], startingAt: 0)
@@ -45,6 +56,32 @@ struct Qwen4ExpMTPContextCopyTests {
         copy.record([5][...], startingAt: Self.history.count - 1)
         #expect(copy.count == Self.history.count)
         #expect(copy.propose(limit: 4).isEmpty)
+    }
+
+    /// A request with pictures is first observed at its answer: only an index
+    /// that may start there fills, and it serves steps of its own alone.
+    @Test func anAnswersIndexStartsWhereTheAnswerDoes() {
+        let prompt = 5_000
+        let before = Qwen4ExpMTPContextCopy()
+        before.record(Self.history[...], startingAt: prompt)
+        #expect(before.count == 0)
+        let copy = Qwen4ExpMTPContextCopy(startsAtAnswer: true)
+        copy.record(Self.history.prefix(30), startingAt: prompt)
+        copy.record(Self.history[29...], startingAt: prompt + 29)
+        #expect(copy.count == Self.history.count && copy.answerOnly)
+        let step = copy.proposeStep(limit: 6, enter: 6)
+        #expect(step.drafts == Array(114 ..< 120) && step.length == 14)
+        #expect(copy.proposeStep(limit: 6, enter: 15).drafts.isEmpty)
+        // A gap still waits for the missing positions.
+        copy.record([1, 2][...], startingAt: prompt + Self.history.count + 3)
+        #expect(copy.count == Self.history.count)
+        // Observed from position 0 the index is the usual one.
+        let text = Qwen4ExpMTPContextCopy(startsAtAnswer: true)
+        text.record(Self.history[...], startingAt: 0)
+        #expect(!text.answerOnly && text.propose(limit: 4) == [114, 115, 116, 117])
+        // An earlier start than the first one begins again there.
+        copy.record(Self.history[...], startingAt: 0)
+        #expect(!copy.answerOnly && copy.propose(limit: 4) == [114, 115, 116, 117])
     }
 
     @Test func pausesAfterRepeatedMisses() {

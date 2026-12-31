@@ -12,17 +12,19 @@
 //    host sync. Greedy and sampled picks are merged with a per-row
 //    `where(greedy, argmax, sampled)`.
 //  - Per-row keyed RNG: each row's noise is generated from its own key,
-//    derived ONLY from (seed, requestID, per-request step index). A row's
+//    derived ONLY from (seed, random stream, per-request step index); the
+//    stream is the requestID unless the request names one. A row's
 //    random stream therefore never depends on its batchmates or on when it
 //    joined the batch — the batch-composition-invariance requirement
 //    (research report 12, item 5). Reproducibility is best-effort under
-//    batching, per the contract: fixed (seed, requestID) reproduces the
+//    batching, per the contract: fixed (seed, stream) reproduces the
 //    same stream across runs given the same per-row logits.
 //
 // Threading: `sample` builds graph nodes only (no eval, no `.item()`).
 // `setRows` runs at batch-membership change; `commit` is O(B) host counter
 // bookkeeping (no device work).
 
+import Cmlx
 import Foundation
 import MLX
 import MLXRandom
@@ -39,7 +41,7 @@ public final class SamplerV2 {
     private let fallbackSeed: UInt64
 
     private struct RowState {
-        var id: CBv2RequestID
+        var stream: UInt64
         var seed: UInt64
         var greedy: Bool
         /// Per-request decode step index (number of tokens sampled so far
@@ -56,6 +58,8 @@ public final class SamplerV2 {
     /// (`CBv2ModelCapabilities.parallelArgMaxSampling`). Set once, before the
     /// first `setRows`.
     var parallelArgMax = false
+    /// Routes of the top-p draws whose replays aren't counted yet.
+    private var topPRoutes: [MLXArray] = []
     /// [B] bool, built once per membership change.
     private var greedyMask: MLXArray?
 
@@ -72,7 +76,7 @@ public final class SamplerV2 {
     public func setRows(_ rows: [CBv2SamplerRow]) {
         self.rows = rows.map { row in
             RowState(
-                id: row.id,
+                stream: row.params.randomStream(of: row.id),
                 seed: row.params.seed ?? fallbackSeed,
                 greedy: row.params.temperature < Self.greedyEpsilon,
                 step: UInt64(row.outputTokens.count)
@@ -131,6 +135,45 @@ public final class SamplerV2 {
         return drawn
     }
 
+    /// `sample(from:)` after stage (4)'s full sort of `logits` with `topP [rows, 1]`
+    /// alone, without the sort (`CBv2TopPDraw`, whose cases `logits` must be).
+    func sample(from logits: MLXArray, topP: MLXArray) -> MLXArray {
+        CBv2WayCounts.took(.topPDraw, rows.count)
+        let drawn = CBv2TopPDraw.draw(
+            x: logits, topP: topP, greedy: greedyMask, keys: keyWords())
+        countTopPReplays()
+        topPRoutes.append(drawn.route)
+        return drawn.tokens
+    }
+
+    /// `sample(from:topP:)` for a verify window's rows, keyed as `verifyExponentialNoise` is.
+    func verifySample(
+        from logits: MLXArray, topP: MLXArray, greedy: MLXArray?,
+        rows: [(seed: UInt64?, id: UInt64, step: UInt64, greedy: Bool)]
+    ) -> MLXArray {
+        CBv2WayCounts.took(.topPVerify, rows.count)
+        let drawn = CBv2TopPDraw.draw(
+            x: logits, topP: topP, greedy: greedy, keys: verifyKeyWords(rows: rows))
+        countTopPReplays()
+        topPRoutes.append(drawn.route)
+        return drawn.tokens
+    }
+
+    /// Counts the rows that took the replay in the draws that are finished by
+    /// now. Reads only those, so it never waits for the GPU; the last draws
+    /// before a pause are counted with the next one.
+    private func countTopPReplays() {
+        topPRoutes.removeAll { route in
+            var ready = false
+            guard _mlx_array_is_available(&ready, route.ctx) == 0, ready else { return false }
+            let replayed = route.asArray(Int32.self).filter { $0 < 0 }.count
+            if replayed > 0 { CBv2WayCounts.took(.topPReplay, replayed) }
+            return true
+        }
+        // A draw that was never run never becomes ready; don't hold its graph.
+        if topPRoutes.count > 16 { topPRoutes.removeFirst(topPRoutes.count - 16) }
+    }
+
     /// `[rows, 2]` uint32: each row's `MLXRandom.key` words at its current
     /// step (`exponentialNoise`'s keys; greedy rows' are unused).
     func keyWords() -> MLXArray {
@@ -138,7 +181,7 @@ public final class SamplerV2 {
         words.reserveCapacity(2 * rows.count)
         for row in rows {
             let (a, b) = CBv2TopKFirstDraw.keyWords(
-                Self.mix(seed: row.seed, id: row.id.raw, step: row.step))
+                Self.mix(seed: row.seed, id: row.stream, step: row.step))
             words.append(contentsOf: [a, b])
         }
         return MLXArray(words).reshaped([rows.count, 2])
@@ -210,7 +253,7 @@ public final class SamplerV2 {
                 perRow.append(MLXArray.full([1, vocab], values: MLXArray(Float(1))))
                 continue
             }
-            let key = MLXRandom.key(Self.mix(seed: row.seed, id: row.id.raw, step: row.step))
+            let key = MLXRandom.key(Self.mix(seed: row.seed, id: row.stream, step: row.step))
             perRow.append(Self.exponentialNoise(vocab: vocab, key: key))
         }
         return concatenated(perRow, axis: 0)

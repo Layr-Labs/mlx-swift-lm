@@ -75,7 +75,7 @@ public struct CBv2MTPAllocationLimits: Sendable, Equatable {
     /// table; every wider plan repeats the last round.
     private static func plannedRounds(_ config: CBv2MTPConfig) -> [(drafting: Int, depth: Int)] {
         let batch = max(1, config.maxSpeculativeBatch)
-        let widest = max(batch, config.fixedDraftTokensByDecodeRows?.count ?? 0)
+        let widest = max(batch, depthTable(config)?.count ?? 0)
         return (1 ... widest).map { rows in
             (drafting: min(rows, batch), depth: depth(config, rows: rows))
         }
@@ -102,12 +102,15 @@ public struct CBv2MTPAllocationLimits: Sendable, Equatable {
 
     private static func depth(_ config: CBv2MTPConfig, rows: Int) -> Int {
         var depth = config.fixedDraftTokens ?? config.maxDraftTokens
-        if config.fixedDraftTokens != nil, let table = config.fixedDraftTokensByDecodeRows,
-            !table.isEmpty
-        {
+        if let table = depthTable(config), !table.isEmpty {
             depth = min(depth, table[min(rows, table.count) - 1])
         }
         return depth
+    }
+
+    private static func depthTable(_ config: CBv2MTPConfig) -> [Int]? {
+        config.fixedDraftTokens != nil
+            ? config.fixedDraftTokensByDecodeRows : config.probedDraftTokensByDecodeRows
     }
 }
 

@@ -119,9 +119,30 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
     public func enableTopKFirstDraw(vocabulary: Int) {
         precondition(configuredIDs.isEmpty, "the top-k-first draw must be chosen before sampling")
         guard CBv2TopKFirstDraw.verified(vocab: vocabulary) else { return }
+        if CBv2TopKRows.enabledInProcess { _ = CBv2TopKRows.verified(vocab: vocabulary) }
+        if CBv2FilteredDraw.enabledInProcess {
+            _ = CBv2FilteredDraw.verified(vocab: vocabulary)
+        }
         topKFirstDraw = true
         topKFirstDrawVocabulary = vocabulary
         pipeline?.topKFirstDraw = pipeline?.vocabSize == vocabulary
+    }
+
+    /// `CBv2ModelCapabilities.topPDrawVocabulary`: the step draw of a batch with
+    /// top-p and neither top-k nor min-p comes from `CBv2TopPDraw` (the same
+    /// tokens).
+    private(set) var topPDraw = false
+    /// The same for MTP verification's windows (`verifyWindow`).
+    private(set) var topPVerify = false
+
+    /// Opts in to `topPDraw` and `topPVerify`, once, before the first step. Runs the
+    /// draw's check (`CBv2TopPDraw.verified`); if it fails, the full sort stays.
+    func enableTopPDraw(steps: Bool = true, windows: Bool = false) {
+        precondition(configuredIDs.isEmpty, "the top-p draw must be chosen before sampling")
+        let verified = CBv2TopPDraw.verified()
+        topPDraw = steps && verified
+        topPVerify = windows && verified
+        pipeline?.topPDraw = topPDraw
     }
 
     public func sample(
@@ -161,6 +182,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         if pipeline?.vocabSize != vocab {
             pipeline = LogitsPipelineV2(vocabSize: vocab)
             pipeline?.topKFirstDraw = topKFirstDraw && vocab == topKFirstDrawVocabulary
+            pipeline?.topPDraw = topPDraw
             configuredIDs = []
         }
         let pipeline = self.pipeline!
@@ -273,6 +295,11 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         if let candidates = output.topKFirst {
             return committed(
                 sampler.sample(from: output.sampling, topKFirst: candidates), output: output,
+                params: params, requestIDs: requestIDs, pipeline: pipeline)
+        }
+        if let topP = output.topPOnly {
+            return committed(
+                sampler.sample(from: output.sampling, topP: topP), output: output,
                 params: params, requestIDs: requestIDs, pipeline: pipeline)
         }
         let tokens = sampler.sample(from: output.sampling)
@@ -478,7 +505,10 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
             let greedy = p.temperature < LogitsPipelineV2.greedyEpsilon
             greedyFlags[r] = greedy
             noiseRows.append(
-                (seed: p.seed, id: requestIDs[r].raw, step: UInt64(stepBases[r]), greedy: greedy))
+                (
+                    seed: p.seed, id: p.randomStream(of: requestIDs[r]),
+                    step: UInt64(stepBases[r]), greedy: greedy
+                ))
             guard !greedy else { continue }
             temps[r] = p.temperature
             if p.topK > 0, p.topK < vocab {
@@ -602,6 +632,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         noiseRows.reserveCapacity(b * w)
         var anyTemperature = false
         var anyTopKPMinP = false
+        var anyTopKOrMinP = false
         for r in 0 ..< b {
             let p = params[r]
             let greedy = p.temperature < LogitsPipelineV2.greedyEpsilon
@@ -610,7 +641,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 greedyFlags[i] = greedy
                 noiseRows.append(
                     (
-                        seed: p.seed, id: requestIDs[r].raw,
+                        seed: p.seed, id: p.randomStream(of: requestIDs[r]),
                         step: UInt64(stepBases[r] + j), greedy: greedy
                     ))
                 guard !greedy else { continue }
@@ -619,6 +650,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 if p.topK > 0, p.topK < vocab {
                     topKs[i] = Int32(p.topK)
                     anyTopKPMinP = true
+                    anyTopKOrMinP = true
                 }
                 if p.topP > 0, p.topP < 1 {
                     topPs[i] = p.topP
@@ -630,6 +662,7 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 if p.minP > 0 {
                     minPs[i] = min(p.minP, 1)
                     anyTopKPMinP = true
+                    anyTopKOrMinP = true
                 }
             }
         }
@@ -654,6 +687,16 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 ? drawn.reshaped([b, w])
                 : which(MLXArray(greedyFlags), greedyTokens, drawn).reshaped([b, w])
             return (tokens, nil)
+        }
+        // Top-p alone, as in the step draw: the same tokens without the sort. Typical
+        // acceptance reads the full probs.
+        if topPVerify, anyTopKPMinP, !anyTopKOrMinP, typical == nil, CBv2TopPDraw.covers(x) {
+            let greedy = greedyFlags.contains(true) ? MLXArray(greedyFlags) : nil
+            let drawn = sampler.verifySample(
+                from: x, topP: MLXArray(topPs).reshaped([b * w, 1]), greedy: greedy,
+                rows: noiseRows)
+            let tokens = greedy.map { which($0, greedyTokens, drawn) } ?? drawn
+            return (tokens.reshaped([b, w]), nil)
         }
         if anyTopKPMinP {
             x = LogitsPipelineV2.applyTopKTopPMinP(
@@ -710,13 +753,21 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
                 enabled: LogitsPipelineV2.topKFirstActive),
             !plan.needsFullSort
         else { return nil }
+        let filters = CBv2FilteredDraw.Filters(
+            topK: MLXArray(topKs).reshaped([n, 1]), topP: MLXArray(topPs).reshaped([n, 1]),
+            minP: MLXArray(minPs).reshaped([n, 1]))
+        let greedy = greedyFlags.contains(true) ? MLXArray(greedyFlags) : nil
+        let keys = sampler.verifyKeyWords(rows: noiseRows)
+        if let drawn = CBv2FilteredDraw.draw(
+            x: x, width: plan.width, filters: filters, greedy: greedy, keys: keys)
+        {
+            return drawn
+        }
         let candidates = LogitsPipelineV2.topKFirstRows(
-            x, plan: plan, topK: MLXArray(topKs).reshaped([n, 1]),
-            topP: MLXArray(topPs).reshaped([n, 1]), minP: MLXArray(minPs).reshaped([n, 1]))
+            x, plan: plan, topK: filters.topK, topP: filters.topP, minP: filters.minP)
         return CBv2TopKFirstDraw.draw(
             x: x, sortedIndices: candidates.sortedIndices, keep: candidates.keep,
-            greedy: greedyFlags.contains(true) ? MLXArray(greedyFlags) : nil,
-            keys: sampler.verifyKeyWords(rows: noiseRows))
+            greedy: greedy, keys: keys)
     }
 
     /// The repetition penalty per window position, as stage (2) of
@@ -992,6 +1043,19 @@ public final class CBv2DefaultSampler: CBv2StepSampler, CBv2FreeSpanSampler {
         mtpRoundDidCommit(requestIDs: requestIDs)
         constraintSampler.confirmPreviewed(
             tokens: tokens, requestIDs: requestIDs, maskFailures: maskFailures)
+    }
+
+    func constraintAdmitsGreedy(_ token: Int, row: CBv2SamplerRow, vocabulary: Int) -> Bool {
+        constraintSampler.configure([row])
+        return constraintSampler.admits(token, id: row.id, vocab: vocabulary)
+    }
+
+    func maskVerifyWindow(
+        _ logits: MLXArray, rows: [CBv2SamplerRow], spans: Set<CBv2RequestID>, drafts: [[Int]]
+    ) -> (logits: MLXArray, failures: [CBv2RequestID: [String?]])? {
+        constraintSampler.configure(rows)
+        return constraintSampler.maskWindow(
+            logits, requestIDs: rows.map(\.id), spans: spans, drafts: drafts)
     }
 
     public func reasoningBudgetFailure(for id: CBv2RequestID) -> String? {

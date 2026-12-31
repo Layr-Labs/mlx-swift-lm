@@ -85,7 +85,8 @@ enum Qwen4ExpPrefillDense {
         var n: Int { [12352, 2048, 8192, 2048][rawValue] }
     }
     private static let kinds: Set<String> = {
-        let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS"] ?? "gdn_in,qsa_q"
+        let raw =
+            Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_PREFILL_DENSE_BANKS"] ?? "gdn_in,qsa_q"
         let names = raw.lowercased().split(separator: ",").map {
             $0.trimmingCharacters(in: .whitespaces)
         }
@@ -119,7 +120,8 @@ enum Qwen4ExpPrefillDense {
 
     private static let lock = NSLock()
     /// The bank object is kept with its entry, so its identity stays its own.
-    nonisolated(unsafe) private static var table: [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear)] = [:]
+    nonisolated(unsafe) private static var table:
+        [ObjectIdentifier: (kind: Kind, bank: QuantizedLinear)] = [:]
     nonisolated(unsafe) private static var tallKinds: Set<Kind> = []
     nonisolated(unsafe) private static var v2Kinds: Set<Kind> = []
     nonisolated(unsafe) private static var capturing = false
@@ -164,7 +166,8 @@ enum Qwen4ExpPrefillDense {
         let rows = x.dim(0)
         let useTall = tall ?? lock.withLock { tallKinds.contains(kind) }
         let useV2 = v2 ?? lock.withLock { v2Kinds.contains(kind) }
-        let storedTile: Tile? = (!useTall && !useV2 && kind == .gdnIn)
+        let storedTile: Tile? =
+            (!useTall && !useV2 && kind == .gdnIn)
             ? lock.withLock { gdnInTiles[rows] } : nil
         switch formChoice(kind: kind, tall: useTall, v2: useV2, tile: storedTile) {
         case .tall:
@@ -231,6 +234,11 @@ enum Qwen4ExpPrefillDense {
         // `projectInputs` passes it through `apply`. Nothing is evaluated.
         var jobs = [(Kind, Linear)]()
         for layer in gdn {
+            // Capture still runs the projection and slices QKV/Z/B/A. Check the
+            // probe's input and fused output widths before either operation.
+            guard layer.hiddenSize == Kind.gdnIn.k,
+                layer.convDim + layer.valueDim + 2 * layer.numVHeads == Kind.gdnIn.n
+            else { continue }
             capturing = true
             captured = []
             _ = layer.projectInputs(
@@ -310,9 +318,11 @@ enum Qwen4ExpPrefillDense {
                 ).asType(.bfloat16)
                 let px3 = px.reshaped([1, 512, kind.k])
                 let _ = try? checkedEval(px, px3)
-                let res = try? withError { err -> (won: Bool, ratio: Double) in
-                    let r = try Qwen4ExpHCPrefillNax.coldRace(pairs: 12, warmup: 2, cutoff: 0.985) {
-                        alt in
+                let res = try? withError { err -> Qwen4ExpColdRace in
+                    let r = try Qwen4ExpHCPrefillNax.coldRace(
+                        "prefill dense \(kind.name) v2 vs \(vsStock ? "stock" : "v1")",
+                        pairs: 12, warmup: 2, cutoff: 0.985
+                    ) { alt in
                         var outs = [MLXArray]()
                         outs.reserveCapacity(cold.count)
                         for (lin, cq) in cold {
@@ -339,9 +349,8 @@ enum Qwen4ExpPrefillDense {
                             same[kind] = banks.count
                         }
                     }
-                    v2Notes[kind] = String(
-                        format: "v2=%@(%d cold, %.4f)", res.won ? "on" : "off", cold.count,
-                        res.ratio)
+                    v2Notes[kind] =
+                        "v2=\(res.won ? "on" : "off")(\(cold.count) cold, \(res.text))"
                 }
             }
         }
@@ -420,9 +429,11 @@ enum Qwen4ExpPrefillDense {
             let px = MLXRandom.normal(
                 [rows, kind.k], key: MLXRandom.key(UInt64(8360 + kind.rawValue))
             ).asType(.bfloat16)
-            let result = try? withError { error -> (won: Bool, ratio: Double) in
+            let result = try? withError { error -> Qwen4ExpColdRace in
                 try checkedEval(px)
-                let r = try Qwen4ExpPrefillMoEAhead.coldRace(pairs: 12, cutoff: 0.985) { alt in
+                let r = try Qwen4ExpPrefillMoEAhead.coldRace(
+                    "prefill dense \(kind.name) rows=\(rows) tall", pairs: 12, cutoff: 0.985
+                ) { alt in
                     var outs = [MLXArray]()
                     outs.reserveCapacity(cold.count)
                     for q in cold {
@@ -436,9 +447,8 @@ enum Qwen4ExpPrefillDense {
             }
             if let result {
                 if result.won { chosen.insert(kind) }
-                notes[kind] = String(
-                    format: "tall %@ (%ld cold, %ld rows, %.4f)", result.won ? "on" : "off",
-                    cold.count, rows, result.ratio)
+                notes[kind] =
+                    "tall \(result.won ? "on" : "off") (\(cold.count) cold, \(rows) rows, \(result.text))"
             } else {
                 notes[kind] = "tall race failed, off"
             }
@@ -484,19 +494,20 @@ enum Qwen4ExpPrefillDense {
                 if tile == best { continue }
                 let challenger = tile
                 let incumbent = best
-                let wins = (try? Qwen4ExpKernelChoice.preferAlternative(
-                    "prefill dense \(kind.name) rows=\(rows) tile \(challenger.name) vs \(incumbent.name)",
-                    outputs: 512 / rows, timeGraphConstruction: false, trials: 16
-                ) { alternative, i in
-                    let bank = banks[(i * 10 + 3) % banks.count]
-                    let tile = alternative ? challenger : incumbent
-                    return stride(from: 0, to: 512, by: rows).map { at in
-                        let part = rows == 512 ? x : x[at ..< at + rows]
-                        return tile == incumbentTile
-                            ? runIncumbent(kind, bank, part)
-                            : run(kind, bank, part, tile: tile)
-                    }
-                }) ?? false
+                let wins =
+                    (try? Qwen4ExpKernelChoice.preferAlternative(
+                        "prefill dense \(kind.name) rows=\(rows) tile \(challenger.name) vs \(incumbent.name)",
+                        outputs: 512 / rows, timeGraphConstruction: false, trials: 16
+                    ) { alternative, i in
+                        let bank = banks[(i * 10 + 3) % banks.count]
+                        let tile = alternative ? challenger : incumbent
+                        return stride(from: 0, to: 512, by: rows).map { at in
+                            let part = rows == 512 ? x : x[at ..< at + rows]
+                            return tile == incumbentTile
+                                ? runIncumbent(kind, bank, part)
+                                : run(kind, bank, part, tile: tile)
+                        }
+                    }) ?? false
                 if wins { best = challenger }
             }
             chosen[rows] = best
@@ -531,14 +542,18 @@ enum Qwen4ExpPrefillDense {
             var got = [MLXArray]()
             let h = 256
             for seed in 0 ..< 2 {
-                let flat = (MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8300 + seed)))
+                let flat =
+                    (MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8300 + seed)))
                     * Float(seed == 0 ? 1 : 24)).asType(.bfloat16)
                 let stock = runIncumbent(kind, q, flat)
                 want += [stock, stock]
                 got += [
                     run(kind, q, flat, tile: tile),
                     concatenated(
-                        [run(kind, q, flat[..<h], tile: tile), run(kind, q, flat[h...], tile: tile)],
+                        [
+                            run(kind, q, flat[..<h], tile: tile),
+                            run(kind, q, flat[h...], tile: tile),
+                        ],
                         axis: 0),
                 ]
             }
@@ -556,7 +571,8 @@ enum Qwen4ExpPrefillDense {
             var got = [MLXArray]()
             let h = 256
             for seed in 0 ..< 2 {
-                let flat = (MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8300 + seed)))
+                let flat =
+                    (MLXRandom.normal([512, kind.k], key: MLXRandom.key(UInt64(8300 + seed)))
                     * Float(seed == 0 ? 1 : 24)).asType(.bfloat16)
                 let stock = Qwen4ExpAffineQMM.apply(linear, flat.reshaped([1, 512, kind.k]))
                     .reshaped([512, kind.n])
@@ -589,7 +605,8 @@ enum Qwen4ExpPrefillDense {
         tid.y = j / width;
         """
 
-    private static let denseHeader = MiMoV26NAXMetalSources.mlxHeader
+    private static let denseHeader =
+        MiMoV26NAXMetalSources.mlxHeader
         + "\nusing namespace metal;\nusing namespace mlx::steel;\n"
         + Qwen4ExpGDNHalfOut.staged + "\n"
 
@@ -599,11 +616,11 @@ enum Qwen4ExpPrefillDense {
         outputNames: ["y"],
         source: "alignas(16) threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];\n" + bandIndexSource
             + """
-                qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
-                    w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
-                    tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-                \(KernelScratch.clear("Ws"))
-                """,
+            qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16>(
+                w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
+                tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            \(KernelScratch.clear("Ws"))
+            """,
         header: denseHeader, ensureRowContiguous: true)
 
     /// BM = 128: 256 threads, the same 18 KiB weight tiles, the same band order.
@@ -613,11 +630,11 @@ enum Qwen4ExpPrefillDense {
         outputNames: ["y"],
         source: "alignas(16) threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];\n" + bandIndexSource
             + """
-                qmm_t_nax_staged_impl<T, 64, 8, T, 128, 64, 64, 16>(
-                    w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
-                    tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-                \(KernelScratch.clear("Ws"))
-                """,
+            qmm_t_nax_staged_impl<T, 64, 8, T, 128, 64, 64, 16>(
+                w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
+                tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            \(KernelScratch.clear("Ws"))
+            """,
         header: denseHeader, ensureRowContiguous: true)
 
     /// Swizzled 16 KiB tiles + `streamA` (`SWIZ = true`).
@@ -627,11 +644,11 @@ enum Qwen4ExpPrefillDense {
         outputNames: ["y"],
         source: "alignas(16) threadgroup T Ws[2 * 64 * 64];\n" + bandIndexSource
             + """
-                qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16, true>(
-                    w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
-                    tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
-                \(KernelScratch.clear("Ws"))
-                """,
+            qmm_t_nax_staged_impl<T, 64, 8, T, 64, 64, 64, 16, true>(
+                w, scales, biases, x, y, Ws, K, N, int(x_shape[0]), K,
+                tid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+            \(KernelScratch.clear("Ws"))
+            """,
         header: denseHeader, ensureRowContiguous: true)
 
     /// `kernel` with the tile rows as template values (`Tile`).

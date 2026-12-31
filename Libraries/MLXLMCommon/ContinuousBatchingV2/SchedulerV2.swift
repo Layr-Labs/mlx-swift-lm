@@ -74,9 +74,16 @@ public final class CBv2ScheduledRequest {
     /// Samples launched but not yet confirmed on the host.
     public internal(set) var pendingSamples: Int = 0
     public internal(set) var status: CBv2RequestStatus = .waiting
-    /// Backpressure: slot retained, scheduling skipped until the consumer
-    /// drains its event stream.
-    public internal(set) var isPaused: Bool = false
+    /// Slot retained, scheduling skipped: until the consumer drains its event
+    /// stream, or while a short answer writes first.
+    public var isPaused: Bool { isBackpressured || shortAnswersFirst.holdsStill }
+    /// The consumer doesn't drain its event stream.
+    internal var isBackpressured = false
+    internal var shortAnswersFirst = CBv2ShortAnswersFirstState()
+    /// Time this prompt has sat out for another engine's (`CBv2PromptRoom`),
+    /// and since when it does now.
+    internal var roomGivenNanos: UInt64 = 0
+    internal var roomSinceNanos: UInt64?
     /// Set by the engine's cancel path; the row is dropped at the next step
     /// boundary. `plan()` never assigns work to a cancel-pending row.
     public internal(set) var cancelRequested: Bool = false
@@ -94,6 +101,9 @@ public final class CBv2ScheduledRequest {
     /// boundaries), set at enqueue; nil while the canonical grid is off.
     internal var canonicalPartition: CBv2CanonicalPartition?
     internal var recurrentChunkWaits = 0
+    /// The decode-only steps this long prompt may still pay for
+    /// (`takeArrivalOrderFirstTurns`); nil until it first does.
+    internal var firstTurnsLeft: Int?
     /// Spent deferrals survive pauses and peer replacement.
     internal var promptFinishState: CBv2PromptFinishState = .fresh
     /// A scratch refusal with two held peers must retry ordinary scheduling
@@ -209,7 +219,8 @@ public final class CBv2ScheduledRequest {
 /// (lowest priority / youngest victim, requeued front) as the capacity
 /// backstop.
 public final class SchedulerV2 {
-    public let config: CBv2SchedulerConfig
+    /// Changed only by tests.
+    public internal(set) var config: CBv2SchedulerConfig
     /// Opt-in fair batch formation policy (`CBv2FairBatchPolicy`). Nil (the
     /// default) runs the parent planning path unchanged.
     public let fairBatchPolicy: CBv2FairBatchPolicy?
@@ -228,6 +239,9 @@ public final class SchedulerV2 {
     /// prefill chunks, or waiting admission. nil ⇒ planning is byte-identical
     /// to plain decode.
     public var speculationPlanner: ((CBv2ScheduledRequest) -> Int)?
+    /// Set by the engine before each plan: the one decode-ready row this step
+    /// takes, its neighbours waiting untouched (`mtpCopyStep`). nil: all of them.
+    var decodeStepOwner: CBv2RequestID?
     /// Pure upper bound for `1+k` deadline projection. The live planner has
     /// engine-state side effects and cannot be called from a non-mutating
     /// projection; this bound keeps speculative false rejection capped at the
@@ -425,7 +439,7 @@ public final class SchedulerV2 {
     /// Decode-only plans still owed before the next prompt chunk
     /// (`CBv2SchedulerConfig.decodeStepsBetweenPrefillChunks`). The
     /// first-token projection starts from it.
-    private(set) var decodeOnlyStepsOwed = 0
+    var decodeOnlyStepsOwed = 0
     /// Work-budget credit carried between plans while decode rows live. Only
     /// read or written when `config.prefillDecodeBudget != nil`.
     private(set) var prefillDecodeCredit = 0
@@ -434,6 +448,14 @@ public final class SchedulerV2 {
     /// known to be active. Read only when the budget is on.
     public var prefillSliceLayers: Int = 0
     public var prefillModelLayerCount: Int = 0
+    /// Prompt tokens short requests have read past the oldest long prompt since
+    /// its last cell (`CBv2SchedulerConfig.arrivalOrderShortPromptTokens`).
+    private(set) var arrivalOrderPassedTokens = 0
+    /// Whether a request waits while short answers begin
+    /// (`updateShortAnswersFirst`): image jobs write thousands of tokens.
+    var isLongJob: (CBv2ScheduledRequest) -> Bool = { $0.request.multimodal != nil }
+    /// Waits begun so far.
+    var shortAnswersFirstWaits = 0
     private(set) var fairShareState = CBv2FairShareState()
     private var fairTurn: UInt64 = 0
 
@@ -547,7 +569,9 @@ public final class SchedulerV2 {
     /// - `numComputedTokens` advances optimistically at plan time; use
     ///   `rollback(_:)` if the planned step is never executed.
     public func plan() -> CBv2StepPlan {
-        if config.schedulerPolicy != .current || config.fairShareDecodePolicy != nil { fairTurn &+= 1 }
+        if config.schedulerPolicy != .current || config.fairShareDecodePolicy != nil {
+            fairTurn &+= 1
+        }
         return plan(allowFairWaiter: true)
     }
 
@@ -578,15 +602,19 @@ public final class SchedulerV2 {
         let selected = indices.map { running[$0] }
         guard let capacity else { return selected }
         if running.contains(where: { $0.fullSequenceCapacityTokens != nil }) {
-            guard running.allSatisfy({
-                ($0.fullSequenceCapacityTokens ?? 0) >= $0.request.promptTokens.count
-            }) else { return nil }
+            guard
+                running.allSatisfy({
+                    ($0.fullSequenceCapacityTokens ?? 0) >= $0.request.promptTokens.count
+                })
+            else { return nil }
             return selected
         }
         guard let admission = capacity as? AdmissionV2 else { return nil }
         let rows = running.enumerated().map { index, row in
             let take = indices.contains(index) ? min(2048, row.remainingTokens) : 0
-            return (id: row.id, start: row.numComputedTokens, now: take, remaining: row.remainingTokens)
+            return (
+                id: row.id, start: row.numComputedTokens, now: take, remaining: row.remainingTokens
+            )
         }
         switch admission.reserveFairTailCells(rows) {
         case .reserved: return selected
@@ -879,6 +907,7 @@ public final class SchedulerV2 {
             prefillDecodeCreditBefore = prefillDecodeCredit
             decodeOnlyStepsOwed = 0
         }
+        decodeOnlyStepsOwed = decodeOnlyStepsStillOwed()
         let fair =
             config.fairShareDecodePolicy == nil
             ? nil : fairShareRound(allowWaiter: allowFairWaiter)
@@ -937,10 +966,11 @@ public final class SchedulerV2 {
         var policyInputs: CBv2PrefillDecodeBudget.Inputs? = nil
         if let budgetUnits = config.prefillDecodeBudget {
             let policyMaxCellTokens = max(config.prefillChunkSize, fixedPrefillChunkGrid ?? 0)
-            let verifyRows = policyDecodeRows?.reduce(0) { sum, rec in
-                let width = min(rec.remainingTokens, 1 + policyDecodeDepth)
-                return CBv2PrefillDecodeBudget.clampedAdd(sum, max(0, width))
-            } ?? 0
+            let verifyRows =
+                policyDecodeRows?.reduce(0) { sum, rec in
+                    let width = min(rec.remainingTokens, 1 + policyDecodeDepth)
+                    return CBv2PrefillDecodeBudget.clampedAdd(sum, max(0, width))
+                } ?? 0
             let inputs = CBv2PrefillDecodeBudget.Inputs(
                 decodeVerifyRows: verifyRows,
                 fixedCost: config.decodeFixedCost,
@@ -999,7 +1029,8 @@ public final class SchedulerV2 {
                 prefillChunkAlignment == nil,
                 stepTokenLimit > 0, grid <= stepTokenLimit,
                 grid == stepTokenLimit || (config.maxConcurrentPartialPrefills ?? 0) >= 3,
-                !config.finishingPromptsClaimUnderFixedGrid || (config.maxConcurrentPartialPrefills ?? 0) >= 3,
+                !config.finishingPromptsClaimUnderFixedGrid
+                    || (config.maxConcurrentPartialPrefills ?? 0) >= 3,
                 deferredBlockRequestID == nil, fixedGridFinishingClaimID == nil,
                 !admissionHoldActive, decodeOnlyStepsOwed == 0,
                 !promptWorkHeld,
@@ -1080,6 +1111,10 @@ public final class SchedulerV2 {
         let fairShareOwnerID = fairShareOwner?.rec.id
         let fairShareOwnerIsWaiting = fairShareOwner?.waiting ?? false
         var fairShareWaitingOrder: [CBv2RequestID]? = nil
+
+        // Which prompts this plan may read when a long one competes
+        // (`arrivalOrderShortPromptTokens`). Nil leaves every pass unchanged.
+        let arrivalOrder = arrivalOrderTurn()
 
         // 0. Starved block-sized chunk from the previous step: first claim on
         // this step's full budget (see `deferredBlockRequestID`). One-shot —
@@ -1186,7 +1221,8 @@ public final class SchedulerV2 {
         func mixedDecodeReserve(_ count: Int) -> Int? {
             guard count > 0, speculationPlanner != nil else { return count }
             guard let upper = speculationDraftTokenUpperBound,
-                max(0, upper) < stepTokenLimit / count else { return nil }
+                max(0, upper) < stepTokenLimit / count
+            else { return nil }
             return count * (1 + max(0, upper))
         }
         let mixedPriorityClaim: MixedFinishingClaim? = {
@@ -1312,7 +1348,7 @@ public final class SchedulerV2 {
             // Company-invariant grid only (`disarmsSoloStripe`, EngineV2): there
             // a cell's arithmetic depends on its own cuts alone, which is what
             // leaves the claimed and the passed rows' tokens unchanged by design.
-            guard disarmsSoloStripe, let grid = fixedGrid,
+            guard disarmsSoloStripe, let grid = fixedGrid, arrivalOrder == nil,
                 config.finishingPromptsClaimUnderFixedGrid
                     || claimsWarmShortSuffixOnFixedGrid(rec, grid: grid),
                 !claimStep, fixedGridFinishingClaimID == nil, Self.claimsWholeCell(rec, grid: grid),
@@ -1475,9 +1511,20 @@ public final class SchedulerV2 {
             // flip `isDecodeReady`, and the quota must charge what the row
             // WAS when it was scheduled.
             let isPrefillRow = !rec.isDecodeReady
-            if isPrefillRow, (fair != nil && rec.id != fair?.candidate)
-                || (mixedOwnStepClaimID != nil && rec.id != mixedOwnStepClaimID)
-                || (fairShareOwnerID != nil && rec.id != fairShareOwnerID)
+            if !isPrefillRow, let owner = decodeStepOwner, rec.id != owner {
+                idx += 1
+                continue
+            }
+            if isPrefillRow,
+                (fair != nil && rec.id != fair?.candidate)
+                    || (mixedOwnStepClaimID != nil && rec.id != mixedOwnStepClaimID)
+                    || (fairShareOwnerID != nil && rec.id != fairShareOwnerID)
+            {
+                idx += 1
+                continue
+            }
+            if isPrefillRow, let arrivalOrder, rec.id != deferredRunningID,
+                !arrivalOrder.reads(rec)
             {
                 idx += 1
                 continue
@@ -1794,6 +1841,9 @@ public final class SchedulerV2 {
         // a step-scratch refusal holds admission, or a warm-hit finishing
         // claim took this step's prefill turn.
         if preemptions.isEmpty, !stopScheduling, !admissionHoldActive, !warmClaimDisplacedPrefill {
+            let arrivalOrderQueue = arrivalOrder.flatMap { bringArrivalOrderLongForward($0) }
+            defer { if let arrivalOrderQueue { restoreWaitingOrder(arrivalOrderQueue) } }
+            var arrivalOrderPassing = false
             var wIdx = 0
             while budget > 0 || (fixedGrid != nil && !gridChunkAssigned),
                 running.count < config.maxConcurrentRequests,
@@ -1821,6 +1871,14 @@ public final class SchedulerV2 {
                 // stay blocked here until the finalize-side correction
                 // (recordSampled + discardPendingSamples) zeroes them.
                 guard rec.pendingSamples == 0 else { break }
+                if let arrivalOrder {
+                    guard arrivalOrder.reads(rec) else {
+                        arrivalOrderPassing = true
+                        wIdx += 1
+                        continue
+                    }
+                    guard arrivalOrderHasSlot(passing: arrivalOrderPassing) else { break }
+                }
                 // Mean-TTFT prefill serialization (opt-in): a full complement
                 // of mid-prefill running rows blocks further admission. FCFS:
                 // a capped head waiter must not be jumped, so the pass ends.
@@ -1947,9 +2005,9 @@ public final class SchedulerV2 {
                     chunk < min(rec.remainingTokens, cell)
                 {
                     break
-                idx += 1
-                continue
-            }
+                    idx += 1
+                    continue
+                }
                 if fair != nil, !fairAdmits(rec, width: chunk) { break }
                 // During a decode-only interleave hold only a single-chunk
                 // finishing waiter is exempt; multi-chunk waiters stay queued.
@@ -2088,17 +2146,20 @@ public final class SchedulerV2 {
             if config.prefillDecodeBudget != nil {
                 // The work budget replaces the static hold debt while ON.
                 decodeOnlyStepsOwed = 0
-            } else if let cap = config.multiDecodeHoldCap, !layerSlicedPrefillEnabled,
-                let schedulableDecodeRowCount, schedulableDecodeRowCount >= 2
-            {
-                decodeOnlyStepsOwed = min(max(0, config.decodeStepsBetweenPrefillChunks), cap)
             } else {
-                decodeOnlyStepsOwed =
-                    layerSlicedPrefillEnabled
-                    ? 0 : max(0, config.decodeStepsBetweenPrefillChunks)
+                decodeOnlyStepsOwed = holdStepsOwed(
+                    after: assignments, writers: schedulableDecodeRowCount ?? 0)
             }
         } else if promptWorkHeld {
             decodeOnlyStepsOwed -= 1
+        }
+        var firstTurnsUndo: CBv2ArrivalOrderFirstTurnsUndo?
+        if prefillRowsAssigned > 0, fair == nil, preemptions.isEmpty,
+            config.prefillDecodeBudget == nil,
+            let added = takeArrivalOrderFirstTurns(owed: decodeOnlyStepsOwed)
+        {
+            decodeOnlyStepsOwed += added.steps
+            firstTurnsUndo = added.undo
         }
         // Opt-in only: a schedulable prompt row left waiting after this
         // plan's admission caps the hold burst. With the switch unset the
@@ -2145,6 +2206,7 @@ public final class SchedulerV2 {
             speculationFallbacks: speculationFallbacks)
         result.promptFinishUndo = deferredFinishes
         result.decodeOnlyStepsOwedBefore = decodeOnlyStepsOwedBefore
+        result.arrivalOrderFirstTurnsUndo = firstTurnsUndo
         if config.prefillDecodeBudget != nil {
             result.prefillDecodeCreditBefore = prefillDecodeCreditBefore
         }
@@ -2159,7 +2221,8 @@ public final class SchedulerV2 {
                 for (id, count) in result.assignments {
                     guard let row = byID[id] else { continue }
                     result.fairRanges[id] = (
-                        row.arrivalSeq, row.preemptionCount, row.numComputedTokens - count)
+                        row.arrivalSeq, row.preemptionCount, row.numComputedTokens - count
+                    )
                 }
             }
             if assignments.isEmpty && preemptions.isEmpty
@@ -2208,6 +2271,19 @@ public final class SchedulerV2 {
             gridPrefillFairShareServed[owner.rec.arrivalSeq, default: 0] += 1
             result.gridPrefillFairShareServedArrival = owner.rec.arrivalSeq
         }
+        if let arrivalOrder {
+            result.arrivalOrderPassedTokensBefore = arrivalOrderPassedTokens
+            if !promptWorkHeld, preemptions.isEmpty, (prefillCap ?? 1) > 0 {
+                let long =
+                    result.assignments.first { $0.id == arrivalOrder.long.id }?.numTokens ?? 0
+                arrivalOrderPassedTokens = Self.arrivalOrderPassed(
+                    arrivalOrderPassedTokens, long: long, short: prefillTokensAssigned - long,
+                    limit: arrivalOrder.shortLimit)
+            }
+        } else if arrivalOrderPassedTokens > 0, !promptWorkHeld {
+            result.arrivalOrderPassedTokensBefore = arrivalOrderPassedTokens
+            arrivalOrderPassedTokens = 0
+        }
         if let fairBatchPolicy, let fairBatchUndo {
             finalizeFairBatchPlan(
                 policy: fairBatchPolicy, undo: fairBatchUndo,
@@ -2245,7 +2321,7 @@ public final class SchedulerV2 {
         switch tokens {
         case 2 ... 2048: return 1
         case 2050 ... 4096 where extended: return 2
-        default: return nil // a one-token tail is a decode row
+        default: return nil  // a one-token tail is a decode row
         }
     }
 
@@ -2273,7 +2349,8 @@ public final class SchedulerV2 {
             let rest = row.remainingTokens
             let start = row.numComputedTokens - count
             if rest == 0 {
-                guard start > 0, !row.promptFinishScratchVeto, row.promptFinishState != .spent else { return }
+                guard start > 0, !row.promptFinishScratchVeto, row.promptFinishState != .spent
+                else { return }
                 finishes += 1
             } else {
                 guard count == 2048, row.promptFinishState == .fresh else { return }
@@ -2284,8 +2361,10 @@ public final class SchedulerV2 {
                 if row.fullSequenceCapacityTokens == nil { nextTokens += cells * 2048 }
             }
             if extended {
-                nextCursors.append(CBv2PromptCursor(
-                    id: id, arrival: row.arrivalSeq, start: rest == 0 ? start : row.numComputedTokens))
+                nextCursors.append(
+                    CBv2PromptCursor(
+                        id: id, arrival: row.arrivalSeq,
+                        start: rest == 0 ? start : row.numComputedTokens))
             }
         }
         guard finishes == 1 || finishes == 2 else { return }
@@ -2293,13 +2372,16 @@ public final class SchedulerV2 {
             // This longer hold is only for staggered, equal-length cold prompts.
             // Each member must already have a nonempty, prior grid range.
             // Do not postpone two cells behind a first KV allocation.
-            guard extended, assignments.allSatisfy({ item in
-                guard let live = byID[item.id] else { return false }
-                return live.numComputedTokens > item.numTokens
-            }), running.allSatisfy({
-                $0.request.promptTokens.count == first.request.promptTokens.count
-                    && $0.promptFinishState == .fresh
-            }) else { return }
+            guard extended,
+                assignments.allSatisfy({ item in
+                    guard let live = byID[item.id] else { return false }
+                    return live.numComputedTokens > item.numTokens
+                }),
+                running.allSatisfy({
+                    $0.request.promptTokens.count == first.request.promptTokens.count
+                        && $0.promptFinishState == .fresh
+                })
+            else { return }
         }
         for row in running {
             if case .oneMore(let expected) = row.promptFinishState {
@@ -2315,9 +2397,10 @@ public final class SchedulerV2 {
         if nextTokens > 0, capacity?.hasHeadroom(additionalTokens: nextTokens) == false { return }
         assignments.removeAll { assignment in
             guard let row = byID[assignment.id], row.remainingTokens == 0 else { return false }
-            deferred.append(CBv2PromptFinishUndo(
-                id: assignment.id, arrival: row.arrivalSeq, prior: row.promptFinishState,
-                startedTwoStep: gap == 2))
+            deferred.append(
+                CBv2PromptFinishUndo(
+                    id: assignment.id, arrival: row.arrivalSeq, prior: row.promptFinishState,
+                    startedTwoStep: gap == 2))
             row.promptFinishState = gap == 2 ? .oneMore(nextCursors) : .spent
             rollbackComputed(id: assignment.id, tokens: assignment.numTokens)
             return true
@@ -2508,7 +2591,8 @@ public final class SchedulerV2 {
                 return nil  // no preemption on behalf of a finishing prompt
             }
         }
-        rec.plannedPrefillChunkSize = rec.prefixReusePlan?.recurrentChunkSize
+        rec.plannedPrefillChunkSize =
+            rec.prefixReusePlan?.recurrentChunkSize
             ?? max(config.plainPrefillChunkSize(hasBidirectionalBlocks: false), grid ?? 0)
         if let waitingIndex {
             waiting.remove(at: waitingIndex)
@@ -2713,6 +2797,8 @@ public final class SchedulerV2 {
             prefillDecodeCredit = plan.prefillDecodeCreditBefore
         }
         if let before = plan.fairShareBefore { fairShareState = before }
+        if let before = plan.arrivalOrderPassedTokensBefore { arrivalOrderPassedTokens = before }
+        if let undo = plan.arrivalOrderFirstTurnsUndo { byID[undo.id]?.firstTurnsLeft = undo.left }
         if let arrival = plan.gridPrefillFairShareServedArrival {
             let remaining = max(0, (gridPrefillFairShareServed[arrival] ?? 1) - 1)
             if remaining == 0 {
@@ -2725,7 +2811,8 @@ public final class SchedulerV2 {
             guard let rec = byID[id] else { continue }
             if let range = plan.fairRanges[id] {
                 guard rec.arrivalSeq == range.arrival, rec.preemptionCount == range.preemptions,
-                    rec.numComputedTokens - n == range.start else { continue }
+                    rec.numComputedTokens - n == range.start
+                else { continue }
             }
             if let undo = plan.demandedCheckpointContinuationUndo[id] {
                 rec.demandedCheckpointContinuation = undo.previous
@@ -2773,7 +2860,8 @@ public final class SchedulerV2 {
             running.allSatisfy({
                 !$0.isPaused && !$0.cancelRequested && !$0.promptFinishScratchVeto
                     && $0.preemptionCount == 0
-                    && ($0.numComputedTokens > 0 || (!paired && $0 === mover && $0.numComputedTokens == 0))
+                    && ($0.numComputedTokens > 0
+                        || (!paired && $0 === mover && $0.numComputedTokens == 0))
             })
         else { return false }
         for undo in plan.promptFinishUndo {
@@ -2876,10 +2964,10 @@ public final class SchedulerV2 {
 
     /// Backpressure: retain the slot, skip scheduling until resumed.
     public func pause(_ id: CBv2RequestID) {
-        byID[id]?.isPaused = true
+        byID[id]?.isBackpressured = true
         if mixedFinishingClaim?.id == id { mixedFinishingClaim = nil }
     }
-    public func resume(_ id: CBv2RequestID) { byID[id]?.isPaused = false }
+    public func resume(_ id: CBv2RequestID) { byID[id]?.isBackpressured = false }
 
     // MARK: Chained-decode eligibility
 
@@ -2936,7 +3024,7 @@ public final class SchedulerV2 {
         let hasDecodeRows = running.contains {
             !$0.isPaused && !$0.cancelRequested && $0.isDecodeReady
         }
-        if hasDecodeRows, decodeOnlyStepsOwed > 0 { return true }
+        if hasDecodeRows, decodeOnlyStepsStillOwed() > 0 { return true }
         if let cap = mixedStepPrefillTokenCap, max(0, cap) == 0 { return true }
         let fixedGrid: Int? =
             prefillChunkAlignment == nil
@@ -3035,6 +3123,9 @@ public final class SchedulerV2 {
         let priority = rec.request.priority
         let idx: Int
         if preemptedRequeue {
+            // Only a running request waits for a short answer: in the queue
+            // nothing would end its wait, and admission passes it over.
+            rec.shortAnswersFirst.leavesTheRunning()
             idx = waiting.firstIndex { $0.request.priority <= priority } ?? waiting.count
         } else {
             idx = waiting.firstIndex { $0.request.priority < priority } ?? waiting.count

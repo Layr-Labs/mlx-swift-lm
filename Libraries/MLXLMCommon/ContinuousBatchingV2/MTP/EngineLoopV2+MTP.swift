@@ -14,6 +14,15 @@ package protocol CBv2SubmittedPrefolds: AnyObject {
     func hasSubmittedPrefolds(_ states: [any CBv2MTPRequestState]) -> Bool
 }
 
+/// One request's second draft can go to the device as soon as its round is read, before the
+/// engine counts and sends the tokens and plans the next round.
+package protocol CBv2MTPSecondDraftFirst: CBv2MTPRequestStatefulDrafter {
+    var submitsSecondDraftFirst: Bool { get }
+    /// The next round's second draft behind its first, for a round just finalized; nil where that
+    /// round most likely won't take it. The round takes it over or drops it with its head row.
+    func secondDraftTargets(requestState: any CBv2MTPRequestState) -> [MLXArray]?
+}
+
 package enum CBv2ThreeRowPrefold {
     package static let enabled =
         Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_B3_EARLY_MOE"] == "1"
@@ -30,6 +39,25 @@ package enum CBv2ThreeRowPrefold {
         rows == 3 && depth == 1 && exact && !serial && !prefill && perRow
             && !copied && !constrained
     }
+}
+
+/// Whether a draft step that was already submitted stays out of the target's submission.
+///
+/// MLX keeps every array handed to `asyncEval` alive until that submission has finished on the
+/// GPU, also one that was evaluated before. Handed over with the target, the drafter's stored
+/// keys and values are therefore held through all of its layers, and the next draft pass, which
+/// is encoded in that time, copies them whole instead of appending in place. The step's own
+/// submission has them in flight already, so the target's needs none of them. The same goes for a
+/// drafter's caches that nothing was appended to since it last handed them out: the second draft
+/// pass is encoded right behind the first step's submission.
+package enum CBv2MTPDraftsSubmittedOnce {
+    /// `DARKBLOOM_QWEN4_MTP_DRAFTS_SUBMITTED_ONCE=1`; off unless it is exactly `1`.
+    static let environmentKey = "DARKBLOOM_QWEN4_MTP_DRAFTS_SUBMITTED_ONCE"
+    static let enabledInProcess =
+        ProcessInfo.processInfo.environment[environmentKey] == "1"
+    /// Tests only (nil: the process's setting).
+    nonisolated(unsafe) static var override: Bool?
+    package static var active: Bool { override ?? enabledInProcess }
 }
 
 enum CBv2PrefoldSubmission {
@@ -190,13 +218,15 @@ extension EngineLoopV2 {
                 sampledReadback: graph.sampledReadback,
                 evalTargets: graph.prefillEvalTargets,
                 computedRanges: Dictionary(
-                    uniqueKeysWithValues: completed
+                    uniqueKeysWithValues:
+                        completed
                         .filter { !graph.unfinishedSliceIDs.contains($0.rec.id) }
                         .map { ($0.rec.id, $0.start ..< ($0.start + $0.count)) }),
                 wallStartedNanos: wallStartedNanos)
             step.logprobSegments = graph.logprobSegments
             step.logitDiagnostics = graph.diagnostics
             step.recurrentEvaluations = graph.recurrentEvaluations
+            step.promptPieceBoundaries = graph.promptPieceBoundaries
             if hybridPrefixCache != nil || completeCheckpointCapture != nil {
                 step.recurrentCheckpointChunkSizes = Dictionary(
                     uniqueKeysWithValues: work.map { ($0.rec.id, $0.rec.plannedPrefillChunkSize) })
@@ -267,6 +297,7 @@ extension EngineLoopV2 {
             if let verify = graph.verify {
                 mtpSpeculateDeviceOutcomeAfterVerify(
                     verify, driver: mtp, earlyContext: earlyContext)
+                mtpDraftAhead(verify, driver: mtp)
             }
             if CBv2StepProfiler.enabled {
                 CBv2StepProfiler.record(
@@ -277,7 +308,7 @@ extension EngineLoopV2 {
                 pendingMTPCopyPrefix = nil
             } else if let prefix = adjacent.prefix, let prediction = adjacent.prediction,
                 let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
-                !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
+                !verify.hasAcceptMask, !verify.settlesGrammar, verify.logprobs == nil,
                 verify.diagnostics.isEmpty, verify.rows[0].id == prediction.id,
                 prefix.requestID == prediction.id, prefix.expectedTokens == prediction.tokens,
                 prefix.expectedPosition == prediction.position,
@@ -297,17 +328,20 @@ extension EngineLoopV2 {
             // Only where the committed tokens are the window's target tokens
             // (`verify.targetTokens`): not under typical acceptance (accepted
             // drafts need not be the target's) nor for a grammar-verified row
-            // (its committed prefix is re-sampled under the grammar); a free
-            // span's targets are already masked.
-            if let verify = graph.verify, !verify.rows.isEmpty, !verify.hasAcceptMask, !verify.hasSiblingFlag,
+            // (its committed prefix is re-sampled under the grammar), unless it
+            // follows the targets (`grammarFollowsTargets`); a free span's
+            // targets are already masked.
+            if let verify = graph.verify, !verify.rows.isEmpty, !verify.hasAcceptMask,
+                !verify.hasSiblingFlag,
                 let stateful = mtp.drafter as? any CBv2MTPRequestStatefulDrafter,
                 Self.mtpPrefoldsWindow(
                     rows: verify.rows.count, perRowCommit: stateful.commitsAcceptedPrefixPerRow),
                 verify.rows.allSatisfy({ row in
                     row.assistantState != nil
                         && Self.mtpPrefoldsRow(
-                            constrained: scheduler.record(for: row.id)?.request
-                                .tokenConstraint != nil,
+                            constrained: !verify.grammarFollowsTargets
+                                && scheduler.record(for: row.id)?.request
+                                    .tokenConstraint != nil,
                             freeSpan: row.freeSpan != nil)
                 })
             {
@@ -322,12 +356,14 @@ extension EngineLoopV2 {
                     func fold() -> [MLXArray]? {
                         guard states.count == verify.rows.count else { return nil }
                         if verify.k == 1, states.count == 3, verify.usedRectangularTarget,
-                            mtp.config.acceptance == .exact, let selection = verify.prefoldSelection,
+                            mtp.config.acceptance == .exact,
+                            let selection = verify.prefoldSelection,
                             let source = stateful as? any CBv2Accept3Source
                         {
                             return source.prefoldAccept3(
                                 targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
-                                draftTokens: verify.draftIDs, requestStates: states, selection: selection)
+                                draftTokens: verify.draftIDs, requestStates: states,
+                                selection: selection)
                         }
                         return stateful.prefoldVerifyWindows(
                             targetHidden: verify.lastHidden, targetTokens: verify.targetTokens,
@@ -335,7 +371,7 @@ extension EngineLoopV2 {
                     }
                     if CBv2ThreeRowPrefold.enabled, states.count == 3,
                         verify.logprobs == nil, verify.diagnostics.isEmpty,
-                        verify.constraintLogits == nil, verify.shortlistIDs == nil,
+                        !verify.settlesGrammar, verify.shortlistIDs == nil,
                         verify.policyTopTwoValues == nil,
                         CBv2ThreeRowPrefold.permits(
                             rows: verify.rows.count, depth: verify.k,
@@ -345,7 +381,9 @@ extension EngineLoopV2 {
                             perRow: stateful.commitsAcceptedPrefixPerRow,
                             copied: states.contains { stateful.roundUsesCopiedDrafts($0) },
                             constrained: verify.rows.contains { row in
-                                guard let r = scheduler.record(for: row.id)?.request else { return true }
+                                guard let r = scheduler.record(for: row.id)?.request else {
+                                    return true
+                                }
                                 return r.tokenConstraint != nil || row.freeSpan != nil
                                     || r.multimodal != nil || r.positionState != nil
                                     || r.sampling.temperature != 0 || r.sampling.topLogprobs != 0
@@ -353,7 +391,8 @@ extension EngineLoopV2 {
                                     || CBv2MTPVerifyPenalties.appliesAny(r.sampling)
                             })
                     {
-                        let scope = CBv2ThreeRowPrefold.Scope(graphEvents: verify.activationWindow?.graphEvents)
+                        let scope = CBv2ThreeRowPrefold.Scope(
+                            graphEvents: verify.activationWindow?.graphEvents)
                         targets = CBv2ThreeRowPrefold.$scope.withValue(scope) { fold() }
                     } else {
                         targets = fold()
@@ -406,7 +445,7 @@ extension EngineLoopV2 {
             var leadAfter = graph.verify?.targetTokens
             if let pairTail, let prediction = adjacent.prediction,
                 let verify = graph.verify, verify.rows.count == 1, verify.k == 3,
-                !verify.hasAcceptMask, verify.constraintLogits == nil, verify.logprobs == nil,
+                !verify.hasAcceptMask, !verify.settlesGrammar, verify.logprobs == nil,
                 verify.diagnostics.isEmpty, verify.rows[0].id == prediction.id,
                 let kvState = kvStates[prediction.id],
                 Self.positionOffset(kvState) == prediction.position,
@@ -536,7 +575,7 @@ extension EngineLoopV2 {
             // On any mismatch the next round discards it with zero rollback.
             if let verify = graph.verify, verify.rows.count == 1, !verify.hasAcceptMask,
                 !adjacent.started, pairFill != nil || !consumingPair,
-                verify.constraintLogits == nil, verify.logprobs == nil,
+                !verify.settlesGrammar, verify.logprobs == nil,
                 verify.diagnostics.isEmpty,
                 CBv2DeferredHostFill.current == nil,
                 mtp.config.acceptance == .exact,

@@ -75,7 +75,8 @@ struct Inkling2DSparkTargetEngineTests {
         model.prepareDerivedWeights()
         return Inkling2DSparkDrafter(
             model: model, target: target, requiredVerificationMode: .rectangularExact,
-            commitsAcceptedPrefixPerRow: true)
+            commitsAcceptedPrefixPerRow: true
+        ).withServingLimits()
     }
 
     static func engine(

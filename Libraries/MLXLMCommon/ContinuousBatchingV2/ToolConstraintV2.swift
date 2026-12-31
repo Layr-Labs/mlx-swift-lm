@@ -37,6 +37,11 @@ public protocol CBv2TokenConstraint: AnyObject, Sendable {
     /// impossible state.
     func allowedTokenIDs(state: Int, remainingTokens: Int) -> [Int]
 
+    /// Whether `allowedTokenIDs(state:remainingTokens:)` holds `tokenID`, for a
+    /// constraint that can tell without building the set; nil (the default)
+    /// builds it. The answer must be exactly that set's, and as pure.
+    func allows(state: Int, remainingTokens: Int, tokenID: Int) -> Bool?
+
     /// Advance after the engine materializes and confirms one sampled token.
     /// Returning nil means the sampled token was not a valid transition.
     func nextState(state: Int, tokenID: Int) -> Int?
@@ -70,10 +75,11 @@ public protocol CBv2TokenConstraint: AnyObject, Sendable {
 
     /// Opt-in to batched grammar-aware MTP verification: the engine may build
     /// the allowed masks for every verified column from the draft prefix
-    /// before sampling, then read all sampled columns back together. Requires
-    /// pure transitions: `previewNextState` must return exactly the state
-    /// `nextState` would return for that `(state, tokenID)` without mutating
-    /// the automaton (no interning, cache or counter changes), and
+    /// before sampling (at finalize, or inside the verify step), then read all
+    /// sampled columns back together. Requires pure transitions:
+    /// `previewNextState` must lead to exactly the state `nextState` would
+    /// return for that `(state, tokenID)` without changing what any later call
+    /// for a confirmed state returns, and
     /// `allowedTokenIDs`, `leavesUnmasked` and `maskCacheKey` must stay pure
     /// for the speculative states and budgets those preview walks reach
     /// (some of which are later discarded on a draft mismatch or failure).
@@ -86,7 +92,10 @@ public protocol CBv2TokenConstraint: AnyObject, Sendable {
 
     /// Pure preview of `nextState(state:tokenID:)` for
     /// `allowsSpeculativeGrammarPreview` constraints. Returns exactly what
-    /// `nextState(state:tokenID:)` would return for that pair: nil when that
+    /// `nextState(state:tokenID:)` would return for that pair, or, for a state
+    /// that no confirmed token has reached yet, an id of its own that stands
+    /// for it (the same allowed sets, keys and previews) while the step is
+    /// built and is never handed to `nextState`: nil when that
     /// transition has no next state, and a non-nil state whenever `nextState`
     /// would accept the token. nil is not an "unsupported preview" signal;
     /// an implementation that cannot provide pure equality must leave
@@ -95,6 +104,7 @@ public protocol CBv2TokenConstraint: AnyObject, Sendable {
 }
 
 extension CBv2TokenConstraint {
+    public func allows(state: Int, remainingTokens: Int, tokenID: Int) -> Bool? { nil }
     public func maskCacheKey(state: Int, remainingTokens: Int) -> Int? { nil }
     public func leavesUnmasked(state: Int) -> Bool { false }
     public var allowsChainedDecode: Bool { false }
@@ -103,7 +113,9 @@ extension CBv2TokenConstraint {
 }
 
 /// A grammar with opaque spans that can use MTP without previewing mutable state.
-/// Masks in these spans must be independent of the positive remaining budget.
+/// A mask in these spans may depend on the positive remaining budget only when
+/// `maskCacheKey` tells the budgets apart: MTP then accepts no draft past the
+/// change.
 public protocol CBv2FreeSpanTokenConstraint: CBv2TokenConstraint {
     /// Whether this committed state is an opaque span. False keeps ordinary decoding.
     func isFreeSpan(state: Int) -> Bool

@@ -522,6 +522,28 @@ struct CBv2QwenMTPIntegrationTests {
         #expect(driver.metricsSnapshot().costInputs.first { $0.depth == 0 }?.samples == 2)
     }
 
+    @Test("plain-token accounting follows the engine's own setting, else the process switch")
+    func plainTokenAccountingIsPerEngine() throws {
+        func plainTokens(_ setting: Bool?) throws -> Int {
+            let model = QwenMTPFixtureModel()
+            let drafter = QwenMTPFixtureDrafter(
+                target: model, correctionOffset: 0, targetPrefix: true, maxDraft: 4)
+            var config = CBv2MTPConfig(enabled: true, maxDraftTokens: 4, maxSpeculativeBatch: 1)
+            config.countsPlainEmissions = setting
+            let driver = try #require(
+                CBv2MTPRoundDriver.build(model: model, drafter: drafter, config: config))
+            driver.recordPlainEmittedToken()
+            let metrics = driver.metricsSnapshot()
+            #expect(metrics.countsPlainEmissions == (metrics.plainEmittedTokens == 1))
+            return metrics.plainEmittedTokens
+        }
+        #expect(CBv2MTPConfig().countsPlainEmissions == nil)
+        #expect(CBv2MTPConfig().defersRecurrentCommits == nil)
+        #expect(try plainTokens(true) == 1)
+        #expect(try plainTokens(false) == 0)
+        #expect(try plainTokens(nil) == (CBv2MTPRoundDriver.envEmittedAccounting ? 1 : 0))
+    }
+
     @Test("a cold positive-depth cost is re-measured instead of parking the policy at zero")
     func coldRoundCostIsRemeasured() throws {
         let model = QwenMTPFixtureModel()
@@ -2349,7 +2371,8 @@ struct CBv2QwenMTPIntegrationTests {
         #expect(observedModel.hiddenPositionIDs == controlModel.hiddenPositionIDs)
         if mode == .rectangular {
             withKnownIssue(
-                "Rectangular Qwen MTP tracing adds top-two reductions; 0.11.1", isIntermittent: false
+                "Rectangular Qwen MTP tracing adds top-two reductions; 0.11.1",
+                isIntermittent: false
             ) {
                 #expect(
                     observedModel.topTwoCalls == controlModel.topTwoCalls,
@@ -2358,7 +2381,8 @@ struct CBv2QwenMTPIntegrationTests {
         }
         #expect(snapshot.omittedRecords == 0)
         try withKnownIssue(
-            "Rectangular Qwen MTP omits rejected and confirmed logit records; 0.11.1", isIntermittent: false
+            "Rectangular Qwen MTP omits rejected and confirmed logit records; 0.11.1",
+            isIntermittent: false
         ) {
             #expect(snapshot.records.contains { $0.outcome == "speculative_suffix" })
             let confirmed = try #require(snapshot.records.first { $0.outcome == "confirmed" })
@@ -2368,8 +2392,13 @@ struct CBv2QwenMTPIntegrationTests {
             #expect(confirmed.topTwoIDs[0] == actual.tokens[3])
             #expect(confirmed.seedToken == actual.tokens[confirmed.outputBase - 1])
             #expect(confirmed.cacheOffset == 3 + confirmed.outputBase - 1)
-            #expect(confirmed.phase == (mode == .rectangular ? "rectangular_verify" : "serial_verify"))
-        } when: { mode == .rectangular } matching: { _ in snapshot.records.isEmpty }
+            #expect(
+                confirmed.phase == (mode == .rectangular ? "rectangular_verify" : "serial_verify"))
+        } when: {
+            mode == .rectangular
+        } matching: { _ in
+            snapshot.records.isEmpty
+        }
         #expect(try observed.takeLogitDiagnosticSnapshot()?.records.isEmpty == true)
         try observed.configureLogitDiagnostic(nil)
         #expect(try observed.takeLogitDiagnosticSnapshot() == nil)

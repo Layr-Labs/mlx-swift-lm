@@ -24,6 +24,10 @@ public enum ExactGeGLU {
     /// 4's fused feed-forward middle). Elsewhere `compiledGeGLU` keeps its
     /// contract: shape-agnostic compilation and gradients.
     @TaskLocal public static var inScope = false
+    /// Set with `inScope` by a caller that wants a joined `[gate | up]` read in place.
+    @TaskLocal public static var joinedInScope = false
+    /// Tests only: observes every joined launch a forward builds.
+    @TaskLocal static var joinedLaunchObserverForTesting: (@Sendable () -> Void)?
 
     /// The widest call covered (decode-shaped rows: 16 tokens of a dense MLP
     /// or of 8 experts). Prompt chunks keep `compiledGeGLU`.
@@ -55,6 +59,27 @@ public enum ExactGeGLU {
             template: [("T", gate.dtype)],
             grid: (gate.size, 1, 1), threadGroup: (min(256, max(1, gate.size)), 1, 1),
             outputShapes: [gate.shape], outputDTypes: [gate.dtype])[0]
+    }
+
+    /// `supports` for gate and up side by side in the last axis, inside `joinedInScope`.
+    public static func supports(joined: MLXArray) -> Bool {
+        guard joinedInScope, inScope, isEnabled, Device.defaultDevice().deviceType == .gpu,
+            joined.dim(-1) % 2 == 0, joined.size <= 2 * maximumElements
+        else { return false }
+        return Verification.shared.known(joined.dtype) == true
+    }
+
+    /// `apply` of the two halves of `joined`'s last axis, without slicing (and
+    /// so copying) them; call only where `supports(joined:)` holds.
+    public static func apply(joined: MLXArray) -> MLXArray {
+        joinedLaunchObserverForTesting?()
+        let width = joined.dim(-1) / 2
+        return joinedKernel(
+            [joined, Constants.shared.values],
+            template: [("T", joined.dtype), ("W", width)],
+            grid: (joined.size / 2, 1, 1), threadGroup: (min(256, max(1, joined.size / 2)), 1, 1),
+            outputShapes: [Array(joined.shape.dropLast()) + [width]],
+            outputDTypes: [joined.dtype])[0]
     }
 
     /// `[0.5, 1, sqrt(2 / pi), 0.044715]` as the Float scalars Swift computes.
@@ -103,8 +128,15 @@ public enum ExactGeGLU {
                 let up = MLXArray(ups).asType(dtype)
                 let expected = compiledGeGLU(gate, up)
                 let actual = apply(gate, up)
-                eval(expected, actual)
-                if expected.asData(access: .copy).data != actual.asData(access: .copy).data {
+                let halves = [gate.reshaped(8, -1), up.reshaped(8, -1)]
+                let joined = $joinedLaunchObserverForTesting.withValue(nil) {
+                    apply(joined: concatenated(halves, axis: 1)).reshaped(-1)
+                }
+                eval(expected, actual, joined)
+                let bytes = expected.asData(access: .copy).data
+                if bytes != actual.asData(access: .copy).data
+                    || bytes != joined.asData(access: .copy).data
+                {
                     return false
                 }
             }
@@ -112,25 +144,35 @@ public enum ExactGeGLU {
         }
     }
 
-    // compiledGeGLU's ops in its grouping, each rounded to T.
     private static let kernel = MLXFast.metalKernel(
         name: "exact_geglu", inputNames: ["gate", "up", "c"], outputNames: ["out"],
-        source: """
-            const uint i = thread_position_in_grid.x;
-            const T c_half = static_cast<T>(c[0]);
-            const T c_one = static_cast<T>(c[1]);
-            const T c_k = static_cast<T>(c[2]);
-            const T c_cubic = static_cast<T>(c[3]);
-            const T x = gate[i];
-            const T t1 = c_cubic * x;
-            const T t2 = t1 * x;
-            const T t3 = t2 * x;
-            const T s = x + t3;
-            const T u = c_k * s;
-            const T th = static_cast<T>(metal::precise::tanh(static_cast<float>(u)));
-            const T w = c_one + th;
-            const T y = c_half * x;
-            const T z = y * w;
-            out[i] = z * up[i];
-            """)
+        source: source(gate: "gate[i]", up: "up[i]"))
+
+    private static let joinedKernel = MLXFast.metalKernel(
+        name: "exact_geglu_joined", inputNames: ["joined", "c"], outputNames: ["out"],
+        source: source(
+            gate: "joined[size_t(i / W) * 2 * W + i % W]",
+            up: "joined[size_t(i / W) * 2 * W + W + i % W]"))
+
+    // compiledGeGLU's ops in its grouping, each rounded to T.
+    private static func source(gate: String, up: String) -> String {
+        """
+        const uint i = thread_position_in_grid.x;
+        const T c_half = static_cast<T>(c[0]);
+        const T c_one = static_cast<T>(c[1]);
+        const T c_k = static_cast<T>(c[2]);
+        const T c_cubic = static_cast<T>(c[3]);
+        const T x = \(gate);
+        const T t1 = c_cubic * x;
+        const T t2 = t1 * x;
+        const T t3 = t2 * x;
+        const T s = x + t3;
+        const T u = c_k * s;
+        const T th = static_cast<T>(metal::precise::tanh(static_cast<float>(u)));
+        const T w = c_one + th;
+        const T y = c_half * x;
+        const T z = y * w;
+        out[i] = z * \(up);
+        """
+    }
 }

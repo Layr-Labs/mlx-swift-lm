@@ -1138,10 +1138,24 @@ public final class PagedSequenceKV: CBv2SequenceKV, CBv2PagedSpeculativeRow, CBv
         precondition(supportsQwen4SelectedBlockGather)
         let group = pool.group(groupKey)
         let plan = ensureSelectedGatherPlan()
+        if PagedJointSelectedGather.active, gatherV2, selected.ndim == 3,
+            let rows = PagedJointSelectedGather.gather(
+                group: group,
+                requests: [jointGatherRequest(offset: queryOffset, keyTokens: keyTokens)],
+                selected: selected, width: selected.dim(1), headsFirst: true)
+        {
+            return PagedSelectedBlockGather.keysAndValues(rows, views: true)
+        }
         return PagedSelectedBlockGather.gather(
             group: group, plan: plan, selected: selected,
             queryOffset: queryOffset, keyTokens: keyTokens, length: absoluteOffset,
             vectorized: gatherV2)
+    }
+
+    func jointGatherRequest(offset: Int, keyTokens: Int) -> PagedJointSelectedGather.Request {
+        .init(
+            plan: ensureSelectedGatherPlan(), offset: offset, keyTokens: keyTokens,
+            length: absoluteOffset)
     }
 
     /// Tests: the table version the selected-gather plan was built for (-1

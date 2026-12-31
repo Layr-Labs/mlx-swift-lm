@@ -44,6 +44,22 @@ enum CBv2AttentionV1 {
         return value
     }()
 
+    /// Query blocks of equal shape that one composed SDPA call may cover
+    /// (`PagedLayerCache.batchedQueryBlockLimit`, head_dim 256 on NAX). Four
+    /// reach nearly the speed of sixteen and hold a quarter of their scores.
+    /// `DARKBLOOM_GEMMA4_PREFILL_BLOCK_GROUP` takes 1 through 16; `0` or `1`
+    /// restores one call per block. Unset: 4 on an M5 Ultra, the only chip it
+    /// was timed on, one call per block elsewhere. Read once per process.
+    static let composedBlockGroup = blockGroup(
+        ProcessInfo.processInfo.environment["DARKBLOOM_GEMMA4_PREFILL_BLOCK_GROUP"])
+
+    static func blockGroup(_ raw: String?, gpu: String = Qwen4ExpInexactOptIn.gpuName) -> Int {
+        guard let raw, let value = Int(raw.trimmingCharacters(in: .whitespaces)),
+            (0 ... 16).contains(value)
+        else { return gpu == "Apple M5 Ultra" ? 4 : 1 }
+        return value
+    }
+
     /// Whether a chunk of `L` queries should be split into blocks. Single
     /// queries (decode) and chunks already at or below the block width take
     /// the unchanged single-call path, so decode is provably untouched.
@@ -815,8 +831,9 @@ enum CBv2AttentionV1 {
             }
             // Submit completed query blocks early, keeping the parent's exact block
             // boundaries, causal masks, K/V from zero, kernel and reduction order.
-            if streamFullHistory, CBv2LongContextAttentionPlan.shouldSubmit(
-                completed: outputs.count, remainingQueries: newTokenCount - offset - count)
+            if streamFullHistory,
+                CBv2LongContextAttentionPlan.shouldSubmit(
+                    completed: outputs.count, remainingQueries: newTokenCount - offset - count)
             {
                 asyncEval(Array(outputs.suffix(2)))
             }

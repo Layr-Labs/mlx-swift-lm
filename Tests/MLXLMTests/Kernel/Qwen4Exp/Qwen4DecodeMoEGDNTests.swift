@@ -1078,6 +1078,67 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
         }
     }
 
+    /// Two prompt windows with the routed experts read once
+    /// (`Qwen4ExpSparseMoePrefill.applyPair`) return each window's own bytes, on
+    /// the ordinary tiles and on the register kernel's; a last window too short
+    /// for the sorted route alone is declined.
+    func testQwen4MoEPrefillPairKeepsEachWindowsBytes() throws {
+        try skipUnlessNAXDeviceTests()
+        try skipUnlessExactSharedGate()
+        let block = try qwen4A3BMoE(seed: 197)
+        Qwen4ExpNAXGateUp.resetForTesting()
+        XCTAssertEqual(Qwen4ExpMoEPrefillCombine.preCheck().failed, 0)
+        func window(_ rows: Int, _ seed: UInt64, _ scale: Float) -> MLXArray {
+            let x = withRandomState(MLXRandom.RandomState(seed: seed)) {
+                // Half of the rows share a direction: a few crowded experts.
+                let common = MLXRandom.normal([1, 1, 2048])
+                let share = (MLXArray(0 ..< rows) .< rows / 2).asType(.float32)
+                    .reshaped([1, rows, 1])
+                return (MLXRandom.normal([1, rows, 2048]) * scale + common * share)
+                    .asType(.bfloat16)
+            }
+            eval(x)
+            return x
+        }
+        let first = window(2048, 9_801, 0.8)
+        try Qwen4ExpSparseMoePrefill.$enabledOverride.withValue(true) {
+            XCTAssertNil(Qwen4ExpSparseMoePrefill.applyPair(block, first, window(127, 9_802, 0.8)))
+            for fast in [false, true] {
+                Qwen4ExpPrefillMoERegFast.$prepareOverride.withValue(fast) {
+                    Qwen4ExpPrefillMoENax.$wideRowsOverride.withValue(fast) {
+                        for tokens in [512, 1024, 128] {
+                            _ = Qwen4ExpPrefillMoENax.$preparing.withValue(true) {
+                                Qwen4ExpSparseMoePrefill.apply(block, window(tokens, 9_803, 1))
+                                    .map { eval($0) }
+                            }
+                        }
+                        if fast {
+                            XCTAssertTrue(Qwen4ExpPrefillMoERegFast.prepare(block: block))
+                        }
+                    }
+                }
+                try Qwen4ExpPrefillMoERegFast.$prepareOverride.withValue(fast) {
+                    try Qwen4ExpPrefillMoENax.$wideRowsOverride.withValue(fast) {
+                        XCTAssertEqual(Qwen4ExpPrefillMoERegFast.applies(tokens: 3000), fast)
+                        for (index, rows) in [128, 129, 407, 768, 769, 1500, 2047, 2048]
+                            .enumerated()
+                        {
+                            let second = window(rows, UInt64(9_810 + index), 0.4)
+                            let pair = try XCTUnwrap(
+                                Qwen4ExpSparseMoePrefill.applyPair(block, first, second), "\(rows)")
+                            let alone = try [first, second].map {
+                                try XCTUnwrap(Qwen4ExpSparseMoePrefill.apply(block, $0))
+                            }
+                            eval([pair.first, pair.second] + alone)
+                            assertBitIdentical(pair.first, alone[0], "2048+\(rows) fast=\(fast)")
+                            assertBitIdentical(pair.second, alone[1], "2048+\(rows) fast=\(fast)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testQwen4CompiledMoEDecodeKeepsBytes() throws {
         XCTAssertTrue(
             Qwen4ExpCompiledMoE.enabled(environment: [:])
@@ -1612,6 +1673,95 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                             dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
                             eps: gdn.norm.eps, keyHeads: 16, valueHeads: 32)
                     }, "kill switch")
+            }
+        }
+    }
+
+    func testQwen4GDNStatesInPlaceSwitch() {
+        let key = "DARKBLOOM_QWEN4_GDN_STATES_IN_PLACE"
+        for value in [nil, "", "1", "on", "other"] {
+            XCTAssertTrue(
+                Qwen4ExpGDNFusedStep.statesInPlace(environment: value.map { [key: $0] } ?? [:]))
+        }
+        for value in ["0", " Off ", "false", "no"] {
+            XCTAssertFalse(Qwen4ExpGDNFusedStep.statesInPlace(environment: [key: value]))
+        }
+        for vector in [false, true] {
+            let source = Qwen4ExpGDNFusedStep.inPlaceRowsSource(vector: vector)
+            for row in 0 ..< Qwen4ExpGDNFusedStep.maximumInPlaceStateRows {
+                XCTAssertTrue(source.contains("row_strides = state_in\(row)_strides;"))
+            }
+        }
+    }
+
+    /// Two to four rows reading their FP32 states in place against the copies
+    /// and against one concatenated state: the same output, conv stack and
+    /// state stack bits. The states are what a cohort hands back (views of one
+    /// `[rows, steps, ...]` stack), a transposed state, a state one element
+    /// off a 16-byte boundary and one with every second key of a wider array.
+    func testQwen4GDNStatesInPlaceKeepTheCopiedLaunchBits() throws {
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()),
+            "Qwen4ExpGDNFusedStep is not verified on this GPU family")
+        let gdn = try qwen4A3BHeadGDN(seed: 131)
+        let qScale = Qwen35DecodeFusions.qkScales(headDim: 128, dtype: .bfloat16).k
+        for rows in 2 ... 5 {
+            for steps in [1, 2, 3] {
+                let seed = UInt64(5_100 + rows * 10 + steps)
+                let (conv, input, stack, wide) = withRandomState(MLXRandom.RandomState(seed: seed))
+                {
+                    (
+                        MLXRandom.normal([rows, 3, gdn.convDim]).asType(.bfloat16),
+                        (MLXRandom.normal([rows, steps, 512]) * 0.5).asType(.bfloat16),
+                        (MLXRandom.normal([rows, 2, 32, 128, 128]) * 0.1).asType(.float32),
+                        (MLXRandom.normal([1, 32, 128, 257]) * 0.1).asType(.float32)
+                    )
+                }
+                let views = (0 ..< rows).map { row in
+                    stack[row ..< row + 1].reshaped(2, 32, 128, 128)[row % 2 ..< row % 2 + 1]
+                }
+                var mixed = views
+                mixed[0] = views[0].swappedAxes(2, 3)
+                mixed[1] = wide[0..., 0..., 0..., 1 ..< 129]
+                if rows > 2 { mixed[2] = wide[0..., 0..., 0..., .stride(to: 256, by: 2)] }
+                eval([conv, input] + views + mixed)
+                let p = gdn.projectInputs(input, B: rows, S: steps)
+                func run(_ states: [MLXArray], inPlace: Bool) throws -> [MLXArray] {
+                    let out = try XCTUnwrap(
+                        Qwen4ExpGDNFusedStep.$statesInPlaceOverride.withValue(inPlace) {
+                            Qwen4ExpGDNFusedStep.apply(
+                                qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: conv,
+                                convWeight: gdn.conv1d.weight, ssmRows: states, aLog: gdn.aLog,
+                                dtBias: gdn.dtBias, qScale: qScale, normWeight: gdn.norm.weight,
+                                eps: gdn.norm.eps, keyHeads: 16, valueHeads: 32)
+                        })
+                    return [out.normed, out.convStack, out.stateStack]
+                }
+                for (name, states) in [("views", views), ("mixed", mixed)] {
+                    let joined = try XCTUnwrap(
+                        Qwen4ExpGDNFusedStep.apply(
+                            qkv: p.qkv, z: p.z, a: p.a, b: p.b, convState: conv,
+                            convWeight: gdn.conv1d.weight, ssm: concatenated(states, axis: 0),
+                            aLog: gdn.aLog, dtBias: gdn.dtBias, qScale: qScale,
+                            normWeight: gdn.norm.weight, eps: gdn.norm.eps, keyHeads: 16,
+                            valueHeads: 32))
+                    let want = [joined.normed, joined.convStack, joined.stateStack]
+                    for vector in [false, true] {
+                        try Qwen4ExpGDNVecState.$scope.withValue(vector) {
+                            let own = try run(states, inPlace: true)
+                            let copied = try run(states, inPlace: false)
+                            eval(own + copied + want)
+                            for (index, part) in ["output", "conv stack", "state stack"]
+                                .enumerated()
+                            {
+                                let label =
+                                    "\(part) rows=\(rows) S=\(steps) \(name) vector=\(vector)"
+                                assertBitIdentical(own[index], want[index], label)
+                                assertBitIdentical(copied[index], want[index], label + " copied")
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2211,8 +2361,10 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
     // Exercise a real B1 kernel decline after ordinary verification. Also run
     // with DARKBLOOM_QWEN4_GDN_STACKED_VERIFY=0 in a fresh process.
     func testSingletonGDNDeclineKeepsPLEReplay() throws {
-        try XCTSkipUnless(ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
-        try XCTSkipUnless(ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()))
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["DARKBLOOM_EXCLUSIVE_NATIVE_GPU_TEST"] == "1")
+        try XCTSkipUnless(
+            ResidualRMSNorm.verifiedFamilies.contains(AffineQuantizedVectors.family()))
         let gdn = try qwen4A3BHeadGDN(seed: 181)
         let check = Qwen4ExpGDNDeferred.selfCheck(gdn)
         XCTAssertGreaterThan(check.checked, 0)
@@ -2225,14 +2377,16 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             let ple = try KernelTests.Qwen4ExpPLEMmapTests.layer(config)
             defer { ple.releaseExternalResources() }
             let pleIndex = Qwen4ExpNGramGeometry.recurrentLayerIndex(0)
-            let spec = CBv2RecurrentStateSpec(layers: [
-                CBv2RecurrentLayerStateSpec(
-                    modelLayerIndex: 0, convShape: [1, 3, gdn.convDim], convDType: .bfloat16,
-                    ssmShape: [1, gdn.numVHeads, 128, 128], ssmDType: .float32)
-            ] + config.cbv2RecurrentStateSpec().layers)
+            let spec = CBv2RecurrentStateSpec(
+                layers: [
+                    CBv2RecurrentLayerStateSpec(
+                        modelLayerIndex: 0, convShape: [1, 3, gdn.convDim], convDType: .bfloat16,
+                        ssmShape: [1, gdn.numVHeads, 128, 128], ssmDType: .float32)
+                ] + config.cbv2RecurrentStateSpec().layers)
             for width in 2 ... 4 {
                 let hidden = MLXArray.ones([1, width, 512], dtype: .bfloat16)
-                let pleHidden = MLXArray.ones([1, width, config.hcCount * config.hiddenSize], dtype: .bfloat16)
+                let pleHidden = MLXArray.ones(
+                    [1, width, config.hcCount * config.hiddenSize], dtype: .bfloat16)
                 let ids = MLXArray.ones([1, width], dtype: .int32)
                 for keep in 1 ... width {
                     for pleFirst in [true, false] {
@@ -2240,12 +2394,14 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
                         let evaluation = try state.bind()
                         func runPLE() {
                             _ = ple.cbv2ForwardCaptured(
-                                pleHidden, inputIds: ids, recurrentState: [evaluation], addResidual: false)
+                                pleHidden, inputIds: ids, recurrentState: [evaluation],
+                                addResidual: false)
                         }
                         if pleFirst { runPLE() }
                         Qwen4ExpGDNFusedStep.$verifyOverride.withValue(false) {
-                            XCTAssertNil(gdn.qwen4DeferredVerify(
-                                hidden, modelLayerIndex: 0, recurrentState: [evaluation]))
+                            XCTAssertNil(
+                                gdn.qwen4DeferredVerify(
+                                    hidden, modelLayerIndex: 0, recurrentState: [evaluation]))
                             _ = gdn.cbv2ForwardCaptured(
                                 hidden, modelLayerIndex: 0, recurrentState: [evaluation],
                                 preferCapturedStacks: true)
@@ -2588,6 +2744,138 @@ final class Qwen4DecodeMoEGDNTests: XCTestCase {
             assertBitIdentical(fusedQueries, referenceQueries, "queries " + label)
             assertBitIdentical(fused.rawKeys, reference.rawKeys, "raw keys " + label)
         }
+    }
+
+    func testQwen4PooledKeyKernelSwitch() {
+        let key = "DARKBLOOM_QWEN4_QSA_POOLED_KEY_KERNEL"
+        for value in [nil, "", "0", "off", "other"] {
+            XCTAssertFalse(
+                Qwen4ExpPooledKeyKernel.enabled(environment: value.map { [key: $0] } ?? [:]))
+        }
+        for value in ["1", " On ", "true", "yes"] {
+            XCTAssertTrue(Qwen4ExpPooledKeyKernel.enabled(environment: [key: value]))
+        }
+    }
+
+    /// The one-launch pooled index key against the mean, norm and rotation
+    /// ops: one to four blocks at positions up to 262K, keys whose magnitudes
+    /// spread over 24 powers of two (the order of the FP32 sum shows), and
+    /// keys and positions read through offsets and strides. Then the pooled
+    /// bank a decode window extends, and the shapes that keep the ops.
+    func testQwen4PooledKeyKernelMatchesModuleOps() throws {
+        var config = Qwen4ExpTextConfiguration()
+        config.modelType = "qwen4_moe_text"
+        config.hiddenSize = 2048
+        config.attentionHeads = 16
+        config.kvHeads = 2
+        config.headDim = 256
+        let attention = Qwen4ExpAttention(config)
+        let normWeight = withRandomState(MLXRandom.RandomState(seed: 4_401)) {
+            (MLXRandom.normal([128]) * 0.1).asType(.bfloat16)
+        }
+        attention.update(
+            parameters: ModuleParameters.unflattened([
+                ("indexer.k_layernorm.weight", normWeight)
+            ]))
+        eval(attention)
+        let source = try XCTUnwrap(attention.pooledKeySource)
+        let norm: (MLXArray) -> MLXArray = { attention.indexer.kLayerNorm($0) }
+        let rope: (MLXArray, MLXArray) -> MLXArray = { states, positions in
+            attention.mrope.apply(queries: states, keys: states, positionIds: positions).0
+        }
+        func pool(
+            _ keys: MLXArray, _ positions: MLXArray, _ start: Int, _ stop: Int, fused: Bool
+        ) -> MLXArray {
+            Qwen4ExpPooledKeyKernel.$enabledOverride.withValue(fused) {
+                Qwen4ExpGatheredQSA.poolCompletedIndexKeys(
+                    indexKeys: keys, indexPositionIds: positions, compressRatio: 4,
+                    indexKeyNorm: norm, applyIndexRope: rope, fused: source,
+                    startBlock: start, stopBlock: stop)
+            }
+        }
+        func applies(_ keys: MLXArray, _ positions: MLXArray, _ start: Int, _ stop: Int) -> Bool {
+            Qwen4ExpPooledKeyKernel.$enabledOverride.withValue(true) {
+                Qwen4ExpPooledKeyKernel.apply(
+                    indexKeys: keys, positions: positions, source: source, compressRatio: 4,
+                    startBlock: start, stopBlock: stop) != nil
+            }
+        }
+        for (index, first) in [0, 2_044, 4_096, 131_068, 262_100].enumerated() {
+            for dtype in [DType.bfloat16, .float16] {
+                let (wide, spread) = withRandomState(
+                    MLXRandom.RandomState(seed: UInt64(4_410 + index))
+                ) {
+                    (
+                        MLXRandom.normal([1, 80, 256]),
+                        pow(
+                            MLXArray(Float(2)),
+                            MLXRandom.uniform(low: Float(-12), high: Float(12), [1, 80, 256]))
+                    )
+                }
+                let ramp = MLXArray((0 ..< 80).map { Int32(first + $0) }, [1, 80])
+                let own = wide[0..., 0 ..< 40, 0 ..< 128].asType(dtype)
+                let far = (wide * spread).asType(dtype)
+                eval(own, far, ramp)
+                let positions = ramp[0..., 0 ..< 40]
+                for (name, keys) in [
+                    ("own", contiguous(own)), ("spread", far[0..., 0 ..< 40, 0 ..< 128]),
+                    ("offset", far[0..., 40 ..< 80, 128 ..< 256]),
+                    ("strided", far[0..., .stride(to: 80, by: 2), .stride(to: 256, by: 2)]),
+                ] {
+                    for (start, stop) in [(0, 1), (3, 4), (9, 10), (4, 6), (5, 8), (6, 10)] {
+                        XCTAssertTrue(applies(keys, positions, start, stop))
+                        let got = pool(keys, positions, start, stop, fused: true)
+                        let want = pool(keys, positions, start, stop, fused: false)
+                        eval(got, want)
+                        assertBitIdentical(
+                            got, want, "\(name) \(dtype) first=\(first) blocks=\(start)..<\(stop)")
+                    }
+                }
+            }
+        }
+        // A decode window's bank: a grown bank and one with room.
+        let keys = withRandomState(MLXRandom.RandomState(seed: 4_450)) {
+            MLXRandom.normal([1, 48, 128]).asType(.bfloat16)
+        }
+        let ramp = MLXArray((0 ..< 48).map { Int32(8_192 + $0) }, [1, 48])
+        for blocks in [10, 11] {
+            var banks: [MLXArray] = []
+            for fused in [true, false] {
+                let stored = pool(keys, ramp, 0, 10, fused: false)
+                let bank =
+                    blocks == 10
+                    ? stored
+                    : concatenated(
+                        [stored, MLXArray.zeros([1, 6, 128], dtype: .bfloat16)], axis: 1)
+                let extended = Qwen4ExpPooledKeyKernel.$enabledOverride.withValue(fused) {
+                    Qwen4ExpPooledIndex.extend(
+                        stored: bank, storedBlocks: blocks, indexKeys: keys,
+                        indexPositionIds: ramp, compressRatio: 4, indexKeyNorm: norm,
+                        applyIndexRope: rope, fusedKey: source)
+                }
+                XCTAssertEqual(extended.blocks, 12)
+                banks.append(try XCTUnwrap(extended.keys)[0..., 0 ..< 12, 0...])
+            }
+            eval(banks)
+            assertBitIdentical(banks[0], banks[1], "bank from \(blocks) blocks")
+        }
+        // The load check runs the kernel itself: another norm fails it, and so
+        // does a source the kernel declines, which serves the ops.
+        XCTAssertTrue(Qwen4ExpPooledKeyKernel.matchesOps(attention, source: source))
+        let otherNorm = Qwen4ExpPooledKeyKernel.Source(
+            weight: normWeight + MLXArray(0.5, dtype: .bfloat16), eps: source.eps,
+            invFreq: source.invFreq, rotaryDim: source.rotaryDim)
+        XCTAssertFalse(Qwen4ExpPooledKeyKernel.matchesOps(attention, source: otherNorm))
+        let declined = Qwen4ExpPooledKeyKernel.Source(
+            weight: source.weight, eps: source.eps, invFreq: source.invFreq[0 ..< 8],
+            rotaryDim: source.rotaryDim)
+        XCTAssertFalse(Qwen4ExpPooledKeyKernel.matchesOps(attention, source: declined))
+        let planes = broadcast(ramp[.newAxis, 0..., 0...], to: [3, 1, 48])
+        XCTAssertFalse(applies(keys, planes, 0, 1), "image positions keep the ops")
+        XCTAssertFalse(applies(keys, ramp, 0, 5), "prompts keep the ops")
+        XCTAssertFalse(applies(keys, ramp, 11, 13), "past the stored keys")
+        XCTAssertFalse(applies(keys[0..., 0 ..< 4, 0...], ramp[0..., 0 ..< 4], 0, 1))
+        XCTAssertFalse(applies(keys.asType(.float32), ramp, 0, 1))
     }
 
     /// The one-launch QSA q/k prework (q/k norms + MLX fast RoPE on the

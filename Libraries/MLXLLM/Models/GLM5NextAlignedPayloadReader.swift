@@ -1,12 +1,13 @@
 // Copyright © 2026 Eigen Labs.
 
+import Foundation
+import MLXLMCommon
+
 #if canImport(Darwin)
 import Darwin
 #else
 import Glibc
 #endif
-import Foundation
-import MLXLMCommon
 
 /// Page-aligned tensor payload reads for an F_NOCACHE/F_RDAHEAD descriptor.
 ///
@@ -53,10 +54,11 @@ enum GLM5NextAlignedPayloadReader {
     /// descriptor. `checkUnchanged` runs before and after every read call; the
     /// scratch is unmapped on every exit path, before the caller builds an array.
     /// With `chunks`, windows cover whole chunks and each chunk must match its
-    /// digest before any of its bytes are copied out.
+    /// digest before any of its bytes are copied out of the same scratch;
+    /// `lanes` cores share a window's checks.
     static func read(
         descriptor: Int32, fileSize: Int, offset: Int, count: Int,
-        chunks: WeightFileChunkDigests? = nil,
+        chunks: WeightFileChunkDigests? = nil, lanes: Int = 1,
         checkUnchanged: () throws -> Void,
         readCall: Read = { systemPread($0, $1, $2, $3) }
     ) throws -> Data {
@@ -96,15 +98,9 @@ enum GLM5NextAlignedPayloadReader {
                 }
                 try checkUnchanged()
                 if let chunks {
-                    for start in stride(from: current, to: current + n, by: alignment) {
-                        let bytes = UnsafeRawBufferPointer(
-                            start: scratch.advanced(by: start - current),
-                            count: min(alignment, current + n - start))
-                        let index = start / alignment
-                        guard chunks.matches(chunk: index, bytes) else {
-                            throw GLM5NextArtifactError.invalid("verified chunk \(index)")
-                        }
-                    }
+                    try check(
+                        UnsafeRawBufferPointer(start: scratch, count: n), at: current,
+                        against: chunks, lanes: lanes)
                 }
                 let lower = max(current, plan.selectedStart)
                 let upper = min(current + n, plan.selectedEnd)
@@ -120,9 +116,55 @@ enum GLM5NextAlignedPayloadReader {
         }
         return data
     }
+
+    /// Checks every chunk of `window`, which starts at file offset `offset`, a
+    /// chunk boundary. Fails with the first chunk that differs, or when any
+    /// chunk went unchecked.
+    private static func check(
+        _ window: UnsafeRawBufferPointer, at offset: Int, against chunks: WeightFileChunkDigests,
+        lanes: Int
+    ) throws {
+        let size = chunks.chunkSize
+        let first = offset / size
+        let count = (window.count + size - 1) / size
+        let lanes = max(1, min(lanes, count))
+        let result = ChunkCheckResult()
+        nonisolated(unsafe) let window = window
+        DispatchQueue.concurrentPerform(iterations: lanes) { lane in
+            let share = lane * count / lanes ..< (lane + 1) * count / lanes
+            let mismatch = share.first { index in
+                let start = index * size
+                let end = min(start + size, window.count)
+                return !chunks.matches(
+                    chunk: first + index, UnsafeRawBufferPointer(rebasing: window[start ..< end]))
+            }
+            result.record(matched: mismatch == nil ? share.count : 0, mismatch: mismatch)
+        }
+        if let mismatch = result.mismatch {
+            throw GLM5NextArtifactError.invalid("verified chunk \(first + mismatch)")
+        }
+        guard result.matched == count else {
+            throw GLM5NextArtifactError.invalid("unchecked payload chunk")
+        }
+    }
 }
 
-private func systemPread(_ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t) -> Int {
+/// What the lanes of one window's check found.
+private final class ChunkCheckResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var matched = 0
+    private(set) var mismatch: Int?
+    func record(matched count: Int, mismatch index: Int?) {
+        lock.withLock {
+            matched += count
+            if let index { mismatch = min(index, mismatch ?? index) }
+        }
+    }
+}
+
+private func systemPread(
+    _ fd: Int32, _ bytes: UnsafeMutableRawPointer, _ count: Int, _ offset: off_t
+) -> Int {
     #if canImport(Darwin)
     Darwin.pread(fd, bytes, count, offset)
     #else

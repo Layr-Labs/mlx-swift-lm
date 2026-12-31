@@ -130,12 +130,16 @@ public struct Qwen3VLMediaProcessor {
         let resizedWidth: Int
         if let bounds = checkpointImageBounds {
             // Checked arithmetic: a budget below the checkpoint minimum fails
-            // as `Qwen4ExpMediaGeometry.Failure.invalidBudget`.
-            let size = try Qwen4ExpMediaGeometry.image(
-                height: height, width: width,
-                factor: factor, minPixels: processing?.minPixels ?? bounds.min, maxPixels: maxPixels
-            )
-            (resizedHeight, resizedWidth) = (size.height, size.width)
+            // as `Qwen4ExpMediaGeometry.Failure.invalidBudget`. With a valid
+            // factor, `invalidGeometry` is the image's own aspect ratio.
+            do {
+                let size = try Qwen4ExpMediaGeometry.image(
+                    height: height, width: width, factor: factor,
+                    minPixels: processing?.minPixels ?? bounds.min, maxPixels: maxPixels)
+                (resizedHeight, resizedWidth) = (size.height, size.width)
+            } catch Qwen4ExpMediaGeometry.Failure.invalidGeometry where factor > 0 {
+                throw VLMError.imageProcessingFailure("Qwen image has unsupported dimensions")
+            }
         } else {
             let minPixels = processing?.minPixels ?? min(config.size.minPixels, maxPixels)
             try requireSafeTargetSize(
@@ -275,6 +279,18 @@ public struct Qwen3VLMediaProcessor {
             mergeSize: config.mergeSize,
             patchSize: config.patchSize,
             temporalPatchSize: config.temporalPatchSize)
+    }
+
+    /// One still image up to its rendering, as `preprocess(images:processing:)` builds it, and
+    /// its grid.
+    func resized(_ image: CIImage, processing: UserInput.Processing?) throws -> (
+        image: CIImage, grid: THW
+    ) {
+        let applied = MediaProcessing.apply(image, processing: processing)
+        let size = try checkedSize(applied.extent.size)
+        let grid = try imageGrid(height: size.height, width: size.width, processing: processing)
+        let target = CGSize(width: grid.w * config.patchSize, height: grid.h * config.patchSize)
+        return (preprocess(image: applied, resizedSize: target), grid)
     }
 
     /// Exact full-clip sampling/preprocessing of the single-block layout

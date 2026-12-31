@@ -72,6 +72,103 @@ enum Qwen4ExpSparseMoePrefill {
         return (g, d)
     }
 
+    /// The block's banks where this dispatch covers a window whose routed
+    /// experts read `rows` of its tokens, or nil.
+    private static func coveredBanks(_ block: Qwen35SparseMoeBlock, _ x: MLXArray, rows: Int)
+        -> (gateUp: Bank, down: Bank)?
+    {
+        let env = Qwen4ExpEnvironment.snapshot
+        guard isEnabled, x.ndim == 3, x.dim(0) == 1, rows * 8 > qmvSortedAssignmentLimit,
+            x.dtype == .bfloat16, x.dim(2) == 2048,
+            block.numExperts == 256, block.topK == 8, block.normTopkProb,
+            Qwen4ExpFusions.isEnabled, Qwen4ExpRowOwnedRouter.enabled(),
+            Qwen4WeightedExpertUnsort.isEnabled(),
+            Qwen4ExpExactSharedGate.enabled(environment: env),
+            env["DARKBLOOM_QWEN4_A3B_PREFILL_TILES"] != "1",
+            SwitchGLUSortScope.minimumAssignments == nil,
+            !Qwen35BatchDecodeProjection.applies(x),
+            let banks = expertBanks(block.switchMLP)
+        else { return nil }
+        return banks
+    }
+
+    /// Router: dense bf16 gate, precise softmax, top-8, normalized scores.
+    /// `early`: the shared expert encoded among the router's small launches.
+    private static func route(
+        _ block: Qwen35SparseMoeBlock, _ x: MLXArray,
+        early: (act: MLXArray, output: MLXArray, gate: MLXArray)?
+    ) -> (expertIDs: MLXArray, routeScores: MLXArray) {
+        var logits = block.gate(x)
+        if let early { logits = depends(input: logits, dependencies: [early.act]) }
+        if Qwen4ExpFusedRouter.isPrefillEnabled, Qwen4ExpFusedRouter.isEnabled {
+            let routed = Qwen4ExpPrefillRouter.route(logits)
+            guard let early else { return routed }
+            return (
+                depends(input: routed.expertIDs, dependencies: [early.output, early.gate]),
+                routed.routeScores
+            )
+        }
+        if Qwen4ExpPrefillMoE.routerEnabled, Qwen4ExpSparseMoeRowRouter.enabledOverride == nil {
+            let routed = Qwen4ExpPrefillMoE.route(logits: logits)
+            guard let early else { return routed }
+            // Sorting consumes IDs. Connect the early projections to
+            // that input so they are scheduled before the expert sort.
+            return (
+                depends(input: routed.expertIDs, dependencies: [early.output, early.gate]),
+                routed.routeScores
+            )
+        }
+        var probabilities = MLX.softmax(logits, axis: -1, precise: true)
+        if let early {
+            probabilities = depends(
+                input: probabilities, dependencies: [early.output, early.gate])
+        }
+        if Qwen4ExpSparseMoeRowRouter.isEnabled,
+            Qwen4ExpPrefillRowOwnedRoute.enabled
+                || Qwen4ExpSparseMoeRowRouter.enabledOverride == true,
+            Qwen4ExpSparseMoeRowRouter.applies(probabilities: probabilities, rows: x.dim(1))
+        {
+            return Qwen4ExpSparseMoeRowRouter.route(probabilities: probabilities, rows: x.dim(1))
+        }
+        if Qwen4ExpSparseMoeRowRouter.enabledOverride == nil,
+            Qwen4ExpPrefillRowOwnedRoute.enabled, probabilities.dtype == .bfloat16,
+            probabilities.dim(-1) == 256
+        {
+            return qwen35A3BRowOwnedRoute(probabilities, rows: probabilities.size / 256)
+        }
+        return qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
+    }
+
+    /// One routed projection on the route sort's own tiles: the register
+    /// kernel (`regFast`) or the tensor-unit GEMM of `schedule`, each checked
+    /// on first use against `fallback`, which also serves what they decline.
+    private static func projectOwned(
+        _ kind: String, _ input: MLXArray, _ bank: Bank, owned: Qwen4ExpPrefillMoE.Sorted?,
+        rowMap: MLXArray?, swiGLU: Bool, regFast: Bool, schedule: Qwen4ExpPrefillMoENax.Schedule,
+        experts: Int, panels: Qwen4ExpPrefillMoEAhead.Panels?, fallback: () -> MLXArray
+    ) -> MLXArray {
+        if regFast {
+            return Qwen4ExpPrefillMoERegFast.project(
+                kind, input, owned: owned, rowMap: rowMap, bank: bank, swiGLU: swiGLU,
+                experts: experts, panel: swiGLU ? panels?.up : panels?.down,
+                fallback: fallback)
+        }
+        guard let owned,
+            Qwen4ExpPrefillMoENax.supports(
+                x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
+                scales: bank.scales, biases: bank.biases, swiGLU: swiGLU, schedule: schedule)
+        else { return fallback() }
+        return Qwen4ExpNAXGateUp.checked(
+            "pfmoe \(kind) \(schedule)", rows: owned.ids.size, experts: experts,
+            kernel: {
+                Qwen4ExpPrefillMoENax.launch(
+                    x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
+                    scales: bank.scales, biases: bank.biases, swiGLU: swiGLU,
+                    schedule: schedule)
+            },
+            stock: fallback)
+    }
+
     /// The block's output for a prompt window, or nil (the caller keeps the
     /// shared block). When `tailRows > 0 && tailRows < x.dim(1)`, router and
     /// shared expert still run on the full window (keeping identical split-K
@@ -86,21 +183,10 @@ enum Qwen4ExpSparseMoePrefill {
         _ block: Qwen35SparseMoeBlock, _ x: MLXArray, tailRows: Int = 0,
         replicateLastRow: Bool = false, panels: Qwen4ExpPrefillMoEAhead.Panels? = nil
     ) -> MLXArray? {
-        let env = Qwen4ExpEnvironment.snapshot
         let length = x.ndim == 3 ? x.dim(1) : 0
         let narrowTail = tailRows > 0 && tailRows < length
         let activeLength = narrowTail ? tailRows : length
-        guard isEnabled, x.ndim == 3, x.dim(0) == 1, activeLength * 8 > qmvSortedAssignmentLimit,
-            x.dtype == .bfloat16, x.dim(2) == 2048,
-            block.numExperts == 256, block.topK == 8, block.normTopkProb,
-            Qwen4ExpFusions.isEnabled, Qwen4ExpRowOwnedRouter.enabled(),
-            Qwen4WeightedExpertUnsort.isEnabled(),
-            Qwen4ExpExactSharedGate.enabled(environment: env),
-            env["DARKBLOOM_QWEN4_A3B_PREFILL_TILES"] != "1",
-            SwitchGLUSortScope.minimumAssignments == nil,
-            !Qwen35BatchDecodeProjection.applies(x),
-            let banks = expertBanks(block.switchMLP)
-        else { return nil }
+        guard let banks = coveredBanks(block, x, rows: activeLength) else { return nil }
         typealias P = Qwen4ExpDecodeProfile
         let tailStart = narrowTail ? (length - tailRows) : 0
         let activeShape = [x.dim(0), activeLength, x.dim(2)]
@@ -126,46 +212,8 @@ enum Qwen4ExpSparseMoePrefill {
         let routerEarly = besideExperts ? nil : Qwen4ExpPrefillShared.early(block, x)
         let route = P.substage(
             "moe.router",
-            { () -> (expertIDs: MLXArray, routeScores: MLXArray) in
-                var logits = block.gate(x)
-                if let early = routerEarly { logits = depends(input: logits, dependencies: [early.act]) }
-                if Qwen4ExpFusedRouter.isPrefillEnabled, Qwen4ExpFusedRouter.isEnabled {
-                    let routed = Qwen4ExpPrefillRouter.route(logits)
-                    guard let early = routerEarly else { return routed }
-                    return (
-                        depends(input: routed.expertIDs, dependencies: [early.output, early.gate]),
-                        routed.routeScores
-                    )
-                }
-                if Qwen4ExpPrefillMoE.routerEnabled, Qwen4ExpSparseMoeRowRouter.enabledOverride == nil {
-                    let routed = Qwen4ExpPrefillMoE.route(logits: logits)
-                    guard let early = routerEarly else { return routed }
-                    // Sorting consumes IDs. Connect the early projections to
-                    // that input so they are scheduled before the expert sort.
-                    return (
-                        depends(input: routed.expertIDs, dependencies: [early.output, early.gate]),
-                        routed.routeScores
-                    )
-                }
-                var probabilities = MLX.softmax(logits, axis: -1, precise: true)
-                if let early = routerEarly {
-                    probabilities = depends(
-                        input: probabilities, dependencies: [early.output, early.gate])
-                }
-                if Qwen4ExpSparseMoeRowRouter.isEnabled,
-                    Qwen4ExpPrefillRowOwnedRoute.enabled || Qwen4ExpSparseMoeRowRouter.enabledOverride == true,
-                    Qwen4ExpSparseMoeRowRouter.applies(probabilities: probabilities, rows: length)
-                {
-                    return Qwen4ExpSparseMoeRowRouter.route(probabilities: probabilities, rows: length)
-                }
-                if Qwen4ExpSparseMoeRowRouter.enabledOverride == nil,
-                    Qwen4ExpPrefillRowOwnedRoute.enabled, probabilities.dtype == .bfloat16,
-                    probabilities.dim(-1) == 256
-                {
-                    return qwen35A3BRowOwnedRoute(probabilities, rows: probabilities.size / 256)
-                }
-                return qwen35A3BStockRoute(probabilities, topK: 8, normalize: true)
-            }, arrays: { [$0.expertIDs, $0.routeScores] })
+            { Self.route(block, x, early: routerEarly) },
+            arrays: { [$0.expertIDs, $0.routeScores] })
         let routedX: MLXArray
         let routedIDs: MLXArray
         let routedScores: MLXArray
@@ -314,26 +362,9 @@ enum Qwen4ExpSparseMoePrefill {
             _ kind: String, _ input: MLXArray, _ bank: Bank, rowMap: MLXArray?, swiGLU: Bool,
             fallback: () -> MLXArray
         ) -> MLXArray {
-            if regFast {
-                return Qwen4ExpPrefillMoERegFast.project(
-                    kind, input, owned: owned, rowMap: rowMap, bank: bank, swiGLU: swiGLU,
-                    experts: block.numExperts, panel: swiGLU ? panels?.up : panels?.down,
-                    fallback: fallback)
-            }
-            guard let owned,
-                Qwen4ExpPrefillMoENax.supports(
-                    x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
-                    scales: bank.scales, biases: bank.biases, swiGLU: swiGLU, schedule: schedule)
-            else { return fallback() }
-            return Qwen4ExpNAXGateUp.checked(
-                "pfmoe \(kind) \(schedule)", rows: owned.ids.size, experts: block.numExperts,
-                kernel: {
-                    Qwen4ExpPrefillMoENax.launch(
-                        x: input, sorted: owned, rowMap: rowMap, weight: bank.weight,
-                        scales: bank.scales, biases: bank.biases, swiGLU: swiGLU,
-                        schedule: schedule)
-                },
-                stock: fallback)
+            projectOwned(
+                kind, input, bank, owned: owned, rowMap: rowMap, swiGLU: swiGLU, regFast: regFast,
+                schedule: schedule, experts: block.numExperts, panels: panels, fallback: fallback)
         }
 
         var activated: MLXArray
@@ -450,6 +481,98 @@ enum Qwen4ExpSparseMoePrefill {
         }
         return finish(y)
     }
+
+    /// The block's outputs for two neighbouring windows of one prompt, with the
+    /// routed experts' weights read once for both; nil where a window or the
+    /// sum is not covered (the caller runs the two apart). Router, shared
+    /// expert and combine stay each window's own launches, because MLX splits
+    /// their reductions by the window's rows. An expert tile computes a row the
+    /// same whatever rows stand beside it, so the sort and the two expert
+    /// launches take the rows of both. Both windows must be long enough for the
+    /// sorted expert route they take alone. Checked at load
+    /// (`Qwen4ExpPromptPair.preCheck`).
+    static func applyPair(
+        _ block: Qwen35SparseMoeBlock, _ first: MLXArray, _ second: MLXArray,
+        panels: Qwen4ExpPrefillMoEAhead.Panels? = nil
+    ) -> (first: MLXArray, second: MLXArray)? {
+        let experts = block.numExperts
+        let windows = [first, second]
+        guard windows.allSatisfy({ $0.ndim == 3 }) else { return nil }
+        let rows = windows.map { $0.dim(1) }
+        let total = rows[0] + rows[1]
+        guard let banks = coveredBanks(block, first, rows: rows[0]),
+            coveredBanks(block, second, rows: rows[1]) != nil,
+            rows.allSatisfy({ $0 * 8 >= Qwen4ExpNAXGateUp.sortedRouteRows(experts: experts) }),
+            Qwen4ExpPrefillMoENax.gemmEnabled,
+            let nax = Qwen4ExpNAXGateUp.activeOptions, nax.rowMap, nax.swiGLU, nax.down,
+            Qwen4ExpPrefillShared.besideExperts, Qwen4ExpPrefillShared.runsEarly,
+            Qwen4ExpPromptExpertForms.sharedLast,
+            Qwen4ExpMoEPrefillCombine.enabledByEnvironment, Qwen4ExpMoEPrefillCombine.verified
+        else { return nil }
+        let routes = windows.map { route(block, $0, early: nil) }
+        let x = concatenated(windows.map { $0.reshaped([-1, $0.dim(2)]) }, axis: 0)
+        let flat = concatenated(routes.map { $0.expertIDs.flattened() }, axis: 0)
+        let regFast = Qwen4ExpPrefillMoERegFast.applies(tokens: total)
+        let schedule = Qwen4ExpPrefillMoENax.schedule(tokens: total)
+        guard
+            let sorted = Qwen4ExpPrefillMoE.sort(
+                flat: flat,
+                tileRows: regFast ? Qwen4ExpPrefillMoERegFast.tileRows : schedule.tileRows,
+                reference: {
+                    let order = argSort(flat)
+                    return (flat[order], argSort(order), order.floorDivide(8).asType(.uint32))
+                })
+        else { return nil }
+        func project(
+            _ kind: String, _ input: MLXArray, _ bank: Bank, rowMap: MLXArray?, swiGLU: Bool,
+            fallback: () -> MLXArray
+        ) -> MLXArray {
+            projectOwned(
+                kind, input, bank, owned: sorted, rowMap: rowMap, swiGLU: swiGLU, regFast: regFast,
+                schedule: schedule, experts: experts, panels: panels, fallback: fallback)
+        }
+        func stock(_ input: MLXArray, _ bank: Bank) -> MLXArray {
+            Qwen4ExpActivation.keep(
+                MLX.gatherQuantizedMM(
+                    input, bank.weight, scales: bank.scales, biases: bank.biases,
+                    lhsIndices: nil, rhsIndices: sorted.ids, transpose: true,
+                    groupSize: bank.groupSize, bits: bank.bits, mode: .affine,
+                    sortedIndices: true))
+        }
+        var activated = project(
+            "gateup+swiglu", x, banks.gateUp, rowMap: sorted.rowMap, swiGLU: true
+        ) {
+            let gateUp = stock(
+                MLX.expandedDimensions(x[sorted.rowMap], axis: -2), banks.gateUp)
+            return compiledSiluProduct(gateUp[.ellipsis, ..<512], gateUp[.ellipsis, 512...])
+        }
+        // As in `apply`: each stage of the shared experts behind the routed launch.
+        let shared = windows.compactMap {
+            Qwen4ExpPrefillShared.early(block, depends(input: $0, dependencies: [activated]))
+        }
+        guard shared.count == 2 else { return nil }
+        activated = depends(
+            input: activated, dependencies: shared.flatMap { [$0.act, $0.gate] })
+        let down = project("down", activated, banks.down, rowMap: nil, swiGLU: false) {
+            stock(activated, banks.down)
+        }
+        let sharedY = shared.map {
+            Qwen4ExpPrefillShared.down(
+                block.sharedExpert, depends(input: $0.act, dependencies: [down]))
+        }
+        let outputs = MLX.squeezed(down, axis: -2)
+        let parts = [0 ..< rows[0] * 8, rows[0] * 8 ..< total * 8]
+        let combined = windows.indices.compactMap { index in
+            Qwen4ExpMoEPrefillCombine.apply(
+                sortedOutputs: outputs, inverseOrder: sorted.inverse[parts[index]],
+                weights: routes[index].routeScores.reshaped([-1, 8]).asType(first.dtype),
+                sharedGate: shared[index].gate, sharedY: sharedY[index],
+                outputShape: windows[index].shape, partial: true)
+        }
+        guard combined.count == 2 else { return nil }
+        lock.withLock { calls += 1 }
+        return (combined[0], combined[1])
+    }
 }
 
 /// The row-mapped route sort's integer tail in one launch: from `order =
@@ -474,8 +597,8 @@ enum Qwen4ExpMoESortTail {
 
     private static let launchCacheLimit = 64
     private static let launchCacheLock = NSLock()
-    nonisolated(unsafe) private static var launchCache:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] =
+        [:]
 
     private static func cachedLaunch(
         for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch
@@ -562,8 +685,8 @@ enum Qwen4ExpMoECountSort {
 
     private static let launchCacheLimit = 64
     private static let launchCacheLock = NSLock()
-    nonisolated(unsafe) private static var launchCache:
-        [LaunchKey: MLXFast.MLXFastKernel.Launch] = [:]
+    nonisolated(unsafe) private static var launchCache: [LaunchKey: MLXFast.MLXFastKernel.Launch] =
+        [:]
 
     private static func cachedLaunch(
         for key: LaunchKey, build: () -> MLXFast.MLXFastKernel.Launch

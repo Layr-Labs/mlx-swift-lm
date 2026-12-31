@@ -608,10 +608,13 @@ public final class Inkling2TextModel: Module {
             && Inkling2Diagnostics.section == nil
         var nextPrefillFlush = isLongPrefill ? Self.prefillEarlyFirst : 0
         // Smaller lazy graphs, same prompt grid and asynchronous Metal submissions.
-        let bounded = isLongPrefill && Inkling2PrefillStep.active && engine != nil
-            && (Self.boundPrefillOverride ?? (Self.boundedPrefillEnabled && Self.boundPrefill(
-                batch: inputs.dim(0), length: inputs.dim(1), width: inputs.dim(2),
-                dtype: inputs.dtype)))
+        let bounded =
+            isLongPrefill && Inkling2PrefillStep.active && engine != nil
+            && (Self.boundPrefillOverride
+                ?? (Self.boundedPrefillEnabled
+                    && Self.boundPrefill(
+                        batch: inputs.dim(0), length: inputs.dim(1), width: inputs.dim(2),
+                        dtype: inputs.dtype)))
         let stride = bounded ? 4 : Self.prefillEarlyStride
 
         func run(
@@ -869,6 +872,15 @@ public final class Inkling2Model: Module, LLMModel {
         model.withWeightCopies { prepareWeights() }
     }
 
+    /// The one part of `prepare()` for a wrapper that serves without the others: the coded
+    /// attention tiles, where they are switched on (`Inkling2BytesProjection.warmTiles`).
+    public func prepareCodedTiles() {
+        Inkling2BytesProjection.warmTiles(model)
+    }
+
+    /// Bytes `prepareCodedTiles()` keeps beside the parameters, for the host's memory budget.
+    public var codedTileBytes: Int { Inkling2BytesProjection.attentionBankBytes(of: model) }
+
     private func prepareWeights() {
         let warmRouter = Inkling2ExactFP32.active && Inkling2PrefillSwitches.exactRouterActive
         let warmGateWeights = Inkling2ExactFP32.exactWeightCacheActive
@@ -910,7 +922,9 @@ public final class Inkling2Model: Module, LLMModel {
             parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
-    public var excludedCheckpointNamespaces: [String] { ["model.visual"] }
+    /// The checkpoint's vision tower: no load of this model reads it.
+    public static let unreadNamespaces = ["model.visual"]
+    public var excludedCheckpointNamespaces: [String] { Self.unreadNamespaces }
 
     // MARK: Checkpoint
 

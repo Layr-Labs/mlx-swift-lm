@@ -316,13 +316,14 @@ public final class GLM5NextMTP: Module {
         target: GLM5NextTextModel, tensor: @escaping (String) throws -> MLXArray,
         materializeExpertStack: ((MLXArray) throws -> Void)? = nil,
         releaseSourceTensors: (([String]) -> Void)? = nil,
-        materializeFusedProjections: (([MLXArray]) throws -> Void)? = nil
+        materializeFusedProjections: (([MLXArray]) throws -> Void)? = nil,
+        prepared: GLM5NextPreparedParts? = nil
     ) throws {
         try self.init(
             target: GLM5NextMTPTargetReference(target), tensor: tensor,
             materializeExpertStack: materializeExpertStack,
             releaseSourceTensors: releaseSourceTensors,
-            materializeFusedProjections: materializeFusedProjections)
+            materializeFusedProjections: materializeFusedProjections, prepared: prepared)
     }
 
     /// Loads only the MTP partition after validating final-stage ownership.

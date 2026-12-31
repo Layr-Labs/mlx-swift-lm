@@ -269,7 +269,7 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         _ store: CompleteCheckpointFixtureStore,
         model: CompleteCheckpointFixtureModel = CompleteCheckpointFixtureModel(),
         stripe: Bool = false, maxConcurrentRequests: Int = 1,
-        captureBoundaryMinimumTokens: Int? = nil
+        captureBoundaryMinimumTokens: Int? = nil, sampler: CBv2StepSampler = CBv2GreedySampler()
     ) -> (EngineV2, CBv2ContiguousKVBackend) {
         let kinds = [
             CBv2LayerKind(
@@ -285,7 +285,7 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         scheduler.demandedCaptureBoundaryMinimumTokens = captureBoundaryMinimumTokens
         let engine = EngineV2(
             model: model, layerKinds: kinds, backend: backend,
-            cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: CBv2GreedySampler(),
+            cacheProvider: CBv2LayerCacheBank(layerKinds: kinds), sampler: sampler,
             schedulerConfig: scheduler,
             admissionConfig: .init(watermarkFraction: 0), completePrefixCache: store)
         return (engine, backend)
@@ -1095,6 +1095,79 @@ final class CBv2CompleteCheckpointEngineTests: XCTestCase {
         XCTAssertEqual(backend.bytesReserved, 0)
         XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
         await engine.shutdown()
+    }
+
+    /// An identical seeded request that arrives while the first one's
+    /// checkpoint is still being written has its own engine ID and draws the
+    /// same tokens: those the engine ID itself drew when it was the stream.
+    func testIdenticalSeededRequestDuringPublicationDrawsTheSameTokens() async throws {
+        let gate = CheckpointPublicationGate()
+        let store = CompleteCheckpointFixtureStore(gate: gate)
+        let (engine, backend) = engine(store, sampler: CBv2DefaultSampler(fallbackSeed: 5))
+        defer { for _ in 0 ..< 5 { gate.resume.signal() } }
+        func seeded(_ id: UInt64, stream: UInt64?) -> CBv2Request {
+            var request = earlyTerminalRequest(id, receipt: 1000 + id)
+            request.maxTokens = 24
+            request.sampling = .init(temperature: 20, seed: 42)
+            request.sampling.randomStream = stream
+            return request
+        }
+        let first = try engine.submitWithRetirement(seeded(31, stream: 77))
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        XCTAssertTrue(entered)
+        let answer = await cbv2SchedCollect(first.events, timeoutSeconds: 3)
+        XCTAssertEqual(answer.tokens.count, 24)
+        XCTAssertGreaterThan(Set(answer.tokens).count, 4, "the draws are random")
+        var retirements = [first.retirement]
+        for (id, stream, same) in [
+            (32, 77, true), (77, nil, true), (33, 78, false), (34, nil, false),
+        ] as [(UInt64, UInt64?, Bool)] {
+            let next = try engine.submitWithRetirement(seeded(id, stream: stream))
+            retirements.append(next.retirement)
+            let result = await cbv2SchedCollect(next.events, timeoutSeconds: 3)
+            XCTAssertEqual(result.finishReason, .length)
+            XCTAssertEqual(result.tokens == answer.tokens, same, "engine ID \(id)")
+        }
+        XCTAssertTrue(store.saved.isEmpty, "every answer came before the first save ended")
+        for _ in retirements { gate.resume.signal() }
+        for retirement in retirements { await retirement.wait() }
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertEqual(Set(positions(store)), [chunk])
+        XCTAssertEqual(backend.bytesReserved, 0)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
+        // The saved entry gives the same draws as the cold prompt.
+        let later = seeded(35, stream: 77)
+        XCTAssertTrue(try store.stage(engine: engine, request: later))
+        let warm = try engine.submitWithRetirement(later)
+        gate.resume.signal()
+        let restored = await cbv2SchedCollect(warm.events)
+        XCTAssertEqual(restored.usage?.prefixCachePrefillTokensSaved, chunk)
+        XCTAssertEqual(restored.tokens, answer.tokens)
+        await warm.retirement.wait()
+        await engine.shutdown()
+    }
+
+    /// Unloading while an answered request is still being saved drops that
+    /// entry whole and returns its memory.
+    func testShutdownDuringASaveAfterItsTerminalDropsTheEntryAndItsMemory() async throws {
+        let gate = CheckpointPublicationGate()
+        let store = CompleteCheckpointFixtureStore(gate: gate)
+        let (engine, backend) = engine(store)
+        let receipts = CompleteCheckpointReceiptLog()
+        engine.setCompletePrefixPublicationHandler { receipts.append($0, $1) }
+        let saving = try engine.submitWithRetirement(earlyTerminalRequest(51, receipt: 1051))
+        let entered = await Task.detached { gate.waitUntilEntered() }.value
+        XCTAssertTrue(entered)
+        let answer = await cbv2SchedCollect(saving.events, timeoutSeconds: 3)
+        XCTAssertEqual(answer.finishReason, .length)
+        XCTAssertGreaterThan(backend.bytesReserved, 0)
+        await engine.shutdown()
+        await saving.retirement.wait()
+        store.finishPublicationCallbacks(engine: engine)
+        XCTAssertTrue(store.saved.isEmpty)
+        XCTAssertTrue(receipts.positions.allSatisfy(\.isEmpty))
+        XCTAssertEqual(backend.bytesReserved, 0)
+        XCTAssertEqual(engine.admissionForTesting.bytesReserved, 0)
     }
 
     func testInitialReadScratchUsesSlotCeilingAndReleasesExactlyOnce() async throws {

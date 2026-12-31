@@ -90,9 +90,10 @@ extension KernelTests {
                         #expect(ok == (b == 3 && t * b == width))
                     }
                 }
-                for k in ["DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS", "DARKBLOOM_QWEN4_MTP_HEAD6",
-                    "DARKBLOOM_QWEN4_MTP_ACCEPT3", "DARKBLOOM_QWEN4_GDN_MULTIROW_DEFERRED"]
-                {
+                for k in [
+                    "DARKBLOOM_QWEN4_KERNEL_CHOICE_PINS", "DARKBLOOM_QWEN4_MTP_HEAD6",
+                    "DARKBLOOM_QWEN4_MTP_ACCEPT3", "DARKBLOOM_QWEN4_GDN_MULTIROW_DEFERRED",
+                ] {
                     var other = env
                     other[k] = "0"
                     #expect(allowed(other, "Apple M5 Ultra", "applegpu_g17d") == nil)
@@ -110,7 +111,8 @@ extension KernelTests {
         }
 
         #if DEBUG
-        @Test(.enabled(if: ProcessInfo.processInfo.environment["DARKBLOOM_FOLD3_DEVICE_TEST"] == "1"))
+        @Test(
+            .enabled(if: ProcessInfo.processInfo.environment["DARKBLOOM_FOLD3_DEVICE_TEST"] == "1"))
         func foldedB3BothResidualFormsMatch() throws {
             try #require(Device.defaultDevice().deviceType == .gpu)
             try #require(GPU.deviceInfo().architecture == "applegpu_g17d")
@@ -750,6 +752,68 @@ extension KernelTests {
             Memory.clearCache()
         }
 
+        @Test func wideDownWidthsAndSwitch() {
+            typealias Down = Qwen4ExpHCPrefillDown
+            for rows in 1 ... 2100 {
+                let plan = Down.widePlan(rows: rows)
+                let want =
+                    rows < 449 || rows > 2048
+                    ? nil : rows <= 512 ? (4, 32) : rows <= 1024 ? (4, 16) : (2, 8)
+                #expect(plan?.down == want?.0 && plan?.inject == want?.1, "\(rows)")
+            }
+            for model in ["qwen4_moe", "qwen4_moe_text", "qwen4"] {
+                for gpu in ["Apple M5 Ultra", "Apple M3 Ultra"] {
+                    #expect(
+                        Down.wideEnabled(modelType: model, gpu: gpu, environment: [:])
+                            == (model != "qwen4" && gpu == "Apple M5 Ultra"))
+                    #expect(
+                        !Down.wideEnabled(
+                            modelType: model, gpu: gpu, environment: [Down.wideFlag: "0"]))
+                }
+            }
+            // Another M5 takes it only when asked to.
+            for (value, on) in [(nil, false), ("0", false), ("1", true)] as [(String?, Bool)] {
+                #expect(
+                    Down.wideEnabled(
+                        modelType: "qwen4_moe_text", gpu: "Apple M5 Max",
+                        environment: value.map { [Down.wideFlag: $0] } ?? [:]) == on)
+            }
+        }
+
+        /// Every seventh width a prompt block can have, and the plans' ends.
+        @Test func wideDownMatchesBothProjections() throws {
+            typealias Down = Qwen4ExpHCPrefillDown
+            guard Down.enabled, Qwen4ExpHCPrefillNax.available,
+                Qwen4ExpInexactOptIn.qualified(modelType: "qwen4_moe_text")
+            else { return }
+            let mixer = Self.mixer(Self.cases[0], seed: 9821, modelType: "qwen4_moe_text")
+            let down = mixer.inputMixWeightDown
+            let inject = try #require(mixer.blockInjectWeight)
+            for rows in [480, 512, 1024, 2047, 2048] + Array(stride(from: 449, to: 2048, by: 7)) {
+                let x = Down.wideProbe(rows: rows, seed: UInt64(rows))
+                guard !(481 ... 512).contains(rows) else { continue }
+                #expect(Down.project(x, down: down, inject: inject) == nil)
+                let got = try #require(Down.project(x, down: down, inject: inject, wide: true))
+                let act = Qwen4ExpHCPrefillNax.scaledSilu(
+                    Qwen4ExpAffineQMM.apply(down, x), hcCount: 4)
+                let raw = Qwen4ExpAffineQMM.apply(inject, x)
+                try checkedEval(got.0, got.1, act, raw)
+                #expect(Qwen4ExpPrefillMoE.sameBits(got.0, act), "\(rows)")
+                #expect(Qwen4ExpPrefillMoE.sameBits(got.1, raw), "\(rows)")
+            }
+
+            let x = Down.wideProbe(rows: 1101, seed: 9822)
+            try Support.withEnvironment([Qwen4ExpHCPrefillNax.envFlag: "1"]) {
+                let baseline = mixer(x)
+                try checkedEval(baseline.0, baseline.2)
+                mixer.wideDown = true
+                let wide = mixer(x)
+                try checkedEval(wide.0, wide.2)
+                #expect(Qwen4ExpPrefillMoE.sameBits(wide.0, baseline.0))
+                #expect(Qwen4ExpPrefillMoE.sameBits(wide.2, baseline.2))
+            }
+        }
+
         /// Prefill chunks wider than the compiled trace: the norm and tail
         /// kernels around the canonical projections give the canonical
         /// graph's bits for the plain call, the call with a pending injection
@@ -790,11 +854,13 @@ extension KernelTests {
                 eval(folded.0, folded.1, folded.2, plain.0, plain.2, finalMixed)
                 #expect(Qwen4ExpHCFusedInvocation.prefillSnapshot() == before + 3, "\(label)")
                 // The opt-in up projection yields to the affine tile where it applies.
-                let affine = Qwen4ExpAffineQMM.isEnabled()
+                let affine =
+                    Qwen4ExpAffineQMM.isEnabled()
                     && Qwen4ExpAffineQMM.matchesGeometry(
                         tokens: tokens, inputDim: c.lowRank, outputDim: 4 * c.hidden,
                         bits: c.upBits, groupSize: 64)
-                let nax = optIn && Qwen4ExpHCPrefillNax.available
+                let nax =
+                    optIn && Qwen4ExpHCPrefillNax.available
                     && NAXKernelEnablement.provenForHost(.qwen4HCPrefillNAX)
                     && tokens >= Qwen4ExpHCPrefillNax.minimumRows && !affine
                 #expect(

@@ -44,8 +44,12 @@ public struct CBv2SamplingParams: Sendable {
     public var frequencyPenalty: Float
     public var presencePenalty: Float
     /// Per-request seed. Reproducibility is best-effort under batching
-    /// (documented); the RNG key is (seed, requestID, stepIndex).
+    /// (documented); the RNG key is (seed, random stream, stepIndex).
     public var seed: UInt64?
+    /// The request's random stream; nil uses its engine ID. A caller that sets
+    /// it can repeat a seeded draw without reusing an engine ID, which stays
+    /// fenced until the request's checkpoints are published.
+    public var randomStream: UInt64?
     /// Token-id → additive logit bias.
     public var logitBias: [Int: Float]
     /// Number of top logprobs to report per emitted token (0 = none).
@@ -70,6 +74,9 @@ public struct CBv2SamplingParams: Sendable {
         self.logitBias = logitBias
         self.topLogprobs = topLogprobs
     }
+
+    /// The stream that keys this request's draws, submitted as `id`.
+    func randomStream(of id: CBv2RequestID) -> UInt64 { randomStream ?? id.raw }
 }
 
 public struct CBv2Request: Sendable {
@@ -288,11 +295,21 @@ public struct CBv2PositionState: @unchecked Sendable {
         self.promptLength = promptPositionIds.dim(2)
     }
 
+    /// Positions of `range` when it is read as a prompt. A request that lost its
+    /// memory while it wrote is read again with its own answer behind the prompt:
+    /// those tokens have the positions they were written at (`decodePositionIds`).
     public func promptSlice(_ range: Range<Int>) -> MLXArray {
-        precondition(
-            range.lowerBound >= 0 && range.upperBound <= promptLength,
-            "CBv2 prompt position slice is out of bounds")
-        return promptPositionIds[0..., 0..., range]
+        precondition(range.lowerBound >= 0, "CBv2 prompt position slice is out of bounds")
+        guard range.upperBound > promptLength else { return promptPositionIds[0..., 0..., range] }
+        let answer = max(range.lowerBound, promptLength) ..< range.upperBound
+        let written = broadcast(
+            MLXArray(answer.map { Int32(clamping: $0) &+ decodeDeltas[0] })
+                .reshaped([1, 1, answer.count]),
+            to: [axisCount, 1, answer.count]
+        ).asType(promptPositionIds.dtype)
+        guard range.lowerBound < promptLength else { return written }
+        return concatenated(
+            [promptPositionIds[0..., 0..., range.lowerBound ..< promptLength], written], axis: 2)
     }
 
     public static func decodePositionIds(
@@ -928,6 +945,9 @@ public struct CBv2StepPlan: Sendable {
     /// The scheduler's decode-only step debt before this plan; rollback
     /// restores it.
     internal var decodeOnlyStepsOwedBefore = 0
+    /// The one assignment longer than this reads its prompt's last two pieces,
+    /// the first this long (`SchedulerV2.joinLastPromptPiece`).
+    internal var firstPromptPieceTokens: Int?
     /// Final cells postponed by this plan. Rollback restores eligibility.
     internal var promptFinishUndo: [CBv2PromptFinishUndo] = []
     internal var deferredPromptFinishes: [CBv2RequestID] { promptFinishUndo.map(\.id) }
@@ -969,6 +989,8 @@ public struct CBv2StepPlan: Sendable {
     /// rollback restores it.
     internal var prefillDecodeCreditBefore = 0
     internal var fairShareBefore: CBv2FairShareState?
+    internal var arrivalOrderPassedTokensBefore: Int?
+    internal var arrivalOrderFirstTurnsUndo: CBv2ArrivalOrderFirstTurnsUndo?
     /// Only the latest unlaunched fair plan may return its charges. A
     /// scratch refusal may shorten the assignment before rollback.
     internal var gridPrefillFairShareServedArrival: UInt64?
@@ -1110,14 +1132,21 @@ public struct CBv2SchedulerConfig: Sendable {
                 return Self(rawValue: raw) ?? .current
             }
             var arms: [Self] = []
-            if CBv2SchedulerConfig.mixedStepSinglePromptChunkOn(environment: environment) { arms.append(.mixed) }
-            if CBv2SchedulerConfig.gridPrefillFairShareOn(environment: environment) { arms.append(.grid) }
-            if CBv2FairBatchPolicy.resolved(environment: environment) != nil { arms.append(.fairbatch) }
+            if CBv2SchedulerConfig.mixedStepSinglePromptChunkOn(environment: environment) {
+                arms.append(.mixed)
+            }
+            if CBv2SchedulerConfig.gridPrefillFairShareOn(environment: environment) {
+                arms.append(.grid)
+            }
+            if CBv2FairBatchPolicy.resolved(environment: environment) != nil {
+                arms.append(.fairbatch)
+            }
             return arms.count == 1 ? arms[0] : .current
         }
     }
 
-    private static let defaultSchedulerPolicy = SchedulerPolicy.resolved(environment: ProcessInfo.processInfo.environment)
+    private static let defaultSchedulerPolicy = SchedulerPolicy.resolved(
+        environment: ProcessInfo.processInfo.environment)
     public static let envMixedStepSinglePromptChunk = defaultSchedulerPolicy == .mixed
     public static let envFixedGridPrefillFairShare = defaultSchedulerPolicy == .grid
     public var schedulerPolicy = CBv2SchedulerConfig.defaultSchedulerPolicy
@@ -1125,22 +1154,32 @@ public struct CBv2SchedulerConfig: Sendable {
     public var fairBatchPolicy: CBv2FairBatchPolicy? {
         get { schedulerPolicy == .fairbatch ? batchSettings : nil }
         set {
-            if let newValue { batchSettings = newValue; schedulerPolicy = .fairbatch }
-            else if schedulerPolicy == .fairbatch { schedulerPolicy = .current }
+            if let newValue {
+                batchSettings = newValue
+                schedulerPolicy = .fairbatch
+            } else if schedulerPolicy == .fairbatch {
+                schedulerPolicy = .current
+            }
         }
     }
     public var mixedStepSinglePromptChunk: Bool {
         get { schedulerPolicy == .mixed }
         set {
-            if newValue { schedulerPolicy = .mixed }
-            else if schedulerPolicy == .mixed { schedulerPolicy = .current }
+            if newValue {
+                schedulerPolicy = .mixed
+            } else if schedulerPolicy == .mixed {
+                schedulerPolicy = .current
+            }
         }
     }
     public var fixedGridPrefillFairShare: Bool {
         get { schedulerPolicy == .grid }
         set {
-            if newValue { schedulerPolicy = .grid }
-            else if schedulerPolicy == .grid { schedulerPolicy = .current }
+            if newValue {
+                schedulerPolicy = .grid
+            } else if schedulerPolicy == .grid {
+                schedulerPolicy = .current
+            }
         }
     }
     static func mixedStepSinglePromptChunkOn(environment: [String: String]) -> Bool {
@@ -1151,7 +1190,6 @@ public struct CBv2SchedulerConfig: Sendable {
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
-
     static func gridPrefillFairShareOn(environment: [String: String]) -> Bool {
         guard let raw = environment["DARKBLOOM_CBV2_GRID_PREFILL_FAIR_SHARE"] else {
             return false
@@ -1159,7 +1197,6 @@ public struct CBv2SchedulerConfig: Sendable {
         return ["1", "true", "yes", "on"].contains(
             raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
-
 
     public var fairShareDecodePolicy: CBv2FairShareDecodePolicy? = nil
     /// Direct, model-qualified opt-in to finish three cold 2048-grid prompts together.
@@ -1295,6 +1332,15 @@ public struct CBv2SchedulerConfig: Sendable {
     /// held back, nor is the one-shot deferred multimodal-block row. The
     /// first-token deadline projection charges every held step.
     public var decodeStepsBetweenPrefillChunks: Int = 0
+    /// How many tokens of one prompt are read between the decode-only steps
+    /// above; nil (the default) holds them after every chunk. With a span, a
+    /// plan whose prompt chunks all stop inside one, short of its end and of
+    /// the prompt's, owes none, so a prompt that fits a span is read without a
+    /// held step. Spans count from the prompt's first token. Every plan still
+    /// carries the decode rows' own tokens. The first-token deadline
+    /// projection keeps charging the holds after every chunk (conservative
+    /// upper bound).
+    public var decodeHoldSpanTokens: Int? = nil
     /// OPT-IN multi-decode hold cap (nil = disabled, byte-identical to the
     /// historical interleave). While a plan assigns prompt work beside two or
     /// more schedulable decode-ready RUNNING rows, the decode-only hold burst
@@ -1370,6 +1416,54 @@ public struct CBv2SchedulerConfig: Sendable {
     /// it here.
     public var finishingPromptsClaimUnderFixedGrid: Bool =
         CBv2SchedulerConfig.envFinishingPromptsClaimUnderFixedGrid
+    /// Arrival-order prefill (opt-in; nil = off): the most tokens a prompt may
+    /// have left to read, after any prefix reuse, and still count as short.
+    /// While a longer prompt competes with other prompts, each plan reads the
+    /// short ones first, wherever they stand in the queue, and otherwise only
+    /// the oldest long one, so long prompts are read one at a time in arrival
+    /// order instead of side by side. Once short prompts have read this many
+    /// tokens since the long prompt's last cell, the long prompt goes first in
+    /// the next plan that reads a prompt, and a waiting long prompt keeps the
+    /// last request slot, so a stream of short prompts cannot stop it. Plans
+    /// without a competing long prompt are unchanged. Every prompt keeps its own
+    /// grid cuts. Only under a company-invariant fixed prefill chunk grid
+    /// (`SchedulerV2.arrivalOrderShortLimit`), whose cell size is the smallest
+    /// limit. The first-token projection declines while a long prompt competes.
+    /// Off unless `DARKBLOOM_CBV2_ARRIVAL_ORDER_PREFILL` is on; a host may also
+    /// set it here.
+    public var arrivalOrderShortPromptTokens: Int? =
+        CBv2SchedulerConfig.envArrivalOrderShortPromptTokens
+    /// Whether arrival order asks the capacity what a short prompt needs
+    /// (`CBv2StepCapacity.canReserve`) before the prompt goes ahead of a long
+    /// one. False asks `hasHeadroom`, which prices the largest growth step for
+    /// every token: a model with large sequence state then lets only very small
+    /// prompts go ahead. On unless `DARKBLOOM_CBV2_ARRIVAL_ORDER_LEDGER_ROOM`
+    /// is off; a host may also set it here.
+    public var arrivalOrderAsksLedger: Bool = CBv2SchedulerConfig.envArrivalOrderAsksLedger
+    /// Under arrival order, how many decode-only steps follow a plan that read
+    /// prompt tokens while a long prompt is being read and an answer has fewer
+    /// than 64 tokens; zero keeps `decodeStepsBetweenPrefillChunks`. A long
+    /// prompt pays for at most one added step per 4,096 of its tokens, and the
+    /// added steps end as soon as another short prompt waits. Chunk geometry is
+    /// unchanged. The default is 8; `DARKBLOOM_CBV2_ARRIVAL_ORDER_FIRST_TURNS=0`
+    /// turns it off, and a host may also set it here.
+    public var arrivalOrderFirstTurns: Int = CBv2SchedulerConfig.envArrivalOrderFirstTurns
+    /// Under arrival order, how many tokens a text answer writes while image jobs
+    /// beside it wait; zero (the default) lets everybody write together. A job
+    /// waits only after its own first 64 tokens, at most 1.5 s at a stretch and a
+    /// quarter of its time, and keeps its slot, memory and state.
+    /// `DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST=1` turns it on at 200 tokens; a host may
+    /// also set it here.
+    public var shortAnswersFirstTokens: Int = CBv2SchedulerConfig.envShortAnswersFirstTokens
+    /// How often waiting image jobs take part in one common step, so that their
+    /// streams never stand still for longer: every 80 ms by default; nil lets them
+    /// wait without a break. `DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST_BREATH_MS`.
+    public var shortAnswersFirstBreath: Duration? = CBv2SchedulerConfig.envShortAnswersFirstBreath
+    /// The largest share of its writing time an image job waits for short answers,
+    /// counted since its first token; nil (the default) leaves it at the quarter
+    /// above. Without room for one job no job waits.
+    /// `DARKBLOOM_CBV2_SHORT_ANSWERS_FIRST_JOB_SHARE`, in percent.
+    public var shortAnswersFirstJobShare: Double? = CBv2SchedulerConfig.envShortAnswersFirstJobShare
     /// Warm-hit short-suffix finishing-prompt claim: a waiting text prompt with
     /// an active prefix-reuse plan (`prefixReusePlan != nil`, `numComputedTokens > 0`)
     /// whose remaining uncached suffix is at most `finishingLaneMaxTokens`

@@ -455,12 +455,14 @@ extension KernelTests {
                         #expect(!off.siblingWarmed)
                     }
 
-                    for kWarm in [2, 3] {
-                        let res = Inkling2DSparkDrafter.prewarmExtendedFusedSpec3(
-                            model: model, kWarm: kWarm, embedParams: embedParams,
-                            kBufs: wk, vBufs: wv, earlyContextEnabled: true)
-                        #expect(res.siblingWarmed)
-                        #expect(res.earlyContextWarmed == 2)
+                    Inkling2SiblingVerify.$enabledOverride.withValue(true) {
+                        for kWarm in [2, 3] {
+                            let res = Inkling2DSparkDrafter.prewarmExtendedFusedSpec3(
+                                model: model, kWarm: kWarm, embedParams: embedParams,
+                                kBufs: wk, vBufs: wv, earlyContextEnabled: true)
+                            #expect(res.siblingWarmed)
+                            #expect(res.earlyContextWarmed == 2)
+                        }
                     }
                 }
                 let afterActive = Memory.activeMemory

@@ -116,12 +116,14 @@ enum Qwen4ExpMTPNextState {
     /// Batched counterpart of `estimate` for the cohort prefold (`B > 1`):
     /// `window` is the target residual `[B, W, 4*D]`, `rows` the accepted row
     /// index `[B]`, `headMixed` the head's mixed output at those rows
-    /// `[B, 1, D]`. Returns `[B, 1, 4*D]`, or nil when the switch is off or
-    /// the shapes do not match (the caller keeps its current residual).
+    /// `[B, 1, D]`, `secondDraft` whether these requests may draft twice. Returns
+    /// `[B, 1, 4*D]`, or nil when the switch is off or the shapes do not match
+    /// (the caller keeps its current residual).
     static func estimateRows(
-        window: MLXArray, rows: MLXArray, headMixed: MLXArray, targetMixer: Qwen4ExpGatedResidual
+        window: MLXArray, rows: MLXArray, headMixed: MLXArray, targetMixer: Qwen4ExpGatedResidual,
+        secondDraft: Bool
     ) -> MLXArray? {
-        guard cohortEnvEnabled, let strength = strength else { return nil }
+        guard cohortEnvEnabled || secondDraft, let strength = strength else { return nil }
         guard window.ndim == 3, window.dtype == .bfloat16,
             headMixed.ndim == 3, headMixed.dtype == .bfloat16,
             headMixed.dim(0) == window.dim(0), headMixed.dim(1) == 1,

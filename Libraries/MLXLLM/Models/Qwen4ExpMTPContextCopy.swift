@@ -43,6 +43,15 @@ final class Qwen4ExpMTPContextCopy {
     static let quietProposals = 8
 
     private(set) var tokens: [Int32] = []
+    /// Absolute position of `tokens[0]`. A request with pictures is first
+    /// observed at its answer; with `startsAtAnswer` the index begins there.
+    private var base = 0
+    let startsAtAnswer: Bool
+
+    init(startsAtAnswer: Bool = false) { self.startsAtAnswer = startsAtAnswer }
+
+    /// The index misses the prompt: it only serves `proposeStep`.
+    var answerOnly: Bool { base > 0 }
     /// 3-gram key → end positions (index of the 3-gram's last token), ascending.
     private var index: [UInt64: [Int32]] = [:]
     private var misses = 0
@@ -72,7 +81,8 @@ final class Qwen4ExpMTPContextCopy {
     /// A short-match copy (`shortEnterMatch` ..< `enterMatch` tokens) only
     /// when the head's first draft equals the copy's first token (unknown
     /// head: as before). `DARKBLOOM_QWEN4_MTP_COPY_SHORT_AGREE=0` disables.
-    nonisolated(unsafe) static var shortNeedsAgreement = !off("DARKBLOOM_QWEN4_MTP_COPY_SHORT_AGREE")
+    nonisolated(unsafe) static var shortNeedsAgreement = !off(
+        "DARKBLOOM_QWEN4_MTP_COPY_SHORT_AGREE")
     /// `DARKBLOOM_QWEN4_MTP_COPY_TINY_MATCH=3..5` (default 3, 0 = off): also copy after a
     /// match this long and shorter than `shortEnterMatch`, when the head's first
     /// draft equals the copy's first token and its probability is at least
@@ -81,7 +91,9 @@ final class Qwen4ExpMTPContextCopy {
     nonisolated(unsafe) static var tinyEnterMatch: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_TINY_MATCH"]
         guard let raw else { return 3 }
-        guard let value = Int(raw.trimmingCharacters(in: .whitespaces)), value >= 3 else { return 0 }
+        guard let value = Int(raw.trimmingCharacters(in: .whitespaces)), value >= 3 else {
+            return 0
+        }
         return value
     }()
     nonisolated(unsafe) static var tinyConfidence: Float = {
@@ -157,7 +169,9 @@ final class Qwen4ExpMTPContextCopy {
     nonisolated(unsafe) static var realignLongMinMatch: Int = {
         let raw = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN4_MTP_COPY_REALIGN_LONG_MIN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let raw, let v = Int(raw), v >= resumeMinimum, v <= maximumMatch else { return resumeMinimum }
+        guard let raw, let v = Int(raw), v >= resumeMinimum, v <= maximumMatch else {
+            return resumeMinimum
+        }
         return v
     }()
     /// Target- and source-gap bounds for local edit confirmation tiers; wider
@@ -355,7 +369,11 @@ final class Qwen4ExpMTPContextCopy {
     /// unchanged until the missing positions arrive.
     func record<C: Collection>(_ values: C, startingAt start: Int) where C.Element == Int {
         guard start >= 0 else { return }
-        var position = start
+        if startsAtAnswer, tokens.isEmpty || start < base {
+            if !tokens.isEmpty { truncate(to: 0) }
+            base = start
+        }
+        var position = start - base
         for value in values {
             defer { position += 1 }
             guard let token = Int32(exactly: value), token >= 0 else { return }
@@ -519,7 +537,9 @@ final class Qwen4ExpMTPContextCopy {
         var bestBack = 0
         for q in low ... high where tokens[q] == headToken {
             var back = 0
-            while back < hit.since && q - 1 - back >= 0 && tokens[tail - back] == tokens[q - 1 - back] {
+            while back < hit.since && q - 1 - back >= 0
+                && tokens[tail - back] == tokens[q - 1 - back]
+            {
                 back += 1
             }
             let fits = q - 1 - hit.since >= 0 && tokens[q - 1 - hit.since] == hit.replaced
@@ -536,7 +556,8 @@ final class Qwen4ExpMTPContextCopy {
         // One-token substitution, insertion or deletion: the source resumes
         // within one position of the nominal point, and every token since the
         // break (after the edited one) already follows it.
-        let hasEvidence = Self.realignLongContiguousEvidence
+        let hasEvidence =
+            Self.realignLongContiguousEvidence
             ? (bestBack >= 1 || (hit.since == 0 && bestKey.1 == 0))
             : (bestKey.1 == 0 || bestBack >= 1)
         noteRealigned(
@@ -552,6 +573,13 @@ final class Qwen4ExpMTPContextCopy {
     /// paused: one round of its pause has passed.
     func noteRoundWithoutCopy() {
         if shortQuiet > 0 { shortQuiet -= 1 }
+    }
+
+    /// Drafts for a step of the request's own (`DARKBLOOM_QWEN4_MTP_COPY_STEP`):
+    /// what followed the longest earlier match of at least `enter` tokens.
+    func proposeStep(limit: Int, enter: Int) -> (drafts: [Int], length: Int) {
+        guard quiet == 0 else { return ([], 0) }
+        return proposalWithLength(limit: limit, enter: enter)
     }
 
     private func proposal(limit: Int, enter: Int) -> [Int] {

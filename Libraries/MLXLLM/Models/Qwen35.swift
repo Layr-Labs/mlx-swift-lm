@@ -276,7 +276,8 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     private var fusedInProj: Linear?
     private var fusedInputSourceSignature: [MLXArray]?
     private var fusedInputPermanentlyIneligible = false
-    private static let projectionCheck = ProcessInfo.processInfo.environment["DARKBLOOM_QWEN35_GDN_PROJECTION_CHECK"] != "0"
+    private static let projectionCheck =
+        ProcessInfo.processInfo.environment["DARKBLOOM_QWEN35_GDN_PROJECTION_CHECK"] != "0"
     /// Qwen4 multirow decode: the last step's batched states and the row
     /// views it staged (see `cbv2Recurrent`). Not a module parameter.
     private let qwen4RowBatch = Qwen4GDNRowBatch()
@@ -296,6 +297,8 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     /// every other model.
     let qwen4NarrowTile: Bool
     let inexactPrefill: Bool
+    /// Set only on the model whose prompt norm passed preparation.
+    var qwen4PromptNormStream: StreamOrDevice?
 
     init(
         _ args: Qwen35TextConfiguration,
@@ -598,12 +601,19 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
     func projectInputs(_ inputs: MLXArray, B: Int, S: Int) -> (
         qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray
     ) {
+        projectInputsWhole(inputs, B: B, S: S).0
+    }
+
+    /// `projectInputs` and the one array its four parts are slices of, nil where they are not.
+    func projectInputsWhole(_ inputs: MLXArray, B: Int, S: Int) -> (PairedProjection, MLXArray?) {
         guard prepareFusedInputProjection(), let fusedInProj else {
             return (
-                qwen4Linear(inProjQKV, inputs),
-                qwen4Linear(inProjZ, inputs).reshaped(B, S, numVHeads, headVDim),
-                qwen4Linear(inProjB, inputs),
-                qwen4Linear(inProjA, inputs)
+                (
+                    qwen4Linear(inProjQKV, inputs),
+                    qwen4Linear(inProjZ, inputs).reshaped(B, S, numVHeads, headVDim),
+                    qwen4Linear(inProjB, inputs),
+                    qwen4Linear(inProjA, inputs)
+                ), nil
             )
         }
         let outFused = qwen4Linear(fusedInProj, inputs)
@@ -612,11 +622,13 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         let bDim = numVHeads
         let total = qkvDim + zDim + 2 * bDim
         return (
-            outFused[0..., 0..., 0 ..< qkvDim],
-            outFused[0..., 0..., qkvDim ..< (qkvDim + zDim)].reshaped(
-                B, S, numVHeads, headVDim),
-            outFused[0..., 0..., (qkvDim + zDim) ..< (qkvDim + zDim + bDim)],
-            outFused[0..., 0..., (qkvDim + zDim + bDim) ..< total]
+            (
+                outFused[0..., 0..., 0 ..< qkvDim],
+                outFused[0..., 0..., qkvDim ..< (qkvDim + zDim)].reshaped(
+                    B, S, numVHeads, headVDim),
+                outFused[0..., 0..., (qkvDim + zDim) ..< (qkvDim + zDim + bDim)],
+                outFused[0..., 0..., (qkvDim + zDim + bDim) ..< total]
+            ), outFused
         )
     }
 
@@ -1473,6 +1485,7 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
         let z: MLXArray
         let b: MLXArray
         let a: MLXArray
+        var whole: MLXArray?
         if exactTargetVerify {
             let exact = qwen35A3BExactW4G64ProjectionQuad(
                 inProjQKV, inProjZ, inProjB, inProjA, inputs)
@@ -1485,7 +1498,9 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
             let projectionInput = Qwen4ExpStageRepeat.chained("gdn.vin", inputs) {
                 self.projectInputs($0, B: B, S: S).qkv
             }
-            (qkv, z, b, a) = projectInputs(projectionInput, B: B, S: S)
+            let projected = projectInputsWhole(projectionInput, B: B, S: S)
+            (qkv, z, b, a) = projected.0
+            whole = projected.1
         }
 
         var convRows: [MLXArray] = []
@@ -1503,12 +1518,14 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                     ?? MLXArray.zeros(
                         [1, numVHeads, headVDim, headKDim], dtype: .float32))
         }
-        let replayStacks = !exactTargetVerify && qkNormalization == .qwen4L2
+        let replayStacks =
+            !exactTargetVerify && qkNormalization == .qwen4L2
             && Qwen4ExpGDNDeferred.replayWindow(rows: B, positions: S)
         if B > 1, replayStacks,
             let normed = qwen4MultirowDeferredVerify(
                 qkv: qkv, z: z, a: a, b: b, modelLayerIndex: modelLayerIndex,
-                recurrentState: recurrentState, preferCapturedStacks: preferCapturedStacks)
+                recurrentState: recurrentState, preferCapturedStacks: preferCapturedStacks,
+                whole: whole)
         {
             let projectionOutInput = Qwen4ExpStageRepeat.chained(
                 "gdn.vout", normed
@@ -1785,7 +1802,8 @@ final class Qwen35GatedDeltaNet: Module, ParameterUpdateObserving {
                             convStack: convStack, ssmStack: ssmStack)
                     } else {
                         try evaluation.stageCaptured(
-                            modelLayerIndex: modelLayerIndex, conv: convStack, ssm: ssmStack, positions: S)
+                            modelLayerIndex: modelLayerIndex, conv: convStack, ssm: ssmStack,
+                            positions: S)
                     }
                 } catch {
                     preconditionFailure(
@@ -2034,6 +2052,9 @@ final class Qwen35MRoPE {
     var defaultRotation: (invFreq: MLXArray, rotaryDim: Int)? {
         defaultInvFreq.map { ($0, rotaryDim) }
     }
+
+    /// The position plane that owns each frequency, `[rotaryDim / 2]` int32.
+    var planeOfFrequency: MLXArray { mropeIndices.reshaped([-1]) }
 
     private func axis(forFrequency index: Int, frequencyCount: Int) -> Int {
         for (axis, offset) in [(1, 1), (2, 2)] {
@@ -3262,7 +3283,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         self.model = Qwen35TextModelInner(args)
 
         if !args.tieWordEmbeddings {
-            _lmHead.wrappedValue = Linear(args.hiddenSize, args.outputHeadSize ?? args.vocabularySize, bias: false)
+            _lmHead.wrappedValue = Linear(
+                args.hiddenSize, args.outputHeadSize ?? args.vocabularySize, bias: false)
         }
 
         // Attach MTP head only when enabled and config declares MTP layers.

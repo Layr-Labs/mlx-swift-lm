@@ -143,6 +143,36 @@ public struct Qwen3VLProcessor: UserInputProcessor {
             fps: fps, minFrames: min(minFrames, maxFrames), maxFrames: maxFrames)
     }
 
+    /// `prepareSingleBlock` of a request with still images only, without waiting for their pixels
+    /// (`QwenImagePipeline`): they are decoded and resized while the prompt is built.
+    func prepareInPieces(input: UserInput) throws -> QwenImagePieces {
+        let images = QwenImagePipeline.start(
+            try input.images.map {
+                let source = try $0.asCIImage()
+                let made = try mediaProcessor.resized(source, processing: input.processing)
+                return (
+                    made.image, made.grid, Int(source.extent.width * source.extent.height)
+                )
+            }, patch: config)
+        let messages = Qwen3VLMessageGenerator().generate(
+            from: input.removingSpecialTokenLabels(using: tokenizer))
+        let rendered = try tokenizer.applyChatTemplate(
+            messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+        let promptTokens =
+            try QwenImagePipeline.expandingPlaceholders(
+                in: rendered, frames: images.map(\.grid), paddingToken: "<|image_pad|>",
+                mergeSize: config.mergeSize, tokenizer: tokenizer)
+            ?? QwenVL.replacePaddingTokens(
+                in: rendered, frames: images.map(\.grid), paddingToken: "<|image_pad|>",
+                mergeSize: config.mergeSize, tokenizer: tokenizer)
+        let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
+        return QwenImagePieces(
+            input: LMInput(
+                text: .init(tokens: promptArray, mask: ones(like: promptArray).asType(.int8)),
+                image: .init(pixels: MLXArray([Float]()), frames: images.map(\.grid))),
+            images: images)
+    }
+
     /// Text and images, and in the single-block layout each clip as one vision block.
     private func prepareSingleBlock(input: UserInput) async throws -> LMInput {
         let messages = Qwen3VLMessageGenerator().generate(
@@ -542,8 +572,10 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
 
 // MARK: - Vision
 
-/// Opt-in direct fused SDPA at head dim 72. Default off keeps the parent
-/// zero-pad-to-80 path; unset or an off word restores it exactly.
+/// Direct fused SDPA at head dim 72 instead of the parent zero-pad-to-80 path.
+/// Unset, it is on for Qwen4-35B-A3B on an M5 Ultra
+/// (`Qwen35VisionFastPath.defaultOn`) and off everywhere else; an off word
+/// restores the parent path exactly.
 enum Qwen3VLVisionFusedSDPA {
     static let flag = "DARKBLOOM_QWEN3VL_FUSED_SDPA_72"
 
@@ -553,6 +585,17 @@ enum Qwen3VLVisionFusedSDPA {
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         else { return false }
         return ["1", "true", "yes", "on"].contains(raw)
+    }
+
+    /// The switch for one tower, resolved when the tower is built.
+    static func enabled(
+        forVisionModelType modelType: String,
+        environment: [String: String] = Qwen4ExpEnvironment.snapshot,
+        gpu: @autoclosure () -> String = GPU.deviceInfo().architecture
+    ) -> Bool {
+        guard environment[flag] == nil, modelType == Qwen35VisionFastPath.qwen4VisionModelType
+        else { return enabled(environment: environment) }
+        return Qwen35VisionFastPath.defaultOn(visionModelType: modelType, gpu: gpu())
     }
 
     static let enabledByEnvironment = enabled()
@@ -593,16 +636,19 @@ enum Qwen3VLVision {
     /// `scale` is passed explicitly) and dispatches the O(L)-memory fused
     /// kernel. Same trick as `gemma4EnsureFusedSDPA` and mlx-vlm's Python
     /// `ensure_fused_sdpa`.
-    static func fusedSDPAHeadDimensionTarget(for headDim: Int) -> Int {
-        let fusedDims = Qwen3VLVisionFusedSDPA.isEnabled ? [64, 72, 80, 128] : [64, 80, 128]
+    static func fusedSDPAHeadDimensionTarget(
+        for headDim: Int, direct72: Bool = Qwen3VLVisionFusedSDPA.isEnabled
+    ) -> Int {
+        let fusedDims = direct72 ? [64, 72, 80, 128] : [64, 80, 128]
         return fusedDims.first(where: { headDim <= $0 }) ?? headDim
     }
 
     static func ensureFusedSDPA(
-        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
+        direct72: Bool = Qwen3VLVisionFusedSDPA.isEnabled
     ) -> MLXArray {
         let headDim = queries.dim(queries.ndim - 1)
-        let target = fusedSDPAHeadDimensionTarget(for: headDim)
+        let target = fusedSDPAHeadDimensionTarget(for: headDim, direct72: direct72)
 
         if target == headDim {
             return MLXFast.scaledDotProductAttention(
@@ -723,11 +769,20 @@ enum Qwen3VLVision {
         let numHeads: Int
         let headDim: Int
         let scale: Float
+        /// `Qwen3VLVisionFusedSDPA` for this tower.
+        let fusedHead72: Bool
+        /// Whether `QwenVisionRotatedQKV` may serve this tower.
+        let rotatedLayout: Bool
 
         @ModuleInfo(key: "qkv") var qkv: Linear
         @ModuleInfo(key: "proj") var proj: Linear
 
-        init(dim: Int, numHeads: Int) {
+        init(
+            dim: Int, numHeads: Int, fusedHead72: Bool = Qwen3VLVisionFusedSDPA.isEnabled,
+            rotatedLayout: Bool = false
+        ) {
+            self.fusedHead72 = fusedHead72
+            self.rotatedLayout = rotatedLayout
             self.numHeads = numHeads
             self.headDim = dim / numHeads
             self.scale = pow(Float(headDim), -0.5)
@@ -774,13 +829,38 @@ enum Qwen3VLVision {
                         queries: queries[0..., 0..., start ..< end, 0...],
                         keys: keys[0..., 0..., start ..< end, 0...],
                         values: values[0..., 0..., start ..< end, 0...],
-                        scale: scale))
+                        scale: scale,
+                        direct72: Qwen3VLVisionFusedSDPA.enabledOverride ?? fusedHead72))
             }
             let attended = concatenated(attendedParts, axis: 2)
                 .transposed(0, 2, 1, 3)
                 .reshaped(sequenceLength, -1)
 
             return proj(attended)
+        }
+
+        /// The attention of `fastPathCallAsFunction` over `QwenVisionRotatedQKV`'s layout.
+        private func rotatedAttention(
+            _ qkvStates: MLXArray, segments: [Int],
+            rotaryTable: Qwen35VisionFastPathRuntime.RotaryTable
+        ) -> MLXArray {
+            CBv2WayCounts.took(.visionLayout, segments.count - 1)
+            let sequenceLength = qkvStates.dim(0)
+            let width = Qwen3VLVision.fusedSDPAHeadDimensionTarget(
+                for: headDim, direct72: Qwen3VLVisionFusedSDPA.enabledOverride ?? fusedHead72)
+            let (queries, keys, values) = QwenVisionRotatedQKV.layout(
+                qkvStates, table: rotaryTable, heads: numHeads, headDim: headDim, width: width)
+            var attendedParts: [MLXArray] = []
+            for (start, end) in zip(segments, segments.dropFirst()) where end > start {
+                let part = MLXFast.scaledDotProductAttention(
+                    queries: queries[0..., 0..., start ..< end, 0...],
+                    keys: keys[0..., 0..., start ..< end, 0...],
+                    values: values[0..., 0..., start ..< end, 0...], scale: scale, mask: .none)
+                attendedParts.append(width == headDim ? part : part[.ellipsis, ..<headDim])
+            }
+            return concatenated(attendedParts, axis: 2)
+                .transposed(0, 2, 1, 3)
+                .reshaped(sequenceLength, -1)
         }
 
         func fastPathCallAsFunction(
@@ -791,6 +871,10 @@ enum Qwen3VLVision {
             let sequenceLength = x.dim(0)
 
             var qkvStates = qkv(x)
+            if rotatedLayout, QwenVisionRotatedQKV.enabled {
+                return proj(
+                    rotatedAttention(qkvStates, segments: segments, rotaryTable: rotaryTable))
+            }
             qkvStates = qkvStates.reshaped(sequenceLength, 3, numHeads, headDim)
             qkvStates = qkvStates.transposed(1, 0, 2, 3)
 
@@ -816,7 +900,8 @@ enum Qwen3VLVision {
                         queries: queries[0..., 0..., start ..< end, 0...],
                         keys: keys[0..., 0..., start ..< end, 0...],
                         values: values[0..., 0..., start ..< end, 0...],
-                        scale: scale))
+                        scale: scale,
+                        direct72: Qwen3VLVisionFusedSDPA.enabledOverride ?? fusedHead72))
             }
             let attended = concatenated(attendedParts, axis: 2)
                 .transposed(0, 2, 1, 3)
@@ -851,7 +936,11 @@ enum Qwen3VLVision {
         init(_ config: Qwen3VLConfiguration.VisionConfiguration) {
             _norm1.wrappedValue = LayerNorm(dimensions: config.hiddenSize, eps: 1e-6)
             _norm2.wrappedValue = LayerNorm(dimensions: config.hiddenSize, eps: 1e-6)
-            _attention.wrappedValue = Attention(dim: config.hiddenSize, numHeads: config.numHeads)
+            _attention.wrappedValue = Attention(
+                dim: config.hiddenSize, numHeads: config.numHeads,
+                fusedHead72: Qwen3VLVisionFusedSDPA.enabledOverride
+                    ?? Qwen3VLVisionFusedSDPA.enabled(forVisionModelType: config.modelType),
+                rotatedLayout: QwenVisionRotatedQKV.supports(visionModelType: config.modelType))
             _mlp.wrappedValue = MLP(
                 dim: config.hiddenSize,
                 hiddenDim: config.intermediateSize,

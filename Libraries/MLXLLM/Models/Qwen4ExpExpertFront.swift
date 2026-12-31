@@ -40,12 +40,15 @@ struct Qwen4ExpExpertFront {
         }
     }
 
+    /// Rows of the windows a load prepares.
+    static let widths = Array(2 ... 4) + Qwen4ExpMultirow.largerWindows
+
     private static let lock = NSLock()
     nonisolated(unsafe) private static var selected = Choices()
 
     private func eligible(_ x: MLXArray) -> Bool {
         guard x.ndim == 3, x.dim(0) == 1,
-            x.dim(1) == 1 || (adjacent && (2 ... 4).contains(x.dim(1))),
+            x.dim(1) == 1 || (adjacent && Self.widths.contains(x.dim(1))),
             x.dim(2) == 2048, x.dtype == .bfloat16,
             logits.shape == [1, x.dim(1), 256], logits.dtype == .bfloat16,
             gate.bits == 8, gate.groupSize == 128, gate.weight.shape == [512, 512],
@@ -119,6 +122,23 @@ struct Qwen4ExpExpertFront {
         return [y.swiglu, y.gateLogit, y.routed, y.ids, y.scores]
     }
 
+    /// What each row of a joint window gets alone: `outputs` row by row, put together.
+    private func aloneOutputs(_ input: MLXArray) -> [MLXArray] {
+        var rows = [[MLXArray]]()
+        for t in 0 ..< input.dim(1) {
+            let r = t ..< t + 1
+            let one = withLogits(logits[0..., r]).outputs(.folded, input[0..., r])
+            guard one.count == 5 else { return [] }
+            rows.append(one)
+        }
+        return (0 ..< 5).map { k in concatenated(rows.map { $0[k] }, axis: k < 2 ? 1 : 0) }
+    }
+
+    /// Whether a load checked this many rows of several requests against each row alone.
+    static func servesJoint(rows: Int) -> Bool {
+        lock.withLock { selected[rows] == .foldedLanes }
+    }
+
     /// The folded kernel uses one launch. The alternatives use two. Measure
     /// the two together, including the cost of the new dependency. Use three
     /// different layer banks to avoid timing repeated reads of a single bank.
@@ -135,21 +155,27 @@ struct Qwen4ExpExpertFront {
             Qwen4ExpRouteOnce.enabled || Qwen4ExpMoEFrontDedup.enabledByEnvironment
         else { return }
         let banks = [layers[0].mlp, layers[layers.count / 2].mlp, layers[layers.count - 1].mlp]
-        for rows in 2 ... 4 {
-            let best = (try? withError { _ in try select(banks, rows: rows) }) ?? .folded
+        for rows in widths {
+            func choose() throws -> Method { try withError { _ in try select(banks, rows: rows) } }
+            let best =
+                (try? rows > 4 ? Qwen4ExpMultirow.withExperts(rows: rows, choose) : choose())
+                ?? .folded
             choices.methods[rows] = best
             let message = "[qwen4-expert-front] rows=\(rows) selected \(best.rawValue)\n"
             FileHandle.standardError.write(Data(message.utf8))
         }
-        let lanes = (2 ... 4).filter {
+        let lanes = widths.filter {
             switch choices.methods[$0] {
             case .foldedLanes, .separateLanes, .foldedLanesSums, .foldedLanesPrepX,
-                .foldedLanesPacked, .singleDedup: true
+                .foldedLanesPacked, .singleDedup:
+                true
             default: false
             }
         }
         FileHandle.standardError.write(
-            Data("[qwen4-expert-front-lanes] rows \(lanes) \(lanesEnabled ? "checked" : "off")\n".utf8))
+            Data(
+                "[qwen4-expert-front-lanes] rows \(lanes) \(lanesEnabled ? "checked" : "off")\n"
+                    .utf8))
     }
 
     // Keep the one-row choice local to the checked assistant. A target layer
@@ -210,7 +236,8 @@ struct Qwen4ExpExpertFront {
                 .asType(.bfloat16)
         }
         func problem(_ logits: MLXArray) -> Self {
-            Self(gate: g, up: u, gateLogit: l, routed: banks.gateUp, logits: logits, adjacent: false)
+            Self(
+                gate: g, up: u, gateLogit: l, routed: banks.gateUp, logits: logits, adjacent: false)
         }
         // An error in a lightly weighted slot can disappear in the tail.
         // Check all five values on real projections and exact/rounded ties.
@@ -283,7 +310,7 @@ struct Qwen4ExpExpertFront {
             let problem = Self(
                 gate: g, up: u, gateLogit: l, routed: banks.gateUp, logits: logits, adjacent: true)
             guard problem.eligible(x) else { return .folded }
-            let reference = problem.outputs(.folded, x)
+            let reference = rows > 4 ? problem.aloneOutputs(x) : problem.outputs(.folded, x)
             guard reference.count == 5 else { return .folded }
             try checkedEval(reference)
             probes.append((problem, x, reference))
@@ -299,7 +326,7 @@ struct Qwen4ExpExpertFront {
             gate: first.problem.gate, up: first.problem.up, gateLogit: first.problem.gateLogit,
             routed: first.problem.routed,
             logits: MLXArray(ties).reshaped(1, rows, 256).asType(.bfloat16), adjacent: true)
-        let tieReference = tie.outputs(.folded, first.x)
+        let tieReference = rows > 4 ? tie.aloneOutputs(first.x) : tie.outputs(.folded, first.x)
         guard tieReference.count == 5 else { return .folded }
         try checkedEval(tieReference)
         probes.append((tie, first.x, tieReference))
@@ -497,7 +524,9 @@ struct Qwen4ExpExpertFront {
             let block = blocks[i]
             let problem = original[i].problem
             let run: Run = { args in
-                guard let projected = Qwen4ExpRouterGEMV.apply(block.gate, args[0]) else { return [] }
+                guard let projected = Qwen4ExpRouterGEMV.apply(block.gate, args[0]) else {
+                    return []
+                }
                 return problem.withLogits(projected.reshaped(1, rows, 256))
                     .outputs(.foldedLanesPacked, args[0])
             }
@@ -518,32 +547,52 @@ struct Qwen4ExpExpertFront {
             scores[tok * 256 + eid] = 8.0 - Float(slot) * 0.5 + Float(tok) * 0.01
         }
         if rows == 2 {
-            for s in 0 ..< 3 { set(0, s, s); set(1, s, s) }
+            for s in 0 ..< 3 {
+                set(0, s, s)
+                set(1, s, s)
+            }
             var next = 3
             for s in 3 ..< 8 {
-                for t in 0 ..< 2 { set(t, s, next); next += 1 }
+                for t in 0 ..< 2 {
+                    set(t, s, next)
+                    next += 1
+                }
             }
         } else if rows == 3 {
             for s in 0 ..< 2 {
                 for t in 0 ..< 3 { set(t, s, s) }
             }
-            set(0, 2, 2); set(1, 2, 2)
-            set(2, 2, 3); set(0, 3, 3)
-            set(1, 3, 4); set(2, 3, 4)
+            set(0, 2, 2)
+            set(1, 2, 2)
+            set(2, 2, 3)
+            set(0, 3, 3)
+            set(1, 3, 4)
+            set(2, 3, 4)
             var next = 5
             for s in 4 ..< 8 {
-                for t in 0 ..< 3 { set(t, s, next); next += 1 }
+                for t in 0 ..< 3 {
+                    set(t, s, next)
+                    next += 1
+                }
             }
         } else {
             for t in 0 ..< 4 { set(t, 0, 0) }
             for t in 0 ..< 3 { set(t, 1, 1) }
-            set(3, 1, 2); set(0, 2, 2); set(1, 2, 2)
-            set(2, 2, 3); set(3, 2, 3)
-            set(0, 3, 4); set(1, 3, 4)
-            set(2, 3, 5); set(3, 3, 5)
+            set(3, 1, 2)
+            set(0, 2, 2)
+            set(1, 2, 2)
+            set(2, 2, 3)
+            set(3, 2, 3)
+            set(0, 3, 4)
+            set(1, 3, 4)
+            set(2, 3, 5)
+            set(3, 3, 5)
             var next = 6
             for s in 4 ..< 8 {
-                for t in 0 ..< 4 { set(t, s, next); next += 1 }
+                for t in 0 ..< 4 {
+                    set(t, s, next)
+                    next += 1
+                }
             }
         }
         return MLXArray(scores).reshaped(1, rows, 256).asType(.bfloat16)
@@ -611,14 +660,18 @@ struct Qwen4ExpExpertFront {
                 let got = candRunners[entry.bankIdx]([p.x, p.problem.logits])
                 guard try matches(p.reference, got) else {
                     FileHandle.standardError.write(
-                        Data("[qwen4-single-dedup-front] rows=\(rows): MISMATCH, kept \(incumbent.rawValue)\n".utf8))
+                        Data(
+                            "[qwen4-single-dedup-front] rows=\(rows): MISMATCH, kept \(incumbent.rawValue)\n"
+                                .utf8))
                     return nil
                 }
             }
         }
         guard try lanesContractionMatches(rows: rows, routeOnce: false, singleDedup: true) else {
             FileHandle.standardError.write(
-                Data("[qwen4-single-dedup-front] rows=\(rows): contraction MISMATCH, kept \(incumbent.rawValue)\n".utf8))
+                Data(
+                    "[qwen4-single-dedup-front] rows=\(rows): contraction MISMATCH, kept \(incumbent.rawValue)\n"
+                        .utf8))
             return nil
         }
         if singleDedupMode.force {
@@ -640,7 +693,9 @@ struct Qwen4ExpExpertFront {
             return (useCandidate ? candRunners[i] : incRunners[i])([p.x, p.problem.logits])
         }
         FileHandle.standardError.write(
-            Data("[qwen4-single-dedup-front] rows=\(rows): bit-exact, \(faster ? "selected" : "kept \(incumbent.rawValue)")\n".utf8))
+            Data(
+                "[qwen4-single-dedup-front] rows=\(rows): bit-exact, \(faster ? "selected" : "kept \(incumbent.rawValue)")\n"
+                    .utf8))
         return faster ? .singleDedup : nil
     }
 
@@ -688,7 +743,7 @@ struct Qwen4ExpExpertFront {
         }
         let logits = MLXArray(values).reshaped(1, rows, 256).asType(.bfloat16)
         let mixed = first.problem.withLogits(logits)
-        let reference = mixed.outputs(.folded, first.x)
+        let reference = rows > 4 ? mixed.aloneOutputs(first.x) : mixed.outputs(.folded, first.x)
         try checkedEval(reference)
         return (mixed, first.x, reference)
     }

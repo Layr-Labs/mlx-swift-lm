@@ -23,8 +23,10 @@ private enum Qwen4ExpWiredResidency {
 
     static func ensureInstalled(modelType: String?) {
         guard let modelType, modelType.hasPrefix("qwen4_moe") else { return }
-        guard Qwen4ExpEnvironment.snapshot[environmentKey]?
-            .trimmingCharacters(in: .whitespacesAndNewlines) == "1" else { return }
+        guard
+            Qwen4ExpEnvironment.snapshot[environmentKey]?
+                .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+        else { return }
         guard Device.defaultDevice().deviceType == .gpu else { return }
         lock.lock()
         defer { lock.unlock() }
@@ -647,6 +649,9 @@ final class Qwen4ExpGatedResidual: Module {
     let exactMultirow: Bool
     // One model-owned, prequalified folded launch. Written at load only.
     var foldedUpmix: Qwen4ExpHCFused.FoldedUpmix?
+    /// The checked launches for six, eight, nine and twelve rows (`Qwen4ExpHCCohort`). Written at load only.
+    var cohort: Qwen4ExpHCCohort.Mixer?
+    var wideDown = false
     /// The wide HC launch's default split for this model (`Qwen4ExpHCFused.Plan`).
     let wideSplit: Int
     /// `qwen4_moe`: mixer calls of two or more token rows compute the up-mix
@@ -681,7 +686,8 @@ final class Qwen4ExpGatedResidual: Module {
         self.hcActOnce = Qwen4ExpHCFused.actOnceApplies(modelType: args.modelType)
         self.hcFold = Qwen4ExpHCFold.applies(modelType: args.modelType)
         self.hcFoldRPT8 = Qwen4ExpHCFoldRPT8.applies(modelType: args.modelType)
-        self.hcFoldTC2 = Qwen4ExpHCFoldTC2.applies(modelType: args.modelType)
+        self.hcFoldTC2 =
+            Qwen4ExpHCFoldTC2.applies(modelType: args.modelType)
             && (Qwen4ExpHCFoldTC2.enabledOverride != nil || denseProbeEligible(args.modelType))
         let hcHidden = args.hcCount * args.hiddenSize
         _hcNorm.wrappedValue = Qwen4ExpRMSNorm(
@@ -710,6 +716,11 @@ final class Qwen4ExpGatedResidual: Module {
             let fast = Qwen4ExpFinalHCFused.apply(self, hyperInput)
         {
             return fast
+        }
+        if !useCombine, foldsRows(hyperInput),
+            let rows = Qwen4ExpFinalHCFused.applyRows(self, hyperInput)
+        {
+            return rows.mixed
         }
         return project(hyperInput).mixed
     }
@@ -811,11 +822,14 @@ final class Qwen4ExpGatedResidual: Module {
     func injectThenProject(
         branch: MLXArray, hyper: MLXArray, injection: MLXArray,
         onFusedUpmix: (QuantizedLinear) -> Void = { _ in }
-    ) -> (MLXArray, MLXArray, MLXArray)
-    {
+    ) -> (MLXArray, MLXArray, MLXArray) {
         if foldsRows(hyper) {
             let (rows, columns) = (hyper.dim(0), hyper.dim(1))
             let tokens = rows * columns
+            if let out = cohort?.apply(self, hyper: hyper, branch: branch, inject: injection) {
+                Qwen4ExpHyperConnectionCompile.recordFusedResidual()
+                return out
+            }
             if let plan = foldedPlan(hyper), let blockInjectWeight,
                 let out = Qwen4ExpHCFused.apply(
                     plan, hyper: hyper.reshaped(1, tokens, -1),
@@ -922,6 +936,11 @@ final class Qwen4ExpGatedResidual: Module {
             Qwen4ExpHyperConnectionCompile.isEnabled()
         else { return nil }
         let window = hyper.reshaped(1, hyper.dim(0) * hyper.dim(1), hyper.dim(2))
+        if window.dim(1) <= 4,
+            Qwen4ExpMultirow.asOneWindow(rows: hyper.dim(0), width: hyper.dim(1))
+        {
+            return fusedPlan(window)
+        }
         guard let choice = foldedUpmix,
             Qwen4ExpHCFused.foldedShape(
                 batch: hyper.dim(0), columns: hyper.dim(1), width: choice.width)
@@ -983,9 +1002,9 @@ final class Qwen4ExpGatedResidual: Module {
         let projected: (mix: MLXArray, injectRaw: MLXArray?)
         if let inject = blockInjectWeight,
             let joint = Qwen4ExpHCPrefillDown.project(
-                normed, down: inputMixWeightDown, inject: inject)
+                normed, down: inputMixWeightDown, inject: inject, wide: wideDown)
         {
-            // silu(down / hc) and the raw inject rows in two launches, same bits.
+            // The unsplit down also computes silu(down / hc) in the joint launch.
             mix = joint.0
             projected = (joint.0, joint.1)
         } else {
@@ -1321,6 +1340,9 @@ final class Qwen4ExpAttention: Module {
     let ropeBase: Float
     /// Exact multirow dense rows' index history, one bank per layer.
     private let indexRowBatch = Qwen4ExpIndexRowBatch()
+    /// The index side of every request's sparse window in one launch; nil keeps
+    /// the separate ones (`Qwen4ExpJointIndex.install`, at load).
+    var jointIndex: Qwen4ExpJointIndex?
     /// Sparse windows of at most eight query rows select their blocks with
     /// `Qwen4ExpDecodeSelector` (`qwen4_moe`).
     let decodeSelector: Bool
@@ -1347,10 +1369,12 @@ final class Qwen4ExpAttention: Module {
     var copyCache = Qwen4ExpCopyCache()
 
     func prepareTile3() -> Bool {
-        tile3Verified = tileProjectionFold && indexer.kvHeads == 1
+        tile3Verified =
+            tileProjectionFold && indexer.kvHeads == 1
             && indexer.nHeads * indexer.headDim == 512 && indexer.headDim == 128
             && Qwen4ExpQSATile3.preCheck(
-                [qProj, kProj, vProj], index: indexer.indexQKProj, key: indexer.denseKeyOnlyLinear())
+                [qProj, kProj, vProj], index: indexer.indexQKProj, key: indexer.denseKeyOnlyLinear()
+            )
         return tile3Verified
     }
     /// Verify windows past the budget always take the compact path
@@ -1474,12 +1498,14 @@ final class Qwen4ExpAttention: Module {
             selectorV2Applies && cachePolicy.gather
             && !explicitlyOff(Qwen4ExpBatchedSparseQSA.verifyKey)
             && (Qwen4ExpProductionGates.sparseVerifyBatchActive(modelType: args.modelType)
-                || (batchedSparseRowsValue && Qwen4ExpBatchedSparseQSA.maxVerifyRequested(
-                    modelType: args.modelType, gpu: gpu,
-                    architecture: Device.defaultDevice().deviceType == .gpu
-                        ? GPU.deviceInfo().architecture : ""))
+                || (batchedSparseRowsValue
+                    && Qwen4ExpBatchedSparseQSA.maxVerifyRequested(
+                        modelType: args.modelType, gpu: gpu,
+                        architecture: Device.defaultDevice().deviceType == .gpu
+                            ? GPU.deviceInfo().architecture : ""))
                 || sparseBatchOptimizations.contains(.verifyBatch))
-        self.bitmapSelection = selectorV2Applies && batchedSparseSelectValue
+        self.bitmapSelection =
+            selectorV2Applies && batchedSparseSelectValue
             && Qwen4ExpBlockBitmap.requested(args)
         let wideSparseSelectValue =
             selectorV2Applies && batchedSparseSelectValue && gpu == "Apple M5 Ultra"
@@ -1492,9 +1518,11 @@ final class Qwen4ExpAttention: Module {
             && Qwen4ExpProductionGates.w12eOverlayActive(modelType: args.modelType)
         self.overlayArmActive = overlayArmActiveValue
         let eligible = wideSparseSelectValue && Qwen4ExpBatchedHeadpack.compatible()
-        self.batchedHeadpackVariant = eligible
+        self.batchedHeadpackVariant =
+            eligible
             ? Qwen4ExpBatchedHeadpack.variant(modelType: args.modelType) : nil
-        self.overlayBatchActive = eligible && overlayArmActiveValue
+        self.overlayBatchActive =
+            eligible && overlayArmActiveValue
             && Qwen4ExpBatchedHeadpack.overlayBatchVariant(modelType: args.modelType) != nil
         self.qsaGQA8Depad =
             Qwen4ExpProductionGates.qsaGQA8DepadActive(modelType: args.modelType)
@@ -1575,7 +1603,7 @@ final class Qwen4ExpAttention: Module {
         _ x: MLXArray, cache: any CBv2AttendingLayerCache,
         positionIds: MLXArray? = nil,
         batchedQSAEnabled: Bool? = nil,
-        promptTail: Bool = false, assistantRow: MLXArray? = nil,
+        promptTail: Bool = false, historyTailRows: Int = 0, assistantRow: MLXArray? = nil,
         trioProjection: Qwen4TrioProjection? = nil,
         deferCopyQuery: Bool = false,
         projected: [MLXArray]? = nil,
@@ -1625,23 +1653,25 @@ final class Qwen4ExpAttention: Module {
             denseIndexKeyOnly && L <= 2 ? indexer.denseKeyOnlyLinear() : nil
         let localDenseFold: [MLXArray]? =
             denseIndexKeyOnly && L >= 3 && tileProjectionFold
-            ? projected ?? indexer.denseKeyOnlyLinear().flatMap {
-                Qwen4ExpLocalTileFold.project(
-                    projectionInput, [qProj, kProj, vProj, $0], tile: true)
-            }
+            ? projected
+                ?? indexer.denseKeyOnlyLinear().flatMap {
+                    Qwen4ExpLocalTileFold.project(
+                        projectionInput, [qProj, kProj, vProj, $0], tile: true)
+                }
             : nil
         let tile3 =
             localDenseFold == nil && denseIndexKeyOnly && L == 4 && tile3Verified
             ? Qwen4ExpQSATile3.project(
                 projectionInput, [qProj, kProj, vProj], key: indexer.denseKeyOnlyLinear())
             : nil
-        let folded = localDenseFold ?? tile3 ?? (
-            B == 1 || rowFolds
-            ? Qwen4ExpQSAProjectionFold.project(
-                projectionInput,
-                [qProj, kProj, vProj, denseFoldKeyLinear ?? indexer.indexQKProj],
-                rowsAdjacent: rowFolds, tile: tileProjectionFold)
-            : nil)
+        let folded =
+            localDenseFold ?? tile3
+            ?? (B == 1 || rowFolds
+                ? Qwen4ExpQSAProjectionFold.project(
+                    projectionInput,
+                    [qProj, kProj, vProj, denseFoldKeyLinear ?? indexer.indexQKProj],
+                    rowsAdjacent: rowFolds, tile: tileProjectionFold)
+                : nil)
         let trims: (query: Bool, output: Bool) =
             promptTail && positionIds == nil && folded == nil && assistantRow == nil
             ? projectionRows.prompt(x, cache: cache, budget: indexer.tokenBudget) : (false, false)
@@ -1657,17 +1687,26 @@ final class Qwen4ExpAttention: Module {
             queryFree
             ? broadcast(MLXArray(0, dtype: x.dtype), to: [B, L, attentionHeads * headDim * 2])
             : trims.query
-            ? Qwen4ExpAttentionRows.tail(x, rows: Qwen4ExpAttentionRows.queryRows) {
-                qwen4Linear(qProj, $0)
-            } : (folded?[0] ?? qwen4Linear(qProj, x))
+                ? Qwen4ExpAttentionRows.tail(x, rows: Qwen4ExpAttentionRows.queryRows) {
+                    qwen4Linear(qProj, $0)
+                } : (folded?[0] ?? qwen4Linear(qProj, x))
         let qSplit = q.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
         let qsaType = Qwen4ExpNativeSparseGQA.activationType(x.dtype)
         let keyProjection = (folded?[1] ?? qwen4Linear(kProj, x)).reshaped(B, L, kvHeads, -1)
         // B1 text positions: the q/k norms and the rope in one launch
         // (`Qwen4ExpQSAQKKernel`, the same values); `attendProjected` then
         // skips its rope.
+        // Multirow rows with their own positions: the same two steps per batch.
         let prepared: (queries: MLXArray, keys: MLXArray)?
-        if let preparedQK, localDenseFold != nil, B == 1, positionIds == nil, qsaType == x.dtype,
+        let rowPositions =
+            rowFolds ? Qwen4ExpBatchedQSA.rowPositions(positionIds, batch: B, length: L) : nil
+        if let rowPositions, qsaType == x.dtype, rope is RoPE {
+            prepared = rotatedRows(
+                q: qSplit[0], k: keyProjection, positions: rowPositions.positions,
+                explicit: rowPositions.explicit, offsets: cache.positionOffsets)
+            if prepared != nil { Qwen4ExpRowPositionsInvocation.record(rotated: 1) }
+        } else if let preparedQK, localDenseFold != nil, B == 1, positionIds == nil,
+            qsaType == x.dtype,
             rope is RoPE, !queryFree
         {
             prepared = preparedQK
@@ -1688,21 +1727,26 @@ final class Qwen4ExpAttention: Module {
             : prepared?.queries ?? qNorm(qSplit[0]).transposed(0, 2, 1, 3).asType(qsaType)
         // Preserve the usual query graph in case copying stops. Only the
         // assistant's verified, single-row cache path can request this split.
-        let copied = deferCopyQuery && assistantRow != nil && denseIndexKeyOnly
-            && prepared != nil && folded != nil && (denseFoldKeyLinear != nil || localDenseFold != nil)
+        let copied =
+            deferCopyQuery && assistantRow != nil && denseIndexKeyOnly
+                && prepared != nil && folded != nil
+                && (denseFoldKeyLinear != nil || localDenseFold != nil)
             ? copyCache.project(self, x, offsets: cache.positionOffsets) : nil
         let keys =
-            copied?.keys ?? prepared?.keys ?? kNorm(keyProjection).transposed(0, 2, 1, 3).asType(qsaType)
-        let values = (copied?.values ?? folded?[2] ?? qwen4Linear(vProj, x)).reshaped(B, L, kvHeads, -1)
-            .transposed(0, 2, 1, 3)
-            .asType(qsaType)
+            copied?.keys ?? prepared?.keys
+            ?? kNorm(keyProjection).transposed(0, 2, 1, 3).asType(qsaType)
+        let values = (copied?.values ?? folded?[2] ?? qwen4Linear(vProj, x)).reshaped(
+            B, L, kvHeads, -1
+        )
+        .transposed(0, 2, 1, 3)
+        .asType(qsaType)
         var alreadyGated = false
         var tailAttendedRows = 0
         let output: MLXArray
         if B == 1 {
             let fusedGate: MLXArray? =
                 Qwen4ExpFusions.isEnabled && denseDecodeRead && qsaType == x.dtype
-                && qSplit[1].dtype == x.dtype ? qSplit[1] : nil
+                    && qSplit[1].dtype == x.dtype ? qSplit[1] : nil
             let sparseGate: MLXArray? = {
                 guard Qwen4ExpDecodePV.gateFusionEnabledInProcess,
                     Qwen4ExpDecodePV.gateFusionReady(
@@ -1752,7 +1796,7 @@ final class Qwen4ExpAttention: Module {
                         rotaryDim: ropeDims) : nil,
                 sparseGate: sparseGate,
                 alreadyGated: &alreadyGated,
-                tailQueryRows: tailQueryRows,
+                tailQueryRows: tailQueryRows, historyTailRows: historyTailRows,
                 tailAttendedRows: &tailAttendedRows)
         } else {
             guard let rowProvider = cache as? any CBv2Qwen4BatchScopeProviding else {
@@ -1769,34 +1813,49 @@ final class Qwen4ExpAttention: Module {
             // Decode and MTP verify rows (L = 1 ... 6) past the budget defer
             // their attention to one batched launch pair
             // (`Qwen4ExpBatchedSparseQSA`, this call's collector).
-            let sparseRows =
-                batchedSparseRows
-                    && Qwen4ExpBatchedSparseQSA.batches(width: L, verify: batchedSparseVerify)
-                    && maximumBatchRows == Qwen4ExpMultirow.maximumRows
-                ? Qwen4ExpBatchedSparseQSA.Collector(
-                    rows: B, width: L, selects: batchedSparseSelect, wide: wideSparseSelect,
-                    longBank: Qwen4ExpLongTopK.arm == nil ? nil : ObjectIdentifier(self),
-                    score3Bank: Qwen4ExpScore3.enabled && !wideSparseSelect ? ObjectIdentifier(self) : nil,
-                    optimizations: sparseBatchOptimizations,
-                    headpack: batchedHeadpackVariant, overlayBatch: overlayBatchActive,
-                    qsaGQA8Depad: qsaGQA8Depad,
-                    keyMajorBank: keyMajorBank, bitmap: bitmapSelection, gather: blockGather) : nil
+            let sparseRows = sparseCollector(rows: B, width: L)
+            let sharedPositions = prepared == nil ? nil : rowPositions?.positions
             if let dense = attendRowsDense(
                 x, queries: queries, keys: keys, values: values, bank: cache,
                 views: scope.caches, positionIds: positionIds, indexProjection: indexProjection,
-                roped: prepared != nil)
+                roped: prepared != nil, sharedPositions: sharedPositions)
             {
                 rows = dense.rows
                 bankAttended = dense.bankAttended
             } else if let split = attendRowsSplit(
                 x, queries: queries, keys: keys, values: values, bank: cache, scope: scope,
                 positionIds: positionIds, indexProjection: indexProjection,
-                roped: prepared != nil, sparseRows: sparseRows)
+                roped: prepared != nil, sharedPositions: sharedPositions, sparseRows: sparseRows)
             {
                 // The bank itself attended no row: its offsets advance once in
                 // `scope.finish` below.
                 rows = split
+            } else if let mixed = attendRowsMixed(
+                x, queries: queries, keys: keys, values: values, scope: scope,
+                positionIds: positionIds, indexProjection: indexProjection,
+                roped: prepared != nil, sharedPositions: sharedPositions)
+            {
+                rows = mixed
             } else {
+                let ownPositions = (0 ..< B).map {
+                    Qwen4ExpBatchedQSA.positions(positionIds, row: $0, batch: B, length: L)
+                }
+                let joint =
+                    sparseRows?.selects == true
+                        && (sharedPositions != nil || ownPositions.allSatisfy { $0 == nil })
+                    // MLX encodes a launch as late as its readers allow: the q/k norm
+                    // would run beside the block selection and the K/V write after it.
+                    // Ordered before the index launch, both run beside other launches.
+                    ? appendIndexTogether(
+                        scope.caches,
+                        projected: depends(input: indexProjection, dependencies: [keys]),
+                        positions: sharedPositions, length: L) : nil
+                // Only rotated rows: without `prepared` each row's own call rotates its
+                // queries and keys, and these would still be the projected ones.
+                if let joint, prepared != nil {
+                    sparseRows?.whole = .init(
+                        queries: queries, keys: keys, values: values, indexQueries: joint)
+                }
                 for row in 0 ..< B {
                     let slice = row ..< row + 1
                     rows.append(
@@ -1804,10 +1863,10 @@ final class Qwen4ExpAttention: Module {
                             attendProjected(
                                 x[slice], queries: queries[slice], keys: keys[slice],
                                 values: values[slice], cache: scope.caches[row],
-                                positionIds: Qwen4ExpBatchedQSA.positions(
-                                    positionIds, row: row, batch: B, length: L),
+                                positionIds: ownPositions[row],
                                 indexProjection: indexProjection[slice], batchedRow: true,
-                                roped: prepared != nil)
+                                roped: prepared != nil,
+                                appendedIndex: joint?[slice].transposed(0, 2, 1, 3))
                         })
                 }
             }
@@ -1840,6 +1899,7 @@ final class Qwen4ExpAttention: Module {
         // The caller projects this window together with the next one.
         if beforeOutput, assistantRow == nil, tailAttendedRows == 0, !trims.output { return gated }
         // `o_proj`'s first weights, read beside the attention.
+        if B == 1 { Qwen4ExpWeightWarm.countLeftOut(rows: gatedRows) }
         let warmed = Qwen4ExpWeightWarm.before(
             gated, .attentionOut, weights: [oProj.weight], anchor: queries)
         if let trioProjection, B == 3, L == 2, assistantRow == nil, positionIds == nil,
@@ -1853,6 +1913,10 @@ final class Qwen4ExpAttention: Module {
             projectionRows.assistant(gated, cache: cache)
         {
             return outProjection(take(warmed, assistantRow, axis: 1))
+        }
+        if historyTailRows > 0, tailAttendedRows == historyTailRows {
+            return padded(
+                outProjection(warmed), widths: [0, .init((L - tailAttendedRows, 0)), 0])
         }
         if tailAttendedRows > 0 {
             if trims.output {
@@ -1888,12 +1952,15 @@ final class Qwen4ExpAttention: Module {
     /// row appends its index history and attends its own pages exactly as
     /// `attendProjected` does. Nil (before any state changes) where a row
     /// needs another path. `DARKBLOOM_QWEN4_MULTIROW_DENSE=0` keeps the
-    /// per-row path.
+    /// per-row path. `sharedPositions` (`[B, L]`, only with `roped`): the rows'
+    /// positions where some carry their own, stored beside their index keys;
+    /// attention itself reads only the rotated values.
     private func attendRowsDense(
         _ x: MLXArray, queries: MLXArray, keys: MLXArray, values: MLXArray,
         bank: any CBv2AttendingLayerCache,
         views: [any CBv2AttendingLayerCache & CBv2Qwen4GatheredCache],
-        positionIds: MLXArray?, indexProjection: MLXArray, roped: Bool = false
+        positionIds: MLXArray?, indexProjection: MLXArray, roped: Bool = false,
+        sharedPositions: MLXArray? = nil
     ) -> (rows: [MLXArray], bankAttended: Bool)? {
         guard maximumBatchRows == Qwen4ExpMultirow.maximumRows, Qwen4ExpMultirow.denseRows else {
             return nil
@@ -1905,7 +1972,9 @@ final class Qwen4ExpAttention: Module {
         for (row, view) in views.enumerated() {
             // Text rows keep the offset-based rotary path (no explicit planes).
             guard
-                Qwen4ExpBatchedQSA.positions(positionIds, row: row, batch: B, length: L) == nil,
+                sharedPositions != nil
+                    || Qwen4ExpBatchedQSA.positions(
+                        positionIds, row: row, batch: B, length: L) == nil,
                 let offset = (view as? KVCache)?.offset,
                 !Qwen4ExpGatheredQSA.decodeCrossesBudget(
                     offset: offset, compressRatio: indexer.compressRatio,
@@ -1920,13 +1989,19 @@ final class Qwen4ExpAttention: Module {
         // `roped`: the q/k kernel already applied each row's rotary.
         let rotatedQueries = roped ? queries : rope(queries, offset: rowOffsets)
         let rotatedKeys = roped ? keys : rope(keys, offset: rowOffsets)
-        var ramps: [Int32] = []
-        ramps.reserveCapacity(B * L)
-        for offset in offsets {
-            for position in offset ..< offset + L { ramps.append(Int32(position)) }
+        let positions: MLXArray
+        if let sharedPositions {
+            positions = sharedPositions
+        } else {
+            var ramps: [Int32] = []
+            ramps.reserveCapacity(B * L)
+            for offset in offsets {
+                for position in offset ..< offset + L { ramps.append(Int32(position)) }
+            }
+            positions = MLXArray(ramps, [B, L])
         }
         let window = indexerWindow(
-            projected: indexProjection, positions: MLXArray(ramps, [B, L]), needsQueries: false)
+            projected: indexProjection, positions: positions, needsQueries: false)
         // A paged bank attends every row in one call (its rows share one K/V
         // write and one read pass: `PagedLayerCache.decodeExactSDPA`); the
         // views then only carry each row's index side-state.
@@ -2002,9 +2077,100 @@ final class Qwen4ExpAttention: Module {
             // the next step, the whole history (a row then crossing the
             // budget had nothing to select from).
             if !harvestFirst { harvestBankRows(views) }
+            if sharedPositions != nil { Qwen4ExpRowPositionsInvocation.record(attended: 1) }
             return ([attended], true)
         }
         return (outputs, false)
+    }
+
+    /// The q/k norms and rotary embeddings of a multirow window that holds rows
+    /// with their own positions: `mrope`'s arithmetic for those rows
+    /// (`Qwen4ExpIndexQueryKernel`), the text rows' offset rotary for the others
+    /// (`Qwen4ExpQSAQKKernel`), each over the whole batch. Every row keeps the
+    /// values of its one-request call. Nil where a kernel does not cover the
+    /// window: the rows then rotate one by one.
+    func rotatedRows(
+        q: MLXArray, k: MLXArray, positions: MLXArray, explicit: [Bool], offsets: MLXArray
+    ) -> (queries: MLXArray, keys: MLXArray)? {
+        guard let rotation = mrope.defaultRotation else { return nil }
+        func own(_ states: MLXArray, _ norm: Qwen4ExpRMSNorm) -> MLXArray? {
+            Qwen4ExpIndexQueryKernel.apply(
+                projected: states, heads: states.dim(2), weight: norm.weight, eps: norm.eps,
+                positions: positions, invFreq: rotation.invFreq, rotaryDim: rotation.rotaryDim
+            )?.transposed(0, 2, 1, 3)
+        }
+        guard let queries = own(q, qNorm), let keys = own(k, kNorm) else { return nil }
+        if explicit.allSatisfy({ $0 }) { return (queries, keys) }
+        guard
+            let text = Qwen4ExpQSAQKKernel.apply(
+                q: q, k: k, qWeight: qNorm.weight, kWeight: kNorm.weight, eps: qNorm.eps,
+                offsets: offsets, rotaryDim: ropeDims, base: ropeBase)
+        else { return nil }
+        let own = MLXArray(explicit).reshaped([explicit.count, 1, 1, 1])
+        return (which(own, queries, text.queries), which(own, keys, text.keys))
+    }
+
+    /// The collector of `rows` sparse rows of a multirow call, nil where each attends alone.
+    private func sparseCollector(rows: Int, width: Int) -> Qwen4ExpBatchedSparseQSA.Collector? {
+        guard batchedSparseRows,
+            Qwen4ExpBatchedSparseQSA.batches(width: width, verify: batchedSparseVerify),
+            maximumBatchRows == Qwen4ExpMultirow.maximumRows
+        else { return nil }
+        return Qwen4ExpBatchedSparseQSA.Collector(
+            rows: rows, width: width, selects: batchedSparseSelect, wide: wideSparseSelect,
+            longBank: Qwen4ExpLongTopK.arm == nil ? nil : ObjectIdentifier(self),
+            score3Bank: Qwen4ExpScore3.enabled && !wideSparseSelect ? ObjectIdentifier(self) : nil,
+            optimizations: sparseBatchOptimizations,
+            headpack: batchedHeadpackVariant, overlayBatch: overlayBatchActive,
+            qsaGQA8Depad: qsaGQA8Depad,
+            keyMajorBank: keyMajorBank, bitmap: bitmapSelection, gather: blockGather)
+    }
+
+    /// The rows `long` of a mixed batch, all past the QSA budget, as a joint window of their
+    /// own (`Qwen4ExpMultirow.mixedLongRows`): the launches of a batch that holds nobody else,
+    /// so every row keeps its bits. Their `[1, L, H]` outputs in the order of `long`.
+    private func attendLongRows(
+        _ long: [Int], into collector: Qwen4ExpBatchedSparseQSA.Collector, _ x: MLXArray,
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scope: CBv2Qwen4BatchScope,
+        positionIds: MLXArray?, indexProjection: MLXArray, roped: Bool, sharedPositions: MLXArray?
+    ) -> [MLXArray] {
+        let B = x.dim(0)
+        let L = x.dim(1)
+        let adjacent = long[long.count - 1] - long[0] == long.count - 1
+        func part(_ rows: MLXArray) -> MLXArray {
+            adjacent
+                ? rows[long[0] ..< long[0] + long.count] : rows[MLXArray(long.map { Int32($0) })]
+        }
+        let ownPositions = long.map {
+            Qwen4ExpBatchedQSA.positions(positionIds, row: $0, batch: B, length: L)
+        }
+        let joint =
+            sharedPositions != nil || ownPositions.allSatisfy { $0 == nil }
+            ? appendIndexTogether(
+                long.map { scope.caches[$0] },
+                projected: depends(input: part(indexProjection), dependencies: [keys]),
+                positions: sharedPositions.map(part), length: L) : nil
+        if let joint, roped, long.count > 1 {
+            collector.whole = .init(
+                queries: part(queries), keys: part(keys), values: part(values),
+                indexQueries: joint)
+        }
+        let rows = long.enumerated().map { index, row in
+            deferringSparse(collector, row: index) {
+                attendProjected(
+                    x[row ..< row + 1], queries: queries[row ..< row + 1],
+                    keys: keys[row ..< row + 1], values: values[row ..< row + 1],
+                    cache: scope.caches[row], positionIds: ownPositions[index],
+                    indexProjection: indexProjection[row ..< row + 1], batchedRow: true,
+                    roped: roped,
+                    appendedIndex: joint?[index ..< index + 1].transposed(0, 2, 1, 3))
+            }
+        }
+        CBv2WayCounts.took(.mixedLongRows, long.count)
+        // Where every row deferred, only the whole holds their attention.
+        let resolved = collector.resolve(rows: rows, dtype: x.dtype)
+        return resolved.whole.map { whole in long.indices.map { whole[$0 ..< $0 + 1] } }
+            ?? resolved.rows
     }
 
     /// A multirow call's one-row attention of `row`; under `sparseRows` a
@@ -2041,6 +2207,7 @@ final class Qwen4ExpAttention: Module {
         _ x: MLXArray, queries: MLXArray, keys: MLXArray, values: MLXArray,
         bank: any CBv2AttendingLayerCache, scope: CBv2Qwen4BatchScope,
         positionIds: MLXArray?, indexProjection: MLXArray, roped: Bool,
+        sharedPositions: MLXArray? = nil,
         sparseRows: Qwen4ExpBatchedSparseQSA.Collector? = nil
     ) -> [MLXArray]? {
         Qwen4ExpMixedDenseRowsInvocation.record(.reached)
@@ -2055,10 +2222,12 @@ final class Qwen4ExpAttention: Module {
         let B = x.dim(0)
         let L = x.dim(1)
         // `attendRowsDense`'s per-row conditions. Its text rows keep
-        // offset-based rotary, so the subset call takes no position planes.
+        // offset-based rotary, so the subset call takes no position planes;
+        // `sharedPositions` rows are already rotated.
         var dense: [Int] = []
         for (row, view) in scope.caches.enumerated() {
-            if Qwen4ExpBatchedQSA.positions(positionIds, row: row, batch: B, length: L) == nil,
+            if sharedPositions != nil
+                || Qwen4ExpBatchedQSA.positions(positionIds, row: row, batch: B, length: L) == nil,
                 let offset = (view as? KVCache)?.offset,
                 !Qwen4ExpGatheredQSA.decodeCrossesBudget(
                     offset: offset, compressRatio: indexer.compressRatio,
@@ -2082,10 +2251,21 @@ final class Qwen4ExpAttention: Module {
             let together = attendRowsDense(
                 x[pick], queries: queries[pick], keys: keys[pick], values: values[pick],
                 bank: subset, views: dense.map { scope.caches[$0] }, positionIds: nil,
-                indexProjection: indexProjection[pick], roped: roped)
+                indexProjection: indexProjection[pick], roped: roped,
+                sharedPositions: sharedPositions?[pick])
         else {
             Qwen4ExpMixedDenseRowsInvocation.record(.denseDeclined)
             return nil
+        }
+        var long: IndexingIterator<[MLXArray]>?
+        if Qwen4ExpMultirow.mixedLongRows,
+            let collector = sparseCollector(rows: B - dense.count, width: L), collector.selects
+        {
+            long = attendLongRows(
+                (0 ..< B).filter { !dense.contains($0) }, into: collector, x, queries: queries,
+                keys: keys, values: values, scope: scope, positionIds: positionIds,
+                indexProjection: indexProjection, roped: roped, sharedPositions: sharedPositions
+            ).makeIterator()
         }
         var outputs: [MLXArray] = []
         outputs.reserveCapacity(B)
@@ -2096,6 +2276,10 @@ final class Qwen4ExpAttention: Module {
                     together.bankAttended
                         ? together.rows[0][next ..< next + 1] : together.rows[next])
                 next += 1
+                continue
+            }
+            if let output = long?.next() {
+                outputs.append(output)
                 continue
             }
             let slice = row ..< row + 1
@@ -2114,6 +2298,44 @@ final class Qwen4ExpAttention: Module {
         return outputs
     }
 
+    /// A mixed multirow batch `attendRowsSplit` leaves: one row below the QSA budget beside rows
+    /// past it. It attends alone, the others in their joint window (`attendLongRows`), instead of
+    /// every row alone. Nil, before any state changes, where the batch isn't mixed.
+    private func attendRowsMixed(
+        _ x: MLXArray, queries: MLXArray, keys: MLXArray, values: MLXArray,
+        scope: CBv2Qwen4BatchScope, positionIds: MLXArray?, indexProjection: MLXArray,
+        roped: Bool, sharedPositions: MLXArray?
+    ) -> [MLXArray]? {
+        guard Qwen4ExpMultirow.mixedLongRows else { return nil }
+        let B = x.dim(0)
+        let L = x.dim(1)
+        let long = (0 ..< B).filter {
+            windowNeedsSparseAttention(
+                offset: (scope.caches[$0] as? KVCache)?.offset ?? 0, length: L)
+        }
+        guard !long.isEmpty, long.count < B,
+            let collector = sparseCollector(rows: long.count, width: L), collector.selects
+        else { return nil }
+        // The short rows' writes come first: they wait for nothing, the long rows' for their
+        // selection.
+        var rows: [Int: MLXArray] = [:]
+        for row in 0 ..< B where !long.contains(row) {
+            let slice = row ..< row + 1
+            rows[row] = attendProjected(
+                x[slice], queries: queries[slice], keys: keys[slice], values: values[slice],
+                cache: scope.caches[row],
+                positionIds: Qwen4ExpBatchedQSA.positions(
+                    positionIds, row: row, batch: B, length: L),
+                indexProjection: indexProjection[slice], batchedRow: true, roped: roped)
+        }
+        let attended = attendLongRows(
+            long, into: collector, x, queries: queries, keys: keys, values: values, scope: scope,
+            positionIds: positionIds, indexProjection: indexProjection, roped: roped,
+            sharedPositions: sharedPositions)
+        for (row, output) in zip(long, attended) { rows[row] = output }
+        return (0 ..< B).map { rows[$0]! }
+    }
+
     /// The original singleton attention arithmetic, after projection. A
     /// multirow caller supplies its own cache/positions and rejoins the
     /// output before the batched output projection.
@@ -2121,14 +2343,15 @@ final class Qwen4ExpAttention: Module {
         _ x: MLXArray, queries inputQueries: MLXArray, keys inputKeys: MLXArray,
         values: MLXArray, cache: any CBv2AttendingLayerCache,
         positionIds: MLXArray?, indexProjection: MLXArray? = nil,
-        batchedRow: Bool = false, roped: Bool = false
+        batchedRow: Bool = false, roped: Bool = false, appendedIndex: MLXArray? = nil
     ) -> MLXArray {
         var unusedGated = false
         var unusedTail = 0
         return attendProjectedImpl(
             x, queries: inputQueries, keys: inputKeys, values: values,
             cache: cache, positionIds: positionIds, indexProjection: indexProjection,
-            batchedRow: batchedRow, roped: roped, alreadyGated: &unusedGated,
+            batchedRow: batchedRow, roped: roped, appendedIndex: appendedIndex,
+            alreadyGated: &unusedGated,
             tailAttendedRows: &unusedTail)
     }
 
@@ -2139,9 +2362,9 @@ final class Qwen4ExpAttention: Module {
         rawIndexKeys: MLXArray? = nil, skipIndexQueries: Bool = false,
         batchedRow: Bool = false, roped: Bool = false,
         fusedGate: MLXArray? = nil, prework: Qwen4QKPrework? = nil,
-        sparseGate: MLXArray? = nil,
+        sparseGate: MLXArray? = nil, appendedIndex: MLXArray? = nil,
         alreadyGated: inout Bool,
-        tailQueryRows: Int = 0, tailAttendedRows: inout Int
+        tailQueryRows: Int = 0, historyTailRows: Int = 0, tailAttendedRows: inout Int
     ) -> MLXArray {
         let B = x.dim(0)
         let L = x.dim(1)
@@ -2156,10 +2379,12 @@ final class Qwen4ExpAttention: Module {
         var queries = inputQueries
         var keys = inputKeys
         let textPositions = Qwen4ExpTextPositions.canonicalText(positionIds, length: L)
-        if let positionIds {
+        if roped {
+            // The caller rotated this row's queries and keys already.
+        } else if let positionIds {
             (queries, keys) = mrope.apply(
                 queries: queries, keys: keys, positionIds: positionIds)
-        } else if !roped {
+        } else {
             let offsets = cache.positionOffsets + 0
             queries = rope(queries, offset: offsets)
             keys = rope(keys, offset: offsets)
@@ -2181,7 +2406,20 @@ final class Qwen4ExpAttention: Module {
         let (indexerReady, indexQueries) = Qwen4ExpDecodeProfile.substage(
             "qsa.index",
             {
-                updateIndexer(
+                // `appendedIndex`: a joint launch appended this window already.
+                if let queries = appendedIndex { return (true, queries) }
+                if jointIndex != nil, !batchedRow, needsSparse, !skipIndexQueries,
+                    let gatheredCache, positionIds == nil || textPositions != nil,
+                    let queries = appendIndexTogether(
+                        [gatheredCache],
+                        projected: indexProjection
+                            ?? qwen4Linear(indexer.indexQKProj, x).reshaped(
+                                B, L, indexer.nHeads + indexer.kvHeads, indexer.headDim),
+                        positions: textPositions, length: L)
+                {
+                    return (true, queries.transposed(0, 2, 1, 3))
+                }
+                return updateIndexer(
                     hidden: x, cache: gatheredCache, offset: offset,
                     positionIds: positionIds, textPositions: textPositions, length: L,
                     indexProjection: indexProjection, rawIndexKeys: rawIndexKeys,
@@ -2268,7 +2506,7 @@ final class Qwen4ExpAttention: Module {
                     indexKeyNorm: { self.indexer.kLayerNorm($0) },
                     applyIndexRope: { states, positions in
                         self.applyIndexRope(states, positions: positions)
-                    },
+                    }, fusedKey: pooledKeySource,
                     decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
                     fusedGather: fusedGather,
                     decodeCore: Qwen4ExpDecodePV.coreApplies(decodeCore, batchedRow: batchedRow),
@@ -2284,7 +2522,7 @@ final class Qwen4ExpAttention: Module {
                     indexKeyNorm: { self.indexer.kLayerNorm($0) },
                     applyIndexRope: { states, positions in
                         self.applyIndexRope(states, positions: positions)
-                    },
+                    }, fusedKey: pooledKeySource,
                     decodeSelector: decodeSelector, selectorV2: selectorV2, modelType: modelType,
                     fusedGather: fusedGather,
                     decodeCore: Qwen4ExpDecodePV.coreApplies(decodeCore, batchedRow: batchedRow),
@@ -2397,11 +2635,16 @@ final class Qwen4ExpAttention: Module {
                 preconditionFailure(
                     "Qwen4 QSA indexer side-state shorter than the gathered KV")
             }
+            // Every row's K, V and index keys are stored above; only the rows
+            // read later attend (`Qwen4ExpHistoryTail`).
+            let attendedRows = (1 ..< L).contains(historyTailRows) ? historyTailRows : L
             let output = Qwen4ExpGatheredQSA.attend(
-                queries: queries,
+                queries: attendedRows < L
+                    ? queries[0..., 0..., (L - attendedRows)..., 0...] : queries,
                 keys: views[0].keys,
                 values: views[0].values,
-                indexQueries: indexQueries,
+                indexQueries: attendedRows < L
+                    ? indexQueries[0..., (L - attendedRows)..., 0..., 0...] : indexQueries,
                 indexKeys: indexKeys,
                 indexPositionIds: indexPositionIds,
                 queryHeads: attentionHeads,
@@ -2412,16 +2655,18 @@ final class Qwen4ExpAttention: Module {
                 tokenBudget: indexer.tokenBudget,
                 indexKeyNorm: indexKeyNorm,
                 applyIndexRope: applyIndexRope,
-                pooledIndexKeys: pooled,
+                pooledIndexKeys: pooled, leadingRows: L - attendedRows,
                 scoreTile: scoreTile, inexactPrefill: inexactPrefill, selectorV2: selectorV2,
                 qsaGQA8Depad: qsaGQA8Depad, rowListsEligible: qsaRowLists)
             Qwen4ExpQSALayerSync.afterAttend(output, keyTokens: views[0].keys.dim(2))
             if boundedPrefillGather, let gathersBefore,
                 (cache as? PagedLayerCache)?.prefillHistoryGathers != gathersBefore
             {
-                Qwen4ExpPrefillMirror.layerBoundary(output)
+                Qwen4ExpPrefillMirror.layerBoundary(
+                    output, rangeBytes: views[0].keys.nbytes + views[0].values.nbytes)
             }
-            return output.reshaped(B, L, -1).asType(x.dtype)
+            if attendedRows < L { tailAttendedRows = attendedRows }
+            return output.reshaped(B, attendedRows, -1).asType(x.dtype)
         }
         if gatheredDecodeEligible(batch: B, length: L, offset: offset, positionIds: positionIds) {
             // Fusion `_gathered_text_decode`. Past the budget the model is
@@ -2465,7 +2710,8 @@ final class Qwen4ExpAttention: Module {
                     indexerHeadDim: indexer.headDim,
                     compressRatio: indexer.compressRatio,
                     tokenBudget: indexer.tokenBudget,
-                    decodeSelector: selectorV2, selectorV2: selectorV2, modelType: modelType, overlayActive: overlayArmActive,
+                    decodeSelector: selectorV2, selectorV2: selectorV2, modelType: modelType,
+                    overlayActive: overlayArmActive,
                     qsaGQA8Depad: qsaGQA8Depad)
             }
             return output.reshaped(B, L, -1).asType(x.dtype)
@@ -2491,7 +2737,8 @@ final class Qwen4ExpAttention: Module {
                     tailAttended.transposed(0, 2, 1, 3), gateSlice
                 ).reshaped(B, tailQueryRows, -1)
             }
-            return tailAttended.transposed(0, 2, 1, 3).reshaped(B, tailQueryRows, -1).asType(x.dtype)
+            return tailAttended.transposed(0, 2, 1, 3).reshaped(B, tailQueryRows, -1).asType(
+                x.dtype)
         }
         if let fusedGate, denseDecodeRead, let paged = cache as? PagedLayerCache {
             let result = Qwen4ExpDecodeProfile.substage(
@@ -2580,7 +2827,10 @@ final class Qwen4ExpAttention: Module {
         joined: [MLXArray], left: MLXArray, right: MLXArray,
         leftRawIndex: MLXArray, rightRawIndex: MLXArray,
         cache: PagedLayerCache, expectedSecondOffset: Int
-    ) -> (first: MLXArray, second: MLXArray, joined: MLXArray?, sums: MLXArray?, viewB: PagedLayerCache)? {
+    ) -> (
+        first: MLXArray, second: MLXArray, joined: MLXArray?, sums: MLXArray?,
+        viewB: PagedLayerCache
+    )? {
         guard Qwen4ExpQSAQKKernel.isEnabled, Qwen4ExpRMSNormKernel.isEnabled,
             !cache.qwen4HasWriteFault,
             cache.offset + 4 == expectedSecondOffset,
@@ -2635,7 +2885,8 @@ final class Qwen4ExpAttention: Module {
     /// either attention runs (`row 4 + l` uses `offset + 4`).
     func pairedQK(
         joined: [MLXArray], cache: PagedLayerCache, expectedSecondOffset: Int
-    ) -> (first: (queries: MLXArray, keys: MLXArray), second: (queries: MLXArray, keys: MLXArray))? {
+    ) -> (first: (queries: MLXArray, keys: MLXArray), second: (queries: MLXArray, keys: MLXArray))?
+    {
         guard Qwen4ExpQSAQKKernel.pairActive,
             Qwen4ExpQSAQKKernel.isEnabled, Qwen4ExpRMSNormKernel.isEnabled,
             !cache.qwen4HasWriteFault,
@@ -2662,7 +2913,8 @@ final class Qwen4ExpAttention: Module {
         _ first: MLXArray, _ second: MLXArray, joined: MLXArray? = nil, sums: MLXArray? = nil
     ) -> (MLXArray, MLXArray) {
         if tileOutProjection,
-            let pair = Qwen4ExpVerifyTile8.pairOutput(oProj, first, second, joined: joined, sums: sums)
+            let pair = Qwen4ExpVerifyTile8.pairOutput(
+                oProj, first, second, joined: joined, sums: sums)
         {
             return pair
         }
@@ -2670,6 +2922,19 @@ final class Qwen4ExpAttention: Module {
     }
 
     func verifyOutput(_ gated: MLXArray) -> MLXArray { outProjection(gated) }
+
+    /// The output gate and `o_proj` as a prompt window takes them
+    /// (`Qwen4ExpHistoryTail`'s load-time check).
+    func gateAndProject(_ attended: MLXArray, gate: MLXArray) -> MLXArray {
+        let (B, L) = (attended.dim(0), attended.dim(1))
+        guard Qwen4ExpFusions.isEnabled, attended.dtype == gate.dtype else {
+            return outProjection(attended * sigmoid(gate.reshaped(B, L, -1)))
+        }
+        return outProjection(
+            Qwen35DecodeFusions.sigmoidGate(
+                attended.reshaped(B, L, attentionHeads, -1), gate
+            ).reshaped(B, L, -1))
+    }
 
     private func qwen4Linear(_ linear: Linear, _ x: MLXArray) -> MLXArray {
         Qwen4ExpAffineQMM.apply(linear, x)
@@ -2714,6 +2979,14 @@ final class Qwen4ExpAttention: Module {
         let rows = Qwen4ExpBatchedSparseQSA.preCheck(
             gqa: attentionHeads / kvHeads, dtypes: [dtype], verify: batchedSparseVerify,
             optimizations: sparseBatchOptimizations, depad: qsaGQA8Depad)
+        if PagedJointSelectedGather.requested, PagedJointSelectedGather.check(),
+            Qwen4ExpCacheAttention.requested
+        {
+            for kind in Qwen4ExpBatchedSparseQSA.pipelinedKinds {
+                Qwen4ExpCacheAttention.check(kind)
+                if Qwen4ExpAttentionPlaces.requested { Qwen4ExpAttentionPlaces.check(kind) }
+            }
+        }
         guard batchedSparseSelect else { return rows }
         let select = Qwen4ExpBatchedSparseSelect.preCheck(
             dtypes: [dtype], verify: batchedSparseVerify)
@@ -2728,12 +3001,16 @@ final class Qwen4ExpAttention: Module {
         {
             _ = Qwen4ExpBlockBitmap.preCheck()
         }
-        let hp = batchedHeadpackVariant.map { variant in
-            Qwen4ExpBatchedHeadpack.preCheck(
-                dtypes: [dtype], variant: variant, verify: batchedSparseVerify,
-                overlays: overlayBatchActive)
-        } ?? (0, 0)
-        return (rows.checked + select.checked + wide.0 + hp.0, rows.failed + select.failed + wide.1 + hp.1)
+        let hp =
+            batchedHeadpackVariant.map { variant in
+                Qwen4ExpBatchedHeadpack.preCheck(
+                    dtypes: [dtype], variant: variant, verify: batchedSparseVerify,
+                    overlays: overlayBatchActive)
+            } ?? (0, 0)
+        return (
+            rows.checked + select.checked + wide.0 + hp.0,
+            rows.failed + select.failed + wide.1 + hp.1
+        )
     }
 
     /// Whether a one-request window attends sparsely past the QSA budget
@@ -2816,6 +3093,15 @@ final class Qwen4ExpAttention: Module {
         mrope.apply(queries: states, keys: states, positionIds: positions).0
     }
 
+    /// The same norm and rotation for `Qwen4ExpPooledKeyKernel`; nil where the
+    /// rotation is not the default one.
+    var pooledKeySource: Qwen4ExpPooledKeyKernel.Source? {
+        guard let rotation = mrope.defaultRotation else { return nil }
+        return Qwen4ExpPooledKeyKernel.Source(
+            weight: indexer.kLayerNorm.weight, eps: indexer.kLayerNorm.eps,
+            invFreq: rotation.invFreq, rotaryDim: rotation.rotaryDim)
+    }
+
     /// Fusion indexer `_apply_rope(x, position_ids)`: index queries and the
     /// stored raw keys carry the same M-RoPE the attention path uses, so an
     /// image window is roped with its genuine three planes, not a text ramp.
@@ -2880,6 +3166,29 @@ final class Qwen4ExpAttention: Module {
     /// this window (`updateIndexer` builds them after its frontier checks;
     /// exact multirow rows pass their slice of the cohort's).
     typealias IndexerWindow = (queries: MLXArray?, rawKeys: MLXArray, positions: MLXArray)
+
+    /// The index windows of `caches`' requests in one launch
+    /// (`Qwen4ExpJointIndex`), with `updateIndexer`'s bookkeeping for each: the
+    /// queries `[requests, 4, L, 128]`. Nil, before any change, where the layer
+    /// has no such launch or a request needs `updateIndexer`.
+    private func appendIndexTogether(
+        _ caches: [any CBv2Qwen4GatheredCache], projected: MLXArray?, positions: MLXArray?,
+        length: Int
+    ) -> MLXArray? {
+        guard let jointIndex, let projected else { return nil }
+        let layers = caches.compactMap { $0 as? PagedLayerCache }
+        let offsets = layers.map(\.offset)
+        guard layers.count == caches.count,
+            offsets.allSatisfy({ windowNeedsSparseAttention(offset: $0, length: length) }),
+            let queries = jointIndex.append(
+                caches: layers, offsets: offsets, projected: projected, positions: positions)
+        else { return nil }
+        for layer in layers {
+            if asyncIndexerRelease { layer.qwen4AsyncIndexerRelease = true }
+            indexRowBatch.forget(layer)
+        }
+        return queries
+    }
 
     private func updateIndexer(
         hidden: MLXArray, cache: CBv2Qwen4GatheredCache?, offset: Int,
@@ -2969,6 +3278,7 @@ final class Qwen4ExpAttention: Module {
             positions = window.positions
         }
         let end = offset + length
+        indexRowBatch.forget(cache)
         if Qwen4ExpIndexCapacity.isEnabled() {
             if let stored = cache.qwen4IndexKeys, let storedPos = cache.qwen4IndexPositionIds {
                 guard stored.dim(1) >= offset, storedPos.dim(-1) >= offset else {
@@ -3235,7 +3545,10 @@ final class Qwen4ExpDecoderLayer: Module {
     /// each (`Qwen4ExpHCWindow.Pair`). Each result: the window's expert input
     /// and its residual, as its forward would have returned them.
     func pairedMLPMixers(_ first: Qwen4ExpHCWindow.MixerHold, _ second: Qwen4ExpHCWindow.MixerHold)
-        -> (first: (rows: MLXArray, residual: Residual)?, second: (rows: MLXArray, residual: Residual)?)
+        -> (
+            first: (rows: MLXArray, residual: Residual)?,
+            second: (rows: MLXArray, residual: Residual)?
+        )
     {
         var upA: MLXArray?
         var upB: MLXArray?
@@ -3260,7 +3573,10 @@ final class Qwen4ExpDecoderLayer: Module {
             if let a = first.inputs { outA = one(a, &upA) }
             if let b = second.inputs { outB = one(b, &upB) }
         }
-        func done(_ out: (MLXArray, MLXArray, MLXArray)?, _ hold: Qwen4ExpHCWindow.MixerHold, _ up: MLXArray?)
+        func done(
+            _ out: (MLXArray, MLXArray, MLXArray)?, _ hold: Qwen4ExpHCWindow.MixerHold,
+            _ up: MLXArray?
+        )
             -> (rows: MLXArray, residual: Residual)?
         {
             guard let out, let finish = hold.finish else { return nil }
@@ -3278,7 +3594,8 @@ final class Qwen4ExpDecoderLayer: Module {
         var both: Qwen35GatedDeltaNet.PairedProjection? = nil
     }
 
-    private static let pairsAttention = Qwen4ExpPrefillMoE.flag("DARKBLOOM_QWEN4_MTP_PAIR_ATTENTION")
+    private static let pairsAttention = Qwen4ExpPrefillMoE.flag(
+        "DARKBLOOM_QWEN4_MTP_PAIR_ATTENTION")
 
     /// An attention layer's mixers and input projections for both windows.
     func pairedAttentionInput(_ current: Residual, _ next: Residual)
@@ -3306,14 +3623,18 @@ final class Qwen4ExpDecoderLayer: Module {
                     attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
                 )
             }
-            : (Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
-                (
-                    attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
-                    attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
-                )
-            }, nil)
+            : (
+                Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+                    (
+                        attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
+                        attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+                    )
+                }, nil
+            )
         let ((left, right), mixedSums) = paired
-        guard let projected = selfAttn.pairedProjections(left.1, right.1, sums: mixedSums) else { return nil }
+        guard let projected = selfAttn.pairedProjections(left.1, right.1, sums: mixedSums) else {
+            return nil
+        }
         return (
             PreparedInput(mixer: left, projection: nil),
             PreparedInput(mixer: right, projection: nil),
@@ -3342,14 +3663,18 @@ final class Qwen4ExpDecoderLayer: Module {
                     attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
                 )
             }
-            : (Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
-                (
-                    attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
-                    attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
-                )
-            }, nil)
+            : (
+                Qwen4ExpHCWindow.pairing(hyper: bh, branch: bb, inject: bi) {
+                    (
+                        attnHyperConnection.injectThenProject(branch: ab, hyper: ah, injection: ai),
+                        attnHyperConnection.injectThenProject(branch: bb, hyper: bh, injection: bi)
+                    )
+                }, nil
+            )
         let ((left, right), mixedSums) = paired
-        guard let pair = gdn.pairedInputs(left.1, right.1, precomputedSums: mixedSums) else { return nil }
+        guard let pair = gdn.pairedInputs(left.1, right.1, precomputedSums: mixedSums) else {
+            return nil
+        }
         return (
             PreparedInput(mixer: left, projection: pair.0, both: pair.both),
             PreparedInput(mixer: right, projection: pair.1)
@@ -3420,7 +3745,8 @@ final class Qwen4ExpDecoderLayer: Module {
             return (gdn.qwen4VerifyOutput(a), nil)
         }
         if let pair = Qwen4ExpVerifyTile8.pairOutput(
-            gdn.outProj, a, b, joined: joint?.normed.reshaped(1, 8, -1), sums: joint.flatMap { $0.normedSums })
+            gdn.outProj, a, b, joined: joint?.normed.reshaped(1, 8, -1),
+            sums: joint.flatMap { $0.normedSums })
         {
             return pair
         }
@@ -3441,6 +3767,7 @@ final class Qwen4ExpDecoderLayer: Module {
         captureRecurrentWindow: Bool = false,
         moeTailRows: Int = 0,
         promptTail: Bool = false,
+        historyTailRows: Int = 0,
         decodePLE: Bool = false,
         selectOutputRow: MLXArray? = nil,
         cohortOutputRows: MLXArray? = nil,
@@ -3518,17 +3845,24 @@ final class Qwen4ExpDecoderLayer: Module {
         P.dumpStage("attn_hc.inject", layer: modelLayerIndex, attnInject)
         // The next projection's first weights, read beside the HC launch.
         let attnAnchor: MLXArray
-        if case .pending(let branch, _, _) = input { attnAnchor = branch } else { attnAnchor = attnHyper }
+        if case .pending(let branch, _, _) = input {
+            attnAnchor = branch
+        } else {
+            attnAnchor = attnHyper
+        }
         // A lazy copy needs only K/V and the raw index. Do not fetch
         // query weights that the next copy may leave entirely unused.
-        let attnInput = (deferCopyQuery || preparedInput != nil) ? attnMixed : Qwen4ExpWeightWarm.beforeAttnIn(
-            attnMixed,
-            mixerUp: captureRecurrentWindow && selectOutputRow == nil
-                && !P.evaluatingHooksArmed && P.dumpDirectory == nil
-                && Qwen4ExpStageRepeat.spec == nil
-                ? attnFusedMixerUp : nil,
-            weights: [isLinear ? linearAttn!.inProjQKV.weight : selfAttn!.qProj.weight],
-            anchor: attnAnchor)
+        let attnInput =
+            (deferCopyQuery || preparedInput != nil)
+            ? attnMixed
+            : Qwen4ExpWeightWarm.beforeAttnIn(
+                attnMixed,
+                mixerUp: captureRecurrentWindow && selectOutputRow == nil
+                    && !P.evaluatingHooksArmed && P.dumpDirectory == nil
+                    && Qwen4ExpStageRepeat.spec == nil
+                    ? attnFusedMixerUp : nil,
+                weights: [isLinear ? linearAttn!.inProjQKV.weight : selfAttn!.qProj.weight],
+                anchor: attnAnchor)
         let attnBranch: MLXArray
         if let attentionBranch {
             attnBranch = attentionBranch
@@ -3623,6 +3957,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 selfAttn!.cbv2Forward(
                     attnInput, cache: attentionCache, positionIds: positionIds,
                     promptTail: promptTail && moeTailRows == Qwen4ExpAttentionRows.queryRows,
+                    historyTailRows: historyTailRows,
                     assistantRow: selectOutputRow, trioProjection: eligibleTrio,
                     deferCopyQuery: deferCopyQuery)
             }
@@ -3760,6 +4095,7 @@ final class Qwen4ExpDecoderLayer: Module {
                 let oneRow: Bool = Qwen4ExpLastLayerTail.oneRowMoEVerified
                 return routedMLP(mlpMixed, tailRows: moeTailRows, replicateLastRow: oneRow)
             }
+            if historyTailRows > 0 { return routedMLP(mlpMixed, tailRows: historyTailRows) }
             let mlpInput = Qwen4ExpWeightWarm.beforeMLP(
                 mlpMixed,
                 mixerUp: captureRecurrentWindow && selectOutputRow == nil
@@ -3816,6 +4152,17 @@ final class Qwen4ExpDecoderLayer: Module {
             }
             return concatenated(rows, axis: 0)
         }
+        let joint = x.dim(0) * x.dim(1)
+        if Qwen4ExpMultirow.asOneWindow(rows: x.dim(0), width: x.dim(1)),
+            joint <= 4
+                || (Qwen4ExpExpertFront.servesJoint(rows: joint)
+                    && Qwen4ExpExpertTail.servesJoint(rows: joint))
+        {
+            CBv2WayCounts.took(.experts, joint)
+            let rows = x.reshaped([1, -1, x.dim(2)])
+            return Qwen4ExpMultirow.withExperts(rows: rows.dim(1)) { mlp(rows) }
+                .reshaped(x.shape)
+        }
         return SwitchGLUSortScope.$minimumAssignments.withValue(Int.max) { mlp(x) }
     }
 
@@ -3835,7 +4182,8 @@ final class Qwen4ExpTextModelInner: Module {
     private static let earlyCopyMixer =
         Qwen4ExpEnvironment.snapshot[Qwen4ExpLayerSubmission.everyFlag] == nil
         && !Qwen4ExpDecodeProfile.evaluatingHooksArmed && !Qwen4ExpDecodeProfile.coarseEnabled()
-        && Qwen4ExpDecodeProfile.dumpDirectory == nil && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
+        && Qwen4ExpDecodeProfile.dumpDirectory == nil
+        && Qwen4ExpDecodeProfile.dumpStagesPosition == nil
         && Qwen4ExpStageRepeat.spec == nil
 
     let configuration: Qwen4ExpTextConfiguration
@@ -3929,14 +4277,18 @@ final class Qwen4ExpTextModelInner: Module {
         positionIds: MLXArray? = nil,
         captureRecurrentWindow: Bool = false,
         lastLayerTailRows: Int = 0,
+        historyTailRows: Int = 0,
         decodePLE: Bool = false
     ) -> MLXArray {
         func run() -> MLXArray {
-            self.forwardResidualImpl(
-                inputs, inputEmbeddings: inputEmbeddings, caches: caches,
-                recurrentState: recurrentState, positionIds: positionIds,
-                captureRecurrentWindow: captureRecurrentWindow, lastLayerTailRows: lastLayerTailRows,
-                decodePLE: decodePLE)
+            Qwen4ExpPrefillMirror.withAhead(rows: inputs.dim(1)) {
+                self.forwardResidualImpl(
+                    inputs, inputEmbeddings: inputEmbeddings, caches: caches,
+                    recurrentState: recurrentState, positionIds: positionIds,
+                    captureRecurrentWindow: captureRecurrentWindow,
+                    lastLayerTailRows: lastLayerTailRows, historyTailRows: historyTailRows,
+                    decodePLE: decodePLE)
+            }
         }
         guard Qwen4ExpAffineQMV.gdn3Requested else { return run() }
         return gdn3.withTarget(
@@ -3954,6 +4306,7 @@ final class Qwen4ExpTextModelInner: Module {
         positionIds: MLXArray? = nil,
         captureRecurrentWindow: Bool = false,
         lastLayerTailRows: Int = 0,
+        historyTailRows: Int = 0,
         decodePLE: Bool = false
     ) -> MLXArray {
         // The engine's step forward (`cbv2Forward` and MTP verify enter here).
@@ -4121,6 +4474,8 @@ final class Qwen4ExpTextModelInner: Module {
             hasEmbeddings: inputEmbeddings != nil, hasPositions: positionIds != nil,
             positionsAreCanonicalText: Qwen4ExpTextPositions.isReadbackFreeText(
                 positionIds, length: inputs.dim(1)),
+            rowPositionsAreCanonicalText: Qwen4ExpBatchedQSA.rowPositions(
+                positionIds, batch: inputs.dim(0), length: inputs.dim(1)) != nil,
             caches: caches, maximumRows: exactMultirow ? Qwen4ExpMultirow.maximumRows : 1,
             // The second window's catch-up layers below are submitted as well.
             verifyLayers: verifyLayers > 0 && adjacent != nil
@@ -4240,7 +4595,9 @@ final class Qwen4ExpTextModelInner: Module {
                     branches = layer.pairedRecurrent(
                         prepared, modelLayerIndex: modelLayerIndex, first: recurrentState[0],
                         second: active.second,
-                        seed: { active.second.seedAdjacent(modelLayerIndex, from: recurrentState[0]) })
+                        seed: {
+                            active.second.seedAdjacent(modelLayerIndex, from: recurrentState[0])
+                        })
                 }
                 // Both windows stop before their experts, which then run in one
                 // launch (`Qwen4ExpPairExperts`).
@@ -4254,7 +4611,8 @@ final class Qwen4ExpTextModelInner: Module {
                 // Both windows' `mlp_hc` wait there too and are made side by side.
                 let holds =
                     held != nil && Qwen4ExpHCWindow.pairsMLP
-                    ? (first: Qwen4ExpHCWindow.MixerHold(), second: Qwen4ExpHCWindow.MixerHold()) : nil
+                    ? (first: Qwen4ExpHCWindow.MixerHold(), second: Qwen4ExpHCWindow.MixerHold())
+                    : nil
                 let current = residual
                 residual = Qwen4ExpWeightWarm.$pairTouch.withValue(touch) {
                     layer.cbv2ForwardDeferred(
@@ -4268,6 +4626,8 @@ final class Qwen4ExpTextModelInner: Module {
                         moeTailRows: modelLayerIndex == layers.count - 1 ? lastLayerTailRows : 0,
                         promptTail: lastLayerTailRows > 0 && inputEmbeddings == nil
                             && !captureRecurrentWindow,
+                        historyTailRows: modelLayerIndex == layers.count - 1
+                            && !captureRecurrentWindow ? historyTailRows : 0,
                         decodePLE: decodePLE,
                         submitFirstMixer: modelLayerIndex == 0 ? submitFirstMixer : nil,
                         preparedInput: prepared?.0, attentionBranch: branches?.0,
@@ -4426,18 +4786,7 @@ final class Qwen4ExpTextModelInner: Module {
         guard let last = layers.last else {
             return embedAndTile(inputs, inputEmbeddings: inputEmbeddings)
         }
-        if lastLayerTailRows > 0, Qwen4ExpLastLayerTail.mixVerified,
-            Qwen4ExpPromptTailHead.enabledInProcess, Qwen4ExpLastLayerTail.mlpTailEnabled,
-            case .pending(let branch, let hyper, let injection) = residual,
-            hyper.dim(1) > lastLayerTailRows
-        {
-            let start = hyper.dim(1) - lastLayerTailRows
-            return last.materialize(
-                .pending(
-                    branch: branch[0..., start..., 0...],
-                    hyper: hyper[0..., start..., 0...],
-                    injection: injection[0..., start..., 0...]))
-        }
+        if let tail = last.materializeTail(residual, rows: lastLayerTailRows) { return tail }
         if let adoptedMaterialized {
             return adoptedMaterialized
         }
@@ -4547,7 +4896,8 @@ final class Qwen4ExpTextModelInner: Module {
                 }
                 return (prepared, (attention.verifyOutput(pair8.first), nil))
             }
-            let pairedQK = Qwen4ExpQSAQKKernel.pairActive
+            let pairedQK =
+                Qwen4ExpQSAQKKernel.pairActive
                 ? attention.pairedQK(
                     joined: input.joined, cache: owner, expectedSecondOffset: position)
                 : nil
@@ -4592,12 +4942,14 @@ final class Qwen4ExpTextModelInner: Module {
             // This joins the last primary write with the speculative chain,
             // even on abandonment. The views remain owned through submission.
             let chain = PagedLayerCache.finishAheadWindows(scope.views)
-            let roots: [MLXArray] = switch residual {
-            case .hidden(let hidden): [hidden]
-            case .pending(let branch, let hyper, let inject): [branch, hyper, inject]
-            }
+            let roots: [MLXArray] =
+                switch residual {
+                case .hidden(let hidden): [hidden]
+                case .pending(let branch, let hyper, let inject): [branch, hyper, inject]
+                }
             if Qwen4ExpCopyPrefix.logEnabled || Qwen4ExpCopyPrefix.checkEnabled {
-                let msg = "[qwen4-pair] completed=\(completed) shared=\(shared) depth=\(depth) stop=\(stop)\n"
+                let msg =
+                    "[qwen4-pair] completed=\(completed) shared=\(shared) depth=\(depth) stop=\(stop)\n"
                 FileHandle.standardError.write(Data(msg.utf8))
             }
             if stop < depth {
@@ -4729,15 +5081,19 @@ final class Qwen4ExpTextModelInner: Module {
             Qwen4ExpVerifyTile8.window?.pairedInput != nil,
             Qwen4ExpGDNDeferred.active(positions: 4), Qwen4ExpStageRepeat.spec == nil,
             !Qwen4ExpDecodeProfile.evaluatingHooksArmed, !Qwen4ExpDecodeProfile.coarseEnabled(),
-            Qwen4ExpDecodeProfile.dumpDirectory == nil, Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
-            tokens.count == 4, tokens.allSatisfy({ (0 ..< configuration.vocabularySize).contains($0) }),
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
+            tokens.count == 4,
+            tokens.allSatisfy({ (0 ..< configuration.vocabularySize).contains($0) }),
             layers.prefix(depth).filter({ $0.hasPLE }).count <= 1
         else { return nil }
         var attention = 0
         for i in 0 ..< depth {
             let layer = layers[i]
             if layer.isLinear {
-                guard layer.linearAttn != nil, layer.hasPLE == (layer.ple != nil) else { return nil }
+                guard layer.linearAttn != nil, layer.hasPLE == (layer.ple != nil) else {
+                    return nil
+                }
             } else {
                 guard !layer.hasPLE, layer.ple == nil, attention < caches.count,
                     let cache = caches[attention] as? PagedLayerCache, !cache.qwen4HasWriteFault,
@@ -4774,7 +5130,8 @@ final class Qwen4ExpTextModelInner: Module {
             Qwen4ExpVerifyTile8.window?.pairedInput != nil,
             Qwen4ExpGDNDeferred.active(positions: 4), Qwen4ExpStageRepeat.spec == nil,
             !Qwen4ExpDecodeProfile.evaluatingHooksArmed, !Qwen4ExpDecodeProfile.coarseEnabled(),
-            Qwen4ExpDecodeProfile.dumpDirectory == nil, Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
             lead.tokens.count == 4, layers.prefix(depth).filter({ $0.hasPLE }).count <= 1,
             lead.laneIndices == copyPrefixStateIndices(Array(0 ..< depth)),
             lead.views.count == layers[0 ..< lead.completed].filter({ !$0.isLinear }).count
@@ -4783,7 +5140,9 @@ final class Qwen4ExpTextModelInner: Module {
         for i in 0 ..< depth {
             let layer = layers[i]
             if layer.isLinear {
-                guard layer.linearAttn != nil, layer.hasPLE == (layer.ple != nil) else { return nil }
+                guard layer.linearAttn != nil, layer.hasPLE == (layer.ple != nil) else {
+                    return nil
+                }
             } else if i < lead.completed {
                 // The lead wrote this layer's K/V behind the window this pass
                 // adopted: the owner's frontier is now the view's.
@@ -4841,8 +5200,10 @@ final class Qwen4ExpTextModelInner: Module {
             Device.defaultDevice().deviceType == .gpu, CBv2DeferredHostFill.current == nil,
             Qwen4ExpGDNDeferred.active(positions: 4), Qwen4ExpStageRepeat.spec == nil,
             !Qwen4ExpDecodeProfile.evaluatingHooksArmed, !Qwen4ExpDecodeProfile.coarseEnabled(),
-            Qwen4ExpDecodeProfile.dumpDirectory == nil, Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
-            first.count == 4, second.count == 4, firstIds.shape == [1, 4], secondIds.shape == [1, 4],
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
+            first.count == 4, second.count == 4, firstIds.shape == [1, 4],
+            secondIds.shape == [1, 4],
             source.expectedTokens.count == 4
         else { return nil }
         // Each attention layer goes behind the paired window's view of it.
@@ -4851,7 +5212,9 @@ final class Qwen4ExpTextModelInner: Module {
         for i in 0 ..< total {
             let layer = layers[i]
             if layer.isLinear {
-                guard layer.linearAttn != nil, layer.hasPLE == (layer.ple != nil) else { return nil }
+                guard layer.linearAttn != nil, layer.hasPLE == (layer.ple != nil) else {
+                    return nil
+                }
             } else {
                 guard !layer.hasPLE, layer.ple == nil, let attn = layer.selfAttn,
                     attn.supportsAheadWindow(offset: firstPosition, length: 4),
@@ -4876,10 +5239,13 @@ final class Qwen4ExpTextModelInner: Module {
         // The first window takes the paired window's states of every lead layer
         // here, late ones included: they are the objects adoption compares.
         let totalIndices = copyPrefixStateIndices(Array(0 ..< total))
-        guard count >= 1, !leadIndices.isEmpty, Set(totalIndices).isSubset(of: Set(source.stateIndices)),
+        guard count >= 1, !leadIndices.isEmpty,
+            Set(totalIndices).isSubset(of: Set(source.stateIndices)),
             let firstState = CBv2RecurrentStateEvaluation.detachedChain(totalIndices),
             let secondState = CBv2RecurrentStateEvaluation.detachedChain(laneIndices),
-            totalIndices.allSatisfy({ firstState.seedFromDetached($0, from: source.detachedEvaluation) })
+            totalIndices.allSatisfy({
+                firstState.seedFromDetached($0, from: source.detachedEvaluation)
+            })
         else { return nil }
         var a = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(firstIds))
         var b = Qwen4ExpDecoderLayer.Residual.hidden(embedAndTile(secondIds))
@@ -4966,7 +5332,8 @@ final class Qwen4ExpTextModelInner: Module {
             branch: heldB, hyper: hyperB, injection: injectionB)
         // A layer embedding reads the ids directly: those wait as well.
         let readsIds = layers[range].contains { $0.hasPLE }
-        let firstIds = readsIds ? Qwen4ExpCopyPrefix.ids(late.firstIds, behind: root) : late.firstIds
+        let firstIds =
+            readsIds ? Qwen4ExpCopyPrefix.ids(late.firstIds, behind: root) : late.firstIds
         let secondIds = readsIds ? Qwen4ExpCopyPrefix.ids(lane.ids, behind: root) : lane.ids
         let lateIndices = copyPrefixStateIndices(Array(range))
         var views: (first: [PagedLayerCache], second: [PagedLayerCache]) = ([], [])
@@ -4977,7 +5344,8 @@ final class Qwen4ExpTextModelInner: Module {
                 sortMinimumAssignments: early.sortMinimumAssignments, parents: [:],
                 views: &views),
             views.first.isEmpty, views.second.isEmpty,
-            let firstRoots = early.detachedEvaluation.detachedStagedEvaluationRoots(for: lateIndices),
+            let firstRoots = early.detachedEvaluation.detachedStagedEvaluationRoots(
+                for: lateIndices),
             let secondRoots = lane.evaluation.detachedStagedEvaluationRoots(for: lateIndices)
         else { return nil }
         let indices = copyPrefixStateIndices(Array(0 ..< late.total))
@@ -4997,7 +5365,9 @@ final class Qwen4ExpTextModelInner: Module {
             completed: late.total, views: lane.views)
         if Qwen4ExpCopyPrefix.logEnabled {
             FileHandle.standardError.write(
-                Data("[qwen4-pair-lead] late layers \(range.lowerBound)..<\(range.upperBound)\n".utf8))
+                Data(
+                    "[qwen4-pair-lead] late layers \(range.lowerBound)..<\(range.upperBound)\n".utf8
+                ))
         }
         return prefix
     }
@@ -5076,13 +5446,15 @@ final class Qwen4ExpTextModelInner: Module {
                         tieState: layer.tiesPrefillStates, addResidual: true, decode: false)
                     pleHidden = (hiddenA, hiddenB)
                 }
-                let seededPLE = pleHidden != nil ? Qwen4ExpNGramGeometry.recurrentLayerIndex(i) : nil
+                let seededPLE =
+                    pleHidden != nil ? Qwen4ExpNGramGeometry.recurrentLayerIndex(i) : nil
                 func seed() -> Bool {
                     states.allSatisfy {
                         $0 == seededPLE || secondState.seedFromDetached($0, from: firstState)
                     }
                 }
-                var prepared: (Qwen4ExpDecoderLayer.PreparedInput, Qwen4ExpDecoderLayer.PreparedInput)?
+                var prepared:
+                    (Qwen4ExpDecoderLayer.PreparedInput, Qwen4ExpDecoderLayer.PreparedInput)?
                 var branches: (MLXArray, MLXArray?)?
                 // Attention: the views of both windows; nil for a DeltaNet layer.
                 var viewA: PagedLayerCache?
@@ -5099,7 +5471,9 @@ final class Qwen4ExpTextModelInner: Module {
                             prepared, modelLayerIndex: i, first: firstState, second: secondState,
                             seed: seed)
                         if let branches, branches.1 == nil { return false }
-                        if viaHidden, branches != nil { Qwen4ExpCopyPrefix.notePairLeadShare(layer: i) }
+                        if viaHidden, branches != nil {
+                            Qwen4ExpCopyPrefix.notePairLeadShare(layer: i)
+                        }
                     }
                 } else {
                     guard let parent = parents[i], let attention = layer.selfAttn,
@@ -5121,7 +5495,7 @@ final class Qwen4ExpTextModelInner: Module {
                             guard Self.leadWindowBuilt(first), Self.leadWindowBuilt(pair8.viewB)
                             else { return false }
                             let pair = attention.pairedOutput(
-                        pair8.first, pair8.second, joined: pair8.joined, sums: pair8.sums)
+                                pair8.first, pair8.second, joined: pair8.joined, sums: pair8.sums)
                             prepared = (input.left, input.right)
                             branches = (pair.0, pair.1)
                         } else {
@@ -5130,7 +5504,8 @@ final class Qwen4ExpTextModelInner: Module {
                             // active, each window's write and read, one launch for
                             // both output projections.
                             let pairedQK =
-                                (Qwen4ExpQSAQKKernel.pairActive && Qwen4ExpQSAQKKernel.pairLeadEnabled)
+                                (Qwen4ExpQSAQKKernel.pairActive
+                                    && Qwen4ExpQSAQKKernel.pairLeadEnabled)
                                 ? attention.pairedQK(
                                     joined: input.joined, cache: first,
                                     expectedSecondOffset: first.offset + 4)
@@ -5163,7 +5538,8 @@ final class Qwen4ExpTextModelInner: Module {
                     a = layer.cbv2ForwardDeferred(
                         a, inputIds: firstIds, modelLayerIndex: i,
                         attentionCache: shared ? nil : viewA,
-                        recurrentState: [firstState], positionIds: nil, captureRecurrentWindow: true,
+                        recurrentState: [firstState], positionIds: nil,
+                        captureRecurrentWindow: true,
                         preparedInput: prepared?.0, attentionBranch: branches?.0,
                         expertsInput: held?.first, pleHidden: pleHidden?.0)
                     guard branches != nil || seed() else { return false }
@@ -5178,7 +5554,8 @@ final class Qwen4ExpTextModelInner: Module {
                     b = layer.cbv2ForwardDeferred(
                         b, inputIds: secondIds, modelLayerIndex: i,
                         attentionCache: shared ? nil : viewB,
-                        recurrentState: [secondState], positionIds: nil, captureRecurrentWindow: true,
+                        recurrentState: [secondState], positionIds: nil,
+                        captureRecurrentWindow: true,
                         preparedInput: prepared?.1, attentionBranch: branches?.1,
                         expertsInput: held?.second, pleHidden: pleHidden?.1)
                     if let second = viewB, !shared, !Self.leadWindowBuilt(second) { return false }
@@ -5186,7 +5563,9 @@ final class Qwen4ExpTextModelInner: Module {
                 }
                 guard seeded else { return false }
                 if let held {
-                    guard let rowsA = held.first.rows, let rowsB = held.second.rows else { return false }
+                    guard let rowsA = held.first.rows, let rowsB = held.second.rows else {
+                        return false
+                    }
                     let out = layer.pairedBranches(rowsA, rowsB)
                     guard let branchB = out.1 else { return false }
                     a = a.replacingBranch(out.0)
@@ -5213,7 +5592,6 @@ final class Qwen4ExpTextModelInner: Module {
         }
     }
 
-
     // MARK: - Pair lead woven into the paired round (`pairLeadWeave`)
 
     /// The start of a pair lead whose early layers are built inside the paired
@@ -5237,7 +5615,8 @@ final class Qwen4ExpTextModelInner: Module {
             Device.defaultDevice().deviceType == .gpu, CBv2DeferredHostFill.current == nil,
             Qwen4ExpGDNDeferred.active(positions: 4), Qwen4ExpStageRepeat.spec == nil,
             !Qwen4ExpDecodeProfile.evaluatingHooksArmed, !Qwen4ExpDecodeProfile.coarseEnabled(),
-            Qwen4ExpDecodeProfile.dumpDirectory == nil, Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
+            Qwen4ExpDecodeProfile.dumpDirectory == nil,
+            Qwen4ExpDecodeProfile.dumpStagesPosition == nil,
             first.count == 4, second.count == 4,
             (first + second).allSatisfy({ (0 ..< configuration.vocabularySize).contains($0) }),
             laneIndices == copyPrefixStateIndices(Array(0 ..< depth))
@@ -5245,7 +5624,9 @@ final class Qwen4ExpTextModelInner: Module {
         for i in 0 ..< total {
             let layer = layers[i]
             if layer.isLinear {
-                guard layer.linearAttn != nil, layer.hasPLE == (layer.ple != nil) else { return nil }
+                guard layer.linearAttn != nil, layer.hasPLE == (layer.ple != nil) else {
+                    return nil
+                }
             } else {
                 guard !layer.hasPLE, layer.ple == nil, let attn = layer.selfAttn,
                     attn.supportsAheadWindow(offset: firstPosition, length: 4),
@@ -5270,7 +5651,8 @@ final class Qwen4ExpTextModelInner: Module {
             let firstState = CBv2RecurrentStateEvaluation.detachedChain(totalIndices),
             let secondState = CBv2RecurrentStateEvaluation.detachedChain(laneIndices)
         else { return nil }
-        let firstIds = ids(first), secondIds = ids(second)
+        let firstIds = ids(first)
+        let secondIds = ids(second)
         return Qwen4ExpPairLeadBuild(
             requestID: requestID, first: first, second: second, firstIds: firstIds,
             secondIds: secondIds, firstPosition: firstPosition, total: total, count: count,
@@ -5329,7 +5711,8 @@ final class Qwen4ExpTextModelInner: Module {
                 }
                 parents[i] = view
             }
-            var a = build.a, b = build.b
+            var a = build.a
+            var b = build.b
             var views = build.views
             let ran = runPairLead(
                 i ..< i + 1, a: &a, b: &b, firstIds: build.firstIds, secondIds: build.secondIds,
@@ -5587,9 +5970,11 @@ final class Qwen4ExpTextModelInner: Module {
                 if submits, (position + 1) % stride == 0, position + 1 < layerIndices.count,
                     case .pending(let branch, _, _) = current
                 {
-                    let states = Qwen4ExpCopyPrefix.earlyStates
+                    let states =
+                        Qwen4ExpCopyPrefix.earlyStates
                         ? detachedEvaluation.detachedStagedEvaluationRoots(
-                            for: copyPrefixStateIndices(Array(layerIndices[unsubmitted ... position])))
+                            for: copyPrefixStateIndices(
+                                Array(layerIndices[unsubmitted ... position])))
                         : nil
                     unsubmitted = position + 1
                     do {
@@ -5654,15 +6039,34 @@ final class Qwen4ExpTextModelInner: Module {
             captureRecurrentWindow: captureRecurrentWindow,
             lastLayerTailRows: lastLayerTailRows, decodePLE: decodePLE)
         return Qwen4ExpDecodeProfile.stage("final_hc") {
-            // The stepper's long forward reads one row: mix the kept tail only.
-            if lastLayerTailRows > 0, Qwen4ExpLastLayerTail.mixVerified,
-                Qwen4ExpPromptTailHead.enabledInProcess, residual.dim(1) > lastLayerTailRows
-            {
-                return hyperConnectionMixer.mix(
-                    residual[0..., (residual.dim(1) - lastLayerTailRows)..., 0...])
-            }
-            return hyperConnectionMixer.mix(residual)
+            mixPrefillTail(residual, rows: lastLayerTailRows)
         }
+    }
+
+    func mixPrefillTail(_ residual: MLXArray, rows: Int) -> MLXArray {
+        // The stepper's long forward reads one row: mix the kept tail only.
+        if rows > 0, Qwen4ExpLastLayerTail.mixVerified,
+            Qwen4ExpPromptTailHead.enabledInProcess, residual.dim(1) > rows
+        {
+            return hyperConnectionMixer.mix(residual[0..., (residual.dim(1) - rows)..., 0...])
+        }
+        return hyperConnectionMixer.mix(residual)
+    }
+}
+
+extension Qwen4ExpDecoderLayer {
+    /// The last layer's stream over its final `rows` rows; nil where the whole
+    /// window is kept.
+    func materializeTail(_ residual: Residual, rows: Int) -> MLXArray? {
+        guard rows > 0, Qwen4ExpLastLayerTail.mixVerified,
+            Qwen4ExpPromptTailHead.enabledInProcess, Qwen4ExpLastLayerTail.mlpTailEnabled,
+            case .pending(let branch, let hyper, let injection) = residual, hyper.dim(1) > rows
+        else { return nil }
+        let start = hyper.dim(1) - rows
+        return materialize(
+            .pending(
+                branch: branch[0..., start..., 0...], hyper: hyper[0..., start..., 0...],
+                injection: injection[0..., start..., 0...]))
     }
 }
 
@@ -5687,8 +6091,11 @@ public class Qwen4ExpTextModel:
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: Qwen4ExpTextConfiguration
-    private let kernelEnvironment: Qwen4ExpEnvironment.ModelSnapshot?
+    let kernelEnvironment: Qwen4ExpEnvironment.ModelSnapshot?
     let gdnReadiness = Qwen4ExpGDNDeferred.Readiness()
+    /// What the MTP drafters of this model read of a prompt chunk
+    /// (`Qwen4ExpHistoryTail`), set as each one loads.
+    var mtpHistory = Qwen4ExpHistoryTail.Policy()
     // CBv2 asks for this immutable metadata several times while building a
     // step. Cache only the BF16 layout and still read the live embedding dtype.
     private let bfloatRecurrentSpec: CBv2RecurrentStateSpec?
@@ -5703,12 +6110,19 @@ public class Qwen4ExpTextModel:
     let multirowHead: Bool
     private let packedHead = Qwen4ExpPackedHead()
     private let planeHead = Qwen4ExpPlaneHead()
+
+    /// Each request's drafts as seeds of its rows' search; its last row has none.
+    static func cohortSeeds(_ tokens: MLXArray) -> MLXArray {
+        let none = MLXArray.full([tokens.dim(0), 1], values: MLXArray(Int32(-1)))
+        return concatenated([tokens[0..., 1...].asType(.int32), none], axis: 1).reshaped([-1])
+    }
     private let expertReuse = Qwen4ExpB3ExpertReuse()
     private let batchExpertFront = Qwen4ExpBatchExpertFront()
     private let longTopK = Qwen4ExpLongTopK()
     private let score3 = Qwen4ExpScore3()
     private let verifyTile8 = Qwen4ExpVerifyTile8()
     private let hcWindow = Qwen4ExpHCWindow()
+    let promptPair = Qwen4ExpPromptPair.Qualification()
     /// Prompt steps submit their layers early (`Qwen4ExpPrefillLayerSubmit`).
     let submitsPromptLayersEarly: Bool
     /// The engine wakes for enqueues and backs off its idle recheck (`Qwen4ExpIdleWake`).
@@ -5736,11 +6150,12 @@ public class Qwen4ExpTextModel:
     public init(_ args: Qwen4ExpTextConfiguration, pleResidency: Qwen4ExpPLEResidencyMode) {
         Qwen4ExpWiredResidency.ensureInstalled(modelType: args.modelType)
         self.configuration = args
-        let profile = Qwen4ExpKernelProfile.resolve(args).map(Qwen4ExpEnvironment.ModelSnapshot.init)
+        let profile = Qwen4ExpKernelProfile.resolve(args).map(
+            Qwen4ExpEnvironment.ModelSnapshot.init)
         self.kernelEnvironment = profile
         self.bfloatRecurrentSpec =
             args.modelType.hasPrefix("qwen4_moe")
-            && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_RECURRENT_SPEC_CACHE"] == "1"
+                && Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_RECURRENT_SPEC_CACHE"] == "1"
             ? args.cbv2RecurrentStateSpec(activationDType: .bfloat16) : nil
         self.vocabularySize = args.vocabularySize
         self.kvHeads = (0 ..< args.hiddenLayers).map { _ in args.kvHeads }
@@ -6004,10 +6419,40 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
     }
 
+    /// Whether preparing a `modelType` model may set the kernel choices kept
+    /// once per process. They describe the last model that set them, so another
+    /// build's load would drop or replace Qwen4-35B-A3B's while it serves. Only
+    /// that build sets them; any other prepares what belongs to its own model
+    /// and takes the ordinary kernels elsewhere.
+    /// `DARKBLOOM_QWEN4_EXP_SHARED_PREPARE=1` lets every build set them.
+    static func preparesSharedKernels(
+        modelType: String, environment: [String: String] = Qwen4ExpEnvironment.snapshot
+    ) -> Bool {
+        modelType.hasPrefix("qwen4_moe") || environment["DARKBLOOM_QWEN4_EXP_SHARED_PREPARE"] == "1"
+    }
+
+    /// The token rows this model reads straight from its embedding, checked
+    /// against the module at load.
+    private func prepareTargetRows() {
+        guard let targetRows = model.targetRows else { return }
+        let ok = targetRows.prepare(model.embedTokens)
+        let msg =
+            "[qwen4-target-embed] load-time self-check: \(ok ? "1 ok, 0 mismatched" : "0 ok, 1 mismatched (fallback to embedTokens)")\n"
+        FileHandle.standardError.write(Data(msg.utf8))
+    }
+
     private func prepareProfileKernels() throws {
         model.gdn3.invalidate()
         for layer in model.layers {
             layer.ple?.prepareResidentGather()
+        }
+        guard Self.preparesSharedKernels(modelType: configuration.modelType) else {
+            Qwen4ExpDenseIndexKeyOnly.warmKeyOnlySlices(in: model.layers)
+            prepareTargetRows()
+            prepareGDNDeferredSelfCheck()
+            Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
+            model.gdn3.prepare(model.layers, configuration, exact: model.exactMultirow)
+            return
         }
         let sb20Decode = Qwen4ExpSB20Interleaved.configure(modelType: configuration.modelType)
         Qwen4ExpDenseIndexKeyOnly.warmKeyOnlySlices(in: model.layers)
@@ -6032,6 +6477,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
                 try CBv2SDPATail.preCheck() ?? -1
             }
         }
+        // Off, or not this chip: nil. A thrown error leaves it unchecked, so off.
+        _ = try? Qwen4DenseWindow1K.preCheck()
         if CBv2ParallelArgMax.vectorEnabled {
             _ = qwen4PromptLaunchMatches("qwen4-pick-vector") {
                 try CBv2ParallelArgMax.preCheckVector() ?? -1
@@ -6040,6 +6487,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if let expert = model.layers.first?.mlp.sharedExpert {
             Qwen4ExpPrefillShared.preCheck(expert)
         }
+        Qwen4ExpPrefillShared.preCheckWide(
+            model.layers.map(\.mlp.sharedExpert), modelType: configuration.modelType)
         Qwen4ExpPromptTailHead.prepare(lmHead)
         let firstAttention = model.layers.lazy.compactMap { $0.selfAttn }.first
         if CBv2Qwen4CausalSoftmax.precheckRequested {
@@ -6049,6 +6498,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         Qwen4ExpQSAQKLanes.preCheck(firstAttention)
         Qwen4ExpQSAQKKernel.preCheckPair(firstAttention)
+        Qwen4ExpPooledKeyKernel.preCheck(firstAttention)
+        Qwen4ExpJointIndex.install(model.layers.compactMap(\.selfAttn))
         if Qwen4ExpDecodePV.gateFusionEnabledInProcess,
             configuration.modelType.hasPrefix("qwen4_moe")
         {
@@ -6059,14 +6510,14 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         if configuration.modelType.hasPrefix("qwen4_moe"), Qwen4ExpIndexCapacity.inPlaceEnabled {
             _ = Qwen4ExpIndexCapacity.preCheckInPlace()
         }
-        if let targetRows = model.targetRows {
-            let ok = targetRows.prepare(model.embedTokens)
-            let msg =
-                "[qwen4-target-embed] load-time self-check: \(ok ? "1 ok, 0 mismatched" : "0 ok, 1 mismatched (fallback to embedTokens)")\n"
-            FileHandle.standardError.write(Data(msg.utf8))
-        }
+        prepareTargetRows()
         prepareTileSelfChecks()
         prepareSelectorStreamSelfChecks()
+        // After the checks of the kernels they replace, whose references would take them.
+        if configuration.modelType.hasPrefix("qwen4_moe") {
+            if Qwen4ExpAttentionPlaces.requested { Qwen4ExpAttentionPlaces.checkAlone() }
+            if Qwen4ExpSelectTiles.requested { Qwen4ExpSelectTiles.check() }
+        }
         // Verify the kept suffix with the expert schedules used in serving.
         preparePromptMoEChecks()
         Qwen4ExpLastLayerTail.preCheck(model.layers.last)
@@ -6101,15 +6552,21 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         Qwen4ExpHCFused.preCheckPairUpmix8(
             model.layers.prefix(3).flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
+        Qwen4ExpHCCohort.prepare(
+            model.layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
         Qwen4ExpHCPrefillNax.preCheckStaged(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCPrefillNax.preCheckLate(model.layers.first?.attnHyperConnection)
         Qwen4ExpHCFused.preCheckSharedBranch(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCFused.preCheckDoubleInject(model.layers.first?.attnHyperConnection.hcNorm)
         Qwen4ExpHCPrefillDown.preCheck(model.layers.first?.attnHyperConnection)
+        Qwen4ExpHCPrefillDown.prepareWide(
+            modelType: configuration.modelType,
+            mixers: model.layers.flatMap { [$0.attnHyperConnection, $0.mlpHyperConnection] })
         Qwen4ExpFinalHCFused.preCheck(model.hyperConnectionMixer)
         Qwen4ExpLastLayerTail.preCheckTail320(model.layers.last)
         Qwen4ExpLastLayerTail.preCheckOneRowMoE(model.layers.last)
-        Qwen4ExpGDNPromptPlan.prepare(model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
+        Qwen4ExpGDNPromptPlan.prepare(
+            model.layers.first(where: { $0.linearAttn != nil })?.linearAttn)
         if configuration.modelType.hasPrefix("qwen4_moe") {
             if Qwen4ExpRouterGEMV.bf12Enabled {
                 Qwen4ExpRouterGEMV.prepareBF12(model.layers)
@@ -6152,6 +6609,7 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         }
         prepareConcurrentMTPKernels()
         model.gdn3.prepare(model.layers, configuration, exact: model.exactMultirow)
+        Qwen4ExpPromptPair.preCheck(model.layers, into: promptPair)
         Qwen4PrefillSelectorActivation.beginServingIfEnabled()
     }
 
@@ -6179,7 +6637,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
     func prepareConcurrentMTPKernels(envelope: Bool? = nil) {
         if Qwen4MetalKernelCache.enabled(modelType: configuration.modelType) {
             MetalKernelWarmupRegistry.shared.runOnce(
-                plan: "qwen4-mtp-prepare:\(configuration.modelType):\(configuration.hiddenSize):\(Qwen4ExpInexactOptIn.gpuName):\(String(describing: envelope))",
+                plan:
+                    "qwen4-mtp-prepare:\(configuration.modelType):\(configuration.hiddenSize):\(Qwen4ExpInexactOptIn.gpuName):\(String(describing: envelope))",
                 cacheSummary: { MetalKernelRuntime.shared.summaryLine() },
                 work: { self.prepareConcurrentMTPKernelsBody(envelope: envelope) })
             return
@@ -6461,14 +6920,16 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             if result.checked > 0, result.failed == 0,
                 Qwen4ExpLongTopK.native(configuration), configuration.layerTypes.count == 40,
                 configuration.layerTypes.enumerated().allSatisfy({
-                    $0.element == ($0.offset % 4 == 3 ? "qwen_sparse_attention" : "linear_attention")
+                    $0.element
+                        == ($0.offset % 4 == 3 ? "qwen_sparse_attention" : "linear_attention")
                 }),
                 banks.count == 10, Set(banks.map { ObjectIdentifier($0) }).count == 10,
                 banks.allSatisfy({
                     $0.batchedSparseRows && $0.batchedSparseSelect && $0.batchedSparseVerify
                         && $0.decodeSelector && $0.selectorV2 && $0.wideSparseSelect
                         && $0.sparseBatchOptimizations == .all
-                        && Qwen4ExpNativeSparseGQA.activationType($0.qNorm.weight.dtype) == .bfloat16
+                        && Qwen4ExpNativeSparseGQA.activationType($0.qNorm.weight.dtype)
+                            == .bfloat16
                 }),
                 Device.defaultDevice().deviceType == .gpu,
                 let mode = Gather.requested(
@@ -6492,16 +6953,19 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
             let ready = Qwen4ExpWideSelect.prepareKeyMajor(
                 configuration, wide: attention.wideSparseSelect,
                 parentOK: result.checked > 0 && result.failed == 0
-                    && banks.count == 10 && banks.allSatisfy {
+                    && banks.count == 10
+                    && banks.allSatisfy {
                         $0.batchedSparseRows && $0.batchedSparseSelect
                             && $0.wideSparseSelect == attention.wideSparseSelect
-                            && Qwen4ExpNativeSparseGQA.activationType($0.qNorm.weight.dtype) == .bfloat16
+                            && Qwen4ExpNativeSparseGQA.activationType($0.qNorm.weight.dtype)
+                                == .bfloat16
                     })
             for (index, bank) in banks.enumerated() {
                 bank.keyMajorBank = ready ? index : nil
             }
             let status = ready ? "passed" : "parent"
-            let line = "[qwen4-k-first-b3-v2] wide=\(attention.wideSparseSelect ? 1 : 0) load=\(status) banks=\(banks.count)\n"
+            let line =
+                "[qwen4-k-first-b3-v2] wide=\(attention.wideSparseSelect ? 1 : 0) load=\(status) banks=\(banks.count)\n"
             FileHandle.standardError.write(Data(line.utf8))
         }
         let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -6619,7 +7083,8 @@ extension Qwen4ExpTextModel: Qwen4ExpPLEResidencyReporting {
         {
             let banks = model.layers.compactMap(\.selfAttn)
             let failures = banks.filter { !$0.prepareTile3() }.count
-            let message = "[qwen4-qsa-tile3] load-time self-check: \(banks.count) banks, "
+            let message =
+                "[qwen4-qsa-tile3] load-time self-check: \(banks.count) banks, "
                 + "\(failures) mismatched or unavailable (those keep four projections)\n"
             FileHandle.standardError.write(Data(message.utf8))
         }
@@ -7015,19 +7480,19 @@ extension Qwen4ExpTextModel: CBv2RecurrentLanguageModelPrefillForwardable {
                 recurrentState: recurrentState, positionIds: positionIds,
                 lastLayerTailRows: Qwen4ExpLastLayerTail.rows(
                     width: inputs.dim(1), batch: inputs.dim(0)))
-            let result: MLXArray
-            switch requirement {
-            case .evaluationOnly:
-                result = hidden[0..., -1, 0 ..< 1]
-            case .lastPositionLogits:
-                let last = hidden[0..., -1, 0...]
-                result = headLogits(last)
-            }
+            let result = prefillResult(hidden, requirement: requirement)
             if let sample {
                 sample.modelNs = P.now() &- totalStart
                 P.endFine(sample, logits: result, totalStart: totalStart)
             }
             return result
+        }
+    }
+
+    func prefillResult(_ hidden: MLXArray, requirement: CBv2PrefillRequirement) -> MLXArray {
+        switch requirement {
+        case .evaluationOnly: return hidden[0..., -1, 0 ..< 1]
+        case .lastPositionLogits: return headLogits(hidden[0..., -1, 0...])
         }
     }
 }
@@ -7120,10 +7585,14 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
         }
     }
 
-    private func withVerifyWindow<T>(_ tokens: MLXArray, _ body: () -> T) -> T {
-        gdnReadiness.withWindow {
+    func withVerifyWindow<T>(_ tokens: MLXArray, _ body: () -> T) -> T {
+        let window =
+            model.exactMultirow && tokens.ndim == 2
+                && Qwen4ExpMultirow.asOneWindow(rows: tokens.dim(0), width: tokens.dim(1))
+            ? tokens.reshaped([1, -1]) : tokens
+        return gdnReadiness.withWindow {
             Qwen4ExpEnvironment.$modelSnapshot.withValue(kernelEnvironment) {
-                hcWindow.withWindow(tokens) { verifyTile8.withWindow(tokens) { body() } }
+                hcWindow.withWindow(window) { verifyTile8.withWindow(window) { body() } }
             }
         }
     }
@@ -7146,11 +7615,16 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             }
             return attending
         }
+        let historyTail = Qwen4ExpHistoryTail.active(
+            width: tokens.dim(1), batch: tokens.dim(0), history: mtpHistory.rows)
         let residual = model.cbv2ForwardResidual(
             tokens, inputEmbeddings: nil, caches: attending,
             recurrentState: recurrentState, positionIds: positionIds,
-            captureRecurrentWindow: false)
+            captureRecurrentWindow: false, historyTailRows: historyTail)
         if recurrentState.first?.layerSlice?.pending != nil { return (residual, residual) }
+        if historyTail > 0 {
+            Qwen4ExpHistoryTail.record(width: tokens.dim(1), kept: historyTail)
+        }
         let mixed = Qwen4ExpDecodeProfile.stage("final_hc") {
             model.hyperConnectionMixer.mix(residual)
         }
@@ -7179,6 +7653,14 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
                     }
                 }
             }
+        }
+    }
+
+    /// Head logits of one verified position from its residual `[1, 1, HC * H]`,
+    /// as a one-token decode step returns them.
+    func verifiedLogits(residual: MLXArray) -> MLXArray {
+        Qwen4ExpEnvironment.$modelSnapshot.withValue(kernelEnvironment) {
+            headLogits(model.hyperConnectionMixer.mix(residual))
         }
     }
 
@@ -7289,12 +7771,13 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
                 let mixedB = model.hyperConnectionMixer.mix(residualB)
                 let seed8: MLXArray? =
                     tokens.ndim == 2 && tokens.dim(0) == 1 && tokens.dim(1) == 4
-                    && adj.expectedTokens.count == 4
-                    ? concatenated([
-                        tokens[0, 1...].asType(.int32),
-                        MLXArray(adj.expectedTokens.map { Int32($0) }),
-                        MLXArray([Int32(-1)]),
-                    ], axis: 0)
+                        && adj.expectedTokens.count == 4
+                    ? concatenated(
+                        [
+                            tokens[0, 1...].asType(.int32),
+                            MLXArray(adj.expectedTokens.map { Int32($0) }),
+                            MLXArray([Int32(-1)]),
+                        ], axis: 0)
                     : nil
                 if let pickedPair = planeHead.pickPair8(
                     lmHead, a: mixed, b: mixedB, limit: validLimit, seedTokens: seed8)
@@ -7302,7 +7785,8 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
                     adj.materializedResidual = residualB
                     adj.pickedHead = (
                         tokens: pickedPair.b.tokens, nonFinite: pickedPair.b.nonFinite,
-                        limit: validLimit)
+                        limit: validLimit
+                    )
                     adjacent.extraRoots.append(contentsOf: [
                         residualB, pickedPair.b.tokens, pickedPair.b.nonFinite,
                     ])
@@ -7329,7 +7813,7 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             }
             let draftSeeds: MLXArray? =
                 tokens.ndim == 2 && tokens.dim(0) == 1 && tokens.dim(1) == mixed.dim(1)
-                && mixed.dim(1) > 1
+                    && mixed.dim(1) > 1
                 ? concatenated(
                     [tokens[0, 1...].asType(.int32), MLXArray([Int32(-1)])], axis: 0)
                 : nil
@@ -7338,6 +7822,18 @@ extension Qwen4ExpTextModel: CBv2RecurrentCaptureMTPForwardable,
             {
                 deferredMask.picked = picked
                 return (MLXArray.zeros([1, mixed.dim(1), 1], dtype: .bfloat16), residual)
+            }
+            if Qwen4ExpPlaneHead.cohortEnabled, model.exactMultirow, captureRecurrentWindow,
+                mixed.ndim == 3, mixed.dim(0) > 1, tokens.shape == [mixed.dim(0), mixed.dim(1)],
+                let picked = planeHead.pickCohort(
+                    lmHead, x: mixed.reshaped([1, -1, mixed.dim(2)]),
+                    limit: validLimit, seedTokens: Self.cohortSeeds(tokens))
+            {
+                CBv2WayCounts.took(.head, mixed.dim(0) * mixed.dim(1))
+                deferredMask.picked = picked
+                return (
+                    MLXArray.zeros([mixed.dim(0), mixed.dim(1), 1], dtype: .bfloat16), residual
+                )
             }
         }
         let headInput: MLXArray
@@ -7550,7 +8046,8 @@ enum Qwen4ExpCopyPrefix {
         FileHandle.standardError.write(
             Data(
                 ("[qwen4-pair] adopted a paired window of all \(layers) layers "
-                    + "(\(attention) attention views): the round ran its head alone (first use)\n").utf8))
+                    + "(\(attention) attention views): the round ran its head alone (first use)\n")
+                    .utf8))
     }
 
     /// The paired window's last layer (38) runs behind the round's result, in
@@ -7608,8 +8105,9 @@ enum Qwen4ExpCopyPrefix {
     /// whose K/V go two and three windows past the frontier. Mechanism and
     /// original 19-layer default by ArthurOstapenko (948da374, 2e3b1fe9).
     static let pairLeadLayers: Int = {
-        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         else { return 19 }
         guard let count = Int(raw), (1 ... maximumPairLead).contains(count) else { return 0 }
         return count
@@ -7624,8 +8122,9 @@ enum Qwen4ExpCopyPrefix {
     /// when some layers wait for the paired round, otherwise zero). At least one
     /// layer stays early. Any other value is 0.
     static let pairLeadLate: Int = {
-        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines), let count = Int(raw)
+        guard
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_LATE"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines), let count = Int(raw)
         else { return pairLeadLayers > 1 && pairLeadBesideLayers < pairLeadLayers ? 1 : 0 }
         return count > 0 && count < pairLeadLayers ? count : 0
     }()
@@ -7663,14 +8162,16 @@ enum Qwen4ExpCopyPrefix {
     /// go between two of the lead's (`..._WEAVE_EVERY`, default 3 at depth 21, otherwise 2).
     /// Only the lead's beside layers (`pairLeadBesideLayers`) are woven.
     static let pairLeadWeaveStart: Int? = {
-        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_START"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw), value >= 0
+        guard
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_START"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw), value >= 0
         else { return nil }
         return value
     }()
     static let pairLeadWeaveEvery: Int = {
-        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_EVERY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw), value >= 1
+        guard
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_WEAVE_EVERY"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw), value >= 1
         else { return 2 }
         return value
     }()
@@ -7711,8 +8212,9 @@ enum Qwen4ExpCopyPrefix {
     /// 2; 0: always). Until then, and again after any break, the lead is the
     /// three-layer one in the two gaps, as with `DARKBLOOM_QWEN4_MTP_PAIR_LEAD=3`.
     static let pairLeadHeldPairs: Int = {
-        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_HELD"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines), let count = Int(raw), count >= 0
+        guard
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_HELD"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines), let count = Int(raw), count >= 0
         else { return 2 }
         return count
     }()
@@ -7735,7 +8237,9 @@ enum Qwen4ExpCopyPrefix {
         if pairLeadMatch > 0 {
             // The copy's backward match, read by the drafter for this lead's
             // windows just before (`noteLeadMatch`); none known: shallow.
-            let match = leadMatch.flatMap { $0.request == nil || $0.request == request ? $0.length : nil }
+            let match = leadMatch.flatMap {
+                $0.request == nil || $0.request == request ? $0.length : nil
+            }
             leadMatch = nil
             return (match ?? 0) >= pairLeadMatch ? pairLeadLayers : recurrentOnlyLayers
         }
@@ -7753,8 +8257,9 @@ enum Qwen4ExpCopyPrefix {
     /// without waiting for a whole pair. Replay on the 18 recorded texts
     /// (research note in the hand-over): M = 16 ahead of HELD = 1 and 2.
     static let pairLeadMatch: Int = {
-        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_MATCH"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw)
+        guard
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_LEAD_MATCH"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines), let value = Int(raw)
         else { return 28 }
         return max(0, value)
     }()
@@ -7799,7 +8304,8 @@ enum Qwen4ExpCopyPrefix {
         guard let counts = leadCounts else { return }
         leadCounts = nil
         let parts = counts.built.keys.sorted().map { depth -> String in
-            let built = counts.built[depth] ?? 0, adopted = counts.adopted[depth] ?? 0
+            let built = counts.built[depth] ?? 0
+            let adopted = counts.adopted[depth] ?? 0
             return "depth \(depth): built \(built) adopted \(adopted) dropped \(built - adopted)"
         }
         FileHandle.standardError.write(
@@ -7834,7 +8340,8 @@ enum Qwen4ExpCopyPrefix {
         guard !sharedLeadLayers.contains(layer) else { return }
         sharedLeadLayers.insert(layer)
         FileHandle.standardError.write(
-            Data("[qwen4-pair-lead] layer \(layer) shared its DeltaNet launches (first use)\n".utf8))
+            Data("[qwen4-pair-lead] layer \(layer) shared its DeltaNet launches (first use)\n".utf8)
+        )
     }
 
     /// Half of the model's 40 layers, the limit set for this work.
@@ -7876,8 +8383,9 @@ enum Qwen4ExpCopyPrefix {
     /// Prefixes with attention layers: submit after every n-th layer while the
     /// rest is built (`..._STRIDE`, default 2; 0: one submission at the end).
     static let submitStride: Int = {
-        guard let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_STRIDE"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines), let parsed = Int(raw), parsed >= 0
+        guard
+            let raw = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_COPY_PREFIX_STRIDE"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines), let parsed = Int(raw), parsed >= 0
         else { return 2 }
         return parsed
     }()
@@ -7966,7 +8474,9 @@ enum Qwen4ExpCopyPrefix {
         }
         if logEnabled {
             FileHandle.standardError.write(
-                Data("[qwen4-copy-prefix] built=\(snap.0) adopted=\(snap.1) missed=\(snap.2)\n".utf8))
+                Data(
+                    "[qwen4-copy-prefix] built=\(snap.0) adopted=\(snap.1) missed=\(snap.2)\n".utf8)
+            )
         }
     }
 
@@ -7977,7 +8487,9 @@ enum Qwen4ExpCopyPrefix {
         }
         if logEnabled {
             FileHandle.standardError.write(
-                Data("[qwen4-copy-prefix] built=\(snap.0) adopted=\(snap.1) missed=\(snap.2)\n".utf8))
+                Data(
+                    "[qwen4-copy-prefix] built=\(snap.0) adopted=\(snap.1) missed=\(snap.2)\n".utf8)
+            )
         }
     }
 
@@ -8124,7 +8636,8 @@ final class Qwen4ExpSpeculativeVerifyPrefix: CBv2MTPSpeculativeVerifyPrefix {
     var awaitsLateLayers: Bool { lead?.late != nil }
     var pairLead: (any CBv2MTPSpeculativeVerifyPrefix)?
     var layerCount: Int { layerIndices.count }
-    static let fillerMissHolds = Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_FILL_HOLDS"] == "1"
+    static let fillerMissHolds =
+        Qwen4ExpEnvironment.snapshot["DARKBLOOM_QWEN4_MTP_PAIR_FILL_HOLDS"] == "1"
     var isFiller: Bool {
         !Self.fillerMissHolds && !isAdjacent
             && (lead != nil || layerCount <= CBv2MTPCopyPrefixScope.pairFillLayers)
@@ -8188,7 +8701,8 @@ final class Qwen4ExpCopyPrefixCheck {
         joints.append((detail, joint, apart))
     }
     nonisolated(unsafe) private static var windows = 0
-    nonisolated(unsafe) private static var totals: [String: (arrays: Int, values: Int, differing: Int)] = [:]
+    nonisolated(unsafe) private static var totals:
+        [String: (arrays: Int, values: Int, differing: Int)] = [:]
 
     init(_ staged: Qwen4ExpSpeculativeVerifyPrefix, earlyKV taken: [[MLXArray]]? = nil) {
         self.staged = staged
@@ -8228,11 +8742,15 @@ final class Qwen4ExpCopyPrefixCheck {
         totals[kind] = total
         if differing > 0 {
             FileHandle.standardError.write(
-                Data("[qwen4-copy-prefix-check] DIFFERENT \(kind) \(detail): \(differing) of \(values)\n".utf8))
+                Data(
+                    "[qwen4-copy-prefix-check] DIFFERENT \(kind) \(detail): \(differing) of \(values)\n"
+                        .utf8))
         }
     }
 
-    private static func arrays(_ kind: String, _ detail: String, _ early: [MLXArray]?, _ late: [MLXArray]?) {
+    private static func arrays(
+        _ kind: String, _ detail: String, _ early: [MLXArray]?, _ late: [MLXArray]?
+    ) {
         guard let early, let late, early.count == late.count, !early.isEmpty else {
             return note(kind, detail + " (missing)", values: 1, differing: 1)
         }
@@ -8247,12 +8765,15 @@ final class Qwen4ExpCopyPrefixCheck {
                 a = a[0..., 4 ..< 8]
             }
             guard a.shape == b.shape, a.dtype == b.dtype, a.size > 0 else {
-                note(kind, name + " \(a.shape) \(a.dtype) / \(b.shape) \(b.dtype)", values: 1, differing: 1)
+                note(
+                    kind, name + " \(a.shape) \(a.dtype) / \(b.shape) \(b.dtype)", values: 1,
+                    differing: 1)
                 continue
             }
             let bits: DType = a.dtype.size == 2 ? .uint16 : a.dtype.size == 4 ? .uint32 : .uint8
             // Contiguous copies: a view of a strided slice would reread its parent.
-            let x = contiguous(a).view(dtype: bits), y = contiguous(b).view(dtype: bits)
+            let x = contiguous(a).view(dtype: bits)
+            let y = contiguous(b).view(dtype: bits)
             let differing = (x .!= y).asType(.int32).sum().item(Int.self)
             note(kind, name, values: x.size, differing: differing)
         }
@@ -8326,7 +8847,8 @@ final class Qwen4ExpCopyPrefixCheck {
                 (
                     "index", "attention \(index)", plant("index", index, rows), lateRows
                 ))
-            let early = view.rowStateForCheck, late = cache.rowStateForCheck
+            let early = view.rowStateForCheck
+            let late = cache.rowStateForCheck
             pairs.append(
                 ("cursor", "attention \(index) rope offsets", [early.device], [late.device]))
             let host: (Int, [Int32], [Int32]) -> [Int32] = { [Int32($0)] + $1 + $2 }
@@ -8336,7 +8858,8 @@ final class Qwen4ExpCopyPrefixCheck {
                     host(late.offset, late.host, late.table)
                 ))
         }
-        let layers = staged.layerCount, attention = staged.attentionViews.count
+        let layers = staged.layerCount
+        let attention = staged.attentionViews.count
         let joints = Self.joints
         Self.joints = []
         Self.waiting = {
@@ -8347,7 +8870,9 @@ final class Qwen4ExpCopyPrefixCheck {
                     "cursor", host.detail, values: max(host.early.count, host.late.count),
                     differing: host.early == host.late
                         ? 0
-                        : max(1, zip(host.early, host.late).reduce(0) { $0 + ($1.0 == $1.1 ? 0 : 1) }))
+                        : max(
+                            1, zip(host.early, host.late).reduce(0) { $0 + ($1.0 == $1.1 ? 0 : 1) })
+                )
             }
             Self.report(layers: layers, attention: attention)
         }
@@ -8355,7 +8880,9 @@ final class Qwen4ExpCopyPrefixCheck {
 
     private static func report(layers: Int, attention: Int) {
         Self.windows += 1
-        let all = Self.totals.values.reduce((0, 0, 0)) { ($0.0 + $1.arrays, $0.1 + $1.values, $0.2 + $1.differing) }
+        let all = Self.totals.values.reduce((0, 0, 0)) {
+            ($0.0 + $1.arrays, $0.1 + $1.values, $0.2 + $1.differing)
+        }
         let split = Self.kinds.map { kind -> String in
             let total = Self.totals[kind] ?? (0, 0, 0)
             return "\(kind)=\(total.arrays)/\(total.values)/\(total.differing)"
@@ -8447,7 +8974,8 @@ extension Qwen4ExpTextModel: CBv2MTPCopyPrefixTargetProviding {
         // Deep only once the copy has held (`pairLeadHeldPairs`); a shallow
         // lead keeps to the gaps.
         let total = Qwen4ExpCopyPrefix.pairLeadDepth(for: requestID)
-        let beside = Qwen4ExpCopyPrefix.pairLeadBeside && total > Qwen4ExpCopyPrefix.recurrentOnlyLayers
+        let beside =
+            Qwen4ExpCopyPrefix.pairLeadBeside && total > Qwen4ExpCopyPrefix.recurrentOnlyLayers
         func ids(_ tokens: [Int]) -> MLXArray? {
             guard tokens.allSatisfy({ (0 ..< configuration.vocabularySize).contains($0) })
             else { return nil }
@@ -8661,7 +9189,9 @@ extension Qwen4ExpTextModel {
         }
         var ok = run(fast: false)
         // REG_FAST checks and settles its first-use checks whatever its switch says.
-        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block, layers: model.layers), !run(fast: true) {
+        if ok, Qwen4ExpPrefillMoERegFast.prepare(block: block, layers: model.layers),
+            !run(fast: true)
+        {
             Qwen4ExpPrefillMoERegFast.disable("the load-time prompt MoE run failed")
             ok = run(fast: false)
         }

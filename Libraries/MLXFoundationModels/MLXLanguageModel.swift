@@ -1931,7 +1931,7 @@ public struct MLXLanguageModel: FoundationModels.LanguageModel, Sendable {
 
             guard
                 let arguments = obj["arguments"],
-                let argumentsData = try? JSONSerialization.data(withJSONObject: arguments),
+                let argumentsData = WritableJSON.data(withJSONObject: arguments),
                 let argumentsJSON = String(data: argumentsData, encoding: .utf8)
             else {
                 return

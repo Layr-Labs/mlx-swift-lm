@@ -231,7 +231,8 @@ enum Qwen4ExpMoEDecodeFolds {
     /// Rows the folds serve for this call: `multirowRows` for exact multirow
     /// decode rows, `maxRows` otherwise.
     static func rowLimit(multirow: Bool) -> Int {
-        multirow && multirowFolds ? multirowRows : maxRows
+        multirow && multirowFolds
+            ? multirowRows : max(maxRows, Qwen4ExpMultirow.largerWindowRows ?? 0)
     }
 
     /// Per-fold diagnostic switches under the main one:
@@ -324,7 +325,8 @@ enum Qwen4ExpMoEDecodeFolds {
             return method == .folded ? nil : problem.run(.folded, input)
         }
         let frontInput = Qwen4ExpStageRepeat.chained("moe.front", x) { runFront($0)?.routed ?? $0 }
-        let window = multirow && Qwen4ExpBatchExpertFront.enabled && route == nil
+        let window =
+            multirow && Qwen4ExpBatchExpertFront.enabled && route == nil
             ? Qwen4ExpBatchExpertFront.current : nil
         let products = window?.products(problem, frontInput)
         guard let front = products?.output ?? runFront(frontInput) else { return nil }
@@ -428,6 +430,7 @@ enum Qwen4ExpMoEDecodeFolds {
             let biases = quantized.biases,
             Qwen4ExpAffineQMM.isEnabled(),
             rows < Qwen4ExpAffineQMM.tokenFloor(bits: quantized.bits)
+                || rows == Qwen4ExpMultirow.largerWindowRows
         else { return nil }
         return (quantized.weight, quantized.scales, biases, quantized.bits, quantized.groupSize)
     }
@@ -483,7 +486,8 @@ enum Qwen4ExpMoEDecodeFolds {
             grid: (rows * 2_048, 1, 1),
             threadGroup: (rows == 1 ? 128 : 64, 1, 1),
             outputShapes: [[rows, 2_048]],
-            outputDTypes: [.bfloat16]).first
+            outputDTypes: [.bfloat16]
+        ).first
         return output?.reshaped(outputShape)
     }
 

@@ -43,7 +43,8 @@ enum Qwen4ExpGDNMultirowDeferred {
         guard layer == 0, accounting,
             receiptLock.withLock({ reportedShapes.insert(rows * 32 + steps).inserted })
         else { return }
-        let line = "[qwen4-gdn-multirow-deferred] staged rows=\(rows) steps=\(steps) layer=0 lever=on\n"
+        let line =
+            "[qwen4-gdn-multirow-deferred] staged rows=\(rows) steps=\(steps) layer=0 lever=on\n"
         FileHandle.standardError.write(Data(line.utf8))
     }
 
@@ -96,7 +97,7 @@ extension Qwen35GatedDeltaNet {
     func qwen4MultirowDeferredVerify(
         qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray,
         modelLayerIndex: Int, recurrentState: [CBv2RecurrentStateEvaluation],
-        preferCapturedStacks: Bool
+        preferCapturedStacks: Bool, whole: MLXArray? = nil
     ) -> MLXArray? {
         let B = qkv.dim(0)
         let S = qkv.dim(1)
@@ -127,7 +128,8 @@ extension Qwen35GatedDeltaNet {
         else { return nil }
         let qScale = Qwen35DecodeFusions.qkScales(headDim: headKDim, dtype: .bfloat16).k
         let vec = Qwen4ExpGDNVecState.scope
-        let options = vec
+        let options =
+            vec
             ? Qwen4ExpGDNDeferred.options(
                 hk: numKHeads, hv: numVHeads, channels: convDim, steps: S)
             : (replay: false, packed: Set<Int>())
@@ -142,6 +144,7 @@ extension Qwen35GatedDeltaNet {
             let zRow = z[row ..< row + 1]
             let aRow = a[row ..< row + 1]
             let bRow = b[row ..< row + 1]
+            let wholeRow = Qwen4ExpSpacing.stepServes ? whole.map { $0[row ..< row + 1] } : nil
             let state = recurrentState[row].inputState(modelLayerIndex: modelLayerIndex)
             let rowConv = state?.conv ?? zerosConv
             let ssmState = state?.ssm ?? zerosSSM
@@ -161,7 +164,7 @@ extension Qwen35GatedDeltaNet {
                         prevKeep: pending.keep, aLog: aLog, dtBias: dtBias,
                         qScale: qScale, normWeight: norm.weight, eps: norm.eps,
                         keyHeads: numKHeads, valueHeads: numVHeads, vec: vec,
-                        packed: packed)
+                        packed: packed, row: wholeRow)
                 }
                 if options.packed.contains(pending.keep) { fused = replay(true) }
                 if fused == nil { fused = replay(false) }
@@ -174,7 +177,7 @@ extension Qwen35GatedDeltaNet {
                         convWeight: conv1d.weight, ssm: ssmState, aLog: aLog,
                         dtBias: dtBias, qScale: qScale, normWeight: norm.weight,
                         eps: norm.eps, keyHeads: numKHeads, valueHeads: numVHeads,
-                        vec: vec, packed: packed)
+                        vec: vec, packed: packed, row: wholeRow)
                 }
                 if options.packed.contains(0) { fused = ordinary(true) }
                 if fused == nil { fused = ordinary(false) }
@@ -214,10 +217,11 @@ extension Qwen35GatedDeltaNet {
             let strictRoots: [MLXArray] =
                 pending.map { kept + [$0.base, $0.tape, $0.tapeGB, item.ssmState] }
                 ?? (kept + [item.ssmState])
-            let prefixBytes = pending.map {
-                !carried && $0.keep < Qwen4ExpGDNDeferred.maxFusedReplayKeep
-                    ? ($0.keep + S) * (tape.nbytes + tapeGB.nbytes) / S : 0
-            } ?? 0
+            let prefixBytes =
+                pending.map {
+                    !carried && $0.keep < Qwen4ExpGDNDeferred.maxFusedReplayKeep
+                        ? ($0.keep + S) * (tape.nbytes + tapeGB.nbytes) / S : 0
+                } ?? 0
             let strictBytes = strictRoots.reduce(prefixBytes) { $0 + $1.nbytes }
             do {
                 try evaluation.stagePrefixReplay(

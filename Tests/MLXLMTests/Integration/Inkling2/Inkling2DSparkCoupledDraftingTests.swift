@@ -161,7 +161,8 @@ struct Inkling2DSparkCoupledDraftingTests {
             embeddingNorm: MLXArray.ones([hidden]), unembedding: MLXArray.eye(v),
             eps: 1e-6)
         return Inkling2DSparkDrafter(
-            model: model, target: arrays, targetIdentity: ObjectIdentifier(target))
+            model: model, target: arrays, targetIdentity: ObjectIdentifier(target)
+        ).withServingLimits()
     }
 
     private static func engine(
